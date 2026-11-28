@@ -19,6 +19,7 @@ import pytest
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
+    claim_comment_body,
     ConfirmedClaim,
     ReleasedClaim,
     sweep_and_claim,
@@ -29,7 +30,12 @@ from coding_agent.inputs.pickup import (
     pickup_exclusion_reason,
     sweep_pickup,
 )
-from coding_agent.inputs.port import InputComment, LabeledEvent, TrackedInput
+from coding_agent.inputs.port import (
+    InputComment,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
 from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
@@ -57,7 +63,7 @@ from coding_agent.workflow.schema import (
 )
 from support.effective_config import full_effective_configuration
 from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
+from support.markers import claim_marker_text, terminal_marker_text
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "agent:implement"
@@ -926,3 +932,123 @@ def test_fresh_attempt_after_reset_starts_at_zero(
     assert isinstance(decided, RoundHandoffOffer)
     assert (decided.used, decided.limit) == (0, 5)
     assert (decided.ref, decided.work_commit) == (REF_TWO, OTHER)
+
+
+def test_lost_claim_consumes_no_pickup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost race records no pin, so the retry still carries used+1 once."""
+    tracker = _tracker()
+    source = _trusted_comment(tracker, ONE, _offer(ONE, REF_ONE))
+    ledger = _ledger(tmp_path / "b")
+    candidate = TrackedInput(
+        number=NUMBER,
+        input_type="issue",
+        title="Add a greeting",
+        body="a body",
+        is_open=True,
+        labels=(SELECTION_LABEL, PICKUP_LABEL),
+        assignees=(),
+        created_at="2026-11-02T00:00:00Z",
+        author_login="human",
+        author_id=7,
+        merged=False,
+    )
+    rival = InputComment(
+        comment_id=0,
+        body=claim_comment_body(
+            f"{WORKFLOW}#{NUMBER}/9",
+            "rival-intent",
+            claim_marker_text(f"{WORKFLOW}#{NUMBER}/9"),
+        ),
+        author_login="rival",
+        author_id=999,
+    )
+    real_list = tracker.list_comments
+    injected = False
+
+    def _racing_list(number: int, input_type: InputType) -> list[InputComment]:
+        """A rival Claim lands between intake and the read-back, and wins."""
+        nonlocal injected
+        comments = real_list(number, input_type)
+        if not injected and any(
+            claim_marker_text(TWO) in comment.body for comment in comments
+        ):
+            injected = True
+            return [*comments, rival]
+        return comments
+
+    tracker.list_comments = _racing_list  # type: ignore[method-assign]
+    try:
+        lost = attempt_pickup_claim(
+            tracker, tracker,
+            ledger,
+            _claim_config(tracker),
+            _pickup_config(tracker),
+            candidate,
+            identity_mode="dedicated",
+            offer=_offer(ONE, REF_ONE),
+            source_comment=source,
+        )
+    finally:
+        tracker.list_comments = real_list  # type: ignore[method-assign]
+    assert injected
+    assert isinstance(lost, ReleasedClaim)
+    assert lost.reason == "claim-lost"
+    assert ledger.get_attempt_pin(TWO) is None
+
+    claimed = sweep_pickup(
+        tracker, tracker,
+        ledger,
+        _claim_config(tracker),
+        _pickup_config(tracker),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    pin = ledger.get_attempt_pin(claimed.attempt_id)
+    assert pin is not None
+    assert (pin.pickup_used, pin.pickup_limit) == (0, 2)
+    _record_execution(ledger, claimed.attempt_id)
+    _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
+    decided = _decide_live_handoff(
+        ledger=ledger,
+        workflow=_workflow(),
+        result=_result(claimed.attempt_id, "no-changes"),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF_TWO,
+        canonical_remote="https://example.com/o/r.git",
+    )
+    assert isinstance(decided, RoundHandoffOffer)
+    assert (decided.used, decided.limit) == (1, 2)
+
+
+def test_continuation_keeps_claimed_limit_when_deployed_limit_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A changed deployed limit applies only to the next human-authorised series."""
+    tracker = _tracker()
+    _trusted_comment(tracker, ONE, _offer(ONE, REF_ONE, used=0, limit=2))
+    ledger = _ledger(tmp_path / "b")
+    claimed = sweep_pickup(
+        tracker, tracker,
+        ledger,
+        _claim_config(tracker),
+        _pickup_config(tracker),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    _record_execution(ledger, claimed.attempt_id)
+    _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
+    decided = _decide_live_handoff(
+        ledger=ledger,
+        workflow=_workflow(limit=5),
+        result=_result(claimed.attempt_id, "no-changes"),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF_TWO,
+        canonical_remote="https://example.com/o/r.git",
+    )
+    assert isinstance(decided, RoundHandoffOffer)
+    assert (decided.used, decided.limit) == (1, 2)
+    assert (decided.ref, decided.work_commit) == (REF_ONE, WORK)
