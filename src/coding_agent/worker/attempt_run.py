@@ -10,6 +10,7 @@ credential-free form).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from coding_agent.inputs.claim import ConfirmedClaim
 from coding_agent.inputs.gates import GateResult, check_gate
 from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
-from coding_agent.ledger.store import BudgetSnapshot, RunLedger
+from coding_agent.ledger.store import AttemptPin, BudgetSnapshot, RunLedger
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.services import SocketServiceProber
 from coding_agent.runtime.ceilings import UsageTotals
@@ -696,6 +697,49 @@ def _read_live_remote_evidence(
     return work_commit, remote_sha, ancestor
 
 
+@dataclass(frozen=True)
+class _ClaimedPickup:
+    """The claimed offer's facts a Continuation round decides from (§17).
+
+    Recorded at Claim beside the Attempt pin, so the decision comes from
+    durable facts rather than in-process state: the incoming offer's named
+    ref and work commit (reused where a clean Continuation publishes without
+    a new commit) and its counter evidence (the new offer carries
+    ``used + 1`` under the incoming offer's limit).
+    """
+
+    source_attempt: str
+    ref: str
+    work_commit: str
+    used: int
+    limit: int
+
+
+def _claimed_pickup(pin: AttemptPin | None) -> _ClaimedPickup | None:
+    """The claimed pickup facts, or ``None`` for a fresh Attempt (§17).
+
+    A relayed Attempt records only its relay source, so it starts a fresh
+    series at zero; only a pickup Claim carries all five facts.
+    """
+    if pin is None:
+        return None
+    if (
+        not pin.pickup_source_attempt
+        or not pin.pickup_ref
+        or not pin.pickup_work_commit
+        or pin.pickup_used is None
+        or pin.pickup_limit is None
+    ):
+        return None
+    return _ClaimedPickup(
+        source_attempt=pin.pickup_source_attempt,
+        ref=pin.pickup_ref,
+        work_commit=pin.pickup_work_commit,
+        used=pin.pickup_used,
+        limit=pin.pickup_limit,
+    )
+
+
 def _decide_live_handoff(
     *,
     ledger: RunLedger,
@@ -716,6 +760,15 @@ def _decide_live_handoff(
     the note, the push receipt and the remote read-back become one
     preparation for :func:`decide_handoff`, which diagnoses whatever the
     round failed to publish.
+
+    A Continuation ending on a publishing ``no-changes`` Route reuses the
+    claimed offer's named ref where the remote still serves it at exactly
+    the workspace HEAD (which must be the claimed work commit) with the
+    recorded Base Revision verifiable in its history — no new commit and no
+    new remote branch. Any other Continuation publishes its own Attempt
+    branch. Every Continuation offer carries the claimed ``used + 1`` under
+    the claimed limit; a fresh Attempt starts at zero under the deployed
+    limit.
     """
     enablement = workflow.round_handoff
     if enablement is None:
@@ -744,17 +797,57 @@ def _decide_live_handoff(
     except Exception:
         pin = None
     base_revision = pin.base_revision if pin is not None else None
+    claimed = _claimed_pickup(pin)
+    if claimed is not None:
+        used = claimed.used + 1
+        limit = claimed.limit
+    else:
+        used = 0
+        limit = enablement.max_automatic_pickups
     push_landed, landed_revision = _live_push_evidence(
         ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
     )
-    work_commit, remote_sha, ancestor = _read_live_remote_evidence(
-        workspace_path=workspace_path,
-        canonical_remote=canonical_remote,
-        ref=attempt_branch,
-        base_revision=base_revision,
-        helper=helper,
-        redact=redact,
-    )
+    ref = attempt_branch
+    if claimed is not None and result.step_result == "no-changes":
+        # A clean Continuation publishes without a push: where the remote
+        # still serves the claimed offer's named ref at exactly the
+        # workspace HEAD — the claimed work commit — the round reuses that
+        # ref instead of the unpushed Attempt branch. Anything else falls
+        # through to the Attempt branch read-back, which diagnoses the
+        # round as unavailable-revision.
+        work_commit, remote_sha, ancestor = _read_live_remote_evidence(
+            workspace_path=workspace_path,
+            canonical_remote=canonical_remote,
+            ref=claimed.ref,
+            base_revision=base_revision,
+            helper=helper,
+            redact=redact,
+        )
+        if (
+            work_commit is not None
+            and work_commit == claimed.work_commit
+            and remote_sha == work_commit
+            and ancestor
+        ):
+            ref = claimed.ref
+        else:
+            work_commit, remote_sha, ancestor = _read_live_remote_evidence(
+                workspace_path=workspace_path,
+                canonical_remote=canonical_remote,
+                ref=attempt_branch,
+                base_revision=base_revision,
+                helper=helper,
+                redact=redact,
+            )
+    else:
+        work_commit, remote_sha, ancestor = _read_live_remote_evidence(
+            workspace_path=workspace_path,
+            canonical_remote=canonical_remote,
+            ref=attempt_branch,
+            base_revision=base_revision,
+            helper=helper,
+            redact=redact,
+        )
     if (
         remote_sha is not None
         and work_commit is not None
@@ -782,11 +875,11 @@ def _decide_live_handoff(
         ending_step=result.ending_step,
         step_result=result.step_result,
         pickup_label=enablement.pickup_label,
-        limit=enablement.max_automatic_pickups,
+        limit=limit,
         annotation_kind=annotation.kind,
         note_text=note,
         work_commit=work_commit,
-        ref=attempt_branch,
+        ref=ref,
         base_revision=base_revision,
         push_landed=push_landed,
         remote_verified=remote_verified,
@@ -796,7 +889,7 @@ def _decide_live_handoff(
         selection_actor_type=pin.selection_actor_type if pin is not None else None,
         selection_actor_at=pin.selection_actor_at if pin is not None else None,
         identity_mode=pin.identity_mode if pin is not None else None,
-        used=0,
+        used=used,
     )
     if preparation is None:
         return None

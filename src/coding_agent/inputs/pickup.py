@@ -454,7 +454,15 @@ def attempt_pickup_claim(
             selection_actor_at=offer.selection_actor_at or None,
             identity_mode=identity_mode,
         )
-        return replace(pin, base_revision=offer.base_revision)
+        return replace(
+            pin,
+            base_revision=offer.base_revision,
+            pickup_source_attempt=offer.attempt,
+            pickup_ref=offer.ref,
+            pickup_work_commit=offer.work_commit,
+            pickup_used=offer.used,
+            pickup_limit=offer.limit,
+        )
 
     return _execute_claim(
         inputs,

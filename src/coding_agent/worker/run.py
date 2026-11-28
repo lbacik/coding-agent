@@ -324,6 +324,11 @@ def _pin_to_input(pin: AttemptPin) -> PinnedInput:
         selection_actor_at=pin.selection_actor_at,
         identity_mode=cast(IdentityMode | None, pin.identity_mode),
         relay_source_attempt=pin.relay_source_attempt,
+        pickup_source_attempt=pin.pickup_source_attempt,
+        pickup_ref=pin.pickup_ref,
+        pickup_work_commit=pin.pickup_work_commit,
+        pickup_used=pin.pickup_used,
+        pickup_limit=pin.pickup_limit,
     )
 
 
