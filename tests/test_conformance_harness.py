@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.conformance import harness as harness_module
 from coding_agent.conformance.harness import (
@@ -36,7 +37,6 @@ from coding_agent.conformance.harness import (
     docker_run_agentctl,
     spawn_sleeper,
 )
-from support.fake_step_tracker import FakeStepTracker
 
 
 def test_harness_implements_every_operation() -> None:

@@ -230,9 +230,10 @@ def test_git_credential_helper_authenticates_without_a_token_url(tmp_path: Path)
 
 
 def test_git_credential_helper_refuses_multiline_tokens() -> None:
-    with pytest.raises(ValueError):
-        with temporary_git_credential_helper("line-one\nline-two"):
-            pass
+    with pytest.raises(ValueError), temporary_git_credential_helper(
+        "line-one\nline-two"
+    ):
+        pass
 
 
 def test_git_remote_url_never_carries_the_token() -> None:
@@ -248,7 +249,7 @@ def test_git_remote_url_never_carries_the_token() -> None:
 def test_git_push_through_the_helper_failure_carries_only_markers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from coding_agent.runtime.git import GitFailure, Workspace, ensure_mirror
+    from coding_agent.runtime.git import GitFailure, ensure_mirror
 
     registry, secrets = _registry()
     token = secrets["GITHUB_TOKEN"]
@@ -262,14 +263,15 @@ def test_git_push_through_the_helper_failure_carries_only_markers(
         return real_run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", recording_run)
-    with temporary_git_credential_helper(token) as helper:
-        with pytest.raises(GitFailure) as excinfo:
-            ensure_mirror(
-                tmp_path / "mirror.git",
-                "file:///nonexistent-remote/repo.git",
-                helper=helper,
-                redact=registry,
-            )
+    with temporary_git_credential_helper(token) as helper, pytest.raises(
+        GitFailure
+    ) as excinfo:
+        ensure_mirror(
+            tmp_path / "mirror.git",
+            "file:///nonexistent-remote/repo.git",
+            helper=helper,
+            redact=registry,
+        )
     assert token not in str(excinfo.value)
     for argv in argv_seen:
         assert token not in " ".join(argv)
@@ -289,15 +291,15 @@ def test_scripted_attempt_with_every_secret_shows_only_markers(
     """
     import json
 
+    from conftest import init_origin_repo, run_git
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.messages import AIMessage, BaseMessage
-
-    from conftest import init_origin_repo, run_git
+    from support.agent_step_deps import make_agent_step_deps
     from support.scripted_model import ScriptedModel
+
     from coding_agent.ledger.store import RunLedger
     from coding_agent.runtime.graph.agent_step import StepAttemptFacts
     from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
-    from support.agent_step_deps import make_agent_step_deps
     from coding_agent.runtime.graph.workflow_graph import run_workflow
     from coding_agent.runtime.transcript import TranscriptModel, TranscriptWriter
     from coding_agent.workflow.schema import (
@@ -305,8 +307,8 @@ def test_scripted_attempt_with_every_secret_shows_only_markers(
         AttemptCeiling,
         InputDecl,
         RouteTarget,
-        WorkflowStep,
         Workflow,
+        WorkflowStep,
     )
 
     _ = skills_dir
@@ -472,8 +474,6 @@ def test_ledger_rows_carry_only_markers(tmp_path: Path) -> None:
         ledger.close()
     assert reread is not None
     for row in (stored, reread):
-        rendered = "\n".join(
-            [row.reason, row.pull_request_body, row.terminal_comment_body]
-        )
+        rendered = f"{row.reason}\n{row.pull_request_body}\n{row.terminal_comment_body}"
         _assert_no_secrets(rendered, secrets)
         _assert_markers_present(rendered, secrets)

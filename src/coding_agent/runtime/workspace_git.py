@@ -35,20 +35,30 @@ from coding_agent.runtime.git import (
     commit_tree_sha,
     create_commit_with_parents,
     diff_names_between,
-    fetch_revision as _fetch_revision,
     head_branch,
     head_revision,
-    is_ancestor as _is_ancestor,
     merge_tip_no_commit,
-    object_exists as _object_exists,
-    push_ref as _push_ref,
     read_blob_at_revision,
     remote_ref_sha,
     restore_detached_head,
     tree_touches_workflows_path,
-    unmerged_paths as _unmerged_paths,
     update_branch_ref,
     write_staged_tree,
+)
+from coding_agent.runtime.git import (
+    fetch_revision as _fetch_revision,
+)
+from coding_agent.runtime.git import (
+    is_ancestor as _is_ancestor,
+)
+from coding_agent.runtime.git import (
+    object_exists as _object_exists,
+)
+from coding_agent.runtime.git import (
+    push_ref as _push_ref,
+)
+from coding_agent.runtime.git import (
+    unmerged_paths as _unmerged_paths,
 )
 from coding_agent.runtime.redaction import GitCredentialHelper, Redactable
 
@@ -213,6 +223,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             return False
@@ -233,6 +244,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             raise GitFailure(f"'git add -A' failed: {(completed.stderr or completed.stdout).strip()}")
@@ -274,6 +286,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             raise GitFailure(
@@ -299,6 +312,7 @@ class AttemptWorkspaceGit:
             ["git", "show", f":{path}"],
             cwd=self._workspace,
             capture_output=True,
+            check=False,
         )
         if result.returncode != 0:
             return None

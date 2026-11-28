@@ -34,7 +34,6 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -693,10 +692,7 @@ class OperatorListener:
         try:
             os.chmod(directory, 0o700)
         except PermissionError as exc:
-            try:
-                actual_uid = os.stat(directory).st_uid
-            except OSError:
-                raise
+            actual_uid = os.stat(directory).st_uid
             expected_uid = os.geteuid()
             if actual_uid != expected_uid:
                 raise PermissionError(
@@ -762,7 +758,7 @@ class OperatorListener:
                 return
             try:
                 conn, _ = server.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 return
@@ -782,7 +778,7 @@ class OperatorListener:
             while not data.endswith(b"\n"):
                 try:
                     chunk = conn.recv(4096)
-                except socket.timeout:
+                except TimeoutError:
                     return
                 except OSError:
                     return

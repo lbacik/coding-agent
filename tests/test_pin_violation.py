@@ -24,6 +24,10 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
 
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
 from coding_agent.inputs.port import LabeledEvent, TrackedInput
@@ -33,7 +37,6 @@ from coding_agent.provider.capability import (
     assert_provider_capability,
 )
 from coding_agent.provider.observed_identity import (
-    PIN_VIOLATION_DETAIL,
     PIN_VIOLATION_REASON,
     PinViolation,
 )
@@ -66,13 +69,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
 
 LABEL = "agent:implement"
 
@@ -530,7 +529,7 @@ def test_probe_mismatch_refuses_startup_with_no_attempt_opened(
 
         def bind_tools(
             self, tools: Any, tool_choice: str | None = None
-        ) -> "_ProbeModel":
+        ) -> _ProbeModel:
             return self
 
         def invoke(self, input: Any, **kwargs: Any) -> BaseMessage:
@@ -582,7 +581,7 @@ def test_probe_match_still_passes() -> None:
 
         def bind_tools(
             self, tools: Any, tool_choice: str | None = None
-        ) -> "_ProbeModel":
+        ) -> _ProbeModel:
             return self
 
         def invoke(self, input: Any, **kwargs: Any) -> BaseMessage:

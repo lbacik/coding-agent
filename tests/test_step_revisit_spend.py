@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps, make_budgets, make_workflow
+from support.scripted_model import ScriptedModel
 
 from coding_agent.operator.step_projection import spend_from_executions
 from coding_agent.runtime.graph.agent_step import (
@@ -31,8 +33,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_budgets, make_workflow
-from support.scripted_model import ScriptedModel
 
 
 def _facts() -> StepAttemptFacts:

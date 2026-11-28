@@ -34,15 +34,8 @@ from coding_agent.operator.contract import (
     to_z,
     utc_now_z,
 )
-from coding_agent.operator.native_events import native_events_for_attempt
 from coding_agent.operator.live import LiveView
-from coding_agent.workflow.effective import (
-    effective_ceiling,
-    is_operation_step,
-    model_context_window_tokens,
-    round_handoff_policy,
-    selected_usable_thresholds,
-)
+from coding_agent.operator.native_events import native_events_for_attempt
 from coding_agent.operator.store import (
     OPERATOR_BACKEND,
     agent_version,
@@ -50,6 +43,13 @@ from coding_agent.operator.store import (
     read_instance_row,
     read_last_halt,
     read_provider_capability_reports,
+)
+from coding_agent.workflow.effective import (
+    effective_ceiling,
+    is_operation_step,
+    model_context_window_tokens,
+    round_handoff_policy,
+    selected_usable_thresholds,
 )
 
 _STATUS_SNAPSHOT_LIMIT_BYTES = 256 * 1024
@@ -181,9 +181,8 @@ def decode_before_cursor(cursor: str) -> int:
 
 def check_limit(limit: int) -> None:
     """Reject a page size outside ``1..100``."""
-    if not isinstance(limit, bool) and isinstance(limit, int):
-        if 1 <= limit <= MAX_LIST_LIMIT:
-            return
+    if not isinstance(limit, bool) and isinstance(limit, int) and 1 <= limit <= MAX_LIST_LIMIT:
+        return
     raise ValueError(f"invalid --limit {limit!r}: expected 1..{MAX_LIST_LIMIT}")
 
 
@@ -408,9 +407,7 @@ def _attention_for_attempt(
         return True
     if outcome_native in ("delivered", "abandoned"):
         return False
-    if lifecycle_state == "outcome-recorded" and has_pending:
-        return True
-    return False
+    return bool(lifecycle_state == "outcome-recorded" and has_pending)
 
 
 def attempt_summary(
@@ -867,9 +864,8 @@ def _context_peak_scan(
         if not isinstance(payload, dict):
             partial = True
             continue
-        if kind in (_MODEL_RESPONSE_KIND, _CONTEXT_OVERFLOW_KIND):
-            if payload.get("call_id") is not None:
-                continue
+        if kind in (_MODEL_RESPONSE_KIND, _CONTEXT_OVERFLOW_KIND) and payload.get("call_id") is not None:
+            continue
         recorded = recorded_conversation_context(payload)
         if recorded.value is None:
             partial = True
@@ -1134,7 +1130,7 @@ def _figures_for_attempt(
         "cost_usd": _figure_generic(
             usage.get("cost_usd"),
             "usd",
-            basis="estimated" if estimated_reason is not None else "estimated",
+            basis="estimated",
             reason=estimated_reason,
         ),
         "tool_calls": tool_fig,

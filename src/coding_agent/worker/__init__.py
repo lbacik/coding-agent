@@ -24,10 +24,10 @@ from coding_agent.worker.run import (
 __all__ = [
     "CREDENTIAL_REASON",
     "HALT_PIN_VIOLATION",
-    "HaltPolicy",
-    "HaltVerdict",
     "INFRASTRUCTURE_PREFIX",
     "MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES",
+    "HaltPolicy",
+    "HaltVerdict",
     "WorkerLoopConfig",
     "is_credential_reason",
     "is_infrastructure_reason",

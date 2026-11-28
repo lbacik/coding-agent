@@ -12,13 +12,11 @@ digests, unknown versions and inconsistent cross-references are refused).
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from coding_agent.skillbundle.canonical import (
-    HEX64_RE,
     contains_null,
     dumps_canonical,
     is_hex40,
@@ -96,21 +94,17 @@ def _is_source_identity(value: object) -> bool:
     host = parts.hostname or ""
     if not host:
         return False
-    if parts.path in ("", "/"):
-        return False
-    return True
+    return parts.path not in ("", "/")
 
 
 def _is_rel_path(value: object) -> bool:
     if not isinstance(value, str) or not value:
         return False
-    if value.startswith("/") or value.startswith("\\"):
+    if value.startswith(("/", "\\")):
         return False
     if ".." in value.split("/"):
         return False
-    if "\x00" in value:
-        return False
-    return True
+    return "\x00" not in value
 
 
 def build_requirements(sources: list[dict[str, object]]) -> dict[str, object]:
@@ -471,7 +465,7 @@ def validate_manifest_object(obj: object) -> tuple[dict[str, Any] | None, list[R
                         else:
                             seen_paths.add(key_bytes)
                         if prev_key is not None and key_bytes < prev_key:
-                            err(fwhere, f"file records must be sorted by UTF-8 path bytes")
+                            err(fwhere, "file records must be sorted by UTF-8 path bytes")
                         prev_key = key_bytes if prev_key is None or key_bytes > prev_key else prev_key
             tree = entry.get("treeSha256")
             if not is_hex64(tree):

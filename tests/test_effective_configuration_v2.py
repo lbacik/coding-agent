@@ -21,14 +21,32 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
+from support.effective_config import TEST_PIN, TEST_PRICES
+from support.run_inputs import make_run_inputs
+from support.skill_bundle import (
+    COMMIT_A,
+    COMMIT_B,
+    COMMIT_C,
+    SOURCE_A,
+    SOURCE_B,
+    DeclaredMember,
+    build_policy_document,
+    fake_store_spec_for,
+    member_files,
+    minimal_config_text,
+    skills_entries_for,
+    write_policy_file,
+)
 
 from coding_agent.ledger.store import digest_effective_configuration
 from coding_agent.provider.config import policy_for_pin
 from coding_agent.provider.pinned_model import PinnedModel
-from coding_agent.skillbundle.delivery import DELIVERY_FRAMING_VERSION, delivery_for_review
+from coding_agent.skillbundle.delivery import (
+    DELIVERY_FRAMING_VERSION,
+    delivery_for_review,
+)
 from coding_agent.skillbundle.deployment import (
     VerifiedRunInputs,
     _overlay_records,
@@ -42,6 +60,10 @@ from coding_agent.skillbundle.installer import (
     write_fake_store,
 )
 from coding_agent.skillbundle.policy import PolicyFile, PolicyReference, PolicyReview
+from coding_agent.workflow.configuration import (
+    LoadedWorkflowConfiguration,
+    load_workflow_configuration,
+)
 from coding_agent.workflow.effective import (
     BundleMember,
     InventoryFile,
@@ -59,31 +81,11 @@ from coding_agent.workflow.schema import (
     ModelDecl,
     ModelPrices,
     RouteTarget,
-    WorkflowStep,
     TargetRepository,
     WorkerSettings,
     Workflow,
-)
-from coding_agent.workflow.schema import WorkflowConfiguration
-from coding_agent.workflow.configuration import (
-    LoadedWorkflowConfiguration,
-    load_workflow_configuration,
-)
-from support.effective_config import TEST_PIN, TEST_PRICES
-from support.run_inputs import make_run_inputs
-from support.skill_bundle import (
-    COMMIT_A,
-    COMMIT_B,
-    COMMIT_C,
-    SOURCE_A,
-    SOURCE_B,
-    DeclaredMember,
-    build_policy_document,
-    fake_store_spec_for,
-    member_files,
-    minimal_config_text,
-    skills_entries_for,
-    write_policy_file,
+    WorkflowConfiguration,
+    WorkflowStep,
 )
 
 ALPHA_BODY = "# alpha\n\nSynthetic alpha body.\n"
@@ -760,7 +762,7 @@ def test_secret_values_and_excluded_markers_stay_out_of_the_core(
     validation digest are not identity: none appears in the canonical bytes."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-secret-value")
     raw = dumps_effective_canonical(_effective_record())
-    assert "sk-ant-test-secret-value".encode("utf-8") not in raw
+    assert b"sk-ant-test-secret-value" not in raw
     for marker in (b"image", b"verification", b"producer", b"validation"):
         assert marker not in raw
 

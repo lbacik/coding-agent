@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from coding_agent.skillbundle.canonical import (
     HEX64_RE,
@@ -119,15 +118,13 @@ def _is_source_identity(value: object) -> bool:
     host = parts.hostname or ""
     if not host:
         return False
-    if parts.path in ("", "/"):
-        return False
-    return True
+    return parts.path not in ("", "/")
 
 
 def _is_valid_rel_path(value: object) -> bool:
     if not isinstance(value, str) or not value:
         return False
-    if value.startswith("/") or value.startswith("\\"):
+    if value.startswith(("/", "\\")):
         return False
     if ".." in value.split("/"):
         return False
@@ -135,9 +132,7 @@ def _is_valid_rel_path(value: object) -> bool:
         return False
     # Path-shaped names (containing a slash) are allowed for file records
     # (nested companions); bare skill-name checks happen elsewhere.
-    if "\x00" in value:
-        return False
-    return True
+    return "\x00" not in value
 
 
 def validate_policy_object(obj: object) -> tuple[SkillPolicy | None, list[PolicyError]]:

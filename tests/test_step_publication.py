@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.errors import CredentialFailure
 from coding_agent.inputs.gates import GateResult
@@ -41,7 +42,10 @@ from coding_agent.inputs.port import (
 )
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.services import ServiceProber
-from coding_agent.profile.toolchain import SupportedToolchainMatrix, load_toolchain_matrix
+from coding_agent.profile.toolchain import (
+    SupportedToolchainMatrix,
+    load_toolchain_matrix,
+)
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
 from coding_agent.runtime.graph.workflow_graph import run_workflow
 from coding_agent.runtime.step_operations import (
@@ -50,7 +54,6 @@ from coding_agent.runtime.step_operations import (
     LocalOperationRunner,
     ValidationRegistry,
 )
-from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.runtime.step_publication import (
     GITHUB_BODY_CHAR_LIMIT,
     PUBLISHING_OPERATIONS,
@@ -67,15 +70,15 @@ from coding_agent.runtime.step_publication import (
     run_publish_review,
     truncate_document,
 )
+from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
 
 ATTEMPT = "implement#7/1"
 WORKFLOW_ID = "implement"
@@ -91,7 +94,8 @@ def ledger(tmp_path: Path) -> Iterator[RunLedger]:
 
 def _git(*args: str, cwd: Path) -> str:
     completed = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
@@ -114,6 +118,7 @@ def _init_bare(bare: Path) -> Path:
         ["git", "init", "-q", "--bare", str(bare)],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return bare

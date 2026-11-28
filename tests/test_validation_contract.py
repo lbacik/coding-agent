@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import WorkerFakes, make_worker_ports
 
 from coding_agent.cli import run_config_validate_command
 from coding_agent.identity.startup import Identity
@@ -48,10 +52,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import WorkerFakes, make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 LABEL = "agent:implement"

@@ -52,21 +52,21 @@ from coding_agent.runtime.conversation_context import (
     measure_conversation_context,
     recorded_conversation_context,
 )
-from coding_agent.runtime.graph.agent_model_request import ModelRequestEnding
 from coding_agent.runtime.git import (
     GitFailure,
     commit_list_since_base,
     head_revision,
     worktree_diff_since_base,
 )
-from coding_agent.runtime.redaction import (
-    Redactable,
-    registry_from,
-)
+from coding_agent.runtime.graph.agent_model_request import ModelRequestEnding
 from coding_agent.runtime.graph.tool_call_turn import (
     execute_tool_call,
     invoke_tool_redacted,
     tool_call_id_for,
+)
+from coding_agent.runtime.redaction import (
+    Redactable,
+    registry_from,
 )
 from coding_agent.runtime.result_capping import (
     DEFAULT_RESULT_CAP_LIMIT,
@@ -425,8 +425,8 @@ def build_read_change_tool(
                 commit_list = "\n".join(
                     [
                         *kept,
-                        f"... [{len(entries)} commits total; showing the first "
-                        f"{SUBAGENT_CHANGE_COMMIT_LIST_MAX_LINES}] ...",
+                        (f"... [{len(entries)} commits total; showing the first "
+                        f"{SUBAGENT_CHANGE_COMMIT_LIST_MAX_LINES}] ..."),
                     ]
                 )
             else:
@@ -562,7 +562,7 @@ class SubagentResult:
     to unknown tool names (§11.5 counts at request time) and including a batch
     whose crossing stopped the run (§11.5 still counts the requested calls).
     """
-    limit_fact: "LimitFact | None" = None
+    limit_fact: LimitFact | None = None
     """The tool-call crossing fact where a batch crossed a limit, else ``None``.
 
     Carried back to the spawn group so the calling Step Execution can end
@@ -748,7 +748,7 @@ def _direct_request(
     passes the shared model-request lifecycle instead.
     """
     _ = request_tools
-    invoke = cast(Any, getattr(bound_model, "invoke"))
+    invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
     response = cast(BaseMessage, invoke(list(request_messages)))
     assert isinstance(response, BaseMessage)
     request_messages.append(response)
@@ -882,7 +882,7 @@ def run_subagent(
         )
 
     billable_total = 0
-    tool_crossing: "LimitFact | None" = None
+    tool_crossing: LimitFact | None = None
     started = time.monotonic()
     """This run's start: every returned result carries the elapsed duration."""
 
@@ -890,7 +890,7 @@ def run_subagent(
         current: list[BaseMessage],
         reason: SubagentReason,
         *,
-        limit_fact: "LimitFact | None" = None,
+        limit_fact: LimitFact | None = None,
     ) -> SubagentResult:
         return SubagentResult(
             call_id=call_id,
@@ -913,7 +913,7 @@ def run_subagent(
     def _ceiling_result(
         current: list[BaseMessage],
         *,
-        limit_fact: "LimitFact | None" = None,
+        limit_fact: LimitFact | None = None,
     ) -> SubagentResult:
         return _no_report_result(current, "ceiling", limit_fact=limit_fact)
 
@@ -1037,7 +1037,7 @@ def run_subagent(
                 signal="cut-short",
                 end_context=compared,
             )
-        response_index += 1
+        response_index += 1  # noqa: SIM113 -- counts accepted responses only; early returns above skip it, so it is not the loop index
         # Anchor this conversation on the accepted response where it reports
         # complete usage; a response without usage leaves the anchor untouched.
         state.note_response(

@@ -29,7 +29,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -42,64 +42,6 @@ from langchain_core.messages import (
     UsageMetadata,
 )
 from langchain_core.tools import tool
-
-from coding_agent.ledger.store import BudgetSnapshot, RunLedger
-import coding_agent.operator.listener as operator_listener
-from coding_agent.operator.live import LiveView
-from coding_agent.provider.capability import (
-    CHECK_EFFORT,
-    CHECK_IDENTITY,
-    CHECK_TOOL_CALL_AUTO,
-    CHECK_TOOL_CALL_FORCED,
-    OUTCOME_PASSED,
-    OUTCOME_REFUSED,
-    OUTCOME_TEXT_ANSWER,
-    UNHONOURED_EFFORT,
-    VIA_INVALID_EFFORT_REFUSED,
-    VIA_REPORTED,
-    ProviderCapabilityRefused,
-    assert_provider_capability,
-)
-from coding_agent.provider.observed_identity import (
-    PIN_VIOLATION_REASON,
-    PinViolation,
-    check_direct_pin,
-    check_gateway_error,
-    check_gateway_error_exc,
-    check_gateway_response,
-    gateway_identity_of,
-)
-from coding_agent.provider.pinned_model import PinnedModel, build_chat_model
-from coding_agent.provider.price_table import TokenPrices
-from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
-from coding_agent.runtime.graph.workflow_graph import run_workflow
-from coding_agent.worker.run import is_pin_violation_reason
-from coding_agent.runtime.ceilings import (
-    has_unreported_gateway_cache_write,
-    response_has_unreported_gateway_cache_write,
-    response_usage,
-)
-from coding_agent.runtime.graph.agent_step import (
-    REPORT_TOOL_NAME,
-    AgentStepDeps,
-    AgentStepOutcome,
-    StepAttemptFacts,
-    run_agent_step,
-)
-from coding_agent.runtime.step_limits import (
-    AttemptBudgets,
-    build_budgets,
-    worst_case_bound,
-)
-from coding_agent.workflow.schema import (
-    Agent,
-    AttemptCeiling,
-    FieldType,
-    InputDecl,
-    RouteTarget,
-    WorkflowStep,
-    Workflow,
-)
 from support.agent_step_deps import make_agent_step_deps
 from support.fake_gateway import (
     FIXTURE_DIR,
@@ -115,6 +57,61 @@ from support.gateway_assertions import (
     assert_suppression_on_wire,
 )
 from support.scripted_model import ScriptedModel
+
+import coding_agent.operator.listener as operator_listener
+from coding_agent.ledger.store import RunLedger
+from coding_agent.operator.live import LiveView
+from coding_agent.provider.capability import (
+    CHECK_EFFORT,
+    CHECK_IDENTITY,
+    CHECK_TOOL_CALL_AUTO,
+    CHECK_TOOL_CALL_FORCED,
+    OUTCOME_PASSED,
+    OUTCOME_REFUSED,
+    UNHONOURED_EFFORT,
+    VIA_INVALID_EFFORT_REFUSED,
+    VIA_REPORTED,
+    ProviderCapabilityRefused,
+    assert_provider_capability,
+)
+from coding_agent.provider.observed_identity import (
+    PIN_VIOLATION_REASON,
+    PinViolation,
+    check_direct_pin,
+    check_gateway_error,
+    check_gateway_error_exc,
+    check_gateway_response,
+)
+from coding_agent.provider.pinned_model import PinnedModel, build_chat_model
+from coding_agent.provider.price_table import TokenPrices
+from coding_agent.runtime.ceilings import (
+    has_unreported_gateway_cache_write,
+    response_has_unreported_gateway_cache_write,
+    response_usage,
+)
+from coding_agent.runtime.graph.agent_step import (
+    REPORT_TOOL_NAME,
+    AgentStepDeps,
+    AgentStepOutcome,
+    StepAttemptFacts,
+    run_agent_step,
+)
+from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
+from coding_agent.runtime.graph.workflow_graph import run_workflow
+from coding_agent.runtime.step_limits import (
+    AttemptBudgets,
+    build_budgets,
+    worst_case_bound,
+)
+from coding_agent.worker.run import is_pin_violation_reason
+from coding_agent.workflow.schema import (
+    Agent,
+    AttemptCeiling,
+    InputDecl,
+    RouteTarget,
+    Workflow,
+    WorkflowStep,
+)
 
 GATEWAY_KEY = "test-gateway-key"
 GATEWAY_URL = "http://gateway.test:4000"
@@ -988,7 +985,7 @@ def test_subagent_direct_control_prices_unreported_shape_at_input_rate(
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _live() -> LiveView:

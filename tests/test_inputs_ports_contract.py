@@ -27,20 +27,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
 from coding_agent.inputs import github as github_adapter
 from coding_agent.inputs import jira as jira_adapter
+from coding_agent.inputs.claim import claim_marker_for
 from coding_agent.inputs.errors import (
     CredentialFailure,
     InputError,
     InputNotFound,
     PermissionRefusal,
 )
-from coding_agent.inputs.jira import JiraTracker
-from coding_agent.jira.client import JiraClient
-from coding_agent.inputs.claim import claim_marker_for
 from coding_agent.inputs.github import GitHubStepTracker
+from coding_agent.inputs.jira import JiraTracker
 from coding_agent.inputs.port import (
     AgentIdentityPort,
     CodeHostPort,
@@ -53,7 +53,7 @@ from coding_agent.inputs.profile import (
     WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
 )
-from support.fake_step_tracker import FakeStepTracker
+from coding_agent.jira.client import JiraClient
 
 TEST_BASE_URL = "https://api.github.test"
 
@@ -474,10 +474,10 @@ def test_workflows_paths_have_a_single_definition() -> None:
     from coding_agent.runtime import git as runtime_git
     from coding_agent.runtime import step_operations
 
-    assert getattr(runtime_git, "WORKFLOWS_PATH_PREFIX") == WORKFLOWS_PATH_PREFIX
-    assert getattr(runtime_git, "WORKFLOWS_PATH_ROOT") == WORKFLOWS_PATH_ROOT
-    assert getattr(step_operations, "WORKFLOWS_PATH_PREFIX") == WORKFLOWS_PATH_PREFIX
-    assert getattr(step_operations, "WORKFLOWS_PATH_ROOT") == WORKFLOWS_PATH_ROOT
+    assert runtime_git.WORKFLOWS_PATH_PREFIX == WORKFLOWS_PATH_PREFIX
+    assert runtime_git.WORKFLOWS_PATH_ROOT == WORKFLOWS_PATH_ROOT
+    assert step_operations.WORKFLOWS_PATH_PREFIX == WORKFLOWS_PATH_PREFIX
+    assert step_operations.WORKFLOWS_PATH_ROOT == WORKFLOWS_PATH_ROOT
     assert WORKFLOWS_PATH_PREFIX == GITHUB_PROFILE.workflows_path_prefix
     assert WORKFLOWS_PATH_ROOT == GITHUB_PROFILE.workflows_path_root
 

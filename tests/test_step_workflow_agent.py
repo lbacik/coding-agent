@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.exceptions import ContextOverflowError
-from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage
+from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.conversation_context import (
@@ -58,11 +58,9 @@ from coding_agent.workflow.schema import (
     InputRef,
     Instruction,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 SECRET = "github_pat_testtoken"
 

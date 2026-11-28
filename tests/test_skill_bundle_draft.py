@@ -37,17 +37,6 @@ def _loaded_config(path: Path) -> LoadedWorkflowConfiguration:
     assert loaded is not None, [str(fault) for fault in faults]
     return loaded
 
-from coding_agent.skillbundle.draft import build_draft, draft_document_bytes, draft_to
-from coding_agent.skillbundle.installer import (
-    FakeInstallerAdapter,
-    InstallerFault,
-    query_installer_version,
-    write_fake_store,
-)
-from coding_agent.skillbundle.policy import (
-    parse_policy_bytes,
-    validate_policy_object,
-)
 from support.skill_bundle import (
     COMMIT_A,
     COMMIT_B,
@@ -60,6 +49,18 @@ from support.skill_bundle import (
     minimal_config_text,
     skills_entries_for,
     write_policy_file,
+)
+
+from coding_agent.skillbundle.draft import build_draft, draft_document_bytes, draft_to
+from coding_agent.skillbundle.installer import (
+    FakeInstallerAdapter,
+    InstallerFault,
+    query_installer_version,
+    write_fake_store,
+)
+from coding_agent.skillbundle.policy import (
+    parse_policy_bytes,
+    validate_policy_object,
 )
 
 
@@ -488,7 +489,7 @@ def test_invalid_inputs_exit_nonzero(
 ) -> None:
     """Unreadable config, missing member and bad policy each refuse."""
     members = [DeclaredMember(name="alpha", source=SOURCE_A, commit=COMMIT_A)]
-    config, policy, _, home = _setup(tmp_path, members)
+    config, _policy, _, home = _setup(tmp_path, members)
     missing_config = tmp_path / "nope.yml"
     assert (
         cli_main(

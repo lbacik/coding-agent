@@ -30,7 +30,7 @@ from coding_agent.runtime.ceilings import (
 from coding_agent.workflow.effective import effective_ceiling
 
 if TYPE_CHECKING:
-    from coding_agent.ledger.store import StepEffectRecord, StepExecutionRecord, StepTransitionRecord
+    pass
 
 TERMINAL_OUTCOMES = frozenset(
     {
@@ -329,9 +329,7 @@ def attention_required_for(
     """
     if outcome in ATTENTION_OUTCOMES:
         return True
-    if has_unsettled_or_not_performed(step_effects):
-        return True
-    return False
+    return bool(has_unsettled_or_not_performed(step_effects))
 
 
 def native_phase_for(

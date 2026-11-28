@@ -47,7 +47,6 @@ from coding_agent.provider.capability import (
 )
 from coding_agent.provider.pinned_model import build_chat_model
 from coding_agent.runtime.redaction import SecretRegistry
-from coding_agent.worker.startup import PROVIDER_KEY_ENV_VARS
 from coding_agent.validate import (
     CommandContext,
     RawCommandResult,
@@ -56,6 +55,7 @@ from coding_agent.validate import (
     run_targeted_test,
     run_validation_contract,
 )
+from coding_agent.worker.startup import PROVIDER_KEY_ENV_VARS
 from coding_agent.worker.supervisor import (
     SkillDeploymentCheck,
     run_worker,
@@ -805,7 +805,7 @@ def run_validate_command(
         results = run_validation_contract(profile, context)
         # A list comprehension, not `all(... for ...)`: every command must be
         # printed, not just those up to the first failure.
-        ok = all([_print_command_result(result) for result in results])
+        ok = all([_print_command_result(result) for result in results])  # noqa: C419 -- list forces every print; a generator would short-circuit
 
     if ok:
         print("validate: all commands passed")

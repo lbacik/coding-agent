@@ -34,8 +34,14 @@ from coding_agent.profile.readiness import (
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.services import ServiceProber
 from coding_agent.profile.substitution import render_command
-from coding_agent.profile.toolchain import SupportedToolchainMatrix, load_toolchain_matrix
-from coding_agent.runtime.acceptance import AcceptanceCriterion, parse_acceptance_criteria
+from coding_agent.profile.toolchain import (
+    SupportedToolchainMatrix,
+    load_toolchain_matrix,
+)
+from coding_agent.runtime.acceptance import (
+    AcceptanceCriterion,
+    parse_acceptance_criteria,
+)
 from coding_agent.runtime.git import (
     current_branch,
     head_revision,
@@ -43,7 +49,6 @@ from coding_agent.runtime.git import (
     rebuild_workspace,
 )
 from coding_agent.runtime.seam import derive_seam_set
-from coding_agent.validate.harness import CommandContext, run_test_all
 from coding_agent.validate.junit import MalformedJUnitReport, parse_junit_xml
 from coding_agent.validate.results import RawCommandResult, classify
 from coding_agent.validate.runner import CommandRunner

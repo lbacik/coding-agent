@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -164,7 +164,7 @@ class TranscriptWriter:
             stamped = {
                 **mutable,
                 "seq": sequence,
-                "at": datetime.now(timezone.utc).isoformat(),
+                "at": datetime.now(UTC).isoformat(),
             }
             # ``seq`` and ``at`` are the writer's: a caller record never
             # overrides them.

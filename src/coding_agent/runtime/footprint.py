@@ -112,6 +112,7 @@ def dirty_paths(workspace: Path) -> tuple[str, ...]:
             cwd=workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
     except OSError:
         return ()
@@ -143,6 +144,7 @@ def _digest_head_blob(workspace: Path, path: str) -> str | None:
             ["git", "show", f"HEAD:{path}"],
             cwd=workspace,
             capture_output=True,
+            check=False,
         )
     except OSError:
         return None

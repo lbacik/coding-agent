@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import TEST_PIN, TEST_PRICES, _model_decl
+from support.run_inputs import make_run_inputs
 
 from coding_agent.ledger.store import digest_effective_configuration
 from coding_agent.provider.pinned_model import PinnedModel
@@ -33,8 +35,6 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     Instruction,
-    ModelDecl,
-    ModelPrices,
     RouteTarget,
     TargetRepository,
     WorkerSettings,
@@ -42,8 +42,6 @@ from coding_agent.workflow.schema import (
     WorkflowConfiguration,
     WorkflowStep,
 )
-from support.effective_config import TEST_PIN, TEST_PRICES, _model_decl
-from support.run_inputs import make_run_inputs
 
 ADVISOR_PROMPT_LOCATOR = "advisor.md"
 ADVISOR_PROMPT_TEXT = "You are the triage advisor. Recommend the cheapest correct fix.\n"

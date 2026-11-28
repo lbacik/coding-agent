@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
+from langchain_core.messages import BaseMessage, UsageMetadata
 from langchain_core.tools import BaseTool
 
 from coding_agent.ledger.store import BudgetSnapshot
@@ -334,9 +334,7 @@ def _is_gateway_for(
         return request_pin.is_gateway
     if deps.is_gateway:
         return True
-    if deps.budgets.is_gateway:
-        return True
-    return False
+    return bool(deps.budgets.is_gateway)
 
 
 def _record_unreported_cache_write(deps: AgentStepDeps) -> None:
@@ -693,7 +691,7 @@ def provider_failure_detail(exc: BaseException, redactions: Redactable = None) -
 def _invoke_with_cap(
     bound_model: object, messages: list[BaseMessage], output_cap: int
 ) -> BaseMessage:
-    invoke = cast(Any, getattr(bound_model, "invoke"))
+    invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
     if output_cap > 0:
         try:
             return cast(BaseMessage, invoke(messages, max_tokens=output_cap))
@@ -829,27 +827,26 @@ def run_model_request(
             if pending_charge is not None:
                 pending_charge.charge(origin=origin)
                 pending_charge = None
-            if request_pin.pin.is_gateway:
-                # A failed gateway request carrying retry or fallback
-                # evidence above 0 fails closed (§9.1): the hold is
-                # already charged at worst case above, the evidence
-                # is recorded, and the Attempt ends through the §12
-                # finalisation — never retried, never classified by
-                # status. An error without such evidence is not a
-                # violation and is classified by its status as today.
-                if check_gateway_error_exc(request_pin.pin, exc).violated:
-                    raise witness.violation_from_error(
-                        exc, context=compared, usable_threshold=usable_threshold
-                    ) from exc
+            # A failed gateway request carrying retry or fallback
+            # evidence above 0 fails closed (§9.1): the hold is
+            # already charged at worst case above, the evidence
+            # is recorded, and the Attempt ends through the §12
+            # finalisation — never retried, never classified by
+            # status. An error without such evidence is not a
+            # violation and is classified by its status as today.
+            if request_pin.pin.is_gateway and check_gateway_error_exc(request_pin.pin, exc).violated:
+                raise witness.violation_from_error(
+                    exc, context=compared, usable_threshold=usable_threshold
+                ) from exc
             if not exc.is_retryable or attempts >= 3:
                 from langchain_core.exceptions import (
                     ContextOverflowError as _Overflow,
                 )
 
                 if isinstance(exc, _Overflow):
-                    setattr(exc, "_overflow_context", compared)
-                    setattr(exc, "_overflow_usable", usable_threshold)
-                    setattr(exc, "_overflow_window", _model_window_for(deps, request_pin))
+                    setattr(exc, "_overflow_context", compared)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
+                    setattr(exc, "_overflow_usable", usable_threshold)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
+                    setattr(exc, "_overflow_window", _model_window_for(deps, request_pin))  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
                     # A refused request settles at its hold's worst case and
                     # records the Context Overflow fact with the hold it
                     # charged (§11.4, §13.2). The hold settlement above is

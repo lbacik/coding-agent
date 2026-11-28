@@ -12,15 +12,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.runtime.graph.agent_step import (
     StepAttemptFacts,
     compose_step_opening,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
-from support.workflow_config import load_config
 from coding_agent.workflow.prompt_files import read_prompt_text
 from coding_agent.workflow.schema import Instruction, Workflow
 
@@ -318,7 +318,7 @@ def test_read_prompt_text_preserves_crlf_and_non_ascii(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _with_env(monkeypatch)
-    raw = "line one\r\nline two\r\ncafé naïve — ✓\r\n".encode("utf-8")
+    raw = "line one\r\nline two\r\ncafé naïve — ✓\r\n".encode()
     (tmp_path / "policy.md").write_bytes(raw)
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
 
@@ -338,7 +338,7 @@ def test_read_prompt_text_rechecks_containment_every_run(
     _with_env(monkeypatch)
     (tmp_path / "policy.md").write_text("ok", encoding="utf-8")
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
-    cfg, faults = load_config(config)
+    cfg, _faults = load_config(config)
     assert cfg is not None
     workflow = cfg.workflows["review"]
     # Swap the validated file for an escaping symlink after validation.
@@ -364,7 +364,7 @@ def test_read_prompt_text_refuses_invalid_utf8_without_contents(
     _with_env(monkeypatch)
     secret = "SECRET-BYTES-MUST-NOT-APPEAR-4b1c"
     (tmp_path / "policy.md").write_bytes(secret.encode("utf-8") + b"\xff")
-    config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
+    _config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
 
     with pytest.raises(OSError) as excinfo:
         read_prompt_text(tmp_path, "policy.md")
@@ -380,7 +380,7 @@ def test_prompt_file_bytes_reach_model_byte_for_byte(
     from coding_agent.workflow.schema import Agent, WorkflowStep
 
     _with_env(monkeypatch)
-    raw = "first\r\nsecond\r\ncafé ✓\r\n".encode("utf-8")
+    raw = "first\r\nsecond\r\ncafé ✓\r\n".encode()
     (tmp_path / "policy.md").write_bytes(raw)
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
     cfg, faults = load_config(config)

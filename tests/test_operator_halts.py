@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from test_worker_run import _RUN_CONFIG, _write_run_config
 
 from coding_agent.github.errors import CredentialFailure, GitHubFailure
 from coding_agent.identity.startup import Identity
@@ -40,12 +43,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from test_worker_run import _RUN_CONFIG, _write_run_config
 
 SELECTION_LABEL = "ready-for-agent"
 READY_FOR_HUMAN = "ready-for-human"
@@ -54,7 +54,7 @@ IDENTITY = Identity(account_id=999, login="coding-agent")
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _pinned() -> dict[str, object]:
@@ -283,7 +283,7 @@ def test_ready_reached_only_after_recovery_settles(
         ).fetchall()
     finally:
         connection.close()
-    assert [str(row[0]) for row in rows][0] == "ready"
+    assert next(str(row[0]) for row in rows) == "ready"
 
 
 # --- Halts --------------------------------------------------------------------
@@ -542,13 +542,13 @@ def test_restart_reports_last_halt(tmp_path: Path) -> None:
     try:
         restarted.write_instance_metadata(
             target_repository="example-owner/example-repo",
-            process_started_at=datetime(2026, 11, 6, 9, 0, 0, tzinfo=timezone.utc),
+            process_started_at=datetime(2026, 11, 6, 9, 0, 0, tzinfo=UTC),
         )
         result = _status(
             tmp_path / "run-ledger.sqlite3",
             LiveView(
                 process_started_at=datetime(
-                    2026, 11, 6, 9, 0, 0, tzinfo=timezone.utc
+                    2026, 11, 6, 9, 0, 0, tzinfo=UTC
                 )
             ),
         )

@@ -10,18 +10,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import make_worker_ports
+
 from coding_agent.attempt_id import AttemptId
 from coding_agent.identity.startup import Identity
 from coding_agent.ledger.store import (
     RunLedger,
     legacy_unfinished_attempts,
-    malformed_unfinished_attempts,
 )
 from coding_agent.worker import supervisor
 from coding_agent.worker.run import HALT_LEGACY_ATTEMPT, HALT_MALFORMED_ATTEMPT
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 

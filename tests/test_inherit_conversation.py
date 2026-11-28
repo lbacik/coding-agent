@@ -28,6 +28,9 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from support.agent_step_deps import make_agent_step_deps, make_pin
+from support.scripted_model import ScriptedModel
+from support.workflow_config import load_config
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.observed_identity import PinViolation
@@ -36,19 +39,14 @@ from coding_agent.runtime.exchange import ExchangeUnit
 from coding_agent.runtime.graph.agent_step import (
     REPORT_TOOL_NAME,
     AgentStepDeps,
-    AgentStepOutcome,
     InheritedConversation,
-    PriorStepExecution,
     StepAttemptFacts,
-    compose_inherited_opening,
     run_agent_step,
 )
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor, StepOutcome
 from coding_agent.runtime.graph.workflow_graph import (
-    WorkflowRunContext,
     run_workflow,
 )
-from coding_agent.runtime.step_limits import AttemptBudgets
 from coding_agent.workflow.effective import _step_record
 from coding_agent.workflow.schema import (
     Agent,
@@ -61,9 +59,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_pin
-from support.scripted_model import ScriptedModel
-from support.workflow_config import load_config
 
 SECRET = "github_pat_testtoken"
 
@@ -534,8 +529,8 @@ def test_tool_limit_leaves_no_partial_unit_behind(
     )
     workflow = _workflow("implement", {"only": step}, "only")
     ledger.open_attempt(attempt.attempt_id, effective_configuration={})
-    from coding_agent.runtime.step_limits import build_budgets
     from coding_agent.provider.price_table import TokenPrices
+    from coding_agent.runtime.step_limits import build_budgets
 
     budgets = build_budgets(
         workflow,
@@ -1033,20 +1028,18 @@ def test_gateway_request_flags_on_inherited_receiver_request(
     """The inherited receiver request stays self-contained on Responses."""
     import httpx
     from langchain_core.tools import tool as _tool
-
-    from coding_agent.provider.pinned_model import build_chat_model
-    from coding_agent.provider.price_table import TokenPrices
     from support.fake_gateway import (
         FakeGatewayTransport,
         load_recording,
         queue_responder,
         recording_response,
     )
-    from coding_agent.provider.pinned_model import PinnedModel
     from support.gateway_assertions import (
         assert_reasoning_carried_verbatim,
         assert_self_contained_request,
     )
+
+    from coding_agent.provider.pinned_model import PinnedModel, build_chat_model
 
     def _gateway_pin() -> PinnedModel:
         return PinnedModel(

@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -119,7 +120,7 @@ def test_identity_and_status_results_validate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Online and offline ``identity``/``status`` results validate."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from coding_agent.operator import listener as operator_listener
     from coding_agent.operator.live import LiveView
@@ -127,7 +128,7 @@ def test_identity_and_status_results_validate(
 
     ledger_path = tmp_path / "run-ledger.sqlite3"
     store = OperatorStore(ledger_path)
-    started = datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    started = datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     store.write_instance_metadata(
         target_repository="example-owner/example-repo", process_started_at=started
     )
@@ -213,18 +214,17 @@ def test_status_states_and_attempts_pages_validate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Status in each contract state, attempts pages and show validate."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    from coding_agent.ledger.store import RunLedger
+    from coding_agent.ledger.store import BudgetSnapshot, RunLedger
     from coding_agent.operator import listener as operator_listener
     from coding_agent.operator.live import LiveView
     from coding_agent.operator.store import OperatorStore
     from coding_agent.runtime.ceilings import UsageTotals
-    from coding_agent.ledger.store import BudgetSnapshot
 
     def _fresh_live() -> LiveView:
         live = LiveView(
-            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
         )
         live.set_ready()
         return live
@@ -244,7 +244,7 @@ def test_status_states_and_attempts_pages_validate(
     store = OperatorStore(ledger_path)
     store.write_instance_metadata(
         target_repository="example-owner/example-repo",
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc),
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC),
     )
     try:
         _check_status(ledger_path, _fresh_live(), "idle")
@@ -258,7 +258,7 @@ def test_status_states_and_attempts_pages_validate(
     try:
         store.write_instance_metadata(
             target_repository="example-owner/example-repo",
-            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc),
+            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC),
         )
         live = _fresh_live()
         ledger.open_attempt(

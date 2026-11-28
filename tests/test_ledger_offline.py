@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.identity.startup import Identity
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
@@ -35,10 +36,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 
@@ -273,9 +273,10 @@ def test_offline_read_creates_no_wal_or_shm_in_the_source(
 
 def test_offline_read_missing_ledger_raises(tmp_path: Path) -> None:
     """No ledger file means no Offline Read, instead of an empty one."""
-    with pytest.raises(FileNotFoundError):
-        with open_offline_ledger(tmp_path / "run-ledger.sqlite3"):
-            pass  # pragma: no cover - the open itself raises
+    with pytest.raises(FileNotFoundError), open_offline_ledger(
+        tmp_path / "run-ledger.sqlite3"
+    ):
+        pass  # pragma: no cover - the open itself raises
 
 
 def test_checkpoint_truncates_the_wal_and_keeps_every_row(

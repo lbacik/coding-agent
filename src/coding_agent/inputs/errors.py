@@ -27,13 +27,13 @@ from coding_agent.inputs.retry import (
 )
 
 __all__ = [
-    "CredentialFailure",
-    "HostFailure",
     "INITIAL_BACKOFF_SECONDS",
-    "InputError",
-    "InputNotFound",
     "MAX_IN_PLACE_ATTEMPTS",
     "MAX_IN_PLACE_WAIT_SECONDS",
+    "CredentialFailure",
+    "HostFailure",
+    "InputError",
+    "InputNotFound",
     "PermissionRefusal",
     "RateLimitExhausted",
     "StepTrackerError",

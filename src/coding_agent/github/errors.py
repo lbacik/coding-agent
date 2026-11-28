@@ -63,12 +63,12 @@ from coding_agent.inputs.errors import (
 )
 
 __all__ = [
-    "CredentialFailure",
-    "GitHubFailure",
-    "HostFailure",
     "INITIAL_BACKOFF_SECONDS",
     "MAX_IN_PLACE_ATTEMPTS",
     "MAX_IN_PLACE_WAIT_SECONDS",
+    "CredentialFailure",
+    "GitHubFailure",
+    "HostFailure",
     "PermissionRefusal",
     "RateLimitExhausted",
     "classify_github_failure",
@@ -218,11 +218,7 @@ def _is_idempotent_request(method: str, path: str) -> bool:
     """
     if method in ("GET", "DELETE"):
         return True
-    if method == "POST" and (
-        path.endswith("/labels") or path.endswith("/assignees")
-    ):
-        return True
-    return False
+    return bool(method == "POST" and path.endswith(("/labels", "/assignees")))
 
 
 def request_with_retry(

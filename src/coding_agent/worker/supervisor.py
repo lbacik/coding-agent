@@ -39,21 +39,33 @@ from coding_agent.runtime.round_handoff import RoundHandoffOffer
 from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.worker import run as _worker_run
 from coding_agent.worker.attempt_run import (
-    WorkflowRunner as WorkflowRunner,
-    run_attempt as run_attempt,
+    WorkflowRunner,
+    run_attempt,
 )
+from coding_agent.worker.ports import WorkerPorts, production_ports
 from coding_agent.worker.run import (
     WorkerLoopConfig,
 )
-from coding_agent.worker.ports import WorkerPorts, production_ports
 from coding_agent.worker.startup import (
-    Ready as Ready,
-    SkillDeploymentCheck as SkillDeploymentCheck,
-    StartupRefusal as StartupRefusal,
-    _emit_startup_event as _emit_startup_event,
-    configured_pin as configured_pin,
-    credential_env_vars as credential_env_vars,
-    start as start,
+    Ready,
+)
+from coding_agent.worker.startup import (
+    SkillDeploymentCheck as SkillDeploymentCheck,  # noqa: PLC0414 -- re-exported; tests and cli import supervisor.SkillDeploymentCheck
+)
+from coding_agent.worker.startup import (
+    StartupRefusal as StartupRefusal,  # noqa: PLC0414 -- re-exported; tests import supervisor.StartupRefusal
+)
+from coding_agent.worker.startup import (
+    _emit_startup_event as _emit_startup_event,  # noqa: PLC0414 -- re-exported; tests call supervisor._emit_startup_event
+)
+from coding_agent.worker.startup import (
+    configured_pin as configured_pin,  # noqa: PLC0414 -- re-exported; tests call supervisor.configured_pin
+)
+from coding_agent.worker.startup import (
+    credential_env_vars as credential_env_vars,  # noqa: PLC0414 -- re-exported; tests call supervisor.credential_env_vars
+)
+from coding_agent.worker.startup import (
+    start as start,  # noqa: PLC0414 -- re-exported; tests call supervisor.start
 )
 
 

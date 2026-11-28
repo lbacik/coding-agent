@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +24,10 @@ from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
 from coding_agent.ledger.store import AttemptPin, BudgetSnapshot, RunLedger
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.services import SocketServiceProber
-from coding_agent.runtime.ceilings import UsageTotals
 from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
 from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
+from coding_agent.runtime.ceilings import UsageTotals
 from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.git import (
     GitFailure,
@@ -43,11 +44,8 @@ from coding_agent.runtime.graph.workflow_graph import (
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
     Redactable,
-    SecretRegistry,
     temporary_git_credential_helper,
 )
-from coding_agent.skillbundle.activation import ActivationRegistry
-from coding_agent.validate.runner import CommandRunner
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
     RoundHandoffOffer,
@@ -57,7 +55,6 @@ from coding_agent.runtime.round_handoff import (
     hard_handoff_note,
     truncate_note,
 )
-from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.runtime.shutdown import shutdown_grace_deadline
 from coding_agent.runtime.step_finalisation import (
     AttemptDecision,
@@ -70,29 +67,32 @@ from coding_agent.runtime.step_finalisation import (
     finish_attempt,
 )
 from coding_agent.runtime.step_limits import AttemptBudgets, build_budgets
-from coding_agent.runtime.step_recovery import (
-    SHUTDOWN_REASON,
-    GateCheck,
-    finalise_shutdown,
-)
 from coding_agent.runtime.step_operations import (
     LocalOperationRunner,
     ProfileUnavailable,
     tree_identity,
 )
-from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, GitHubRemote
 from coding_agent.runtime.step_publication import (
     DocumentResolutionError,
     PublishingOperationRunner,
     resolve_document,
 )
-from coding_agent.workflow.schema import Workflow
+from coding_agent.runtime.step_recovery import (
+    SHUTDOWN_REASON,
+    GateCheck,
+    finalise_shutdown,
+)
+from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.runtime.transcript import (
     TRANSCRIPT_FILE_NAME,
     TranscriptModel,
     TranscriptWriter,
 )
+from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, GitHubRemote
+from coding_agent.skillbundle.activation import ActivationRegistry
+from coding_agent.validate.runner import CommandRunner
 from coding_agent.worker.startup import Ready
+from coding_agent.workflow.schema import Workflow
 
 WorkflowRunner = Callable[..., WorkflowResult]
 """Runs the Workflow graph for one Attempt (production or a test fake)."""
@@ -231,7 +231,7 @@ def pinned_profile_text(ledger: RunLedger, attempt_id: str) -> str | None:
     if section is None:
         return None
     if not isinstance(section, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 -- ValueError is the documented contract; callers catch ValueError
             f"cannot run Attempt {attempt_id!r}: "
             "its Effective Configuration carries a malformed project_profile section"
         )
@@ -553,7 +553,7 @@ def _spend_suffix(ledger: RunLedger, attempt_id: str) -> str:
     unmetered Attempt prints zeros and ``elapsed 0.0s`` rather than failing
     the line.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from coding_agent.operator.step_projection import spend_from_executions
 
@@ -566,7 +566,7 @@ def _spend_suffix(ledger: RunLedger, attempt_id: str) -> str:
         wall_clock = spend.get("wall_clock_seconds")
         try:
             opened_at = ledger.attempt_opened_at(attempt_id)
-            elapsed = (datetime.now(timezone.utc) - opened_at).total_seconds()
+            elapsed = (datetime.now(UTC) - opened_at).total_seconds()
             elapsed = max(0.0, elapsed)
         except Exception:
             elapsed = float(wall_clock) if isinstance(wall_clock, (int, float)) else 0.0

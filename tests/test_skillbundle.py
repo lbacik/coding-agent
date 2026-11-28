@@ -299,16 +299,7 @@ class TestLoadIgnoredRefs:
     def test_ignores_blank_lines_and_comments(self, tmp_path: Path) -> None:
         ignore_file = tmp_path / "ignore.txt"
         ignore_file.write_text(
-            "\n".join(
-                [
-                    "# reviewed false positives",
-                    "",
-                    "hunk",
-                    "  spec  ",
-                    "# another comment",
-                    "setup-matt-pocock-skills",
-                ]
-            ),
+            "# reviewed false positives\n\nhunk\n  spec  \n# another comment\nsetup-matt-pocock-skills",
             encoding="utf-8",
         )
         assert load_ignored_refs(ignore_file) == frozenset(

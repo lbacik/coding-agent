@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.scripted_model import ScriptedModel
+from test_worker_startup_progress import _fakes, _run
+from worker_fakes import WorkerFakes
 
 from coding_agent.operator import offline as offline_reader
 from coding_agent.skillbundle.deployment import (
@@ -26,9 +29,6 @@ from coding_agent.skillbundle.deployment import (
     _read_prompt_raw_bytes,
 )
 from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
-from support.scripted_model import ScriptedModel
-from test_worker_startup_progress import _fakes, _run
-from worker_fakes import WorkerFakes
 
 _ADVISOR_CONFIG = """\
 version: 4

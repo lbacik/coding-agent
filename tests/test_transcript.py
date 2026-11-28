@@ -17,9 +17,9 @@ import pytest
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
+from support.scripted_model import ScriptedModel
 
 from coding_agent.runtime.transcript import TranscriptModel, TranscriptWriter
-from support.scripted_model import ScriptedModel
 
 
 @tool

@@ -18,8 +18,19 @@ from coding_agent.profile.readiness import (
     UnsupportedEnvironmentReason,
     evaluate_readiness,
 )
-from coding_agent.profile.schema import Check, Evidence, ProjectProfile, Service, Toolchain
-from coding_agent.profile.services import ServiceProber, ServiceUnreachable, SocketServiceProber, check_service
+from coding_agent.profile.schema import (
+    Check,
+    Evidence,
+    ProjectProfile,
+    Service,
+    Toolchain,
+)
+from coding_agent.profile.services import (
+    ServiceProber,
+    ServiceUnreachable,
+    SocketServiceProber,
+    check_service,
+)
 from coding_agent.profile.substitution import UnresolvedPlaceholder, render_command
 from coding_agent.profile.toolchain import (
     MalformedToolchainMatrix,

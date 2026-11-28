@@ -16,12 +16,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import BudgetSnapshot, LedgerRecord, RunLedger
 from coding_agent.operator import listener as operator_listener
@@ -48,8 +50,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 ATTEMPT_ID = "implement#7/1"
 
@@ -87,7 +87,7 @@ def _live(
     attempt_id: str = ATTEMPT_ID, issue_number: int = 7, title: str = "Fix the crash"
 ) -> LiveView:
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     live.set_claim(attempt_id, issue_number, title)

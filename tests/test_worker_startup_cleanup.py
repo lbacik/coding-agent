@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import WorkerFakes, make_worker_ports
 
 from coding_agent.identity.startup import Identity
 from coding_agent.ledger.store import RunLedger as RealRunLedger
@@ -24,9 +27,6 @@ from coding_agent.operator.paths import worker_socket_path
 from coding_agent.operator.store import OperatorStore as RealOperatorStore
 from coding_agent.worker import supervisor
 from coding_agent.worker.volume import acquire_volume_lock
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import WorkerFakes, make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 

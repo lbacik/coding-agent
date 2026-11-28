@@ -13,7 +13,6 @@ from coding_agent.profile import (
     InvalidProfile,
     MalformedToolchainMatrix,
     MissingReadinessFacts,
-    NeedsClarification,
     ProfileSources,
     Ready,
     Service,

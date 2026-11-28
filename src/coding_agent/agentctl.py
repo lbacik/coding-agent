@@ -128,9 +128,7 @@ def _is_valid_repo(value: str) -> bool:
     owner, _, repo = value.partition("/")
     if not owner or not repo or "/" in repo:
         return False
-    if " " in value or "\t" in value or "\n" in value:
-        return False
-    return True
+    return not (" " in value or "\t" in value or "\n" in value)
 
 
 def _parse_mutation_flags(
@@ -481,8 +479,7 @@ def _run_resume(tokens: list[str], offline: bool) -> int:
 
 def _parse_next_issue(raw: str) -> int | None:
     """The validated priority issue number, or ``None`` where invalid."""
-    if raw.startswith("+"):
-        raw = raw[1:]
+    raw = raw.removeprefix("+")
     if not raw.isdigit():
         return None
     try:
@@ -939,9 +936,7 @@ def _valid_identity(result: dict[str, Any]) -> bool:
             return False
     elif not isinstance(result.get("process_started_at"), str):
         return False
-    if "capabilities" not in result:
-        return False
-    return True
+    return "capabilities" in result
 
 
 def _valid_status(result: dict[str, Any]) -> bool:
@@ -957,9 +952,7 @@ def _valid_status(result: dict[str, Any]) -> bool:
         return False
     if "generated_at" not in result:
         return False
-    if "recent_events" not in result or "recent_commands" not in result:
-        return False
-    return True
+    return "recent_events" in result and "recent_commands" in result
 
 
 def _serve_identity(source: _sources.ReadSource) -> int:
@@ -1004,9 +997,8 @@ def _serve_status(source: _sources.ReadSource) -> int:
 
 def _serve_command_offline(request_id: str) -> int:
     """Serve offline ``command <request-id>`` from the ledger copy (#257)."""
-    from coding_agent.operator import paths as operator_paths
-
     from coding_agent.operator import offline as offline_reader
+    from coding_agent.operator import paths as operator_paths
 
     state_dir = operator_paths.state_dir_path()
     ledger_path = operator_paths.ledger_path_for_state(state_dir)

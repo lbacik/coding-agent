@@ -47,6 +47,14 @@ def _loaded_config(path: Path) -> LoadedWorkflowConfiguration:
     assert loaded is not None, [str(fault) for fault in faults]
     return loaded
 
+from support.skill_bundle import (
+    SOURCE_A,
+    SOURCE_B,
+    default_disposition,
+    minimal_config_text,
+    write_policy_file,
+)
+
 from coding_agent.skillbundle.installer import (
     MIN_INSTALLER_VERSION,
     REAL_INSTALL_REPORT_SCHEMA_VERSION,
@@ -60,13 +68,6 @@ from coding_agent.skillbundle.installer import (
     installer_tree_v2_for_files,
     query_installer_version,
     recorded_content_identity,
-)
-from support.skill_bundle import (
-    SOURCE_A,
-    SOURCE_B,
-    default_disposition,
-    minimal_config_text,
-    write_policy_file,
 )
 
 
@@ -136,9 +137,9 @@ def test_tree_v2_is_sorted_framed_and_mode_sensitive() -> None:
     digest.update(b"agent-installer-tree-v2\x00")
     for rel, raw, executable in sorted(entries, key=lambda item: item[0].encode("utf-8")):
         path_bytes = rel.encode("utf-8")
-        digest.update(f"path {len(path_bytes)}\x00".encode("utf-8"))
+        digest.update(f"path {len(path_bytes)}\x00".encode())
         digest.update(path_bytes)
-        digest.update(f"\x00mode {'x' if executable else '-'}\x00content {len(raw)}\x00".encode("utf-8"))
+        digest.update(f"\x00mode {'x' if executable else '-'}\x00content {len(raw)}\x00".encode())
         digest.update(raw)
         digest.update(b"\x00")
     assert installer_tree_v2_for_files(entries) == digest.hexdigest()
@@ -490,7 +491,7 @@ def test_real_fresh_install_two_sources(
         assert content["algorithm"] == SKILL_TREE_ALGORITHM_V2
         assert content["sourceHash"] == content["installedHash"]
     implement_files = {f["path"]: f for f in by_name["implement"]["files"]}
-    assert set(["SKILL.md", ".hidden-notes", "docs/guide.md", "tools/run.sh"]) <= set(
+    assert {"SKILL.md", ".hidden-notes", "docs/guide.md", "tools/run.sh"} <= set(
         implement_files
     )
     assert implement_files["tools/run.sh"]["executable"] is True

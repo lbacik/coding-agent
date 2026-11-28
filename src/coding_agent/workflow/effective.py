@@ -51,10 +51,14 @@ from coding_agent.provider.pinned_model import (
 )
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.skillbundle.activation import ActivationRegistry
-from coding_agent.skillbundle.member_identity import (  # re-exported
-    BundleMember as BundleMember,
-    InventoryFile as InventoryFile,
-    MemberOverlay as MemberOverlay,
+from coding_agent.skillbundle.member_identity import (
+    BundleMember as BundleMember,  # noqa: PLC0414 -- re-exported for tests.support.effective_config
+)
+from coding_agent.skillbundle.member_identity import (
+    InventoryFile as InventoryFile,  # noqa: PLC0414 -- re-exported for tests.support.effective_config
+)
+from coding_agent.skillbundle.member_identity import (
+    MemberOverlay as MemberOverlay,  # noqa: PLC0414 -- re-exported for tests.test_effective_configuration_v2
 )
 from coding_agent.skillbundle.policy import PolicyReview
 from coding_agent.workflow.schema import (
@@ -63,9 +67,9 @@ from coding_agent.workflow.schema import (
     FieldType,
     Instruction,
     ListType,
-    WorkflowStep,
     Workflow,
     WorkflowConfiguration,
+    WorkflowStep,
 )
 
 EFFECTIVE_CONFIGURATION_VERSION = 4
@@ -788,9 +792,7 @@ def _is_valid_thresholds_section(value: object) -> bool:
         not isinstance(soft, int) or isinstance(soft, bool) or soft < 1
     ):
         return False
-    if set(value.keys()) - {"hard_tokens", "soft_tokens"}:
-        return False
-    return True
+    return not set(value.keys()) - {"hard_tokens", "soft_tokens"}
 
 
 def _is_valid_advisor_declaration(value: object) -> bool:
@@ -812,9 +814,7 @@ def _is_valid_advisor_declaration(value: object) -> bool:
     model = value.get("model")
     if model is not None and (not isinstance(model, str) or not model):
         return False
-    if set(value.keys()) - {"prompt", "model"}:
-        return False
-    return True
+    return not set(value.keys()) - {"prompt", "model"}
 
 
 def _is_valid_steps_section(value: object) -> bool:
@@ -837,9 +837,10 @@ def _is_valid_steps_section(value: object) -> bool:
         if not _is_valid_thresholds_section(entry.get("context_thresholds")):
             return False
         agent = entry.get("agent")
-        if isinstance(agent, Mapping):
-            if not _is_valid_advisor_declaration(agent.get("advisor")):
-                return False
+        if isinstance(agent, Mapping) and not _is_valid_advisor_declaration(
+            agent.get("advisor")
+        ):
+            return False
     return True
 
 
@@ -863,9 +864,7 @@ def _is_valid_round_handoff_section(value: object) -> bool:
     limit = value.get("max_automatic_pickups")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         return False
-    if set(value.keys()) - {"pickup_label", "max_automatic_pickups"}:
-        return False
-    return True
+    return not set(value.keys()) - {"pickup_label", "max_automatic_pickups"}
 
 
 def _is_hex_digest(value: object, length: int) -> bool:
@@ -1070,23 +1069,16 @@ def _is_valid_pin_section(value: object) -> bool:
         if not isinstance(context_window.get(key), int):
             return False
     gateway_url_source = value.get("gateway_url_source")
-    if gateway_url_source is not None:
-        if (
-            not isinstance(gateway_url_source, str)
-            or not gateway_url_source.startswith("env:")
-            or not gateway_url_source[len("env:") :]
-        ):
-            return False
+    if gateway_url_source is not None and (
+        not isinstance(gateway_url_source, str)
+        or not gateway_url_source.startswith("env:")
+        or not gateway_url_source[len("env:") :]
+    ):
+        return False
     if "max_rounds" not in value:
         return True
     max_rounds = value.get("max_rounds")
-    if (
-        type(max_rounds) is not int
-        or max_rounds < 1
-        or max_rounds > MAX_ROUNDS_CAP
-    ):
-        return False
-    return True
+    return type(max_rounds) is int and 1 <= max_rounds <= MAX_ROUNDS_CAP
 
 
 def require_full_effective_configuration(

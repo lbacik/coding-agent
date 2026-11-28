@@ -29,7 +29,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -381,7 +381,7 @@ def process_started_for_archive(connection: sqlite3.Connection) -> str:
     started = read_process_started_at(connection)
     if started is not None:
         return started
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def emit_attempt_event(
@@ -580,9 +580,9 @@ def sweep_sealed_archive_repairs(state_dir: Path) -> dict[str, int]:
             try:
                 if repair_sealed_archive(archive_dir):
                     repaired += 1
-            except Exception:
+            except Exception:  # noqa: S112 -- best-effort repair sweep: one bad archive must not stop the scan
                 continue
-        except Exception:
+        except Exception:  # noqa: S112 -- best-effort repair sweep: one bad manifest must not stop the scan
             continue
     return {"scanned": scanned, "repaired": repaired}
 
@@ -611,9 +611,7 @@ def _is_excluded(relative: Path) -> bool:
         return True
     if lowered.endswith(_EXCLUDED_FILE_SUFFIXES):
         return True
-    if name == "run-ledger.sqlite3" or name.startswith("run-ledger.sqlite3-"):
-        return True
-    return False
+    return bool(name == "run-ledger.sqlite3" or name.startswith("run-ledger.sqlite3-"))
 
 
 def _classify(relative: Path) -> ManifestKind:
@@ -848,7 +846,7 @@ def _origin_for_conversation(conversation: str) -> str:
     unit-test default — reads ``main``. No ``handoff`` origin is ever
     produced.
     """
-    if conversation.startswith("subagent:") or conversation.startswith("advisor:"):
+    if conversation.startswith(("subagent:", "advisor:")):
         return "subagent"
     return "main"
 
@@ -867,11 +865,12 @@ def _response_text(content: object) -> str | None:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict):
-                if item.get("type") in ("text", "output_text") and isinstance(
-                    item.get("text"), str
-                ):
-                    parts.append(str(item["text"]))
+            elif (
+                isinstance(item, dict)
+                and item.get("type") in ("text", "output_text")
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(str(item["text"]))
         text = "".join(parts)
         return text if text else None
     return None

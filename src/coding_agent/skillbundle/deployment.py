@@ -49,14 +49,15 @@ from coding_agent.skillbundle.installer import (
     InstallerFault,
     MemberInstall,
     MemberOutcome,
-    ProvenanceRecord,
-    base_store_for as _base_store_for,
     collect_inventory,
     detect_overlays,
     https_locator_from_identity,
     is_full_commit_ref,
     load_provenance,
     recorded_content_identity,
+)
+from coding_agent.skillbundle.installer import (
+    base_store_for as _base_store_for,
 )
 from coding_agent.skillbundle.member_identity import (
     BundleMember,
@@ -80,12 +81,12 @@ from coding_agent.skillbundle.records import (
     validate_requirements_object,
     validate_validation_object,
 )
+from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 from coding_agent.workflow.prompt_files import (
     PromptFileError,
     resolve_prompt_candidate,
 )
 from coding_agent.workflow.schema import WorkflowConfiguration
-from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 
 REQUIREMENTS_NAME = "requirements.json"
 MANIFEST_NAME = "manifest.json"

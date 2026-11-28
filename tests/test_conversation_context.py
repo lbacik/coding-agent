@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from support.agent_step_deps import make_agent_step_deps, make_pin, make_prices
+from support.scripted_model import ScriptedModel
 
 from coding_agent.provider.pin_witness import PinWitness
 from coding_agent.runtime.conversation_context import (
@@ -29,8 +31,6 @@ from coding_agent.runtime.conversation_context import (
 from coding_agent.runtime.graph.agent_model_request import run_model_request
 from coding_agent.runtime.graph.subagent import run_subagent
 from coding_agent.runtime.step_limits import worst_case_bound
-from support.agent_step_deps import make_agent_step_deps, make_pin, make_prices
-from support.scripted_model import ScriptedModel
 
 ATTEMPT_ID = "implement#7/1"
 

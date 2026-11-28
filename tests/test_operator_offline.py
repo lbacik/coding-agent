@@ -21,14 +21,14 @@ import io
 import json
 import os
 import tarfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from agent_operator_contract import documents as contract_documents
 from agent_operator_contract import producer_suite as contract_producer_suite
+
 from coding_agent import agentctl
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import archive as archive_mod
@@ -44,7 +44,7 @@ REPO = "example-owner/example-repo"
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _ledger_with_instance(state_dir: Path) -> tuple[RunLedger, OperatorStore]:
@@ -403,8 +403,7 @@ def test_offline_export_streams_tar(
         raw = buffer.getvalue()
         assert len(raw) > 0
         assert contract_producer_suite._check_export_stream(raw, "#7/4") == []
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             names = reader.getnames()
             assert names[0] == "manifest.json"
             assert "a.txt" in names
@@ -415,8 +414,6 @@ def test_offline_export_streams_tar(
             assert manifest_doc["contract"] == agentctl.CONTRACT_VERSION
             assert manifest_doc["attempt"]["attempt_id"] == "#7/4"
             assert manifest_doc["attempt"]["sealed"] is True
-        finally:
-            reader.close()
     finally:
         store.close()
         ledger.close()
@@ -468,13 +465,10 @@ def test_offline_export_streams_through_pipe(
         os.close(read_fd)
         raw = b"".join(chunks)
         assert len(raw) > 0
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             names = reader.getnames()
             assert names[0] == "manifest.json"
             assert "a.txt" in names
-        finally:
-            reader.close()
     finally:
         store.close()
         ledger.close()

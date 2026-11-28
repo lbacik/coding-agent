@@ -138,10 +138,10 @@ class ConformanceHarness:
         target.send_signal(signal.SIGTERM)
         try:
             return target.wait(timeout=30.0)
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             target.send_signal(signal.SIGKILL)
             target.wait(timeout=30.0)
-            raise exc
+            raise
 
 
 def spawn_sleeper(seconds: float = 300.0) -> subprocess.Popen[Any]:
@@ -208,8 +208,8 @@ def wait_for_condition(
 
 __all__ = [
     "DISCOVERY_LABEL_PREFIX",
-    "EXPECTED_DISCOVERY_LABELS",
     "EXEC_USER",
+    "EXPECTED_DISCOVERY_LABELS",
     "HARNESS_OPERATIONS",
     "OPERATOR_SOCKET_DIR_MODE",
     "OPERATOR_SOCKET_MODE",

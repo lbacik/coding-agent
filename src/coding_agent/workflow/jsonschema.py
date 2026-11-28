@@ -28,6 +28,33 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from coding_agent.workflow._checks import (
+    AGENT_FIELDS,
+    CEILING_FIELDS,
+    CEILING_REQUIRED,
+    DEFAULTS_FIELDS,
+    GATEWAY_FIELDS,
+    INPUT_FIELDS,
+    INPUT_REQUIRED,
+    MODEL_FIELDS,
+    MODEL_REQUIRED_COMMON,
+    PRICES_FIELDS,
+    ROOT_FIELDS_V4,
+    ROOT_REQUIRED_V4,
+    STEP_FIELDS,
+    STEP_REQUIRED,
+    WITH_FIELDS,
+    WORKER_FIELDS,
+    WORKFLOW_FIELDS,
+    WORKFLOW_REQUIRED,
+)
+from coding_agent.workflow._fields import (
+    GUIDE,
+    ID_PATTERN,
+    schema_properties,
+    schema_required,
+    section_required,
+)
 from coding_agent.workflow.schema import (
     ALL_OUTCOMES,
     ALWAYS_PRESENT_TOOLS,
@@ -49,35 +76,6 @@ from coding_agent.workflow.schema import (
     WorkerSettings,
     Workflow,
     WorkflowStep,
-)
-from coding_agent.workflow._checks import (
-    AGENT_FIELDS,
-    CEILING_FIELDS,
-    CEILING_REQUIRED,
-    DEFAULTS_FIELDS,
-    GATEWAY_FIELDS,
-    INPUT_FIELDS,
-    INPUT_REQUIRED,
-    MODEL_FIELDS,
-    MODEL_REQUIRED_COMMON,
-    PRICES_FIELDS,
-    ROOT_FIELDS,
-    ROOT_FIELDS_V4,
-    ROOT_REQUIRED,
-    ROOT_REQUIRED_V4,
-    STEP_FIELDS,
-    STEP_REQUIRED,
-    WITH_FIELDS,
-    WORKER_FIELDS,
-    WORKFLOW_FIELDS,
-    WORKFLOW_REQUIRED,
-)
-from coding_agent.workflow._fields import (
-    GUIDE,
-    ID_PATTERN,
-    schema_properties,
-    schema_required,
-    section_required,
 )
 
 SCHEMA_URI = "https://json-schema.org/draft/2020-12/schema"

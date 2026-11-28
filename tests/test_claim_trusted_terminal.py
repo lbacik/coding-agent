@@ -15,6 +15,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import claim_marker_text, terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -44,9 +47,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
-from support.effective_config import full_effective_configuration
-from support.markers import claim_marker_text, terminal_marker_text
 
 LABEL = "agent:implement"
 AGENT_ID = 1001

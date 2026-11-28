@@ -25,10 +25,15 @@ from typing import Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps, make_attempt
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
 
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.port import TrackedInput
 from coding_agent.ledger.store import RunLedger
+from coding_agent.provider.price_table import TokenPrices
 from coding_agent.runtime.graph.agent_step import REPORT_TOOL_NAME, StepAttemptFacts
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
 from coding_agent.runtime.graph.subagent import (
@@ -38,7 +43,6 @@ from coding_agent.runtime.graph.subagent import (
 )
 from coding_agent.runtime.graph.workflow_graph import run_workflow
 from coding_agent.runtime.step_limits import build_budgets
-from coding_agent.provider.price_table import TokenPrices
 from coding_agent.worker.attempt_run import _finalise_live_attempt
 from coding_agent.workflow.schema import (
     Agent,
@@ -48,10 +52,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_attempt
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
 
 ATTEMPT = "implement#7/1"
 NUMBER = 7
@@ -246,7 +246,7 @@ def test_shutdown_after_first_response_stops_step_and_finalises(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 1  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 1
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,
@@ -324,7 +324,7 @@ def test_shutdown_during_subagent_stops_member_and_skips_queued(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 2  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 2
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,
@@ -405,7 +405,7 @@ def test_stop_preempts_ready_subagent_report(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 2  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 2
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,

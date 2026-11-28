@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.workflow._fields import (
     ID_BODY,
     FieldDescriptor,
@@ -51,7 +52,6 @@ from coding_agent.workflow.instance_profile import (
 )
 from coding_agent.workflow.parser import WorkflowConfigError, strict_load_yaml
 from coding_agent.workflow.prompt_files import PromptFileError, read_prompt_text
-from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.workflow.schema import (
     ALL_OUTCOMES,
     ALWAYS_PRESENT_TOOLS,
@@ -60,29 +60,27 @@ from coding_agent.workflow.schema import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_ROUND_HANDOFF_PICKUP_LABEL,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
-    EFFORTS as EFFORTS,
+    EFFORTS,
     FIELD_TYPES,
     HARD_CONTEXT_RESULT,
-    SOFT_CONTEXT_RESULT,
-    INPUT_DRAFTS as INPUT_DRAFTS,
-    INPUT_TYPES as INPUT_TYPES,
     INPUT_COMMENTS_REF,
+    INPUT_DRAFTS,
+    INPUT_TYPES,
     METERS,
     OPERATIONS,
-    RESERVED_RESULTS,
     REQUIRABLE,
+    RESERVED_RESULTS,
     ROUND_HANDOFF_KINDS,
     ROUND_HANDOFF_NOTE_REF,
     RUNTIME_ONLY_OUTCOMES,
-    TARGET_KINDS as TARGET_KINDS,
+    SOFT_CONTEXT_RESULT,
+    TARGET_KINDS,
     TOOL_GROUPS,
     YAML_ENDS,
-    normalize_skill_source,
     Advisor,
     Agent,
     AttemptCeiling,
     ContextThresholds,
-    WorkflowConfiguration,
     EnumType,
     FieldType,
     InputDecl,
@@ -94,13 +92,14 @@ from coding_agent.workflow.schema import (
     RoundHandoffAnnotation,
     RoundHandoffConfig,
     RouteTarget,
-    WorkflowStep,
+    SkillBundleRequirement,
     TargetRepository,
     WorkerSettings,
     Workflow,
     WorkflowConfiguration,
-    SkillBundleRequirement,
+    WorkflowStep,
     default_routes_for_step,
+    normalize_skill_source,
     result_names_for_step,
     threshold_results_for_policy,
 )
@@ -237,10 +236,10 @@ def gateway_code_owned() -> tuple[
     load time.
     """
     from coding_agent.provider.pinned_model import (
-        REQUEST_OVERHEAD_TOKENS,
-        SAFETY_MARGIN_TOKENS,
         GATEWAY_ENDPOINTS,
         GATEWAY_KINDS,
+        REQUEST_OVERHEAD_TOKENS,
+        SAFETY_MARGIN_TOKENS,
         canonical_gateway_url,
     )
 
@@ -2182,8 +2181,11 @@ def validate_defaults(
                         f"runtime-reserved {key!r} cannot route directly to `{category}`",
                     )
                     continue
-            elif parsed.step is not None and steps_raw is not None:
-                if parsed.step not in steps_raw:
+            elif (
+                parsed.step is not None
+                and steps_raw is not None
+                and parsed.step not in steps_raw
+            ):
                     problems.add(
                         f"{workflow_where}.defaults.routes.{key}",
                         f"unknown target {parsed.step!r}",
@@ -2714,9 +2716,9 @@ def check_limit_exceeded_acyclic(
     Runs over the typed ``Workflow`` and its effective Routes.
     """
     routes = {sid: workflow.effective_routes(sid) for sid in workflow.steps}
-    for step_id in routes:
+    for step_id, route in routes.items():
         chain = [step_id]
-        target = routes[step_id].get("limit-exceeded")
+        target = route.get("limit-exceeded")
         current = target.step if target is not None else None
         while isinstance(current, str):
             if current in chain:
@@ -3601,7 +3603,7 @@ def validate_configuration_text(
         if workflow.round_handoff is not None
     }
     if pickup_labels:
-        claimed_selection = set(selection_labels.values())
+        _claimed_selection = set(selection_labels.values())
         for wid, pickup in pickup_labels.items():
             for owner_id, owned in selection_labels.items():
                 if pickup == owned:

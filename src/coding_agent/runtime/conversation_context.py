@@ -21,6 +21,7 @@ from langchain_core.tools import BaseTool
 
 from coding_agent.runtime.exchange import ExchangeUnit, flatten
 
+
 def estimate_tokens(text: str) -> int:
     """Use the same deterministic provider-neutral estimate as the prefix."""
     return max(1, len(text.encode("utf-8")) // 4)

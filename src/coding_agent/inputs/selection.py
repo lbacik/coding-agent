@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from coding_agent.inputs.numbering import attempt_markers
-from coding_agent.inputs.port import InputType, TrackedInput
+from coding_agent.inputs.port import TrackedInput
 
 DRAFT_POLICIES: tuple[str, ...] = ("include", "exclude")
 """The ``drafts`` selector option (§5.3): ``exclude`` by default."""
@@ -78,9 +78,8 @@ def exclusion_reason(
         return "fork"
     if claim_in_force:
         return "claim"
-    if candidate.input_type == "pull-request" and drafts == "exclude":
-        if candidate.draft:
-            return "draft"
+    if candidate.input_type == "pull-request" and drafts == "exclude" and candidate.draft:
+        return "draft"
     if agent_pr_open:
         return "agent-pr"
     labels = set(candidate.labels)

@@ -26,13 +26,13 @@ import pytest
 from langchain_core.exceptions import ModelInvalidRequestError
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
+from support.agent_step_deps import make_agent_step_deps, make_pin, make_prices
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.observed_identity import PinViolation
 from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.runtime.ceilings import origin_cell_from_readable
-from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.graph.advisor import (
     ADVISOR_ENDED_KIND,
     ADVISOR_STARTED_KIND,
@@ -72,7 +72,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_pin, make_prices
 
 ATTEMPT_ID = "implement#7/1"
 ADVISOR_PROMPT_LOCATOR = "advisor.md"
@@ -424,7 +423,6 @@ def test_advisor_bound_set_is_the_read_only_set_plus_report(
     workspace: Path, tmp_path: Path
 ) -> None:
     """An Advisor binds exactly the Sub-agent read-only set plus its report."""
-    from coding_agent.runtime.graph.subagent import SubagentRecord
 
     tools = build_advisor_tools(
         workspace,

@@ -32,9 +32,13 @@ from pathlib import Path
 
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
-    WORKFLOWS_PATH_PREFIX,
-    WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
+)
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_PREFIX as WORKFLOWS_PATH_PREFIX,  # noqa: PLC0414 -- re-exported; tests assert runtime.git.WORKFLOWS_PATH_PREFIX
+)
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_ROOT as WORKFLOWS_PATH_ROOT,  # noqa: PLC0414 -- re-exported; tests assert runtime.git.WORKFLOWS_PATH_ROOT
 )
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
@@ -72,7 +76,7 @@ def _run(
     command = _command_args(args, helper)
     registry = registry_from(redact)
     try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
     except OSError as exc:
         message = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
         raise GitFailure(message) from exc
@@ -224,6 +228,7 @@ def tree_differs_from_base(workspace_path: Path, base_revision: str | None) -> b
             cwd=workspace_path,
             capture_output=True,
             text=True,
+            check=False,
         )
         if tracked.returncode != 0:
             # 1 is a tracked difference; anything else is an unreadable state.
@@ -458,6 +463,7 @@ def local_branch_exists(workspace_path: Path, branch_name: str) -> bool:
         cwd=workspace_path,
         capture_output=True,
         text=True,
+        check=False,
     )
     return result.returncode == 0
 
@@ -597,6 +603,7 @@ def attempt_branch_sha(workspace_path: Path, branch_name: str) -> str | None:
         cwd=workspace_path,
         capture_output=True,
         text=True,
+        check=False,
     )
     if result.returncode != 0:
         return None
@@ -697,6 +704,7 @@ def is_ancestor(
             cwd=workspace_path,
             capture_output=True,
             text=True,
+            check=False,
         )
     except OSError as exc:
         message = registry.redact(f"'git merge-base --is-ancestor' failed: {exc}")
@@ -743,6 +751,7 @@ def head_branch(workspace_path: Path) -> str | None:
         cwd=workspace_path,
         capture_output=True,
         text=True,
+        check=False,
     )
     if result.returncode != 0:
         return None
@@ -909,6 +918,7 @@ def object_exists(workspace_path: Path, revision: str) -> bool:
         cwd=workspace_path,
         capture_output=True,
         text=True,
+        check=False,
     )
     return result.returncode == 0
 
@@ -955,6 +965,7 @@ def merge_tip_no_commit(
         cwd=workspace_path,
         capture_output=True,
         text=True,
+        check=False,
     )
     if result.returncode in (0, 1):
         return result.returncode
@@ -1020,6 +1031,7 @@ def create_commit_with_parents(
             capture_output=True,
             text=True,
             env=merged,
+            check=False,
         )
     except OSError as exc:
         redacted = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
@@ -1073,6 +1085,7 @@ def read_blob_at_revision(
         ["git", "show", f"{revision}:{relpath}"],
         cwd=workspace_path,
         capture_output=True,
+        check=False,
     )
     if result.returncode != 0:
         return None

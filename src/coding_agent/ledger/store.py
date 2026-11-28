@@ -58,7 +58,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -75,6 +75,8 @@ from coding_agent.operator.commands import (
     read_intake,
     reconcile_accepted,
     resolve_matching_next_on_finalize,
+)
+from coding_agent.operator.commands import (
     resolve_next_command as _resolve,
 )
 from coding_agent.operator.contract import to_z, utc_now_z
@@ -1166,11 +1168,11 @@ class RunLedger:
 
                 parsed_issue = AttemptId.try_parse(attempt_id)
                 issue = parsed_issue.input_number if parsed_issue is not None else None
-            elif event_type == attempt_archives.EVENT_PHASE_CHANGED:
-                if resolved_phase is None:
-                    resolved_phase = self._phase_for_event(attempt_id, text)
-            elif event_type == attempt_archives.EVENT_OUTCOME_RECORDED:
-                if resolved_outcome is None or resolved_reason is None:
+            elif event_type == attempt_archives.EVENT_PHASE_CHANGED and resolved_phase is None:
+                resolved_phase = self._phase_for_event(attempt_id, text)
+            elif event_type == attempt_archives.EVENT_OUTCOME_RECORDED and (
+                resolved_outcome is None or resolved_reason is None
+            ):
                     out, rsn = self._outcome_for_event(attempt_id)
                     if resolved_outcome is None:
                         resolved_outcome = out
@@ -1376,7 +1378,7 @@ class RunLedger:
                     agent_identity_id,
                     None if assigned_by_us is None else int(assigned_by_us),
                     json.dumps(content_refs, sort_keys=True),
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -1483,13 +1485,13 @@ class RunLedger:
                 (attempt_id,),
             ).fetchone()
         if row is None:
-            return datetime.now(timezone.utc)
+            return datetime.now(UTC)
         try:
             parsed = datetime.fromisoformat(str(row[0]))
         except ValueError:
-            return datetime.now(timezone.utc)
+            return datetime.now(UTC)
         if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
+            return parsed.replace(tzinfo=UTC)
         return parsed
 
     def record_usage(
@@ -1668,7 +1670,7 @@ class RunLedger:
                             agent_identity_id,
                             None if assigned_by_us is None else int(assigned_by_us),
                             json.dumps(content_refs, sort_keys=True),
-                            datetime.now(timezone.utc).isoformat(),
+                            datetime.now(UTC).isoformat(),
                         ),
                     )
                 except sqlite3.OperationalError:
@@ -1689,7 +1691,7 @@ class RunLedger:
                             base_revision,
                             agent_identity_id,
                             None if assigned_by_us is None else int(assigned_by_us),
-                            datetime.now(timezone.utc).isoformat(),
+                            datetime.now(UTC).isoformat(),
                         ),
                     )
                 self._connection.commit()
@@ -1985,7 +1987,7 @@ class RunLedger:
                     pin.selection_actor_type,
                     pin.selection_actor_at,
                     pin.identity_mode,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     pin.relay_source_attempt,
                     pin.pickup_source_attempt,
                     pin.pickup_ref,
@@ -2083,7 +2085,7 @@ class RunLedger:
                     issue_author_id,
                     owner_id,
                     agent_id,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             for comment in comments:
@@ -2215,7 +2217,7 @@ class RunLedger:
                     base_tip,
                     auto_tree,
                     json.dumps(list(conflicted_paths)),
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -2318,7 +2320,7 @@ class RunLedger:
                     redacted_pr_body,
                     redacted_comment,
                     json.dumps(ordered_writes, sort_keys=True),
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.execute(
@@ -2485,7 +2487,7 @@ class RunLedger:
                     diff_ref,
                     json.dumps(remaining, sort_keys=True),
                     json.dumps(event_payload, sort_keys=True),
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -2570,7 +2572,7 @@ class RunLedger:
                     entry_from_step,
                     entry_result,
                     STEP_EXECUTION_OPEN,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -2620,7 +2622,7 @@ class RunLedger:
                     json.dumps(self._redacted_payload(limit_fact), sort_keys=True)
                     if limit_fact is not None
                     else None,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     attempt_id,
                     step_id,
                     seq,
@@ -2670,7 +2672,7 @@ class RunLedger:
                 """,
                 (
                     STEP_EXECUTION_INTERRUPTED,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     attempt_id,
                     STEP_EXECUTION_OPEN,
                 ),
@@ -2721,7 +2723,7 @@ class RunLedger:
                     to_end,
                     kind,
                     redacted_reason,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -2821,7 +2823,7 @@ class RunLedger:
                     bound_tokens,
                     bound_cost_usd,
                     ADMISSION_HOLD_HELD,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -2846,7 +2848,7 @@ class RunLedger:
         with self._lock:
             self._connection.execute(
                 "UPDATE admission_holds SET status = ?, settled_at = ? WHERE hold_id = ?",
-                (status, datetime.now(timezone.utc).isoformat(), hold_id),
+                (status, datetime.now(UTC).isoformat(), hold_id),
             )
             self._connection.commit()
         return self.get_admission_hold(hold_id)
@@ -2921,7 +2923,7 @@ class RunLedger:
                 """,
                 (
                     ADMISSION_HOLD_CHARGED,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     attempt_id,
                     ADMISSION_HOLD_HELD,
                 ),
@@ -2980,7 +2982,7 @@ class RunLedger:
                     redacted_payload,
                     json.dumps(redacted_target, sort_keys=True),
                     digest,
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                 ),
             )
             self._connection.commit()
@@ -3030,7 +3032,7 @@ class RunLedger:
                         "{}",
                         remote_id,
                         digest,
-                        datetime.now(timezone.utc).isoformat(),
+                        datetime.now(UTC).isoformat(),
                     ),
                 )
             else:
@@ -3089,7 +3091,7 @@ class RunLedger:
                         "{}",
                         None,
                         digest_effect_payload({"reason": redacted_reason}),
-                        datetime.now(timezone.utc).isoformat(),
+                        datetime.now(UTC).isoformat(),
                     ),
                 )
             else:

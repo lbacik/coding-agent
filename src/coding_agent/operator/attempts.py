@@ -121,10 +121,9 @@ def filter_manifest_entries(
     filtered: list[dict[str, Any]] = []
     for entry in manifest:
         path = str(entry.get("path", ""))
-        if any(_entry_matches(path, want) for want in normalized):
-            if path not in seen:
-                seen.add(path)
-                filtered.append(entry)
+        if any(_entry_matches(path, want) for want in normalized) and path not in seen:
+            seen.add(path)
+            filtered.append(entry)
     filtered.sort(key=lambda entry: str(entry.get("path", "")))
     return filtered
 

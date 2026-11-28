@@ -24,36 +24,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from coding_agent import cli
-from coding_agent.skillbundle.activation import (
-    UNKNOWN_SKILL_REASON,
-    ActivationDelivered,
-    ActivationRefused,
-    ActivationRegistry,
-    deliver_activation,
-    lookup_activation,
-)
-from coding_agent.skillbundle.deployment import (
-    DEPLOYMENT_BUNDLE_SOURCE_IDENTITY,
-    RunVerificationRefusal,
-    VerifiedRunInputs,
-    prepare_skill_bundle,
-    verify_run_inputs,
-    verify_skill_bundle_deployment,
-)
-from coding_agent.skillbundle.installer import FakeInstallerAdapter, base_store_for, write_fake_store
-from coding_agent.worker import run as worker_run
-from coding_agent.worker import supervisor
-from coding_agent.worker.ports import ProductionSkillBundlePort, WorkerPorts
-from coding_agent.workflow.effective import skill_texts_from_registry
-from coding_agent.workflow.configuration import (
-    LoadedWorkflowConfiguration,
-    load_workflow_configuration,
-)
 from support.fake_step_tracker import FakeStepTracker
 from support.scripted_model import ScriptedModel
-from worker_fakes import WorkerFakes, make_worker_ports
 from support.skill_bundle import (
     COMMIT_A,
     COMMIT_B,
@@ -71,7 +43,38 @@ from test_worker_run import (
     _tracker_with,
     _write_run_matrix,
 )
+from worker_fakes import WorkerFakes, make_worker_ports
+
+from coding_agent import cli
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
+from coding_agent.skillbundle.activation import (
+    UNKNOWN_SKILL_REASON,
+    ActivationDelivered,
+    ActivationRefused,
+    ActivationRegistry,
+    deliver_activation,
+    lookup_activation,
+)
+from coding_agent.skillbundle.deployment import (
+    RunVerificationRefusal,
+    VerifiedRunInputs,
+    prepare_skill_bundle,
+    verify_run_inputs,
+    verify_skill_bundle_deployment,
+)
+from coding_agent.skillbundle.installer import (
+    FakeInstallerAdapter,
+    base_store_for,
+    write_fake_store,
+)
+from coding_agent.worker import run as worker_run
+from coding_agent.worker import supervisor
+from coding_agent.worker.ports import ProductionSkillBundlePort, WorkerPorts
+from coding_agent.workflow.configuration import (
+    LoadedWorkflowConfiguration,
+    load_workflow_configuration,
+)
+from coding_agent.workflow.effective import skill_texts_from_registry
 
 
 def _with_env(monkeypatch: pytest.MonkeyPatch) -> None:

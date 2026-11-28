@@ -41,6 +41,7 @@ from coding_agent.inputs.authorisation import (
     detect_identity_mode,
     label_authorised,
 )
+from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.numbering import (
     attempt_id,
     next_n,
@@ -60,13 +61,10 @@ from coding_agent.inputs.port import (
 )
 from coding_agent.inputs.selection import (
     exclusion_reason,
-    input_author_matches,
     open_agent_pr_for_issue,
     sort_inputs,
 )
-from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.ledger.store import (
-    STEP_EFFECT_STATUS_RECEIPT,
     RunLedger,
     step_effect_key,
 )
@@ -604,7 +602,6 @@ def _write_claim_writes(
     ``CLAIM_KIND``, and records both receipts through the shared helper.
     The single intent → write → receipt path both lanes share.
     """
-    assign_key = step_effect_key(attempt, CLAIM_STEP, CLAIM_EXECUTION, ASSIGN_ORDINAL)
     ledger.record_step_effect_intent(
         attempt,
         CLAIM_STEP,

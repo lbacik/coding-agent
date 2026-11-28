@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.workflow import (
@@ -36,7 +37,6 @@ from coding_agent.workflow import (
 from coding_agent.workflow.jsonschema import (
     build_workflow_json_schema,
 )
-from support.workflow_config import load_config
 
 COMMITTED = Path(__file__).parent.parent / "schemas" / "workflow-v4.schema.json"
 

@@ -13,12 +13,22 @@ fails the Attempt, and with no live view the Attempt runs as before.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_executor import ScriptedStepExecutor
+from support.scripted_model import ScriptedModel
+from test_worker_run import (
+    _bare_remote,
+    _tracker_with,
+    _write_run_config,
+    _write_run_matrix,
+)
+from worker_fakes import make_worker_ports
 
 from coding_agent.inputs.claim import ConfirmedClaim, sweep_and_claim
 from coding_agent.ledger.store import RunLedger
@@ -39,20 +49,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_executor import ScriptedStepExecutor
-from support.scripted_model import ScriptedModel
-from test_worker_run import (
-    _bare_remote,
-    _tracker_with,
-    _write_run_config,
-    _write_run_matrix,
-)
-from worker_fakes import make_worker_ports
 
 ATTEMPT_ID = "implement#40/1"
 
@@ -122,7 +121,7 @@ def _run_production_attempt(
 
 def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Script ``LiveView._now_iso`` to tick one second per call, recording each."""
-    base = datetime(2026, 11, 19, 8, 11, 21, tzinfo=timezone.utc)
+    base = datetime(2026, 11, 19, 8, 11, 21, tzinfo=UTC)
     stamps: list[str] = []
 
     def _now_iso() -> str:
@@ -328,7 +327,7 @@ def test_settled_responses_touch_the_live_view(
     tmp_path: Path,
 ) -> None:
     """Every settled model response moves ``last_activity_at`` (#501)."""
-    live = LiveView(process_started_at=datetime.now(timezone.utc))
+    live = LiveView(process_started_at=datetime.now(UTC))
     before = live.get_current()
     assert before is None
     step = _workflow().steps["process"]
@@ -527,14 +526,11 @@ def test_production_attempt_writes_live_transcript_into_archive(
         entries=list(shown["manifest"]),
         fileobj=buffer,
     )
-    reader = tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r")
-    try:
+    with tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r") as reader:
         member = reader.getmember("transcript.jsonl")
         data = reader.extractfile(member)
         assert data is not None
         assert data.read() == live_bytes
-    finally:
-        reader.close()
 
 
 def test_production_attempt_without_archive_still_writes_transcript(

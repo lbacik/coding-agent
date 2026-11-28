@@ -210,9 +210,9 @@ def hard_handoff_note(
     empty offer.
     """
     lines: list[str] = [
-        "Hard Handoff: the working conversation crossed its Hard Context "
+        ("Hard Handoff: the working conversation crossed its Hard Context "
         "Threshold (or the AI-assisted note could not be produced), so the "
-        "Worker ended the Step Execution with no further model request."
+        "Worker ended the Step Execution with no further model request.")
     ]
     for entry in context:
         if entry:
@@ -240,7 +240,7 @@ def hard_handoff_note(
             )
         evidence = facts.get("evidence")
         if isinstance(evidence, Mapping) and evidence:
-            keys = sorted(str(key) for key in evidence.keys())[:50]
+            keys = sorted(str(key) for key in evidence)[:50]
             lines.append(f"Evidence: {', '.join(keys)}")
         spend = facts.get("spend")
         if isinstance(spend, Mapping) and spend:

@@ -15,6 +15,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.github.errors import CredentialFailure
 from coding_agent.inputs.claim import claim_marker_for
@@ -43,12 +46,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 ATTEMPT = "implement#7/1"
 NUMBER = 7
@@ -489,7 +489,7 @@ def test_drift_keeps_pull_request_and_lists_it(ledger: RunLedger) -> None:
     _open_attempt(ledger)
     marker = _pr_marker()
     body = f"implementing\n{format_attempt_marker(marker)}"
-    opened = tracker.open_pull_request(
+    _opened = tracker.open_pull_request(
         title="t", head_branch="agent/branch", base_branch="main", body=body,
         marker=marker,
     )

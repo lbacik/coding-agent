@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -37,11 +39,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
 
 LABEL = "agent:implement"
 PR_LABEL = "agent:review"

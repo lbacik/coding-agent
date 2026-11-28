@@ -17,7 +17,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import Any, Self
 
 from coding_agent.ledger import queries as _queries
 from coding_agent.ledger.store import (
@@ -65,7 +65,7 @@ class RunLedgerReader:
         except sqlite3.Error:
             pass
 
-    def __enter__(self) -> RunLedgerReader:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(

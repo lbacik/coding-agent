@@ -22,17 +22,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from support.scripted_executor import ScriptedStepExecutor
 
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.port import TrackedInput
 from coding_agent.ledger.store import RunLedger
-from coding_agent.profile.schema import Check, Evidence, ProjectProfile, Service, Toolchain
-from coding_agent.profile.services import ServiceProber
-from coding_agent.profile.toolchain import SupportedToolchainMatrix, load_toolchain_matrix
+from coding_agent.profile.schema import (
+    Check,
+    Evidence,
+    ProjectProfile,
+    Service,
+    Toolchain,
+)
+from coding_agent.profile.toolchain import (
+    SupportedToolchainMatrix,
+    load_toolchain_matrix,
+)
 from coding_agent.runtime.git import GitFailure
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
 from coding_agent.runtime.graph.workflow_graph import run_workflow
-from support.scripted_executor import ScriptedStepExecutor
 from coding_agent.runtime.step_operations import (
     CommitPushOutcome,
     GateChecker,
@@ -53,7 +61,13 @@ from coding_agent.runtime.workspace_git import (
     GitRemote,
 )
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
-from coding_agent.workflow.schema import AttemptCeiling, InputDecl, RouteTarget, WorkflowStep, Workflow
+from coding_agent.workflow.schema import (
+    AttemptCeiling,
+    InputDecl,
+    RouteTarget,
+    Workflow,
+    WorkflowStep,
+)
 
 GOOD_PROFILE = """schema: 2
 language: python
@@ -201,7 +215,8 @@ def ledger(tmp_path: Path) -> Iterator[RunLedger]:
 
 def _git(*args: str, cwd: Path) -> str:
     completed = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
@@ -224,6 +239,7 @@ def _init_bare(bare: Path) -> Path:
         ["git", "init", "-q", "--bare", str(bare)],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return bare
@@ -246,6 +262,7 @@ def _push_to_bare(repo: Path, bare: Path, sha: str, branch: str) -> None:
         cwd=repo,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
 

@@ -15,6 +15,8 @@ from typing import Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from support.agent_step_deps import make_agent_step_deps, make_pin
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.observed_identity import (
@@ -37,8 +39,6 @@ from coding_agent.workflow.schema import (
     RouteTarget,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_pin
-from support.scripted_model import ScriptedModel
 
 
 def _ai(

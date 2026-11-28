@@ -18,34 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
-
-from coding_agent.runtime.graph.agent_step import (
-    ACTIVATION_TOOL_NAME,
-    StepAttemptFacts,
-    instruction_texts,
-    run_agent_step,
-)
-from coding_agent.runtime.result_capping import (
-    ArtifactNotFound,
-    DEFAULT_RESULT_CAP_LIMIT,
-    InMemoryArtifactStore,
-)
-from coding_agent.skillbundle.delivery import (
-    DELIVERY_FRAMING_VERSION,
-    compose_delivery,
-)
-from coding_agent.skillbundle.deployment import (
-    VerifiedRunInputs,
-    prepare_skill_bundle,
-    verify_run_inputs,
-)
-from coding_agent.workflow.configuration import (
-    LoadedWorkflowConfiguration,
-    load_workflow_configuration,
-)
-from coding_agent.skillbundle.installer import FakeInstallerAdapter, write_fake_store
-from coding_agent.workflow.schema import Agent, Instruction, WorkflowStep
+from langchain_core.messages import AIMessage, ToolMessage
 from support.agent_step_deps import make_agent_step_deps
 from support.scripted_model import ScriptedModel
 from support.skill_bundle import (
@@ -59,6 +32,33 @@ from support.skill_bundle import (
     skills_entries_for,
     write_policy_file,
 )
+
+from coding_agent.runtime.graph.agent_step import (
+    ACTIVATION_TOOL_NAME,
+    StepAttemptFacts,
+    instruction_texts,
+    run_agent_step,
+)
+from coding_agent.runtime.result_capping import (
+    DEFAULT_RESULT_CAP_LIMIT,
+    ArtifactNotFound,
+    InMemoryArtifactStore,
+)
+from coding_agent.skillbundle.delivery import (
+    DELIVERY_FRAMING_VERSION,
+    compose_delivery,
+)
+from coding_agent.skillbundle.deployment import (
+    VerifiedRunInputs,
+    prepare_skill_bundle,
+    verify_run_inputs,
+)
+from coding_agent.skillbundle.installer import FakeInstallerAdapter, write_fake_store
+from coding_agent.workflow.configuration import (
+    LoadedWorkflowConfiguration,
+    load_workflow_configuration,
+)
+from coding_agent.workflow.schema import Agent, Instruction, WorkflowStep
 
 
 def _with_env(monkeypatch: pytest.MonkeyPatch) -> None:

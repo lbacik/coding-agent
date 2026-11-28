@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -33,13 +33,7 @@ if TYPE_CHECKING:
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.relay import RelayConfig
 
-from coding_agent.inputs.errors import (
-    CredentialFailure,
-    HostFailure,
-    PermissionRefusal,
-    RateLimitExhausted,
-    StepTrackerError,
-)
+from coding_agent.attempt_id import AttemptId
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -47,7 +41,13 @@ from coding_agent.inputs.claim import (
     ReleasedClaim,
     sweep_and_claim,
 )
-from coding_agent.attempt_id import AttemptId
+from coding_agent.inputs.errors import (
+    CredentialFailure,
+    HostFailure,
+    PermissionRefusal,
+    RateLimitExhausted,
+    StepTrackerError,
+)
 from coding_agent.inputs.gates import GateResult, check_gate
 from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import (
@@ -57,17 +57,9 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.ledger.store import AttemptPin, RunLedger
-from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
-from coding_agent.workflow.effective import (
-    PinnedConfigurationRefused,
-    effective_base_branch,
-    effective_end_labels_for_all,
-    effective_input_type,
-    effective_selection_label,
-    require_full_effective_configuration,
-)
 from coding_agent.operator.events import EVENT_READY
 from coding_agent.operator.live import LiveView
+from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
 from coding_agent.runtime.git import GitFailure
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.step_finalisation import (
@@ -83,7 +75,6 @@ from coding_agent.runtime.step_finalisation import (
 from coding_agent.runtime.step_operations import ProfileUnavailable
 from coding_agent.runtime.step_recovery import (
     GateCheck,
-    RecoveredAttempt,
     decide_restart_outcome,
     recover_attempt,
     recover_unconfirmed_attempt,
@@ -99,6 +90,14 @@ from coding_agent.worker.halt_policy import (
     HaltPolicy,
 )
 from coding_agent.worker.volume import MIN_FREE_BYTES, volume_free_bytes
+from coding_agent.workflow.effective import (
+    PinnedConfigurationRefused,
+    effective_base_branch,
+    effective_end_labels_for_all,
+    effective_input_type,
+    effective_selection_label,
+    require_full_effective_configuration,
+)
 from coding_agent.workflow.schema import Workflow
 
 CREDENTIAL_REASON = "credential-failure"
@@ -1259,14 +1258,14 @@ __all__ = [
     "HALT_RECOVERY_WRITE_FAILURE",
     "HALT_STARTUP_CHECK_REFUSED",
     "INFRASTRUCTURE_PREFIX",
+    "MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES",
     "ArchiveRecoveryRefused",
     "LegacyAttemptRefused",
-    "MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES",
     "MalformedAttemptRefused",
     "PinnedConfigurationRefused",
     "StepRecoverySummary",
-    "attempt_had_provider_failure",
     "WorkerLoopConfig",
+    "attempt_had_provider_failure",
     "checkpoint_or_ignore",
     "is_credential_reason",
     "is_infrastructure_reason",

@@ -46,8 +46,7 @@ from typing import Any
 
 import requests
 
-from coding_agent.inputs.errors import InputNotFound
-from coding_agent.inputs.errors import StepTrackerError as StepTrackerError
+from coding_agent.inputs.errors import InputNotFound, StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.port import (
@@ -1086,9 +1085,9 @@ def make_probe_transport(
 
 
 __all__ = [
+    "MARKER_PROPERTY_KEY",
     "JiraStartupResult",
     "JiraTracker",
-    "MARKER_PROPERTY_KEY",
     "StepTrackerError",
     "format_jira_marker",
     "jira_issue_tracker",

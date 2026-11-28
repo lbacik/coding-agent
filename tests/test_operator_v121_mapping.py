@@ -18,9 +18,11 @@ during idle Intake, after restart and on an independent Worker.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from support.markers import terminal_marker_text
 
 from coding_agent.ledger.reader import RunLedgerReader
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
@@ -37,7 +39,6 @@ from coding_agent.runtime.round_handoff import (
     render_handoff_section,
 )
 from coding_agent.runtime.step_finalisation import render_terminal_comment
-from support.markers import terminal_marker_text
 from coding_agent.runtime.transcript import work_conversation
 from coding_agent.workflow.effective import make_test_record
 
@@ -60,7 +61,7 @@ PICKUP_LIMIT = 2
 def _live(phase: str = "process#1") -> LiveView:
     """A ready live view with a claim on the fixture Attempt."""
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     live.set_claim(ATTEMPT_ID, 7, "Fix the crash")
@@ -71,7 +72,7 @@ def _live(phase: str = "process#1") -> LiveView:
 def _idle_live() -> LiveView:
     """A ready live view with no active Attempt (idle Intake)."""
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 9, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 9, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     return live
@@ -80,7 +81,7 @@ def _idle_live() -> LiveView:
 def _fresh_live() -> LiveView:
     """An independent Worker: a different process start, same ledger."""
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 10, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 10, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     return live

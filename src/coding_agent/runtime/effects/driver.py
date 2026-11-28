@@ -39,7 +39,6 @@ from coding_agent.inputs.errors import (
     CredentialFailure,
     HostFailure,
     RateLimitExhausted,
-    StepTrackerError,
 )
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker

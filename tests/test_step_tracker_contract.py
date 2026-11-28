@@ -43,6 +43,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import GitHubClient
 from coding_agent.inputs.claim import (
@@ -62,7 +63,6 @@ from coding_agent.inputs.github import GitHubStepTracker, format_attempt_marker
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import CodeHostPort, TrackedInput
 from coding_agent.ledger.store import step_effect_key
-from support.fake_step_tracker import FakeStepTracker
 
 TEST_BASE_URL = "https://api.github.test"
 

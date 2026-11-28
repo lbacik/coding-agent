@@ -40,13 +40,13 @@ from coding_agent.workflow.effective import (
 )
 
 __all__ = [
-    "NATIVE_CONTEXT_THRESHOLD_CROSSED",
-    "NATIVE_AI_HANDOFF_RESULT",
     "NATIVE_AI_HANDOFF_REFUSED",
-    "NATIVE_HARD_HANDOFF_ENTERED",
-    "NATIVE_ROUND_HANDOFF_READY",
-    "NATIVE_PICKUP_EXHAUSTED",
+    "NATIVE_AI_HANDOFF_RESULT",
+    "NATIVE_CONTEXT_THRESHOLD_CROSSED",
     "NATIVE_EVENT_TYPES",
+    "NATIVE_HARD_HANDOFF_ENTERED",
+    "NATIVE_PICKUP_EXHAUSTED",
+    "NATIVE_ROUND_HANDOFF_READY",
     "native_events_for_attempt",
 ]
 """The projected event names are the archive's canonical constants.

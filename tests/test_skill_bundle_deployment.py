@@ -277,7 +277,7 @@ def test_prompts_are_bound_and_relocated_tree_verifies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _with_env(monkeypatch)
-    raw_prompt = "line one\r\ncafé ✓\r\n".encode("utf-8")
+    raw_prompt = "line one\r\ncafé ✓\r\n".encode()
     config, policy, bundle_dir, home = _write_roots(
         tmp_path,
         config_text=_minimal_v3_with_prompt("notes/prompt.md"),

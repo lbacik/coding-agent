@@ -18,9 +18,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import (
+    TEST_PIN,
+    TEST_PRICES,
+    full_effective_configuration,
+)
+from support.fake_step_tracker import FakeStepTracker
 
-from coding_agent.inputs.claim import ClaimConfig
-from coding_agent.inputs.claim import sweep_and_claim
+from coding_agent.inputs.claim import ClaimConfig, sweep_and_claim
 from coding_agent.inputs.port import LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger, digest_effective_configuration
 from coding_agent.provider.pinned_model import (
@@ -49,16 +54,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import (
-    TEST_PIN,
-    TEST_PRICES,
-    full_effective_configuration,
-)
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
 
 LABEL = "agent:implement"
 EDITED_LABEL = "agent:edited"
@@ -223,9 +221,8 @@ def test_cfg41_gateway_pin_record_has_identity_and_prices(
 
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
-    from test_worker_run import _GATEWAY_RUN_CONFIG, _write_run_config
-
     from support.run_inputs import passing_run_inputs
+    from test_worker_run import _GATEWAY_RUN_CONFIG, _write_run_config
 
     config = _write_run_config(tmp_path, _GATEWAY_RUN_CONFIG)
     run_inputs = passing_run_inputs(config)
@@ -608,7 +605,6 @@ def test_cfg42_supervisor_refuses_an_old_shape_seed(
     unfinished Attempt, naming it, and opens no new Attempt."""
     import sqlite3 as _sqlite3
 
-    from coding_agent.worker import supervisor
     from support.scripted_model import ScriptedModel
     from test_worker_recovery import (
         _write_run_config as _write_recovery_config,
@@ -616,6 +612,8 @@ def test_cfg42_supervisor_refuses_an_old_shape_seed(
     from test_worker_recovery import (
         _write_run_matrix as _write_recovery_matrix,
     )
+
+    from coding_agent.worker import supervisor
 
     monkeypatch.setenv("GITHUB_TOKEN", "github_pat_testtoken")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")

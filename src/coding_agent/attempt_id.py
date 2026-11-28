@@ -55,9 +55,10 @@ class AttemptId:
 
     def __post_init__(self) -> None:
         """Reject values the Attempt Id grammar rejects."""
-        if self.workflow is not None:
-            if not isinstance(self.workflow, str) or _WORKFLOW_RE.match(self.workflow) is None:
-                raise ValueError(f"malformed Attempt id workflow {self.workflow!r}")
+        if self.workflow is not None and (
+            not isinstance(self.workflow, str) or _WORKFLOW_RE.match(self.workflow) is None
+        ):
+            raise ValueError(f"malformed Attempt id workflow {self.workflow!r}")
         for name in ("input_number", "sequence"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -71,7 +72,7 @@ class AttemptId:
         with the ``#<N>/<n>`` shape and no Workflow segment is legacy.
         """
         if not isinstance(raw, str):
-            raise ValueError(f"malformed Attempt id {raw!r}")
+            raise ValueError(f"malformed Attempt id {raw!r}")  # noqa: TRY004 -- ValueError is the documented contract; callers catch ValueError
         match = _ATTEMPT_ID_RE.match(raw)
         if match is None:
             raise ValueError(f"malformed Attempt id {raw!r}")

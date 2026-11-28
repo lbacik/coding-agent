@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.runtime.graph.agent_step import (
     REPORT_TOOL_NAME,
@@ -28,8 +30,6 @@ from coding_agent.runtime.result_capping import (
 )
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.workflow.schema import Agent, RouteTarget, WorkflowStep
-from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 
 def _facts() -> StepAttemptFacts:
@@ -198,12 +198,12 @@ def test_main_step_small_run_command_is_byte_for_byte(tmp_path: Path) -> None:
     )
     assert outcome.status == "reported"
     assert _tool_texts(model) == [
-        "run_command exit_code=0\n"
+        ("run_command exit_code=0\n"
         "command: echo hi\n"
         "timed_out: false\n"
         "stdout:\n"
         "ok\n"
-        "stderr:\n"
+        "stderr:\n")
     ]
 
 
@@ -305,7 +305,7 @@ def test_main_step_unknown_args_missing_file_proves_no_run(
     assert texts[0].startswith("Error:")
     assert "start_line" in texts[0]
     assert "could not read" not in texts[0]
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 -- asserts only that the capped read fails, whatever the store raises
         store.read("r1")
 
 

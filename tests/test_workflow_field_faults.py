@@ -16,7 +16,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from support.workflow_config import load_config
 
 
@@ -241,8 +240,8 @@ def test_models_direct_pin_exceeding_its_window_is_refused(
     assert _faults(tmp_path, monkeypatch, text) == [
         (
             "models.sonnet.context-threshold-tokens",
-            "'context-threshold-tokens' (80000) plus 'output-cap-tokens' "
-            "(32000) must not exceed 'context-window-tokens' (100000)",
+            ("'context-threshold-tokens' (80000) plus 'output-cap-tokens' "
+            "(32000) must not exceed 'context-window-tokens' (100000)"),
         ),
         ("workflows.review.model", "unknown model 'sonnet': available: "),
     ]
@@ -347,8 +346,8 @@ def test_step_faults_in_file_order(
         ("workflows.review.steps.review.reserved", "'reserved' must be a boolean"),
         (
             "workflows.review.steps.publish.limits",
-            "`limits` apply only to agent steps; operations are bounded "
-            "by code-owned timeouts",
+            ("`limits` apply only to agent steps; operations are bounded "
+            "by code-owned timeouts"),
         ),
     ]
 
@@ -387,8 +386,8 @@ def test_reserved_step_missing_meters(
     assert _faults(tmp_path, monkeypatch, text) == [
         (
             "workflows.review.steps.review.limits",
-            "a Reserved Step declares all four meters "
-            "(missing: effective-tokens, tool-calls, wall-clock-minutes)",
+            ("a Reserved Step declares all four meters "
+            "(missing: effective-tokens, tool-calls, wall-clock-minutes)"),
         ),
         ("workflows.review.steps.publish", "unreachable from `start`"),
     ]

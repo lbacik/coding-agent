@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import BaseTool
+from support.agent_step_deps import make_agent_step_deps, make_profile
+from support.scripted_model import ScriptedModel
 
 from coding_agent.profile.schema import Check
 from coding_agent.runtime.graph.agent_step import (
@@ -21,8 +23,6 @@ from coding_agent.runtime.graph.agent_step import (
 )
 from coding_agent.validate.runner import ExecutedCommand
 from coding_agent.workflow.schema import Agent, FieldType, RouteTarget, WorkflowStep
-from support.agent_step_deps import make_agent_step_deps, make_profile
-from support.scripted_model import ScriptedModel
 
 
 def _facts(**overrides: object) -> StepAttemptFacts:

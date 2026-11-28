@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import make_worker_ports
 
 from coding_agent.identity.startup import Identity
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
@@ -39,12 +42,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 LABEL = "agent:implement"
@@ -261,9 +261,8 @@ def test_a_second_holder_of_the_same_state_directory_is_refused(
 
 def test_the_lock_is_released_by_its_context_manager(tmp_path: Path) -> None:
     """The ``with`` form releases, so ``run_worker``'s early refusals unlock."""
-    with acquire_volume_lock(tmp_path / "state"):
-        with pytest.raises(VolumeLockHeld):
-            acquire_volume_lock(tmp_path / "state")
+    with acquire_volume_lock(tmp_path / "state"), pytest.raises(VolumeLockHeld):
+        acquire_volume_lock(tmp_path / "state")
     acquired = acquire_volume_lock(tmp_path / "state")
     acquired.release()
 

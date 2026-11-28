@@ -21,7 +21,6 @@ from typing import Any
 
 from coding_agent.skillbundle.verify import BUNDLE_SPEC
 
-
 # A ``code-review`` SKILL.md with no Role Block anchors: since #219 the Worker
 # starts without cutting or verifying slices, so the fixture proves an
 # anchor-less skill verifies and activates (Scenario 29 of #208).
@@ -210,8 +209,8 @@ def minimal_config_text(skills: list[dict[str, object]]) -> str:
         "    endpoint: messages",
         "    effort: medium",
         "    api-key-env: ANTHROPIC_API_KEY",
-        "    prices-usd-per-mtok: {input: 2.00, output: 10.00,"
-        " cache-read: 0.20, cache-write: 2.50}",
+        ("    prices-usd-per-mtok: {input: 2.00, output: 10.00,"
+        " cache-read: 0.20, cache-write: 2.50}"),
         "    context-window-tokens: 1000000",
         "    context-threshold-tokens: 80000",
         "    output-cap-tokens: 32000",
@@ -219,8 +218,8 @@ def minimal_config_text(skills: list[dict[str, object]]) -> str:
         "  review:",
         "    model: sonnet",
         "    input: {type: pull-request, label: agent:review}",
-        "    limits: {cost-usd: 6, effective-tokens: 1500000,"
-        " tool-calls: 300, wall-clock-minutes: 30}",
+        ("    limits: {cost-usd: 6, effective-tokens: 1500000,"
+        " tool-calls: 300, wall-clock-minutes: 30}"),
         "    start: review",
         "    defaults:",
         "      max-executions: 1",

@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from coding_agent.runtime.result_capping import InMemoryArtifactStore
 from coding_agent.profile.schema import Evidence, ProjectProfile, Toolchain
+from coding_agent.runtime.result_capping import InMemoryArtifactStore
 from coding_agent.validate.diagnostics import TargetedTestAdapter
 from coding_agent.validate.harness import CommandContext, run_validation_contract
 from coding_agent.validate.results import classify
@@ -230,5 +230,6 @@ def test_no_sleep_process_survives_the_group_kill() -> None:
         ["bash", "-c", "ps -eo args | grep '[s]leep 60' || true"],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert "sleep 60" not in before.stdout

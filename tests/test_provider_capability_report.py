@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
+from support.scripted_model import ScriptedModel
 
 from coding_agent import agentctl
 from coding_agent.ledger.store import RunLedger
@@ -54,7 +55,6 @@ from coding_agent.provider.capability import (
 from coding_agent.provider.pinned_model import InvokableToolModel, PinnedModel
 from coding_agent.provider.price_table import PriceTable
 from coding_agent.runtime.redaction import SecretRegistry
-from support.scripted_model import ScriptedModel
 
 PIN_KEY = "anthropic:claude-sonnet-5@messages"
 PIN_ID = "sonnet"
@@ -350,7 +350,7 @@ def test_forced_probe_is_the_only_non_gating_check() -> None:
 
 def _live_ready() -> LiveView:
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     return live
@@ -483,8 +483,9 @@ def _run_worker_with(
     instead of the fake port's canned report, so the persisted report is
     the one the assertion actually built.
     """
-    from test_worker_startup_progress import _fakes, _run
     from support.fake_step_tracker import FakeStepTracker
+    from test_worker_startup_progress import _fakes, _run
+
     from coding_agent.identity.startup import Identity
 
     tracker = FakeStepTracker(

@@ -20,15 +20,19 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.run_inputs import make_run_inputs
+from support.scripted_model import ScriptedModel
+from worker_fakes import WorkerFakes, make_worker_ports
 
 from coding_agent.github.errors import CredentialFailure, GitHubFailure
-from coding_agent.inputs.github import StepTrackerError
 from coding_agent.identity.startup import Identity, StartupCheckFailed
-from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
-from coding_agent.inputs.claim import sweep_and_claim
+from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
+from coding_agent.inputs.github import StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger
@@ -51,19 +55,14 @@ from coding_agent.worker.run import (
     run_worker_loop,
 )
 from coding_agent.worker.startup import StartupRefusal
-from worker_fakes import WorkerFakes, make_worker_ports
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.run_inputs import make_run_inputs
-from support.scripted_model import ScriptedModel
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 
@@ -676,7 +675,7 @@ def _run(
 
 def _bare_remote(tmp_path: Path) -> Path:
     """A local bare remote the Worker can mirror and check out offline."""
-    from conftest import commit_validation_profile, init_origin_repo, run_git
+    from conftest import commit_validation_profile, init_origin_repo
 
     src = tmp_path / "origin-src"
     init_origin_repo(src)
@@ -1106,8 +1105,8 @@ def test_pinned_configuration_records_the_gateway_pin_identity(
     """CFG-41 (§2.10): the Effective Configuration's Pinned Model record
     carries the gateway kind, the canonical URL, the output cap, the
     threshold and its prices."""
-    from coding_agent.workflow.effective import build_effective_configuration
     from coding_agent.workflow.configuration import load_workflow_configuration
+    from coding_agent.workflow.effective import build_effective_configuration
 
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
@@ -1205,8 +1204,8 @@ def test_run_with_a_valid_gateway_url_env_records_the_canonical_url_and_source(
 ) -> None:
     """§2.10/§4.1: with a valid value the Attempt's ``pinned_model`` record
     holds the canonical resolved URL plus ``gateway_url_source``."""
-    from coding_agent.workflow.effective import build_effective_configuration
     from coding_agent.workflow.configuration import load_workflow_configuration
+    from coding_agent.workflow.effective import build_effective_configuration
 
     monkeypatch.setenv("LITELLM_PROXY_URL", "HTTP://Pi.LAN:4000/")
     config = _write_run_config(tmp_path, _GATEWAY_URL_ENV_RUN_CONFIG)
@@ -1265,8 +1264,8 @@ def test_gateway_url_env_value_moves_the_effective_configuration_digest(
     """§2.10: two runs differing only in the variable's value have different
     Effective Configuration digests, as #321 requires."""
     from coding_agent.ledger.store import digest_effective_configuration
-    from coding_agent.workflow.effective import build_effective_configuration
     from coding_agent.workflow.configuration import load_workflow_configuration
+    from coding_agent.workflow.effective import build_effective_configuration
 
     config = _write_run_config(tmp_path, _GATEWAY_URL_ENV_RUN_CONFIG)
     loaded, faults = load_workflow_configuration(config)
@@ -1297,11 +1296,8 @@ def test_recovery_uses_the_recorded_gateway_url_after_an_env_change(
     restart with value B. Its pinned record still holds A, its digest is
     unchanged, and recovery never consults the variable."""
     from coding_agent.ledger.store import RunLedger, digest_effective_configuration
-    from coding_agent.provider.pinned_model import (
-        resolve_gateway_url as real_resolve_gateway_url,
-    )
-    from coding_agent.workflow.effective import build_effective_configuration
     from coding_agent.workflow.configuration import load_workflow_configuration
+    from coding_agent.workflow.effective import build_effective_configuration
 
     config = _write_run_config(tmp_path, _GATEWAY_URL_ENV_RUN_CONFIG)
     loaded, faults = load_workflow_configuration(config)
@@ -1485,10 +1481,7 @@ class _FlakyCommentTracker(FakeStepTracker):
         return super().post_comment(number, input_type, body, marker)
 
 
-_SeededTrackerT = TypeVar("_SeededTrackerT", bound=FakeStepTracker)
-
-
-def _issue_tracker_with(
+def _issue_tracker_with[_SeededTrackerT: FakeStepTracker](
     flaky: _SeededTrackerT, *numbers_and_dates: tuple[int, str]
 ) -> _SeededTrackerT:
     """Seed ``flaky`` with labelled issue inputs like :func:`_tracker_with`."""

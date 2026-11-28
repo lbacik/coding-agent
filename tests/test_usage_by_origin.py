@@ -19,6 +19,15 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import (
+    make_agent_step_deps,
+    make_attempt,
+    make_budgets,
+    make_pin,
+    make_prices,
+    make_workflow,
+)
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.operator.snapshots import _by_origin_for_attempt
@@ -51,15 +60,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import (
-    make_agent_step_deps,
-    make_attempt,
-    make_budgets,
-    make_pin,
-    make_prices,
-    make_workflow,
-)
-from support.scripted_model import ScriptedModel
 
 STEP_ID = "process"
 

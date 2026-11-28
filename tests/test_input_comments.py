@@ -12,7 +12,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-
 from support.fake_step_tracker import FakeStepTracker
 from support.markers import terminal_marker_text
 from support.workflow_config import load_config

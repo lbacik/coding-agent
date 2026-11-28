@@ -14,12 +14,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.runtime.graph.agent_step import ExecutionTally
 from coding_agent.runtime.step_limits import LimitFact
 from coding_agent.workflow.schema import Agent, RouteTarget, WorkflowStep
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 _METER_KEYS = frozenset(
     {

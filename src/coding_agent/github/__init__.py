@@ -13,6 +13,7 @@ from coding_agent.github.errors import (
     classify_github_failure,
     request_with_retry,
 )
+
 __all__ = [
     "CredentialFailure",
     "GitHubClient",

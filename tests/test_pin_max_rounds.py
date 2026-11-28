@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.workflow_config import load_config
 
 from coding_agent.provider.pinned_model import (
     DEFAULT_MAX_ROUNDS,
     MAX_ROUNDS_CAP,
     PinnedModel,
 )
+from coding_agent.runtime.ceilings import OriginCell
 from coding_agent.runtime.graph.advisor import advisor_tool_result_text
 from coding_agent.runtime.graph.subagent import (
     SubagentResult,
@@ -29,8 +31,6 @@ from coding_agent.runtime.graph.subagent_member import (
     refused_subagent_ended_payload,
     subagent_ended_payload,
 )
-from coding_agent.runtime.ceilings import OriginCell
-from support.workflow_config import load_config
 
 
 def _minimal_config() -> str:
@@ -383,13 +383,13 @@ def test_ended_payloads_carry_the_bound_in_force() -> None:
 
 def test_effective_record_pins_the_bound() -> None:
     """The Effective Configuration carries the resolved bound; legacy stays valid."""
+    from coding_agent.provider.config import policy_for_pin
     from coding_agent.provider.price_table import TokenPrices
     from coding_agent.workflow.effective import (
         _is_valid_pin_section,
         _pinned_model_record,
         make_test_record,
     )
-    from coding_agent.provider.config import policy_for_pin
 
     pin = PinnedModel(
         provider="anthropic",

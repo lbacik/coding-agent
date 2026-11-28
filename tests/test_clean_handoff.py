@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -34,6 +36,9 @@ from coding_agent.inputs.pickup import (
 )
 from coding_agent.inputs.port import InputComment, InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import AttemptPin, RunLedger
+from coding_agent.runtime.git import GitFailure
+from coding_agent.runtime.graph.agent_step import resolve_step_inputs
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.redaction import SecretRegistry
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
@@ -41,17 +46,14 @@ from coding_agent.runtime.round_handoff import (
     parse_handoff_block,
     render_handoff_section,
 )
-from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.runtime.step_finalisation import (
     FinalisationTarget,
     WorkflowEnded,
     finish_attempt,
     render_terminal_comment,
 )
-from coding_agent.runtime.graph.agent_step import resolve_step_inputs
+from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.worker.attempt_run import _decide_live_handoff
-from coding_agent.runtime.graph.workflow_graph import WorkflowResult
-from coding_agent.runtime.git import GitFailure
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
@@ -63,8 +65,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "agent:implement"
@@ -295,7 +295,7 @@ def _remote(
     work_sha: str | None = WORK,
     ancestor: bool = True,
 ) -> None:
-    import coding_agent.worker.attempt_run as attempt_run
+    from coding_agent.worker import attempt_run
 
     def _fake(**kwargs: Any) -> tuple[str | None, str | None, bool]:
         return WORK, work_sha, ancestor

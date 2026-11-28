@@ -9,19 +9,19 @@ legacy Effective Configuration shapes.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
-from coding_agent.workflow.effective import effective_ceiling
 from coding_agent.runtime.ceilings import UsageTotals
+from coding_agent.workflow.effective import effective_ceiling
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _live() -> LiveView:

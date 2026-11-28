@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from test_worker_run import _write_run_config, _write_run_matrix
+from worker_fakes import make_worker_ports
 
 from coding_agent.identity.startup import Identity
 from coding_agent.inputs.port import LabeledEvent, TrackedInput
@@ -25,10 +29,6 @@ from coding_agent.runtime.redaction import SecretRegistry
 from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.worker import startup as startup_module
 from coding_agent.worker import supervisor
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from test_worker_run import _write_run_config, _write_run_matrix
-from worker_fakes import make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 
@@ -329,6 +329,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
         ["git", "reflog", "expire", "--expire=now", "--all"],
         cwd=stale,
         capture_output=True,
+        check=False,
     )
     subprocess.run(
         ["git", "gc", "--prune=now", "--quiet"], cwd=stale, check=True
@@ -338,6 +339,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
             ["git", "cat-file", "-e", head],
             cwd=stale,
             capture_output=True,
+            check=False,
         ).returncode
         != 0
     )
@@ -350,6 +352,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
             ["git", "cat-file", "-e", head],
             cwd=stale,
             capture_output=True,
+            check=False,
         ).returncode
         == 0
     )

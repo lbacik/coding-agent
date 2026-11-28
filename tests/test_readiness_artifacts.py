@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
+from coding_agent.profile.toolchain import (
+    load_toolchain_matrix,
+)
 from coding_agent.runtime.readiness import prepare_environment
-from coding_agent.profile.readiness import evaluate_readiness, ProfileSources
-from coding_agent.profile.services import ServiceProber
-from coding_agent.profile.toolchain import SupportedToolchainMatrix, load_toolchain_matrix
-from coding_agent.validate.runner import CommandRunner, ExecutedCommand
+from coding_agent.validate.runner import ExecutedCommand
 
 
 class FakeProber:

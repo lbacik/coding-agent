@@ -11,10 +11,13 @@ import hashlib
 import json
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import WorkerFakes, make_worker_ports
 
 from coding_agent.cli import run_config_validate_command
 from coding_agent.ledger.store import RunLedger
@@ -25,7 +28,10 @@ from coding_agent.profile.toolchain import (
     SupportedToolchainMatrix,
     load_toolchain_matrix,
 )
-from coding_agent.runtime.step_operations import LocalOperationRunner, run_check_readiness
+from coding_agent.runtime.step_operations import (
+    LocalOperationRunner,
+    run_check_readiness,
+)
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.worker.attempt_run import pinned_profile_text
@@ -46,9 +52,6 @@ from coding_agent.workflow.instance_profile import (
     parse_instance_profile,
 )
 from coding_agent.workflow.schema import WorkflowStep
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import WorkerFakes, make_worker_ports
 
 GOOD_PROFILE = """schema: 2
 language: python
@@ -744,7 +747,7 @@ def test_startup_accepts_valid_target_profile_in_order(
 
 
 def _git(*args: str, cwd: Path) -> str:
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
 
@@ -770,7 +773,7 @@ def _ledger_with_instance(state_dir: Path, repo: str) -> tuple[RunLedger, Operat
     store = OperatorStore(state_dir / "run-ledger.sqlite3")
     store.write_instance_metadata(
         target_repository=repo,
-        process_started_at=datetime.now(timezone.utc),
+        process_started_at=datetime.now(UTC),
     )
     return ledger, store
 

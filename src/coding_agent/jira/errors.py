@@ -55,12 +55,12 @@ from coding_agent.inputs.errors import (
 from coding_agent.jira.client import JiraClient
 
 __all__ = [
-    "CredentialFailure",
-    "HostFailure",
     "INITIAL_BACKOFF_SECONDS",
-    "JiraFailure",
     "MAX_IN_PLACE_ATTEMPTS",
     "MAX_IN_PLACE_WAIT_SECONDS",
+    "CredentialFailure",
+    "HostFailure",
+    "JiraFailure",
     "PermissionRefusal",
     "RateLimitExhausted",
     "classify_jira_failure",

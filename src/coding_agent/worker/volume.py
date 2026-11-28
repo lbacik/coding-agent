@@ -18,6 +18,7 @@ import os
 import shutil
 from pathlib import Path
 from types import TracebackType
+from typing import Self
 
 VOLUME_LOCK_FILE_NAME = ".worker.lock"
 """The lock file ``flock``ed while the Worker runs (contract §3, W-CFG-14).
@@ -70,7 +71,7 @@ class VolumeLock:
         finally:
             os.close(self._fd)
 
-    def __enter__(self) -> VolumeLock:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
