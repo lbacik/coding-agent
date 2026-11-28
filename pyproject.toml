@@ -53,13 +53,13 @@ target-version = "py313"
 [tool.ruff.lint]
 select = [
     # E9 (syntax errors) and F are the fail-safe baseline. The rest of the
-    # E family is deliberately *not* selected: the locked baseline reports
-    # no E violations (E501 line-too-long and E402 module-import-not-at-top
-    # are suppressed by ruff's default selection, the repo has no line-length
-    # convention, and several E402 sites are deliberate sys.path setups), so
-    # selecting "E" wholesale would flag ~1800 new violations beyond the
-    # baseline. Every other enforced code below is one the locked baseline
-    # currently reports -- no whole new rule families.
+    # E family is deliberately *not* selected: an explicit select replaces
+    # ruff's defaults, so unlisted codes simply don't run. The repo has no
+    # line-length convention (E501) and several E402 module-import-not-at-top
+    # sites are deliberate sys.path setups, so selecting "E" wholesale would
+    # flag ~1800 new violations beyond the baseline. Every other enforced
+    # code below is one the locked baseline currently reports -- no whole
+    # new rule families.
     "E9",
     "F",
     "B009",
