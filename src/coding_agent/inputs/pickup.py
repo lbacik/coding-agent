@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
 
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
@@ -55,9 +54,6 @@ from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
-
-if TYPE_CHECKING:
-    pass
 
 PICKUP_REASONS: tuple[str, ...] = (
     "pickup-label",

@@ -43,16 +43,16 @@ def usable_from_raw(
 
 @overload
 def usable_from_raw(
-    raw_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    raw_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None: ...
 
 
 def usable_from_raw(
-    raw_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    raw_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None:
     """One Usable Threshold: the configured bound less margin and overhead.
 
@@ -81,16 +81,16 @@ def hard_usable_threshold(
 
 @overload
 def hard_usable_threshold(
-    hard_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    hard_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None: ...
 
 
 def hard_usable_threshold(
-    hard_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    hard_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None:
     """The step's own Hard Usable Threshold, where the step opts in (§3).
 
@@ -113,16 +113,16 @@ def soft_usable_threshold(
 
 @overload
 def soft_usable_threshold(
-    soft_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    soft_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None: ...
 
 
 def soft_usable_threshold(
-    soft_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    soft_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None:
     """The step's own Soft Usable Threshold, where the step configures it (§3).
 
@@ -148,16 +148,16 @@ def pin_usable_threshold(
 
 @overload
 def pin_usable_threshold(
-    threshold_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    threshold_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None: ...
 
 
 def pin_usable_threshold(
-    threshold_tokens: float | None,
-    safety_margin_tokens: float | None,
-    request_overhead_tokens: float | None,
+    threshold_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    safety_margin_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    request_overhead_tokens: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None:
     """The requesting pin's default Usable Threshold (§16).
 
@@ -179,16 +179,16 @@ def select_usable_threshold(
 
 @overload
 def select_usable_threshold(
-    soft_usable: float | None,
-    hard_usable: float | None,
-    pin_usable: float | None,
+    soft_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    hard_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    pin_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None: ...
 
 
 def select_usable_threshold(
-    soft_usable: float | None,
-    hard_usable: float | None,
-    pin_usable: float | None,
+    soft_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    hard_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    pin_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> int | float | None:
     """The Usable Threshold in force: soft-first selection.
 
@@ -205,11 +205,11 @@ def select_usable_threshold(
 
 
 def threshold_outcome(
-    compared_value: float,
+    compared_value: int | float,  # noqa: PYI041 -- token counts are ints in practice
     *,
-    hard_usable: float | None,
-    soft_usable: float | None,
-    pin_usable: float | None,
+    hard_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    soft_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
+    pin_usable: int | float | None,  # noqa: PYI041 -- token counts are ints in practice
 ) -> ThresholdCrossing | None:
     """Which bound one compared request crosses, if any (hard-first guard).
 
