@@ -1519,9 +1519,12 @@ class LocalOperationRunner:
             step_id=step.id,
             seq=seq,
         )
-        if outcome_push.result == "pushed" and self.input_type == "pull-request":
-            if outcome_push.revision is not None:
-                self.expected_head = outcome_push.revision
+        if (
+            outcome_push.result == "pushed"
+            and self.input_type == "pull-request"
+            and outcome_push.revision is not None
+        ):
+            self.expected_head = outcome_push.revision
         payload: dict[str, object] = {"result": outcome_push.result}
         if outcome_push.revision is not None:
             payload["revision"] = outcome_push.revision

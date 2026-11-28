@@ -1062,13 +1062,12 @@ def _is_valid_pin_section(value: object) -> bool:
         if not isinstance(context_window.get(key), int):
             return False
     gateway_url_source = value.get("gateway_url_source")
-    if gateway_url_source is not None:
-        if (
-            not isinstance(gateway_url_source, str)
-            or not gateway_url_source.startswith("env:")
-            or not gateway_url_source[len("env:") :]
-        ):
-            return False
+    if gateway_url_source is not None and (
+        not isinstance(gateway_url_source, str)
+        or not gateway_url_source.startswith("env:")
+        or not gateway_url_source[len("env:") :]
+    ):
+        return False
     if "max_rounds" not in value:
         return True
     max_rounds = value.get("max_rounds")

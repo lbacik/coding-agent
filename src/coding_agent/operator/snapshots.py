@@ -181,9 +181,8 @@ def decode_before_cursor(cursor: str) -> int:
 
 def check_limit(limit: int) -> None:
     """Reject a page size outside ``1..100``."""
-    if not isinstance(limit, bool) and isinstance(limit, int):
-        if 1 <= limit <= MAX_LIST_LIMIT:
-            return
+    if not isinstance(limit, bool) and isinstance(limit, int) and 1 <= limit <= MAX_LIST_LIMIT:
+        return
     raise ValueError(f"invalid --limit {limit!r}: expected 1..{MAX_LIST_LIMIT}")
 
 
@@ -865,9 +864,8 @@ def _context_peak_scan(
         if not isinstance(payload, dict):
             partial = True
             continue
-        if kind in (_MODEL_RESPONSE_KIND, _CONTEXT_OVERFLOW_KIND):
-            if payload.get("call_id") is not None:
-                continue
+        if kind in (_MODEL_RESPONSE_KIND, _CONTEXT_OVERFLOW_KIND) and payload.get("call_id") is not None:
+            continue
         recorded = recorded_conversation_context(payload)
         if recorded.value is None:
             partial = True

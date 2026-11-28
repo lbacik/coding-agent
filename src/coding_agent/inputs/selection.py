@@ -78,9 +78,8 @@ def exclusion_reason(
         return "fork"
     if claim_in_force:
         return "claim"
-    if candidate.input_type == "pull-request" and drafts == "exclude":
-        if candidate.draft:
-            return "draft"
+    if candidate.input_type == "pull-request" and drafts == "exclude" and candidate.draft:
+        return "draft"
     if agent_pr_open:
         return "agent-pr"
     labels = set(candidate.labels)

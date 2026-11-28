@@ -865,11 +865,12 @@ def _response_text(content: object) -> str | None:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict):
-                if item.get("type") in ("text", "output_text") and isinstance(
-                    item.get("text"), str
-                ):
-                    parts.append(str(item["text"]))
+            elif (
+                isinstance(item, dict)
+                and item.get("type") in ("text", "output_text")
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(str(item["text"]))
         text = "".join(parts)
         return text if text else None
     return None

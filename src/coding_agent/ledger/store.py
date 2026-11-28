@@ -1168,9 +1168,8 @@ class RunLedger:
 
                 parsed_issue = AttemptId.try_parse(attempt_id)
                 issue = parsed_issue.input_number if parsed_issue is not None else None
-            elif event_type == attempt_archives.EVENT_PHASE_CHANGED:
-                if resolved_phase is None:
-                    resolved_phase = self._phase_for_event(attempt_id, text)
+            elif event_type == attempt_archives.EVENT_PHASE_CHANGED and resolved_phase is None:
+                resolved_phase = self._phase_for_event(attempt_id, text)
             elif event_type == attempt_archives.EVENT_OUTCOME_RECORDED:
                 if resolved_outcome is None or resolved_reason is None:
                     out, rsn = self._outcome_for_event(attempt_id)

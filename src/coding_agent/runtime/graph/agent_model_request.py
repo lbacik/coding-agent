@@ -827,18 +827,17 @@ def run_model_request(
             if pending_charge is not None:
                 pending_charge.charge(origin=origin)
                 pending_charge = None
-            if request_pin.pin.is_gateway:
-                # A failed gateway request carrying retry or fallback
-                # evidence above 0 fails closed (§9.1): the hold is
-                # already charged at worst case above, the evidence
-                # is recorded, and the Attempt ends through the §12
-                # finalisation — never retried, never classified by
-                # status. An error without such evidence is not a
-                # violation and is classified by its status as today.
-                if check_gateway_error_exc(request_pin.pin, exc).violated:
-                    raise witness.violation_from_error(
-                        exc, context=compared, usable_threshold=usable_threshold
-                    ) from exc
+            # A failed gateway request carrying retry or fallback
+            # evidence above 0 fails closed (§9.1): the hold is
+            # already charged at worst case above, the evidence
+            # is recorded, and the Attempt ends through the §12
+            # finalisation — never retried, never classified by
+            # status. An error without such evidence is not a
+            # violation and is classified by its status as today.
+            if request_pin.pin.is_gateway and check_gateway_error_exc(request_pin.pin, exc).violated:
+                raise witness.violation_from_error(
+                    exc, context=compared, usable_threshold=usable_threshold
+                ) from exc
             if not exc.is_retryable or attempts >= 3:
                 from langchain_core.exceptions import (
                     ContextOverflowError as _Overflow,
