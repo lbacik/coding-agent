@@ -40,7 +40,10 @@ from coding_agent.workflow.schema import (
     RoundHandoffAnnotation,
     RoundHandoffConfig,
     RouteTarget,
+    TargetRepository,
+    WorkerSettings,
     Workflow,
+    WorkflowConfiguration,
     WorkflowStep,
 )
 
@@ -809,11 +812,38 @@ def _implement_record(*args: Any, **kwargs: Any) -> dict[str, object]:
     return workflow
 
 
+def _config_for(workflow: Workflow) -> WorkflowConfiguration:
+    """The minimal validated-shape configuration holding ``workflow``.
+
+    ``_workflow_record`` requires the configuration explicitly: Relay keys
+    ride only where the Workflow declares them against a configuration that
+    names every receiving Workflow.
+    """
+    return WorkflowConfiguration(
+        version=4,
+        target=TargetRepository(
+            kind="github",
+            repository="OWNER/REPO",
+            base_branch="main",
+            token_env="GITHUB_TOKEN",
+        ),
+        models={},
+        worker=WorkerSettings(),
+        workflows={workflow.id: workflow},
+        skills=(),
+        source=Path("workflows.yaml"),
+    )
+
+
 def test_explicit_default_label_matches_implicit_digest() -> None:
     """Spelling the default label pins the same canonical bytes."""
-    implicit = _workflow_record(_implement_workflow(pickup_label=None))
+    implicit = _workflow_record(
+        _implement_workflow(pickup_label=None),
+        _config_for(_implement_workflow(pickup_label=None)),
+    )
     explicit = _workflow_record(
-        _implement_workflow(pickup_label="round-finished")
+        _implement_workflow(pickup_label="round-finished"),
+        _config_for(_implement_workflow(pickup_label="round-finished")),
     )
 
     assert implicit["round_handoff"] == explicit["round_handoff"]
@@ -824,8 +854,14 @@ def test_explicit_default_label_matches_implicit_digest() -> None:
 
 def test_custom_label_moves_the_digest() -> None:
     """A custom Pickup Label belongs to the pinned identity core."""
-    default = _workflow_record(_implement_workflow(pickup_label=None))
-    custom = _workflow_record(_implement_workflow(pickup_label="team:resume"))
+    default = _workflow_record(
+        _implement_workflow(pickup_label=None),
+        _config_for(_implement_workflow(pickup_label=None)),
+    )
+    custom = _workflow_record(
+        _implement_workflow(pickup_label="team:resume"),
+        _config_for(_implement_workflow(pickup_label="team:resume")),
+    )
 
     assert custom["round_handoff"] == {
         "pickup_label": "team:resume",
@@ -838,8 +874,12 @@ def test_custom_label_moves_the_digest() -> None:
 
 def test_limit_moves_the_digest() -> None:
     """The pickup limit belongs to the pinned identity core."""
-    two = _workflow_record(_implement_workflow(limit=2))
-    three = _workflow_record(_implement_workflow(limit=3))
+    two = _workflow_record(
+        _implement_workflow(limit=2), _config_for(_implement_workflow(limit=2))
+    )
+    three = _workflow_record(
+        _implement_workflow(limit=3), _config_for(_implement_workflow(limit=3))
+    )
 
     assert sha256_effective_core({"workflow": two}) != sha256_effective_core(
         {"workflow": three}

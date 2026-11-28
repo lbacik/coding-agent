@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
 
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
@@ -57,6 +58,27 @@ from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
+
+if TYPE_CHECKING:
+    from coding_agent.inputs.comments import PinnedComment
+
+PickupExclusionReason = Literal[
+    "pickup-label",
+    "pickup-replaced",
+    "pickup-exhausted",
+    "pickup-unavailable",
+    "closed",
+    "assigned",
+    "blocker",
+    "claim",
+    "agent-pr",
+]
+"""Every reason ``pickup_exclusion_reason`` can return (§8).
+
+The first four name the pickup signal itself; the shared guard reasons read
+the same as the Selection lane. The emitted values are unchanged — only the
+type is named so callers and tests can pin it.
+"""
 
 PICKUP_REASONS: tuple[str, ...] = (
     "pickup-label",
@@ -196,7 +218,7 @@ def pickup_exclusion_reason(
     blocker_open: bool,
     claim_in_force: bool,
     agent_pr_open: bool = False,
-) -> str | None:
+) -> PickupExclusionReason | None:
     """The reason ``candidate`` is ineligible for pickup, or ``None`` (§8).
 
     Pure: the caller reads every guard input fresh. The Pickup Label

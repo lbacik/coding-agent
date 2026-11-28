@@ -385,10 +385,10 @@ def test_effective_record_pins_the_bound() -> None:
     """The Effective Configuration carries the resolved bound; legacy stays valid."""
     from coding_agent.provider.config import policy_for_pin
     from coding_agent.provider.price_table import TokenPrices
+    from support.effective_config import make_test_record
     from coding_agent.workflow.effective import (
         _is_valid_pin_section,
         _pinned_model_record,
-        make_test_record,
     )
 
     pin = PinnedModel(

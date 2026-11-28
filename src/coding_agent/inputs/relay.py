@@ -30,8 +30,9 @@ otherwise intake falls through to the Selection lane and its actor test.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal
 
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
@@ -71,6 +72,26 @@ __all__ = [
 
 RelayDiagnostic = Callable[[int, str], None]
 """Receives ``(issue number, reason)`` for an invalid Relay signal (§22)."""
+
+RelayExclusionReason = Literal[
+    "relay-label",
+    "relay-replaced",
+    "relay-undeclared",
+    "closed",
+    "assigned",
+    "blocker",
+    "claim",
+    "agent-pr",
+    "require-all",
+    "require-any",
+    "exclude",
+]
+"""Every reason ``relay_exclusion_reason`` can return (§22).
+
+The first three name the Relay signal itself; the shared guard reasons read
+the same as the Selection lane. The emitted values are unchanged — only the
+type is named so callers and tests can pin it.
+"""
 
 
 @dataclass(frozen=True)
@@ -163,7 +184,7 @@ def relay_exclusion_reason(
     require_all: Sequence[str] = (),
     require_any: Sequence[str] = (),
     exclude: Sequence[str] = (),
-) -> str | None:
+) -> RelayExclusionReason | None:
     """The reason ``candidate`` is ineligible for a Relay, or ``None`` (§22).
 
     Pure: the caller reads every guard input fresh. The Relay Label signal

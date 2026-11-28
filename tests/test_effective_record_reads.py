@@ -18,7 +18,6 @@ from coding_agent.workflow.effective import (
     effective_steps,
     is_full_effective_configuration,
     is_operation_step,
-    make_test_record,
     max_parallel_subagents,
     model_context_window_tokens,
     pin_default_usable_threshold,
@@ -33,6 +32,7 @@ from coding_agent.workflow.effective import (
     selected_usable_thresholds,
     step_context_policy,
 )
+from support.effective_config import make_test_record
 
 
 def _legacy_limits_record(

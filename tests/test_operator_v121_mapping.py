@@ -40,7 +40,7 @@ from coding_agent.runtime.round_handoff import (
 )
 from coding_agent.runtime.step_finalisation import render_terminal_comment
 from coding_agent.runtime.transcript import work_conversation
-from coding_agent.workflow.effective import make_test_record
+from support.effective_config import make_test_record
 
 ATTEMPT_ID = "implement#7/1"
 PIN_THRESHOLD = 50_000

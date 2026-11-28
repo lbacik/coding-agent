@@ -189,8 +189,8 @@ def test_relay_adds_receiver_label_with_end_labels_and_records_authorisation(
         "implement", NUMBER, "completed",
     )
     assert record.relay_label == "triaged"
-    assert (record.origin_actor, record.origin_actor_id) == ("alice", 42)
-    assert record.origin_actor_at == "2026-11-28T10:00:00Z"
+    assert (record.origin.actor, record.origin.actor_id) == ("alice", 42)
+    assert record.origin.actor_at == "2026-11-28T10:00:00Z"
     # The Worker never applies a Selection Label, and the write list is unchanged.
     assert "ready-for-agent" not in labels
     assert len(terminal_writes_for_outcome()) == 4

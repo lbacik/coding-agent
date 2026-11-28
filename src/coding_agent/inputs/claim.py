@@ -1151,9 +1151,6 @@ def priority_issue_and_request(
     return (issue, priority.request_id)
 
 
-_priority_issue_and_request = priority_issue_and_request
-
-
 def sweep_and_claim(
     inputs: InputPort,
     code_host: CodeHostPort,

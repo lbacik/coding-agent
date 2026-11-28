@@ -51,7 +51,7 @@ from coding_agent.runtime.step_limits import (
     build_budgets,
     restore_budgets_from_usage,
 )
-from coding_agent.workflow.effective import make_test_record
+from support.effective_config import make_test_record
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,

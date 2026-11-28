@@ -38,7 +38,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from coding_agent.skillbundle.deployment import VerifiedRunInputs
@@ -265,7 +266,7 @@ def _thresholds_record(step: WorkflowStep) -> dict[str, object] | None:
 
 
 def _workflow_record(
-    workflow: Workflow, config: WorkflowConfiguration | None = None
+    workflow: Workflow, config: WorkflowConfiguration
 ) -> dict[str, object]:
     """The canonical record of the compiled Workflow (§2.2, §2.10).
 
@@ -1152,6 +1153,27 @@ def effective_end_labels_for_all(
     return mapping
 
 
+RelayOutcomeFilter = Literal["relay-label", "relay-replaced", "relay-undeclared"]
+"""The Relay-lane specific ineligibility reasons (§22).
+
+The shared guard reasons (``closed``, ``assigned``, ``blocker``, ``claim``,
+``agent-pr`` and the label requirements) read the same as the Selection lane;
+only these three name the Relay signal itself.
+"""
+
+
+@dataclass(frozen=True)
+class RelayEntry:
+    """One declared Relay target: the receiving Workflow and its Relay Label (§22).
+
+    The typed view of a ``relays`` mapping entry after defensive validation;
+    the serialised record keeps the plain ``{workflow, label}`` mapping shape.
+    """
+
+    workflow: str
+    label: str
+
+
 def effective_relay_label(record: Mapping[str, Any]) -> str | None:
     """The pinned Relay Label the Workflow receives Relays under, if any (§22)."""
     workflow_input = _workflow_section(record).get("input")
@@ -1159,6 +1181,31 @@ def effective_relay_label(record: Mapping[str, Any]) -> str | None:
         return None
     label = workflow_input.get("relay_label")
     return label if isinstance(label, str) and label else None
+
+
+def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
+    """The declared Relay targets by Terminal Outcome (§22).
+
+    Parses the untrusted pinned ``relays`` mapping defensively: malformed
+    entries (a non-mapping, a missing or empty Workflow id or Relay Label)
+    read as absent, never as a guess. ``{}`` where the Workflow declares no
+    Relay, so Workflows without a Relay keep byte-identical records.
+    """
+    found: dict[str, RelayEntry] = {}
+    relays = _workflow_section(record).get("relays")
+    if not isinstance(relays, Mapping):
+        return found
+    for outcome, entry in relays.items():
+        if not isinstance(entry, Mapping):
+            continue
+        workflow = entry.get("workflow")
+        label = entry.get("label")
+        if not isinstance(workflow, str) or not workflow:
+            continue
+        if not isinstance(label, str) or not label:
+            continue
+        found[str(outcome)] = RelayEntry(workflow=workflow, label=label)
+    return found
 
 
 def effective_relay_target(
@@ -1169,19 +1216,10 @@ def effective_relay_target(
     Read from the pinned record, never the loaded file. ``None`` where the
     outcome declares no Relay or the entry is malformed.
     """
-    relays = _workflow_section(record).get("relays")
-    if not isinstance(relays, Mapping):
+    entry = effective_relay_entries(record).get(outcome)
+    if entry is None:
         return None
-    entry = relays.get(outcome)
-    if not isinstance(entry, Mapping):
-        return None
-    workflow = entry.get("workflow")
-    label = entry.get("label")
-    if not isinstance(workflow, str) or not workflow:
-        return None
-    if not isinstance(label, str) or not label:
-        return None
-    return workflow, label
+    return entry.workflow, entry.label
 
 
 def effective_relay_declared(
@@ -1703,205 +1741,3 @@ def max_parallel_subagents(record: Mapping[str, object] | None) -> int:
     if isinstance(value, bool) or type(value) is not int or value < 1:
         return DEFAULT_MAX_PARALLEL_SUBAGENTS
     return value
-
-
-def make_test_record(
-    *,
-    workflow_id: str = "test",
-    model: str = "test-model",
-    ceiling: Mapping[str, object] | None = None,
-    steps: Mapping[str, Mapping[str, object]] | None = None,
-    max_parallel_subagents_value: int = 2,
-    round_handoff: Mapping[str, object] | None = None,
-    relay_label: str | None = None,
-    relays: Mapping[str, Mapping[str, str]] | None = None,
-    relay_sources: Mapping[str, Sequence[str]] | None = None,
-    project_profile: Mapping[str, object] | None = None,
-    pin: Mapping[str, object] | None = None,
-    base_branch: str = "main",
-    prompt_texts: Mapping[str, str] | None = None,
-    member_name: str = "test-skill",
-) -> dict[str, object]:
-    """A full-shape Effective Configuration record for tests (CFG-41, v4).
-
-    Starts from a minimal record that passes
-    :func:`is_full_effective_configuration` — one workflow step, one
-    prompt, one Skill Bundle member with synthetic provenance/review and
-    its exact activation delivery, and the pinned model with its price
-    table, Model Context Window, output cap and full context-window
-    config — then applies the overrides. ``ceiling`` merges over the
-    default four-meter ceiling, ``steps`` replaces the default steps,
-    ``pin`` merges over the default pinned-model section, and
-    ``round_handoff`` / ``project_profile`` ride only where given, so
-    records that predate either section stay expressible by omitting
-    them. Tests that need legacy shapes (``limits``, ``tokens``) keep
-    hand-building partial mappings and assert through the tolerant
-    readers; everything with current-shape intent builds through here
-    so partial records stop being possible.
-    """
-    texts = dict(prompt_texts) if prompt_texts is not None else {"prompt:main": "test prompt"}
-    member_body = "test skill"
-    member_digest = hashlib.sha256(member_body.encode("utf-8")).hexdigest()
-    default_ceiling: dict[str, object] = {
-        "cost_usd": 5.0,
-        "effective_tokens": 100_000,
-        "tool_calls": 200,
-        "wall_clock_minutes": 60,
-    }
-    if ceiling is not None:
-        default_ceiling.update(ceiling)
-    default_steps: dict[str, object] = {
-        "build": {
-            "id": "build",
-            "agent": {
-                "instructions": [{"skill": None, "prompt": "prompt:main"}],
-                "tools": [],
-                "inputs": [],
-                "results": {},
-            },
-            "operation": None,
-            "with_body": False,
-            "with_draft": False,
-            "with_requires": [],
-            "max_executions": 1,
-            "limits": {},
-            "reserved": False,
-            "routes": {"done": {"end": "done"}},
-        }
-    }
-    workflow_section: dict[str, object] = {
-        "id": workflow_id,
-        "model": model,
-        "input": {
-            "type": "cli",
-            "label": "test",
-            "require_all": [],
-            "require_any": [],
-            "exclude": [],
-            "drafts": False,
-            "skip_open_agent_pr": False,
-        },
-        "ceiling": default_ceiling,
-        "max_parallel_subagents": max_parallel_subagents_value,
-        "outcomes": {"done": ["done"]},
-        "start": "build",
-        "defaults_max_executions": 1,
-        "defaults_routes": {},
-        "steps": dict(steps) if steps is not None else default_steps,
-    }
-    if round_handoff is not None:
-        workflow_section["round_handoff"] = dict(round_handoff)
-    if relay_label is not None:
-        workflow_section["input"]["relay_label"] = relay_label  # type: ignore[index]
-    if relays:
-        workflow_section["relays"] = {
-            outcome: dict(entry) for outcome, entry in relays.items()
-        }
-    if relay_sources:
-        workflow_section["relay_sources"] = {
-            source: list(outcomes) for source, outcomes in relay_sources.items()
-        }
-    prompts_section: dict[str, object] = {}
-    for locator in sorted(texts.keys()):
-        raw = texts[locator].encode("utf-8")
-        prompts_section[locator] = {
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "size_bytes": len(raw),
-        }
-    default_pin: dict[str, object] = {
-        "key": "test:test-model",
-        "provider": "test",
-        "gateway_kind": None,
-        "gateway_url": None,
-        "model": model,
-        "endpoint": "test",
-        "effort": "medium",
-        "max_rounds": DEFAULT_MAX_ROUNDS,
-        "api_key_env": "TEST_API_KEY",
-        "prices": {
-            "input": 2.00,
-            "output": 10.00,
-            "cache_read": 0.20,
-            "cache_write": 2.50,
-        },
-        "model_context_window_tokens": 200_000,
-        "output_cap_tokens": 32_000,
-        "context_threshold_tokens": 80_000,
-        "context_window": {
-            "threshold_tokens": 80_000,
-            "safety_margin_tokens": 1_000,
-            "request_overhead_tokens": 500,
-        },
-    }
-    if pin is not None:
-        for key, value in pin.items():
-            if key == "prices" and isinstance(value, Mapping):
-                base_prices = default_pin["prices"]
-                assert isinstance(base_prices, dict)
-                merged_prices = dict(base_prices)
-                merged_prices.update(value)
-                default_pin["prices"] = merged_prices
-            elif key == "context_window" and isinstance(value, Mapping):
-                base_window = default_pin["context_window"]
-                assert isinstance(base_window, dict)
-                merged_window = dict(base_window)
-                merged_window.update(value)
-                default_pin["context_window"] = merged_window
-            else:
-                default_pin[key] = value
-    delivery_raw = member_body.encode("utf-8")
-    member_section: dict[str, object] = {
-        "sourceIdentity": "git+https://example.com/org/skills-a.git",
-        "resolvedCommit": "a" * 40,
-        "declaredRef": None,
-        "relativeSourcePath": "",
-        "storeRelativePath": member_name,
-        "files": [
-            {
-                "path": "SKILL.md",
-                "sha256": member_digest,
-                "executable": False,
-            }
-        ],
-        "overlays": [],
-        "review": {
-            "sourceIdentity": "git+https://example.com/org/skills-a.git",
-            "name": member_name,
-            "skillSha256": member_digest,
-            "requires": [],
-            "files": [],
-            "references": [],
-            "reason": "synthetic review",
-        },
-    }
-    record: dict[str, object] = {
-        "version": EFFECTIVE_CONFIGURATION_VERSION,
-        "workflow": workflow_section,
-        "file": {
-            "target": {
-                "kind": "github",
-                "repository": "example-owner/example-repo",
-                "base_branch": base_branch,
-                "token_env": "GITHUB_TOKEN",
-            },
-            "model": model,
-            "worker": {
-                "poll_interval_seconds": 5,
-                "shutdown_grace_seconds": 30,
-            },
-            "skills": [],
-        },
-        "prompts": prompts_section,
-        "skill_bundle": {"members": {member_name: member_section}},
-        "activations": {
-            member_name: {
-                "framing_version": 1,
-                "sha256": hashlib.sha256(delivery_raw).hexdigest(),
-                "size_bytes": len(delivery_raw),
-            }
-        },
-        "pinned_model": default_pin,
-    }
-    if project_profile is not None:
-        record["project_profile"] = dict(project_profile)
-    return record

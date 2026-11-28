@@ -27,7 +27,11 @@ from coding_agent.inputs.claim import (
 from coding_agent.inputs.port import InputComment, LabeledEvent, TrackedInput
 from coding_agent.inputs.relay import RelayConfig, relay_exclusion_reason
 from coding_agent.ledger.store import RunLedger
-from coding_agent.runtime.relay import RelayRecord, render_relay_section
+from coding_agent.runtime.relay import (
+    OriginAuthorisation,
+    RelayRecord,
+    render_relay_section,
+)
 from coding_agent.runtime.step_finalisation import render_terminal_comment
 
 WORKFLOW = "implement"
@@ -49,6 +53,17 @@ UNDECLARED: Mapping[str, object] = {
 }
 
 
+def _origin(**overrides: object) -> OriginAuthorisation:
+    fields: dict[str, object] = {
+        "actor": "alice",
+        "actor_id": 42,
+        "actor_type": "User",
+        "actor_at": "2026-11-01T00:00:00Z",
+    }
+    fields.update(overrides)
+    return OriginAuthorisation(**fields)  # type: ignore[arg-type]
+
+
 def _record(**overrides: object) -> RelayRecord:
     fields: dict[str, object] = {
         "source_attempt": SOURCE_ATTEMPT,
@@ -57,10 +72,7 @@ def _record(**overrides: object) -> RelayRecord:
         "issue": NUMBER,
         "outcome": "completed",
         "relay_label": RELAY_LABEL,
-        "origin_actor": "alice",
-        "origin_actor_id": 42,
-        "origin_actor_type": "User",
-        "origin_actor_at": "2026-11-01T00:00:00Z",
+        "origin": _origin(),
         "identity_mode": "dedicated",
     }
     fields.update(overrides)

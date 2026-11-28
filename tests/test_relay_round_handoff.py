@@ -209,7 +209,7 @@ def _finish_sender(tracker: FakeStepTracker, ledger: RunLedger) -> RelayRecord:
     assert bodies
     record = parse_relay_block(bodies[-1])
     assert record is not None
-    assert (record.origin_actor, record.origin_actor_id) == (
+    assert (record.origin.actor, record.origin.actor_id) == (
         ORIGIN_ACTOR,
         ORIGIN_ACTOR_ID,
     )
@@ -372,12 +372,12 @@ def _check_fresh_series(
     assert published.pickup_label == PICKUP_LABEL
     # The portable authorisation is the Relay's origin, not the Agent Identity.
     assert (published.selection_actor, published.selection_actor_id) == (
-        relay.origin_actor,
-        relay.origin_actor_id,
+        relay.origin.actor,
+        relay.origin.actor_id,
     )
     assert (published.selection_actor_type, published.selection_actor_at) == (
-        relay.origin_actor_type,
-        relay.origin_actor_at,
+        relay.origin.actor_type,
+        relay.origin.actor_at,
     )
     assert published.selection_actor != tracker.agent_login
     assert published.selection_actor_id != tracker.agent_id
