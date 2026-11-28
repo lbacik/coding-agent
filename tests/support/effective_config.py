@@ -16,6 +16,7 @@ from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.skillbundle.delivery import DELIVERY_FRAMING_VERSION
 from coding_agent.skillbundle.policy import PolicyReview
+from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 from coding_agent.workflow.effective import (
     BundleMember,
     InventoryFile,
@@ -27,9 +28,8 @@ from coding_agent.workflow.schema import (
     TargetRepository,
     WorkerSettings,
     Workflow,
+    WorkflowConfiguration,
 )
-from coding_agent.workflow.schema import WorkflowConfiguration
-from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 from support.run_inputs import make_run_inputs
 
 TEST_PIN = PinnedModel(

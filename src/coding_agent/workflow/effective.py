@@ -53,7 +53,11 @@ from coding_agent.provider.price_table import TokenPrices
 from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.skillbundle.member_identity import (  # re-exported
     BundleMember as BundleMember,
+)
+from coding_agent.skillbundle.member_identity import (
     InventoryFile as InventoryFile,
+)
+from coding_agent.skillbundle.member_identity import (
     MemberOverlay as MemberOverlay,
 )
 from coding_agent.skillbundle.policy import PolicyReview
@@ -63,9 +67,9 @@ from coding_agent.workflow.schema import (
     FieldType,
     Instruction,
     ListType,
-    WorkflowStep,
     Workflow,
     WorkflowConfiguration,
+    WorkflowStep,
 )
 
 EFFECTIVE_CONFIGURATION_VERSION = 4

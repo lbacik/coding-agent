@@ -28,19 +28,6 @@ import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
-
-from coding_agent.provider.capability import (
-    UNHONOURED_EFFORT,
-    assert_provider_capability,
-)
-from coding_agent.provider.observed_identity import check_gateway_response
-from coding_agent.provider.pinned_model import (
-    Effort,
-    InvokableToolModel,
-    PinnedModel,
-    build_chat_model,
-)
-from coding_agent.provider.price_table import TokenPrices
 from support.gateway_assertions import (
     assert_gateway_identity_ok,
     assert_probe_request,
@@ -51,6 +38,18 @@ from support.gateway_assertions import (
     reasoning_blocks_of,
     summarize_gateway_evidence,
 )
+
+from coding_agent.provider.capability import (
+    UNHONOURED_EFFORT,
+    assert_provider_capability,
+)
+from coding_agent.provider.observed_identity import check_gateway_response
+from coding_agent.provider.pinned_model import (
+    Effort,
+    PinnedModel,
+    build_chat_model,
+)
+from coding_agent.provider.price_table import TokenPrices
 
 pytestmark = pytest.mark.l1_gateway
 

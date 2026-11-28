@@ -19,32 +19,32 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
 
 from coding_agent import agentctl
+from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import commands as operator_commands
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
 from coding_agent.operator.store import OperatorStore
-from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
 from coding_agent.worker.run import WorkerLoopConfig
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from datetime import datetime, timezone
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _ledger_with_instance(tmp_path: Path) -> tuple[RunLedger, OperatorStore]:

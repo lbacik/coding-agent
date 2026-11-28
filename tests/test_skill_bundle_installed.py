@@ -33,13 +33,6 @@ def _loaded_config(path: Path) -> LoadedWorkflowConfiguration:
     assert loaded is not None, [str(fault) for fault in faults]
     return loaded
 
-from coding_agent.skillbundle.installer import (
-    SKILL_TREE_ALGORITHM_V2,
-    FakeInstallerAdapter,
-    base_store_for,
-    installer_tree_v2_for_files,
-    write_fake_store,
-)
 from support.skill_bundle import (
     COMMIT_A,
     COMMIT_B,
@@ -55,6 +48,14 @@ from support.skill_bundle import (
     overlay_skill_md_text,
     skills_entries_for,
     write_policy_file,
+)
+
+from coding_agent.skillbundle.installer import (
+    SKILL_TREE_ALGORITHM_V2,
+    FakeInstallerAdapter,
+    base_store_for,
+    installer_tree_v2_for_files,
+    write_fake_store,
 )
 
 

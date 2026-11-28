@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from langchain_core.exceptions import ModelInvalidRequestError
@@ -956,7 +956,7 @@ def _short_error(exc: BaseException) -> str:
 
 def _utc_now_z() -> str:
     """Now in UTC, formatted as RFC 3339 with a ``Z`` suffix."""
-    moment = datetime.now(timezone.utc)
+    moment = datetime.now(UTC)
     base = moment.strftime("%Y-%m-%dT%H:%M:%S")
     if moment.microsecond:
         base += f".{moment.microsecond:06d}"

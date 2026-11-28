@@ -21,7 +21,6 @@ from typing import Any
 
 from coding_agent.skillbundle.verify import BUNDLE_SPEC
 
-
 # A ``code-review`` SKILL.md with no Role Block anchors: since #219 the Worker
 # starts without cutting or verifying slices, so the fixture proves an
 # anchor-less skill verifies and activates (Scenario 29 of #208).

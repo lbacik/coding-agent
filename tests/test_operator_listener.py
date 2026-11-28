@@ -20,18 +20,22 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from conftest import init_origin_repo
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import make_worker_ports
 
 from coding_agent import agentctl
 from coding_agent.identity.startup import Identity
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
-from coding_agent.inputs.port import LabeledEvent, CodeHostPort, TrackedInput
+from coding_agent.inputs.port import CodeHostPort, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
@@ -44,10 +48,6 @@ from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.shutdown import request_shutdown, reset_shutdown
 from coding_agent.worker import supervisor
-from conftest import init_origin_repo
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 
@@ -601,7 +601,7 @@ def test_listener_refuses_unowned_socket_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A directory owned by another user refuses startup naming both owners."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from coding_agent.operator.live import LiveView
 
@@ -639,7 +639,7 @@ def test_listener_refuses_unowned_socket_directory(
     listener = operator_listener.OperatorListener(
         ledger_path=tmp_path / "run-ledger.sqlite3",
         socket_path=socket_path,
-        live=LiveView(process_started_at=datetime.now(timezone.utc)),
+        live=LiveView(process_started_at=datetime.now(UTC)),
     )
     with pytest.raises(PermissionError) as excinfo:
         listener.start()
@@ -691,7 +691,7 @@ def test_compose_worker_discovery_labels(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _ledger_with_instance(tmp_path: Path) -> tuple[RunLedger, OperatorStore]:

@@ -1,11 +1,9 @@
 import argparse
-import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
 
 """The ``agent`` command line's argument mapping and dispatch.
 
@@ -17,15 +15,12 @@ Worker; a startup refusal opens no Run Ledger) and §18 (``preflight`` and
 MVP row ids: P-WRK-3.
 """
 
+from test_worker_run import _assert_no_attempt_opened
+
 from coding_agent import cli
+from coding_agent.profile import toolchain as toolchain_module
 from coding_agent.worker.supervisor import SkillDeploymentCheck
 from coding_agent.worker.volume import VOLUME_LOCK_FILE_NAME
-from coding_agent.ledger.store import RunLedger
-from coding_agent.profile import toolchain as toolchain_module
-from conftest import init_origin_repo, run_git
-from support.scripted_model import ScriptedModel
-from support.skill_bundle import REVIEW_SKILL_TEXT, write_skill_bundle
-from test_worker_run import _assert_no_attempt_opened
 
 
 def test_split_repo_valid() -> None:

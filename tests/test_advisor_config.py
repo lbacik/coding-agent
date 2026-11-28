@@ -12,10 +12,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from support.workflow_config import load_config
 
 from coding_agent.workflow.parser import WorkflowConfigError
 from coding_agent.workflow.schema import WorkflowConfiguration
-from support.workflow_config import load_config
 
 ADVISOR_PROMPT = "Review the question under the operator role.\n"
 

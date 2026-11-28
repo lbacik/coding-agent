@@ -24,13 +24,13 @@ from coding_agent.provider.config import (
     policy_for_pin,
 )
 from coding_agent.provider.pinned_model import (
-    REQUEST_OVERHEAD_TOKENS,
-    SAFETY_MARGIN_TOKENS,
     ENDPOINTS,
     GATEWAY_BASE_PATHS,
     GATEWAY_ENDPOINTS,
     GATEWAY_KINDS,
     PROVIDER_ENDPOINTS,
+    REQUEST_OVERHEAD_TOKENS,
+    SAFETY_MARGIN_TOKENS,
     GatewayKind,
     InvokableToolModel,
     PinnedModel,

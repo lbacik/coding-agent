@@ -248,7 +248,7 @@ def test_git_remote_url_never_carries_the_token() -> None:
 def test_git_push_through_the_helper_failure_carries_only_markers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from coding_agent.runtime.git import GitFailure, Workspace, ensure_mirror
+    from coding_agent.runtime.git import GitFailure, ensure_mirror
 
     registry, secrets = _registry()
     token = secrets["GITHUB_TOKEN"]
@@ -289,15 +289,15 @@ def test_scripted_attempt_with_every_secret_shows_only_markers(
     """
     import json
 
+    from conftest import init_origin_repo, run_git
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.messages import AIMessage, BaseMessage
-
-    from conftest import init_origin_repo, run_git
+    from support.agent_step_deps import make_agent_step_deps
     from support.scripted_model import ScriptedModel
+
     from coding_agent.ledger.store import RunLedger
     from coding_agent.runtime.graph.agent_step import StepAttemptFacts
     from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
-    from support.agent_step_deps import make_agent_step_deps
     from coding_agent.runtime.graph.workflow_graph import run_workflow
     from coding_agent.runtime.transcript import TranscriptModel, TranscriptWriter
     from coding_agent.workflow.schema import (
@@ -305,8 +305,8 @@ def test_scripted_attempt_with_every_secret_shows_only_markers(
         AttemptCeiling,
         InputDecl,
         RouteTarget,
-        WorkflowStep,
         Workflow,
+        WorkflowStep,
     )
 
     _ = skills_dir

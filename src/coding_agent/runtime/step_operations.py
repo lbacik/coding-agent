@@ -40,7 +40,6 @@ from typing import Literal, Protocol
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
-    WORKFLOWS_PATH_PREFIX,
     WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
 )

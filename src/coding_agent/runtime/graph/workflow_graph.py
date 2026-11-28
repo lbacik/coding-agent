@@ -54,22 +54,23 @@ from coding_agent.runtime.exchange import ExchangeUnit
 from coding_agent.runtime.graph.agent_step import ShutdownRequested
 from coding_agent.runtime.graph.step_executor import StepExecutor
 from coding_agent.runtime.graph.step_executor import StepOutcome as StepOutcome
-from coding_agent.runtime.graph.step_executor import priors_from_ledger as priors_from_ledger
+from coding_agent.runtime.graph.step_executor import (
+    priors_from_ledger as priors_from_ledger,
+)
 from coding_agent.runtime.shutdown import is_shutdown_requested
 from coding_agent.runtime.step_finalisation import (
     limit_fact_text,
     workflow_end_reason,
 )
-from coding_agent.runtime.step_recovery import SHUTDOWN_REASON
 from coding_agent.runtime.step_limits import AttemptBudgets
 from coding_agent.runtime.step_operations import GateFailed
+from coding_agent.runtime.step_recovery import SHUTDOWN_REASON
 from coding_agent.workflow.schema import (
     END_NODE_PREFIX,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-
 
 
 class WorkflowState(TypedDict, total=False):

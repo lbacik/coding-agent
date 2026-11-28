@@ -39,7 +39,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from coding_agent.operator.archive import CONTENT_DIR_NAME
 

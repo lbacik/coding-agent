@@ -10,10 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from conftest import FakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
-
-from conftest import FakeChatModel
 
 
 class ScriptedModel(FakeChatModel):

@@ -23,12 +23,16 @@ from coding_agent.validate.harness import (
     CommandContext,
     UnknownCheckError,
     run_named_check,
-    run_test_all,
     run_targeted_test,
+    run_test_all,
     run_validation_contract,
     validate,
 )
-from coding_agent.validate.junit import JUnitResult, MalformedJUnitReport, parse_junit_xml
+from coding_agent.validate.junit import (
+    JUnitResult,
+    MalformedJUnitReport,
+    parse_junit_xml,
+)
 from coding_agent.validate.results import Outcome, RawCommandResult, classify
 from coding_agent.validate.runner import (
     CommandRunner,

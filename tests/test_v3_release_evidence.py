@@ -21,32 +21,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
-from coding_agent import cli
-from coding_agent.worker.ports import ProductionSkillBundlePort, WorkerPorts
-from coding_agent.skillbundle.delivery import DELIVERY_FRAMING_VERSION
-from coding_agent.skillbundle.deployment import (
-    VerifiedRunInputs,
-    verify_run_inputs,
-)
-from coding_agent.workflow.configuration import load_workflow_configuration
-from coding_agent.skillbundle.installer import (
-    FAKE_INSTALLER_VERSION,
-    MIN_INSTALLER_VERSION,
-    REAL_INSTALL_REPORT_SCHEMA_VERSION,
-    SUPPORTED_INSTALL_REPORT_SCHEMA_VERSIONS,
-    SUPPORTED_SKILL_HASH_ALGORITHMS,
-    SKILL_TREE_ALGORITHM_V2,
-    base_store_for,
-    installer_tree_v2_for_files,
-)
-from coding_agent.skillbundle.policy import POLICY_KIND, POLICY_SCHEMA_VERSION
-from coding_agent.skillbundle.records import SCHEMA_VERSION, WORKFLOW_CONFIG_VERSION
-from coding_agent.worker import supervisor
-from coding_agent.workflow.effective import EFFECTIVE_CONFIGURATION_VERSION
 from support.fake_step_tracker import FakeStepTracker
 from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 from support.skill_bundle import (
     COMMIT_A,
     COMMIT_B,
@@ -63,6 +39,30 @@ from test_worker_run import (
     _tracker_with,
     _write_run_matrix,
 )
+from worker_fakes import make_worker_ports
+
+from coding_agent import cli
+from coding_agent.skillbundle.delivery import DELIVERY_FRAMING_VERSION
+from coding_agent.skillbundle.deployment import (
+    VerifiedRunInputs,
+    verify_run_inputs,
+)
+from coding_agent.skillbundle.installer import (
+    FAKE_INSTALLER_VERSION,
+    MIN_INSTALLER_VERSION,
+    REAL_INSTALL_REPORT_SCHEMA_VERSION,
+    SKILL_TREE_ALGORITHM_V2,
+    SUPPORTED_INSTALL_REPORT_SCHEMA_VERSIONS,
+    SUPPORTED_SKILL_HASH_ALGORITHMS,
+    base_store_for,
+    installer_tree_v2_for_files,
+)
+from coding_agent.skillbundle.policy import POLICY_KIND, POLICY_SCHEMA_VERSION
+from coding_agent.skillbundle.records import SCHEMA_VERSION, WORKFLOW_CONFIG_VERSION
+from coding_agent.worker import supervisor
+from coding_agent.worker.ports import ProductionSkillBundlePort, WorkerPorts
+from coding_agent.workflow.configuration import load_workflow_configuration
+from coding_agent.workflow.effective import EFFECTIVE_CONFIGURATION_VERSION
 
 
 def _without_secrets(monkeypatch: pytest.MonkeyPatch) -> None:

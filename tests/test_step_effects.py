@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import requests
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs.errors import InputError
 from coding_agent.inputs.github import StepTrackerError, format_attempt_marker
@@ -58,7 +59,6 @@ from coding_agent.runtime.step_recovery import (
     settle_step_effect,
 )
 from coding_agent.workflow.schema import OPERATIONS
-from support.fake_step_tracker import FakeStepTracker
 
 ATTEMPT = "effects#1/7"
 

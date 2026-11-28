@@ -8,13 +8,13 @@ Row ids: INP-4, INP-8 … INP-12.
 
 from __future__ import annotations
 
+from coding_agent.inputs.port import TrackedInput
 from coding_agent.inputs.selection import (
     exclusion_reason,
     input_author_matches,
     open_agent_pr_for_issue,
     sort_inputs,
 )
-from coding_agent.inputs.port import TrackedInput
 
 
 def _candidate(

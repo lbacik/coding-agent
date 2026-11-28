@@ -25,7 +25,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -124,7 +124,7 @@ class OperatorStore:
         from coding_agent.operator.contract import to_z, utc_now_z
 
         resolved_version = version if version is not None else agent_version()
-        started = process_started_at or datetime.now(timezone.utc)
+        started = process_started_at or datetime.now(UTC)
         started_z = to_z(started)
         assert started_z is not None
         now = utc_now_z()
@@ -227,10 +227,10 @@ class OperatorStore:
         time. A restart keeps the row, reporting it as
         ``instance.last_halt``; only the next halt replaces it.
         """
-        from coding_agent.operator.contract import to_z, utc_now_z
+        from coding_agent.operator.contract import to_z
         from coding_agent.operator.events import MAX_EVENT_TEXT_LEN
 
-        moment = occurred_at or datetime.now(timezone.utc)
+        moment = occurred_at or datetime.now(UTC)
         moment_z = to_z(moment)
         assert moment_z is not None
         redacted = registry_from(registry).redact(detail)

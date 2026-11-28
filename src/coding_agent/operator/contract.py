@@ -13,7 +13,7 @@ the producers need so they agree with those documents:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 CONTRACT_MAJOR: int = 1
@@ -31,14 +31,14 @@ IDENTITY_CONTRACT: dict[str, int] = {"major": CONTRACT_MAJOR, "minor": CONTRACT_
 
 def utc_now_z() -> str:
     """Now in UTC, formatted as RFC 3339 with a ``Z`` suffix."""
-    return _format_z(datetime.now(timezone.utc))
+    return _format_z(datetime.now(UTC))
 
 
 def _format_z(moment: datetime) -> str:
     """Format ``moment`` as RFC 3339 UTC with a ``Z`` suffix."""
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    moment = moment.astimezone(timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
+    moment = moment.astimezone(UTC)
     base = moment.strftime("%Y-%m-%dT%H:%M:%S")
     if moment.microsecond:
         base += f".{moment.microsecond:06d}"
@@ -74,7 +74,7 @@ def to_z_or_now(value: str | datetime | None) -> str:
 
 
 def figure(
-    value: int | float | None,
+    value: float | None,
     unit: str,
     basis: str,
     reason: str | None = None,

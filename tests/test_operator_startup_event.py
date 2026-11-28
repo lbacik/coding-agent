@@ -14,7 +14,7 @@ best-effort wrapper prints the same stderr line it always has).
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ from coding_agent.worker import supervisor
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _store_with_instance(tmp_path: Path) -> OperatorStore:

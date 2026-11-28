@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from support.scripted_executor import ScriptedStepExecutor
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import archive as archive_mod
@@ -33,7 +34,6 @@ from coding_agent.operator.live import LiveView
 from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.graph.agent_step import store_step_artifacts
 from coding_agent.runtime.graph.workflow_graph import run_workflow
-from support.scripted_executor import ScriptedStepExecutor
 from coding_agent.workflow.effective import make_test_record
 from coding_agent.workflow.schema import (
     Agent,
@@ -41,8 +41,8 @@ from coding_agent.workflow.schema import (
     FieldType,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
 
 
@@ -63,7 +63,7 @@ def ledger(tmp_path: Path) -> Iterator[RunLedger]:
 
 def _live() -> LiveView:
     live = LiveView(
-        process_started_at=datetime(2026, 11, 11, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 11, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     return live

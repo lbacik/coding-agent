@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.price_table import TokenPrices
@@ -45,8 +47,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 
 def _prices() -> TokenPrices:

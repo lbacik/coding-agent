@@ -26,7 +26,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
 
@@ -38,7 +38,7 @@ from coding_agent.runtime.ceilings import (
     UsageTotals,
     origin_cell_from_readable,
 )
-from coding_agent.workflow.schema import METERS, AttemptCeiling, WorkflowStep, Workflow
+from coding_agent.workflow.schema import METERS, AttemptCeiling, Workflow, WorkflowStep
 
 Clock = Callable[[], float]
 """A wall-clock source returning seconds (``time.monotonic`` by default)."""
@@ -1369,7 +1369,7 @@ def build_budgets(
 
 def attempt_opened_at_now() -> datetime:
     """The Attempt opening timestamp (§11.6: wall clock runs from opening)."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _restore_counter(value: Any) -> int:

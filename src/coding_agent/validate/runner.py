@@ -11,7 +11,6 @@ from typing import Protocol
 
 from coding_agent.runtime.redaction import SecretRegistry
 
-
 DEFAULT_COMMAND_TIMEOUT_SECONDS: float = 600.0
 """Per-command timeout for every workspace command (contract §11).
 

@@ -12,15 +12,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.runtime.graph.agent_step import (
     StepAttemptFacts,
     compose_step_opening,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
-from support.workflow_config import load_config
 from coding_agent.workflow.prompt_files import read_prompt_text
 from coding_agent.workflow.schema import Instruction, Workflow
 

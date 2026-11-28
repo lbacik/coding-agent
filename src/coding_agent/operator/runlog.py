@@ -23,7 +23,6 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
-
 _PRINT_LOCK = threading.Lock()
 """One lock for every container-log line in this process (Worker + listener)."""
 

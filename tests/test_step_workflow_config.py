@@ -25,11 +25,11 @@ import socket
 from pathlib import Path
 
 import pytest
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.workflow import WorkflowConfiguration
 from coding_agent.workflow.parser import WorkflowConfigError
-from support.workflow_config import load_config
 
 FIXTURES = Path(__file__).parent / "fixtures" / "workflows" / "invalid"
 EXAMPLES = Path(__file__).parent.parent / "examples" / "workflows.yaml"

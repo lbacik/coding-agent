@@ -18,7 +18,17 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from support.agent_step_deps import (
+    make_agent_step_deps,
+    make_budgets,
+    make_prices,
+    make_workflow,
+)
+from support.scripted_model import ScriptedModel
+from test_worker_startup_progress import _fakes, _run
+from worker_fakes import WorkerFakes
 
+from coding_agent.identity.startup import Identity
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import offline as offline_reader
 from coding_agent.provider.capability import (
@@ -41,16 +51,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import (
-    make_agent_step_deps,
-    make_budgets,
-    make_prices,
-    make_workflow,
-)
-from support.scripted_model import ScriptedModel
-from test_worker_startup_progress import _fakes, _run
-from worker_fakes import WorkerFakes
-from coding_agent.identity.startup import Identity
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 
@@ -143,7 +143,6 @@ def _two_pin_run(
     capsys: pytest.CaptureFixture[str],
 ) -> tuple[int, Path, str]:
     """Run the Worker over the two-pin config; return exit, state dir, stderr."""
-    from test_worker_startup_progress import _write_run_matrix
 
     config = _write_two_pin_config(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")

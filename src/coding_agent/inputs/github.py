@@ -44,13 +44,11 @@ from coding_agent.inputs.errors import StepTrackerError as StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,
-    CodeHostPort,
     InputComment,
     InputPort,
     InputPullRequest,
     InputReview,
     InputType,
-    IssueTrackerPort,
     LabeledEvent,
     TrackedInput,
 )
@@ -1015,6 +1013,8 @@ def run_startup_checks(
     """
     from coding_agent.identity.startup import (
         DEFAULT_RATE_LIMIT_MINIMUM,
+    )
+    from coding_agent.identity.startup import (
         run_startup_checks as _identity_startup_checks,
     )
 

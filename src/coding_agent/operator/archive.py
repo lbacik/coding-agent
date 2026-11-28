@@ -29,7 +29,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -381,7 +381,7 @@ def process_started_for_archive(connection: sqlite3.Connection) -> str:
     started = read_process_started_at(connection)
     if started is not None:
         return started
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def emit_attempt_event(

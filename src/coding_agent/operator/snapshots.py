@@ -34,15 +34,8 @@ from coding_agent.operator.contract import (
     to_z,
     utc_now_z,
 )
-from coding_agent.operator.native_events import native_events_for_attempt
 from coding_agent.operator.live import LiveView
-from coding_agent.workflow.effective import (
-    effective_ceiling,
-    is_operation_step,
-    model_context_window_tokens,
-    round_handoff_policy,
-    selected_usable_thresholds,
-)
+from coding_agent.operator.native_events import native_events_for_attempt
 from coding_agent.operator.store import (
     OPERATOR_BACKEND,
     agent_version,
@@ -50,6 +43,13 @@ from coding_agent.operator.store import (
     read_instance_row,
     read_last_halt,
     read_provider_capability_reports,
+)
+from coding_agent.workflow.effective import (
+    effective_ceiling,
+    is_operation_step,
+    model_context_window_tokens,
+    round_handoff_policy,
+    selected_usable_thresholds,
 )
 
 _STATUS_SNAPSHOT_LIMIT_BYTES = 256 * 1024

@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import UTC
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,8 +45,8 @@ from coding_agent.identity.token import TokenRejected
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import ClaimConfig
 from coding_agent.inputs.pickup import PickupConfig
-from coding_agent.inputs.relay import RelayConfig
 from coding_agent.inputs.port import CodeHostPort, InputType
+from coding_agent.inputs.relay import RelayConfig
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator.listener import OperatorListener
 from coding_agent.operator.live import LiveView
@@ -76,6 +77,8 @@ from coding_agent.provider.pinned_model import (
     GatewayKind,
     PinnedModel,
     Provider,
+)
+from coding_agent.provider.pinned_model import (
     resolve_gateway_url as _real_resolve_gateway_url,
 )
 from coding_agent.provider.price_table import PriceTable, TokenPrices
@@ -83,23 +86,16 @@ from coding_agent.runtime.ceilings import LoopCeilings
 from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.redaction import SecretRegistry, install_stream_redaction
 from coding_agent.runtime.step_operations import PROFILE_RELPATH
+from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.skillbundle.deployment import (
     RunVerificationRefusal,
     VerifiedRunInputs,
 )
-from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.validate.runner import CredentialStrippedCommandRunner
 from coding_agent.worker.ports import (
     CodeHostStartupPort,
     WorkerPorts,
 )
-from coding_agent.workflow.effective import (
-    build_effective_configuration,
-    prompt_texts_from_run_inputs,
-    skill_names_for_workflow,
-)
-from coding_agent.workflow.schema import ModelDecl, Workflow, WorkflowConfiguration
-from coding_agent.workflow.configuration import load_workflow_configuration
 from coding_agent.worker.run import (
     HALT_LEGACY_ATTEMPT,
     HALT_MALFORMED_ATTEMPT,
@@ -108,6 +104,13 @@ from coding_agent.worker.run import (
     checkpoint_or_ignore,
 )
 from coding_agent.worker.volume import VolumeLockHeld, acquire_volume_lock
+from coding_agent.workflow.configuration import load_workflow_configuration
+from coding_agent.workflow.effective import (
+    build_effective_configuration,
+    prompt_texts_from_run_inputs,
+    skill_names_for_workflow,
+)
+from coding_agent.workflow.schema import ModelDecl, Workflow, WorkflowConfiguration
 
 PROVIDER_KEY_ENV_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 """The provider SDKs' default credential variables (§18)."""
@@ -717,14 +720,15 @@ def start(
         # tables and its own connection; the listener starts right after the
         # store opens. Both stop only when the process exits, so a SIGTERM
         # shutdown keeps serving reads until then.
+        from datetime import datetime
+
         from coding_agent.operator.events import (
             EVENT_PROCESS_STARTED,
             EVENT_READY,
             EVENT_STARTUP_CHECK,
         )
-        from datetime import datetime, timezone
 
-        operator_started_at = datetime.now(timezone.utc)
+        operator_started_at = datetime.now(UTC)
         ledger_path = state_dir / "run-ledger.sqlite3"
         store = OperatorStore(ledger_path)
         stack.callback(store.close)

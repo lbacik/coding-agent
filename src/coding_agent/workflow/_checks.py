@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.workflow._fields import (
     ID_BODY,
     FieldDescriptor,
@@ -51,7 +52,6 @@ from coding_agent.workflow.instance_profile import (
 )
 from coding_agent.workflow.parser import WorkflowConfigError, strict_load_yaml
 from coding_agent.workflow.prompt_files import PromptFileError, read_prompt_text
-from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.workflow.schema import (
     ALL_OUTCOMES,
     ALWAYS_PRESENT_TOOLS,
@@ -60,29 +60,23 @@ from coding_agent.workflow.schema import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_ROUND_HANDOFF_PICKUP_LABEL,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
-    EFFORTS as EFFORTS,
     FIELD_TYPES,
     HARD_CONTEXT_RESULT,
-    SOFT_CONTEXT_RESULT,
-    INPUT_DRAFTS as INPUT_DRAFTS,
-    INPUT_TYPES as INPUT_TYPES,
     INPUT_COMMENTS_REF,
     METERS,
     OPERATIONS,
-    RESERVED_RESULTS,
     REQUIRABLE,
+    RESERVED_RESULTS,
     ROUND_HANDOFF_KINDS,
     ROUND_HANDOFF_NOTE_REF,
     RUNTIME_ONLY_OUTCOMES,
-    TARGET_KINDS as TARGET_KINDS,
+    SOFT_CONTEXT_RESULT,
     TOOL_GROUPS,
     YAML_ENDS,
-    normalize_skill_source,
     Advisor,
     Agent,
     AttemptCeiling,
     ContextThresholds,
-    WorkflowConfiguration,
     EnumType,
     FieldType,
     InputDecl,
@@ -94,15 +88,28 @@ from coding_agent.workflow.schema import (
     RoundHandoffAnnotation,
     RoundHandoffConfig,
     RouteTarget,
-    WorkflowStep,
+    SkillBundleRequirement,
     TargetRepository,
     WorkerSettings,
     Workflow,
     WorkflowConfiguration,
-    SkillBundleRequirement,
+    WorkflowStep,
     default_routes_for_step,
+    normalize_skill_source,
     result_names_for_step,
     threshold_results_for_policy,
+)
+from coding_agent.workflow.schema import (
+    EFFORTS as EFFORTS,
+)
+from coding_agent.workflow.schema import (
+    INPUT_DRAFTS as INPUT_DRAFTS,
+)
+from coding_agent.workflow.schema import (
+    INPUT_TYPES as INPUT_TYPES,
+)
+from coding_agent.workflow.schema import (
+    TARGET_KINDS as TARGET_KINDS,
 )
 
 ROUND_HANDOFF_FIELDS = frozenset({"pickup-label", "max-automatic-pickups"})
@@ -237,10 +244,10 @@ def gateway_code_owned() -> tuple[
     load time.
     """
     from coding_agent.provider.pinned_model import (
-        REQUEST_OVERHEAD_TOKENS,
-        SAFETY_MARGIN_TOKENS,
         GATEWAY_ENDPOINTS,
         GATEWAY_KINDS,
+        REQUEST_OVERHEAD_TOKENS,
+        SAFETY_MARGIN_TOKENS,
         canonical_gateway_url,
     )
 

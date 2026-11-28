@@ -18,12 +18,12 @@ from typing import Any
 import pytest
 
 from coding_agent.ledger.store import AttemptPin, RunLedger
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
     RoundHandoffOffer,
     build_live_preparation,
 )
-from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.worker.attempt_run import (
     _decide_live_handoff,
     _live_push_evidence,
@@ -33,12 +33,13 @@ from coding_agent.worker.attempt_run import (
 from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
-    RouteTarget,
     RoundHandoffAnnotation,
     RoundHandoffConfig,
+    RouteTarget,
     Workflow,
     WorkflowStep,
 )
+
 ATTEMPT = "implement#7/1"
 NUMBER = 7
 PINNED_LABEL = "agent:implement"

@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps, make_pin
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.graph.agent_step import (
@@ -33,8 +35,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_pin
-from support.scripted_model import ScriptedModel
 
 ATTEMPT_ID = "implement#7/1"
 
@@ -215,7 +215,7 @@ def _count_subagent_tool_runs(
         for tool in tools:
             if tool.name == REPORT_SUBAGENT_TOOL:
                 continue
-            original = getattr(tool, "func")
+            original = tool.func
 
             def _counting(
                 *rest: Any, _original: Any = original, **rest_kw: Any

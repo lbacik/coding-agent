@@ -15,6 +15,19 @@ import json
 from pathlib import Path
 
 import pytest
+from support.skill_bundle import (
+    COMMIT_A,
+    COMMIT_B,
+    SOURCE_A,
+    SOURCE_B,
+    DeclaredMember,
+    build_policy_document,
+    fake_store_spec_for,
+    member_files,
+    minimal_config_text,
+    skills_entries_for,
+    write_policy_file,
+)
 
 from coding_agent.skillbundle.deployment import prepare_skill_bundle
 from coding_agent.skillbundle.installer import (
@@ -31,19 +44,6 @@ from coding_agent.skillbundle.installer import (
 from coding_agent.workflow.configuration import (
     LoadedWorkflowConfiguration,
     load_workflow_configuration,
-)
-from support.skill_bundle import (
-    COMMIT_A,
-    COMMIT_B,
-    SOURCE_A,
-    SOURCE_B,
-    DeclaredMember,
-    build_policy_document,
-    fake_store_spec_for,
-    member_files,
-    minimal_config_text,
-    skills_entries_for,
-    write_policy_file,
 )
 
 

@@ -10,12 +10,19 @@ ends. Only an Attempt that settled no response yet reads ``unavailable``.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from support.agent_step_deps import (
+    make_agent_step_deps,
+    make_attempt,
+    make_prices,
+    make_workflow,
+)
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.operator import listener as operator_listener
@@ -36,13 +43,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import (
-    make_agent_step_deps,
-    make_attempt,
-    make_prices,
-    make_workflow,
-)
-from support.scripted_model import ScriptedModel
 
 
 class _FakeClock:
@@ -111,7 +111,7 @@ def _flush(ledger: RunLedger, attempt_id: str, budgets: AttemptBudgets) -> None:
 
 def _live(attempt_id: str, issue_number: int, title: str) -> LiveView:
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     live.set_claim(attempt_id, issue_number, title)

@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ SNAPSHOT_LIMIT_BYTES = 256 * 1024
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _live() -> LiveView:
@@ -103,9 +103,9 @@ def test_current_attempt_shows_native_id_phase_and_fresh_activity(
         _open(ledger, "#40/1")
         _flush_usage(ledger, "#40/1")
         live = _claim(_live())
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         result = _status(ledger.path, live)
-        after = datetime.now(timezone.utc)
+        after = datetime.now(UTC)
         current = result["current_attempt"]
         assert current is not None
         assert current["attempt_id"] == "#40/1"
@@ -786,15 +786,18 @@ def test_status_shows_current_attempt_while_model_blocked(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """While the step Workflow blocks, ``status`` names it fast (S10, OPC-4/5)."""
+    from support.scripted_model import ScriptedModel as _ScriptedModel
     from test_operator_listener import (
         _call_agentctl,
         _run_in_background,
         _tracker_with_issue,
         _wait_for_socket,
     )
+
     from coding_agent.ledger.store import RunLedger as _RunLedger
-    from coding_agent.runtime.graph.workflow_graph import WorkflowResult as _WorkflowResult
-    from support.scripted_model import ScriptedModel as _ScriptedModel
+    from coding_agent.runtime.graph.workflow_graph import (
+        WorkflowResult as _WorkflowResult,
+    )
 
     _ = skills_dir
     entered = threading.Event()
@@ -849,7 +852,7 @@ def test_status_shows_current_attempt_while_model_blocked(
         activity = datetime.fromisoformat(
             str(current["last_activity_at"]).replace("Z", "+00:00")
         )
-        assert datetime.now(timezone.utc) - activity < timedelta(seconds=120)
+        assert datetime.now(UTC) - activity < timedelta(seconds=120)
         assert current["budget"]["enforced_tokens"] == "effective"
         assert {entry["name"] for entry in current["budget"]["limits"]} == {
             "effective_tokens",

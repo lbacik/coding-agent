@@ -29,7 +29,6 @@ def _loaded_config(path: Path) -> LoadedWorkflowConfiguration:
     assert loaded is not None, [str(fault) for fault in faults]
     return loaded
 
-from coding_agent.skillbundle.installer import FakeInstallerAdapter, write_fake_store
 from support.skill_bundle import (
     COMMIT_A,
     COMMIT_B,
@@ -43,6 +42,8 @@ from support.skill_bundle import (
     skills_entries_for,
     write_policy_file,
 )
+
+from coding_agent.skillbundle.installer import FakeInstallerAdapter, write_fake_store
 
 
 def _with_env(monkeypatch: pytest.MonkeyPatch) -> None:

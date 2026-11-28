@@ -28,9 +28,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from langchain_core.messages import AIMessage
-
 import requests
+from langchain_core.messages import AIMessage
+from support.fake_step_tracker import FakeStepTracker
+from support.run_inputs import make_run_inputs
 
 from coding_agent.github.client import GitHubClient
 from coding_agent.identity.startup import (
@@ -50,6 +51,8 @@ from coding_agent.provider.capability import (
 from coding_agent.provider.pinned_model import (
     InvokableToolModel,
     PinnedModel,
+)
+from coding_agent.provider.pinned_model import (
     resolve_gateway_url as real_resolve_gateway_url,
 )
 from coding_agent.provider.price_table import PriceTable
@@ -59,14 +62,9 @@ from coding_agent.skillbundle.deployment import (
     VerifiedRunInputs,
 )
 from coding_agent.worker.ports import (
-    CodeHostStartupPort,
-    ModelPort,
-    SkillBundlePort,
     WorkerPorts,
 )
 from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
-from support.fake_step_tracker import FakeStepTracker
-from support.run_inputs import make_run_inputs
 
 FAKE_IDENTITY = Identity(account_id=999, login="coding-agent")
 """The identity the fake GitHub checks report unless told otherwise."""

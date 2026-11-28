@@ -17,10 +17,10 @@ import socket
 from pathlib import Path
 
 import pytest
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.skillbundle.policy import load_policy_file
-from support.workflow_config import load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BAKED_DIR = REPO_ROOT / "docker" / "deployment"

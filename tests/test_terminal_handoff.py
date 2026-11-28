@@ -17,6 +17,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputComment, InputType, TrackedInput
@@ -37,15 +40,12 @@ from coding_agent.runtime.step_finalisation import (
 from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
-    RouteTarget,
     RoundHandoffAnnotation,
     RoundHandoffConfig,
+    RouteTarget,
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 ATTEMPT = "implement#7/1"
 NUMBER = 7

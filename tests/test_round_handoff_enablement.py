@@ -21,14 +21,16 @@ from typing import Any
 import pytest
 import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from support.effective_config import full_effective_configuration
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.ledger.store import digest_effective_configuration
 from coding_agent.workflow.effective import (
+    _workflow_record,
     is_full_effective_configuration,
     sha256_effective_core,
 )
-from coding_agent.workflow.effective import _workflow_record
 from coding_agent.workflow.jsonschema import build_workflow_json_schema
 from coding_agent.workflow.schema import (
     Agent,
@@ -41,8 +43,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.workflow_config import load_config
 
 BASE = """\
 version: 4

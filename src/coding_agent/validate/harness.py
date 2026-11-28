@@ -5,7 +5,11 @@ from pathlib import Path
 
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.substitution import render_command
-from coding_agent.validate.baseline import BaseRevisionRunner, ValidationEvidence, evaluate_validation
+from coding_agent.validate.baseline import (
+    BaseRevisionRunner,
+    ValidationEvidence,
+    evaluate_validation,
+)
 from coding_agent.validate.junit import MalformedJUnitReport, parse_junit_xml
 from coding_agent.validate.results import RawCommandResult
 from coding_agent.validate.runner import CommandRunner

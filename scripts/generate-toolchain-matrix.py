@@ -21,7 +21,6 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Callable
 
-
 DEFAULT_OUTPUT = Path("tmp/toolchain-matrix.json")
 
 

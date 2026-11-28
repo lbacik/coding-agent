@@ -44,8 +44,8 @@ from coding_agent.provider.observed_identity import (
     last_reported_model,
     observed_response_model,
 )
-from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.provider.pin_witness import PinWitness
+from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
 from coding_agent.runtime.ceilings import OriginCell, response_usage
 from coding_agent.runtime.conversation_context import ConversationContextState
 from coding_agent.runtime.graph.agent_model_request import (

@@ -1004,9 +1004,8 @@ def _serve_status(source: _sources.ReadSource) -> int:
 
 def _serve_command_offline(request_id: str) -> int:
     """Serve offline ``command <request-id>`` from the ledger copy (#257)."""
-    from coding_agent.operator import paths as operator_paths
-
     from coding_agent.operator import offline as offline_reader
+    from coding_agent.operator import paths as operator_paths
 
     state_dir = operator_paths.state_dir_path()
     ledger_path = operator_paths.ledger_path_for_state(state_dir)

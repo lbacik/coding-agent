@@ -16,7 +16,6 @@ from pathlib import Path
 from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.skillbundle.delivery import DELIVERY_FRAMING_VERSION
 from coding_agent.skillbundle.deployment import (
-    RunVerificationRefusal,
     VerifiedRunInputs,
 )
 from coding_agent.skillbundle.member_identity import BundleMember

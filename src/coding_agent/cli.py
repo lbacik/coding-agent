@@ -47,7 +47,6 @@ from coding_agent.provider.capability import (
 )
 from coding_agent.provider.pinned_model import build_chat_model
 from coding_agent.runtime.redaction import SecretRegistry
-from coding_agent.worker.startup import PROVIDER_KEY_ENV_VARS
 from coding_agent.validate import (
     CommandContext,
     RawCommandResult,
@@ -56,6 +55,7 @@ from coding_agent.validate import (
     run_targeted_test,
     run_validation_contract,
 )
+from coding_agent.worker.startup import PROVIDER_KEY_ENV_VARS
 from coding_agent.worker.supervisor import (
     SkillDeploymentCheck,
     run_worker,

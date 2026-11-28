@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -27,7 +28,6 @@ from coding_agent.inputs.claim import (
 from coding_agent.inputs.github import format_attempt_marker
 from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger, step_effect_key
-from support.fake_step_tracker import FakeStepTracker
 
 LABEL = "agent:implement"
 PR_LABEL = "agent:review"

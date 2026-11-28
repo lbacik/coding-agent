@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import make_worker_ports
 
 from coding_agent.identity.startup import Identity
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
@@ -39,12 +42,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 LABEL = "agent:implement"

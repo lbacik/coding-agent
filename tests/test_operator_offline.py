@@ -21,14 +21,14 @@ import io
 import json
 import os
 import tarfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from agent_operator_contract import documents as contract_documents
 from agent_operator_contract import producer_suite as contract_producer_suite
+
 from coding_agent import agentctl
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import archive as archive_mod
@@ -44,7 +44,7 @@ REPO = "example-owner/example-repo"
 
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _ledger_with_instance(state_dir: Path) -> tuple[RunLedger, OperatorStore]:

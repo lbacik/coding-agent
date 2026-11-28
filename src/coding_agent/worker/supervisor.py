@@ -40,19 +40,33 @@ from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.worker import run as _worker_run
 from coding_agent.worker.attempt_run import (
     WorkflowRunner as WorkflowRunner,
+)
+from coding_agent.worker.attempt_run import (
     run_attempt as run_attempt,
 )
+from coding_agent.worker.ports import WorkerPorts, production_ports
 from coding_agent.worker.run import (
     WorkerLoopConfig,
 )
-from coding_agent.worker.ports import WorkerPorts, production_ports
 from coding_agent.worker.startup import (
     Ready as Ready,
+)
+from coding_agent.worker.startup import (
     SkillDeploymentCheck as SkillDeploymentCheck,
+)
+from coding_agent.worker.startup import (
     StartupRefusal as StartupRefusal,
+)
+from coding_agent.worker.startup import (
     _emit_startup_event as _emit_startup_event,
+)
+from coding_agent.worker.startup import (
     configured_pin as configured_pin,
+)
+from coding_agent.worker.startup import (
     credential_env_vars as credential_env_vars,
+)
+from coding_agent.worker.startup import (
     start as start,
 )
 

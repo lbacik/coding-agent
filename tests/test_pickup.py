@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -37,8 +39,6 @@ from coding_agent.runtime.round_handoff import (
     render_handoff_section,
 )
 from coding_agent.runtime.step_finalisation import render_terminal_comment
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "agent:implement"

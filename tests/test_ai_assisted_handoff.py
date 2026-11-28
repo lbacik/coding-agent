@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.workflow_config import load_config
 
 from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.provider.config import policy_for_pin
 from coding_agent.provider.pinned_model import PinnedModel
-from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.graph.agent_step import (
     MAX_REPORT_CORRECTIONS,
     REPORT_TOOL_NAME,
@@ -49,13 +49,12 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     ContextThresholds,
     InputDecl,
-    RouteTarget,
     RoundHandoffAnnotation,
     RoundHandoffConfig,
+    RouteTarget,
     Workflow,
     WorkflowStep,
 )
-from support.workflow_config import load_config
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "agent:implement"
@@ -884,9 +883,10 @@ def test_receiver_failure_falls_back_to_the_hard_handoff(
     carries both the source crossing limit record and the receiving
     failure, and deciding the round makes no further model requests.
     """
-    from coding_agent.runtime.step_limits import build_budgets as _build_budgets
     from support.agent_step_deps import make_agent_step_deps as _make_deps
     from support.scripted_model import ScriptedModel as _ScriptedModel
+
+    from coding_agent.runtime.step_limits import build_budgets as _build_budgets
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1052,8 +1052,11 @@ def _e2e_ai(
 
 def _e2e_seed_tracker() -> Any:
     from support.fake_step_tracker import FakeStepTracker as _Tracker
+
     from coding_agent.inputs.port import (
         LabeledEvent as _LabeledEvent,
+    )
+    from coding_agent.inputs.port import (
         TrackedInput as _TrackedInput,
     )
 
@@ -1087,7 +1090,11 @@ def _e2e_remote(root: Path) -> dict[str, str]:
 
     from conftest import (
         commit_validation_profile as _commit_profile,
+    )
+    from conftest import (
         init_origin_repo as _init_origin,
+    )
+    from conftest import (
         run_git as _run_git,
     )
 
@@ -1136,8 +1143,9 @@ def _e2e_run_worker(
     workflow_runner: Any = None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> int:
-    from coding_agent.worker import supervisor as _supervisor
     from worker_fakes import make_worker_ports as _make_ports
+
+    from coding_agent.worker import supervisor as _supervisor
 
     monkeypatch.setenv("GITHUB_TOKEN", "github_pat_testtoken")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -1202,13 +1210,14 @@ def test_pushed_and_clean_rounds_continue_on_a_second_worker(
     the operation preflight.
     """
     import json as _json
+    from dataclasses import replace as _replace
+
+    from support.scripted_model import ScriptedModel as _ScriptedModel
 
     from coding_agent.ledger.store import RunLedger as _Ledger
     from coding_agent.runtime.graph.workflow_graph import (
         run_workflow as _real_run_workflow,
     )
-    from dataclasses import replace as _replace
-    from support.scripted_model import ScriptedModel as _ScriptedModel
 
     note_7 = "handoff note for issue 7: greeting.txt carries the new greeting"
     note_8 = "handoff note for issue 8: tree verified clean, nothing to change"

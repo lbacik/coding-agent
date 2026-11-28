@@ -32,8 +32,6 @@ from pathlib import Path
 
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
-    WORKFLOWS_PATH_PREFIX,
-    WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
 )
 from coding_agent.runtime.redaction import (

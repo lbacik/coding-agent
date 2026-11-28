@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from coding_agent.validate.junit import JUnitResult
-
 from langchain_core.tools import BaseTool, StructuredTool, tool
 
+from coding_agent.profile.schema import ProjectProfile
+from coding_agent.runtime.footprint import (
+    FootprintEntry,
+    capture_footprint,
+    collect_dirty_digests,
+    format_footprint_suffix,
+)
 from coding_agent.runtime.paths import resolve_within
+from coding_agent.runtime.redaction import Redactable, registry_from
 from coding_agent.runtime.ref_guard import (
     RefGuardFailed,
     RefState,
@@ -23,17 +29,10 @@ from coding_agent.runtime.result_capping import (
     ArtifactStore,
     InMemoryArtifactStore,
 )
-from coding_agent.validate.diagnostics import TargetedTestAdapter
-from coding_agent.profile.schema import ProjectProfile
-from coding_agent.runtime.footprint import (
-    FootprintEntry,
-    capture_footprint,
-    collect_dirty_digests,
-    format_footprint_suffix,
-)
-from coding_agent.runtime.redaction import Redactable, registry_from
 from coding_agent.runtime.run_check import IN_LOOP_CHECKS_EVIDENCE_SUBDIR
+from coding_agent.validate.diagnostics import TargetedTestAdapter
 from coding_agent.validate.harness import CommandContext, run_named_check
+from coding_agent.validate.junit import JUnitResult
 from coding_agent.validate.results import RawCommandResult
 from coding_agent.validate.runner import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
@@ -41,7 +40,6 @@ from coding_agent.validate.runner import (
     ExecutedCommand,
     clamp_timeout,
 )
-
 
 NAVIGATION_RESULT_LIMIT = 100
 """The fixed page size for workspace discovery and text search."""

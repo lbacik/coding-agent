@@ -47,6 +47,14 @@ def _loaded_config(path: Path) -> LoadedWorkflowConfiguration:
     assert loaded is not None, [str(fault) for fault in faults]
     return loaded
 
+from support.skill_bundle import (
+    SOURCE_A,
+    SOURCE_B,
+    default_disposition,
+    minimal_config_text,
+    write_policy_file,
+)
+
 from coding_agent.skillbundle.installer import (
     MIN_INSTALLER_VERSION,
     REAL_INSTALL_REPORT_SCHEMA_VERSION,
@@ -60,13 +68,6 @@ from coding_agent.skillbundle.installer import (
     installer_tree_v2_for_files,
     query_installer_version,
     recorded_content_identity,
-)
-from support.skill_bundle import (
-    SOURCE_A,
-    SOURCE_B,
-    default_disposition,
-    minimal_config_text,
-    write_policy_file,
 )
 
 

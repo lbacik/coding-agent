@@ -20,7 +20,10 @@ from coding_agent.validate import (
     run_validation_contract,
     validate,
 )
-from coding_agent.validate.runner import CredentialStrippedCommandRunner, SubprocessCommandRunner
+from coding_agent.validate.runner import (
+    CredentialStrippedCommandRunner,
+    SubprocessCommandRunner,
+)
 
 
 def _junit_report(cases: dict[str, bool]) -> str:

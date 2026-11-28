@@ -41,13 +41,13 @@ from coding_agent.ledger.store import (
     StepTransitionRecord,
 )
 from coding_agent.operator.step_projection import describe_limit_fact
-from coding_agent.runtime.effects.driver import Failed, drive_effect
-from coding_agent.runtime.effects.modules import TerminalCommentTarget
-from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.provider.observed_identity import (
     PIN_VIOLATION_DETAIL,
     PIN_VIOLATION_REASON,
 )
+from coding_agent.runtime.effects.driver import Failed, drive_effect
+from coding_agent.runtime.effects.modules import TerminalCommentTarget
+from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.runtime.relay import (
     RELAY_MISSING_AUTHORISATION,
     RelayRecord,
@@ -294,10 +294,10 @@ def pinned_handoff_eligibility(
             is_full_effective_configuration as _is_full,
         )
         from coding_agent.workflow.effective import (
-            route_round_handoff_kind as _route_kind,
+            round_handoff_policy as _round_handoff_policy,
         )
         from coding_agent.workflow.effective import (
-            round_handoff_policy as _round_handoff_policy,
+            route_round_handoff_kind as _route_kind,
         )
     except Exception:
         return None

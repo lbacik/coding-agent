@@ -52,21 +52,21 @@ from coding_agent.runtime.conversation_context import (
     measure_conversation_context,
     recorded_conversation_context,
 )
-from coding_agent.runtime.graph.agent_model_request import ModelRequestEnding
 from coding_agent.runtime.git import (
     GitFailure,
     commit_list_since_base,
     head_revision,
     worktree_diff_since_base,
 )
-from coding_agent.runtime.redaction import (
-    Redactable,
-    registry_from,
-)
+from coding_agent.runtime.graph.agent_model_request import ModelRequestEnding
 from coding_agent.runtime.graph.tool_call_turn import (
     execute_tool_call,
     invoke_tool_redacted,
     tool_call_id_for,
+)
+from coding_agent.runtime.redaction import (
+    Redactable,
+    registry_from,
 )
 from coding_agent.runtime.result_capping import (
     DEFAULT_RESULT_CAP_LIMIT,
@@ -748,7 +748,7 @@ def _direct_request(
     passes the shared model-request lifecycle instead.
     """
     _ = request_tools
-    invoke = cast(Any, getattr(bound_model, "invoke"))
+    invoke = cast(Any, bound_model.invoke)
     response = cast(BaseMessage, invoke(list(request_messages)))
     assert isinstance(response, BaseMessage)
     request_messages.append(response)

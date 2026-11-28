@@ -34,7 +34,6 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 

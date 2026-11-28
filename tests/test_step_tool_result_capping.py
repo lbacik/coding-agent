@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.runtime.graph.agent_step import (
     REPORT_TOOL_NAME,
@@ -28,8 +30,6 @@ from coding_agent.runtime.result_capping import (
 )
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.workflow.schema import Agent, RouteTarget, WorkflowStep
-from support.agent_step_deps import FakeCommandRunner, make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 
 def _facts() -> StepAttemptFacts:

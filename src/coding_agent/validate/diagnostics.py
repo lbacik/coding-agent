@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -12,8 +12,11 @@ from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.substitution import render_command
 from coding_agent.runtime.redaction import Redactable, SecretRegistry, registry_from
 from coding_agent.validate.harness import CommandContext
-from coding_agent.validate.junit import JUnitResult, MalformedJUnitReport, parse_junit_xml
-
+from coding_agent.validate.junit import (
+    JUnitResult,
+    MalformedJUnitReport,
+    parse_junit_xml,
+)
 
 TargetedClassification = Literal[
     "passed",

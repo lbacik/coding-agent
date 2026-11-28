@@ -32,6 +32,8 @@ from langchain_core.exceptions import (
 )
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
+from support.agent_step_deps import make_agent_step_deps, make_pin
+from support.scripted_model import ScriptedModel
 
 from coding_agent.inputs.claim import ConfirmedClaim
 from coding_agent.ledger.store import RunLedger
@@ -64,8 +66,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps, make_pin
-from support.scripted_model import ScriptedModel
 
 ATTEMPT_ID = "implement#7/1"
 
@@ -778,6 +778,7 @@ def _provider_failure_runner(
 
 def _tracker_with(*numbers_and_dates: tuple[int, str]) -> Any:
     from support.fake_step_tracker import FakeStepTracker
+
     from coding_agent.inputs.port import LabeledEvent, TrackedInput
 
     tracker = FakeStepTracker(agent_login="coding-agent", agent_id=999)
@@ -805,8 +806,9 @@ def _tracker_with(*numbers_and_dates: tuple[int, str]) -> Any:
 
 
 def _loop_config(ledger: RunLedger) -> WorkerLoopConfig:
-    from coding_agent.inputs.claim import ClaimConfig
     from support.effective_config import full_effective_configuration
+
+    from coding_agent.inputs.claim import ClaimConfig
 
     workflow = Workflow(
         id="implement",

@@ -15,8 +15,11 @@ import json
 import sqlite3
 import tarfile
 from collections.abc import Callable
+from datetime import UTC
 from pathlib import Path
 from typing import Any
+
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.errors import GitHubFailure
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
@@ -29,7 +32,6 @@ from coding_agent.operator.live import LiveView
 from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.worker.run import WorkerLoopConfig, run_worker_loop
-from support.fake_step_tracker import FakeStepTracker
 
 REPO = "example-owner/example-repo"
 LABEL = "agent:implement"
@@ -216,13 +218,13 @@ def _stop_plan(ledger_path: Path) -> dict[str, Any] | None:
 
 def test_repeated_finish_counts_stop_plan_once(tmp_path: Path) -> None:
     """A duplicate finish does not consume a second ``stop --after`` slot."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     ledger, store, state_dir = _ledger_with_instance(tmp_path)
     try:
         ledger.open_attempt("#40/1", effective_configuration={"repo": REPO})
         live = LiveView(
-            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+            process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
         )
         live.set_ready()
         reply = operator_listener._handle_one(
@@ -512,8 +514,8 @@ def _loop_config() -> WorkerLoopConfig:
         AttemptCeiling,
         InputDecl,
         RouteTarget,
-        WorkflowStep,
         Workflow,
+        WorkflowStep,
     )
 
     workflow = Workflow(
@@ -688,9 +690,10 @@ def test_worker_startup_repairs_sealed_archive_before_intake_opens(
     """Startup truncates a damaged Sealed archive before the first Claim."""
     import json as _json
 
-    from coding_agent.worker import supervisor
     from support.scripted_model import ScriptedModel
     from worker_fakes import make_worker_ports
+
+    from coding_agent.worker import supervisor
 
     state_dir = tmp_path / "state"
     ledger = RunLedger(state_dir / "run-ledger.sqlite3")

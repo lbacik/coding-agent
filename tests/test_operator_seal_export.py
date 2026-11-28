@@ -18,6 +18,7 @@ from typing import Any
 
 from agent_operator_contract import documents as contract_documents
 from agent_operator_contract import producer_suite as contract_producer_suite
+
 from coding_agent import agentctl
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import archive as archive_mod

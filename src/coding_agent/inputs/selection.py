@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from coding_agent.inputs.numbering import attempt_markers
-from coding_agent.inputs.port import InputType, TrackedInput
+from coding_agent.inputs.port import TrackedInput
 
 DRAFT_POLICIES: tuple[str, ...] = ("include", "exclude")
 """The ``drafts`` selector option (§5.3): ``exclude`` by default."""

@@ -23,16 +23,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import make_worker_ports
 
 from coding_agent.github.errors import CredentialFailure, GitHubFailure
-from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
-from coding_agent.inputs.claim import sweep_and_claim
+from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger
-from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime import step_recovery
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.step_recovery import (
     decide_restart_outcome,
     recover_attempt,
@@ -52,13 +55,9 @@ from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import make_worker_ports
 
 LABEL = "agent:implement"
 BODY = "## Acceptance criteria\n- [ ] `greet` returns a greeting\n"

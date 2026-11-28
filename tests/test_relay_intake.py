@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -27,8 +29,6 @@ from coding_agent.inputs.relay import RelayConfig, relay_exclusion_reason
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.relay import RelayRecord, render_relay_section
 from coding_agent.runtime.step_finalisation import render_terminal_comment
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "ready-for-agent"

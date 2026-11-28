@@ -12,6 +12,7 @@ charges the worst case; the reporting marks it as a bound.
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +30,9 @@ from coding_agent.runtime.ceilings import (
 )
 from coding_agent.workflow.schema import Agent, RouteTarget, WorkflowStep
 
-from datetime import datetime, timezone
-
 
 def _started_at() -> datetime:
-    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
 
 
 def _live() -> LiveView:
@@ -320,10 +319,11 @@ def test_subagent_missing_usage_marks_ledger_once(tmp_path: Path) -> None:
     """
     import json as _json
 
-    from coding_agent.runtime.graph.agent_step import REPORT_TOOL_NAME, run_agent_step
-    from coding_agent.workflow.schema import AttemptCeiling, InputDecl, Workflow
     from support.agent_step_deps import make_agent_step_deps, make_attempt
     from support.scripted_model import ScriptedModel
+
+    from coding_agent.runtime.graph.agent_step import REPORT_TOOL_NAME, run_agent_step
+    from coding_agent.workflow.schema import AttemptCeiling, InputDecl, Workflow
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -345,8 +345,8 @@ def test_subagent_missing_usage_marks_ledger_once(tmp_path: Path) -> None:
     )
     ledger = _ledger(tmp_path)
     ledger.open_attempt(attempt_id, effective_configuration=_effective_config())
-    from coding_agent.runtime.step_limits import build_budgets
     from coding_agent.provider.price_table import TokenPrices
+    from coding_agent.runtime.step_limits import build_budgets
 
     prices = TokenPrices(input=1.0, output=2.0, cache_read=0.1, cache_write=1.0)
     budgets = build_budgets(

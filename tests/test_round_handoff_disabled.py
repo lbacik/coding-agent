@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from support.scripted_executor import ScriptedStepExecutor
+from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.ledger.store import RunLedger
@@ -38,8 +40,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.scripted_executor import ScriptedStepExecutor
-from support.workflow_config import load_config
 
 BASE = """\
 version: 4

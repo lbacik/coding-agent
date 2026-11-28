@@ -30,7 +30,7 @@ from coding_agent.runtime.ceilings import (
 from coding_agent.workflow.effective import effective_ceiling
 
 if TYPE_CHECKING:
-    from coding_agent.ledger.store import StepEffectRecord, StepExecutionRecord, StepTransitionRecord
+    pass
 
 TERMINAL_OUTCOMES = frozenset(
     {

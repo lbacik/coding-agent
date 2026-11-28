@@ -12,7 +12,6 @@ from coding_agent.runtime.result_capping import (
     cap_tool_result,
 )
 
-
 # --- cap_tool_result: L3-IMP-5 ---------------------------------------------
 
 

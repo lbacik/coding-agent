@@ -20,6 +20,11 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from support.skill_bundle import write_skill_bundle
 
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
 from coding_agent.inputs.port import LabeledEvent, TrackedInput
@@ -34,7 +39,6 @@ from coding_agent.runtime.graph.agent_step import (
 )
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.skillbundle.activation import (
-    ActivationAlreadyActive,
     ActivationDelivered,
     ActivationRefused,
     ActivationRegistry,
@@ -51,14 +55,9 @@ from coding_agent.workflow.schema import (
     InputDecl,
     Instruction,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from support.skill_bundle import write_skill_bundle
 
 LABEL = "agent:implement"
 
@@ -512,9 +511,9 @@ def test_activation_binds_no_new_tool_and_subagents_stay_read_only(
     from coding_agent.runtime.graph.agent_step import bound_tool_names
     from coding_agent.runtime.graph.subagent import (
         SUBAGENT_TOOL_NAMES,
+        SubagentRecord,
         build_subagent_tools,
     )
-    from coding_agent.runtime.graph.subagent import SubagentRecord
 
     step = _agent_step("tdd")
     deps = _deps(_facts(), ScriptedModel([]), workspace, tmp_path,

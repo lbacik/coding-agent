@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +80,7 @@ def build_fixture(state_dir: Path) -> tuple[Path, LiveView]:
     ledger = RunLedger(ledger_path)
     store = OperatorStore(ledger_path)
     try:
-        started = datetime(2026, 11, 9, 8, 0, 0, tzinfo=timezone.utc)
+        started = datetime(2026, 11, 9, 8, 0, 0, tzinfo=UTC)
         store.write_instance_metadata(
             target_repository=REPO,
             version=FIXED_VERSION,
@@ -135,7 +135,7 @@ def build_fixture(state_dir: Path) -> tuple[Path, LiveView]:
         # Recorded halt.
         store.record_halt(
             reason="test-halt", detail="halt detail",
-            occurred_at=datetime(2026, 11, 9, 9, 0, 0, tzinfo=timezone.utc),
+            occurred_at=datetime(2026, 11, 9, 9, 0, 0, tzinfo=UTC),
         )
         # Pin deterministic created_at values.
         connection = sqlite3.connect(str(ledger_path))
@@ -147,7 +147,7 @@ def build_fixture(state_dir: Path) -> tuple[Path, LiveView]:
     finally:
         store.close()
         ledger.close()
-    live = LiveView(process_started_at=datetime(2026, 11, 9, 8, 0, 0, tzinfo=timezone.utc))
+    live = LiveView(process_started_at=datetime(2026, 11, 9, 8, 0, 0, tzinfo=UTC))
     live.set_ready()
     live.set_claim(current_id, 7, "Fixture issue")
     live.set_phase("implement#1")

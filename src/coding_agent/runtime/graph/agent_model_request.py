@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
+from langchain_core.messages import BaseMessage, UsageMetadata
 from langchain_core.tools import BaseTool
 
 from coding_agent.ledger.store import BudgetSnapshot
@@ -693,7 +693,7 @@ def provider_failure_detail(exc: BaseException, redactions: Redactable = None) -
 def _invoke_with_cap(
     bound_model: object, messages: list[BaseMessage], output_cap: int
 ) -> BaseMessage:
-    invoke = cast(Any, getattr(bound_model, "invoke"))
+    invoke = cast(Any, bound_model.invoke)
     if output_cap > 0:
         try:
             return cast(BaseMessage, invoke(messages, max_tokens=output_cap))

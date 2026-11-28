@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.config import policy_for_pin
@@ -39,8 +42,6 @@ from coding_agent.workflow.schema import (
     RouteTarget,
     WorkflowStep,
 )
-from support.agent_step_deps import make_agent_step_deps
-from support.scripted_model import ScriptedModel
 
 GATEWAY_MODEL = "group-a"
 GATEWAY_HEADERS = {
@@ -331,7 +332,7 @@ def test_status_snapshot_reports_the_configured_threshold(
     into the window figure. The legacy ``native.handoff_threshold_tokens``
     figure is not reported (§16 v1.2.1).
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from coding_agent.operator import listener as operator_listener
     from coding_agent.operator.live import LiveView
@@ -371,7 +372,7 @@ def test_status_snapshot_reports_the_configured_threshold(
     outcome = run_agent_step(_agent_step("process"), 1, deps, {})
     assert outcome.status == "reported"
     live = LiveView(
-        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=timezone.utc)
+        process_started_at=datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
     )
     live.set_ready()
     live.set_claim("implement#7/1", 7, "Fix the crash")

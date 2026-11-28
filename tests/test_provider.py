@@ -156,8 +156,8 @@ def test_build_chat_model_uses_the_given_api_key_for_either_provider() -> None:
         api_key="configured-openai-key",
     )
 
-    assert getattr(anthropic, "anthropic_api_key").get_secret_value() == "configured-anthropic-key"
-    assert getattr(openai, "openai_api_key").get_secret_value() == "configured-openai-key"
+    assert anthropic.anthropic_api_key.get_secret_value() == "configured-anthropic-key"
+    assert openai.openai_api_key.get_secret_value() == "configured-openai-key"
 
 
 def test_configured_providers_are_forced_onto_the_right_endpoint() -> None:
@@ -341,13 +341,13 @@ def test_build_chat_model_serves_a_gateway_pin_from_the_gateway_v1() -> None:
     with response headers exposed on each message, for the identity ticket."""
     model = build_chat_model(_gateway_pin(), api_key="test-gateway-key")
 
-    assert getattr(model, "openai_api_base") == "http://pi.lan:4000/v1"
-    assert getattr(model, "reasoning_effort") == "medium"
-    assert getattr(model, "max_tokens") == 32000
-    assert getattr(model, "store") is False
-    assert getattr(model, "include") == ["reasoning.encrypted_content"]
-    assert getattr(model, "include_response_headers") is True
-    assert getattr(model, "use_responses_api") is True
+    assert model.openai_api_base == "http://pi.lan:4000/v1"
+    assert model.reasoning_effort == "medium"
+    assert model.max_tokens == 32000
+    assert model.store is False
+    assert model.include == ["reasoning.encrypted_content"]
+    assert model.include_response_headers is True
+    assert model.use_responses_api is True
 
 
 def test_build_chat_model_sends_a_self_contained_turn_on_the_direct_openai_pin() -> None:
@@ -358,9 +358,9 @@ def test_build_chat_model_sends_a_self_contained_turn_on_the_direct_openai_pin()
     pin = PinnedModel(provider="openai", model="gpt-5.6-luna", endpoint="responses", effort="medium")
     model = build_chat_model(pin, api_key="configured-openai-key")
 
-    assert getattr(model, "use_responses_api") is True
-    assert getattr(model, "store") is False
-    assert getattr(model, "include") == ["reasoning.encrypted_content"]
+    assert model.use_responses_api is True
+    assert model.store is False
+    assert model.include == ["reasoning.encrypted_content"]
 
 
 def test_direct_openai_pin_request_payload_is_self_contained() -> None:

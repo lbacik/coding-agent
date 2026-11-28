@@ -10,10 +10,10 @@ import pytest
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import BaseTool
+from support.skill_bundle import write_skill_bundle
 
 from coding_agent.github.client import GitHubClient
 from coding_agent.operator.paths import OPERATOR_SOCKET_ENV_VAR
-from support.skill_bundle import write_skill_bundle
 
 TEST_BASE_URL = "https://api.github.test"
 

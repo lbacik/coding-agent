@@ -15,7 +15,11 @@ import re
 from pathlib import Path
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel
+from worker_fakes import WorkerFakes, make_worker_ports
 
+import coding_agent.worker.supervisor as supervisor
 from coding_agent.identity.startup import Identity, StartupCheckFailed
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.capability import ProviderCapabilityRefused
@@ -24,11 +28,7 @@ from coding_agent.skillbundle.deployment import (
     RunVerificationRefusal,
     VerifiedRunInputs,
 )
-import coding_agent.worker.supervisor as supervisor
 from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel
-from worker_fakes import WorkerFakes, make_worker_ports
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
 

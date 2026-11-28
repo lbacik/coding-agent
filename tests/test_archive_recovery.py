@@ -21,19 +21,20 @@ Covered at the Worker-loop seam (``recover_unfinished_step_attempts`` /
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.scripted_model import ScriptedModel  # noqa: F401  (no-model assertion)
 
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
-from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
+from coding_agent.inputs.port import LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger, digest_effective_configuration
 from coding_agent.operator import archive as archive_mod
-from coding_agent.operator import attempts as attempt_archives
 from coding_agent.operator.store import OperatorStore
 from coding_agent.skillbundle.member_identity import BundleMember, InventoryFile
 from coding_agent.skillbundle.policy import PolicyFile, PolicyReview
@@ -57,12 +58,9 @@ from coding_agent.workflow.schema import (
     InputDecl,
     Instruction,
     RouteTarget,
-    WorkflowStep,
     Workflow,
+    WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.scripted_model import ScriptedModel  # noqa: F401  (no-model assertion)
 
 LABEL = "agent:implement"
 REPO = "octocat/sandbox"
@@ -795,13 +793,14 @@ def test_closed_legacy_history_stays_listable_viewable_exportable(
     tmp_path: Path,
 ) -> None:
     """Closed legacy history stays listable, viewable and exportable."""
+    import io
+
     from coding_agent.operator.attempts import (
         export_manifest_document,
         list_attempts_page,
         show_attempt,
         write_export_tar,
     )
-    import io
 
     ledger_path = tmp_path / "state" / "run-ledger.sqlite3"
     ledger = RunLedger(ledger_path)
