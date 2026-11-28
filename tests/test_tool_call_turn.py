@@ -161,7 +161,7 @@ def test_no_such_tool_is_an_error_message() -> None:
     assert str(result.messages[0].content) == "Error: no such tool 'no_such_tool'"
     assert result.messages[0].tool_call_id == "u1"
     # Unknown names are short and fixed: returned uncapped, nothing stored.
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 -- asserts only that nothing was stored, whatever the store raises
         store.read("u1")
 
 
@@ -269,7 +269,7 @@ def test_exempt_tool_names_bypass_capping() -> None:
         exempt_tool_names=frozenset({"big"}),
     )
     assert str(result.messages[0].content) == payload
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 -- asserts only that nothing was stored, whatever the store raises
         store.read("r1")
 
 

@@ -33,7 +33,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import requests
 
@@ -406,7 +406,7 @@ class Ready:
     _stack: ExitStack = field(default_factory=ExitStack, repr=False)
     """The startup resources, closed in reverse order on exit."""
 
-    def __enter__(self) -> Ready:
+    def __enter__(self) -> Self:
         """Enter the run: the resources stay open until the block exits."""
         return self
 
@@ -600,7 +600,7 @@ def read_target_repository_profile(
     elif isinstance(outcome, InvalidProfile):
         detail = outcome.detail
     else:  # pragma: no cover - the parser's outcome set is closed
-        raise AssertionError(
+        raise AssertionError(  # noqa: TRY004 -- closed outcome set: an internal invariant, not a caller type error
             f"unexpected profile outcome {type(outcome).__name__}"
         )
     raise StartupRefused(

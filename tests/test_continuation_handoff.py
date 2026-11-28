@@ -16,12 +16,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import claim_marker_text, terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
-    claim_comment_body,
     ConfirmedClaim,
     ReleasedClaim,
+    claim_comment_body,
     sweep_and_claim,
 )
 from coding_agent.inputs.pickup import (
@@ -37,6 +40,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.ledger.store import AttemptPin, RunLedger
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
     RoundHandoffOffer,
@@ -49,7 +53,6 @@ from coding_agent.runtime.step_finalisation import (
     finish_attempt,
     render_terminal_comment,
 )
-from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.worker import attempt_run as attempt_run_module
 from coding_agent.worker.attempt_run import _claimed_pickup, _decide_live_handoff
 from coding_agent.workflow.schema import (
@@ -61,9 +64,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import claim_marker_text, terminal_marker_text
 
 WORKFLOW = "implement"
 SELECTION_LABEL = "agent:implement"

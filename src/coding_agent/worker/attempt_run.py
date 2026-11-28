@@ -231,7 +231,7 @@ def pinned_profile_text(ledger: RunLedger, attempt_id: str) -> str | None:
     if section is None:
         return None
     if not isinstance(section, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 -- ValueError is the documented contract; callers catch ValueError
             f"cannot run Attempt {attempt_id!r}: "
             "its Effective Configuration carries a malformed project_profile section"
         )

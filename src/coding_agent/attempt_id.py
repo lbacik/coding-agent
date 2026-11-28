@@ -72,7 +72,7 @@ class AttemptId:
         with the ``#<N>/<n>`` shape and no Workflow segment is legacy.
         """
         if not isinstance(raw, str):
-            raise ValueError(f"malformed Attempt id {raw!r}")
+            raise ValueError(f"malformed Attempt id {raw!r}")  # noqa: TRY004 -- ValueError is the documented contract; callers catch ValueError
         match = _ATTEMPT_ID_RE.match(raw)
         if match is None:
             raise ValueError(f"malformed Attempt id {raw!r}")

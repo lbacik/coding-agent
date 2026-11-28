@@ -305,7 +305,7 @@ def test_main_step_unknown_args_missing_file_proves_no_run(
     assert texts[0].startswith("Error:")
     assert "start_line" in texts[0]
     assert "could not read" not in texts[0]
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 -- asserts only that the capped read fails, whatever the store raises
         store.read("r1")
 
 

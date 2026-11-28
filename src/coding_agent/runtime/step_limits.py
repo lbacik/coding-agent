@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any
+from typing import Any, Self
 
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.runtime.ceilings import (
@@ -424,7 +424,7 @@ class AdmissionHold:
         """
         return self.settle(UsageTotals())
 
-    def __enter__(self) -> AdmissionHold:
+    def __enter__(self) -> Self:
         """Enter the hold's scope: exit settles it empty unless settled."""
         return self
 

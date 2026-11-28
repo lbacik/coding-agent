@@ -580,9 +580,9 @@ def sweep_sealed_archive_repairs(state_dir: Path) -> dict[str, int]:
             try:
                 if repair_sealed_archive(archive_dir):
                     repaired += 1
-            except Exception:
+            except Exception:  # noqa: S112 -- best-effort repair sweep: one bad archive must not stop the scan
                 continue
-        except Exception:
+        except Exception:  # noqa: S112 -- best-effort repair sweep: one bad manifest must not stop the scan
             continue
     return {"scanned": scanned, "repaired": repaired}
 

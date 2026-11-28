@@ -61,7 +61,7 @@ def is_hex40(value: object) -> bool:
 
 def _reject_floats(value: object) -> None:
     if isinstance(value, float):
-        raise ValueError("floats are not allowed in canonical records")
+        raise ValueError("floats are not allowed in canonical records")  # noqa: TRY004 -- float is a valid type but a disallowed value; callers catch ValueError
     if isinstance(value, dict):
         for item in value.values():
             _reject_floats(item)

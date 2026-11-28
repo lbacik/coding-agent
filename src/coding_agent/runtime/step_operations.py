@@ -40,8 +40,13 @@ from typing import Literal, Protocol
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
-    WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
+)
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_PREFIX as WORKFLOWS_PATH_PREFIX,  # noqa: PLC0414 -- re-exported; tests assert step_operations.WORKFLOWS_PATH_PREFIX
+)
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_ROOT as WORKFLOWS_PATH_ROOT,  # noqa: PLC0414 -- re-exported; tests assert step_operations.WORKFLOWS_PATH_ROOT
 )
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.parser import (
@@ -576,7 +581,7 @@ def _workflows_violation_paths(
         for parent in parents:
             try:
                 parent_blob = git.read_blob(parent, path)
-            except Exception:
+            except Exception:  # noqa: S112 -- best-effort ancestry check: an unreadable parent blob just does not match
                 continue
             if parent_blob == new_blob:
                 allowed = True
@@ -1390,7 +1395,7 @@ class LocalOperationRunner:
         elif isinstance(outcome, InvalidProfile):
             detail = outcome.detail
         else:  # pragma: no cover - the parser's outcome set is closed
-            raise AssertionError(
+            raise AssertionError(  # noqa: TRY004 -- closed outcome set: an internal invariant, not a caller type error
                 f"unexpected profile outcome {type(outcome).__name__}"
             )
         self._profile_error = f"invalid Project Profile at {searched}: {detail}"

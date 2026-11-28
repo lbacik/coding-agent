@@ -316,7 +316,7 @@ def test_nodes_require_a_workflow_context(ledger: RunLedger) -> None:
         defaults_routes=_defaults(),
     )
     graph = build_workflow_graph(workflow)
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 -- asserts only that the bad input fails, whatever the graph raises
         graph.invoke({"attempt_id": "w#1/1", "counts": {}})
 
 
