@@ -805,7 +805,7 @@ def run_validate_command(
         results = run_validation_contract(profile, context)
         # A list comprehension, not `all(... for ...)`: every command must be
         # printed, not just those up to the first failure.
-        ok = all([_print_command_result(result) for result in results])
+        ok = all([_print_command_result(result) for result in results])  # noqa: C419 -- list forces every print; a generator would short-circuit
 
     if ok:
         print("validate: all commands passed")

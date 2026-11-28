@@ -188,9 +188,8 @@ def _check_tree(node: Node, path: str) -> None:
         children: list[Node] = list(node.value)
         for index, child in enumerate(children):
             _check_tree(child, f"{path}[{index}]" if path else f"[{index}]")
-    elif isinstance(node, ScalarNode):
-        if _is_custom_tag(node.tag):
-            raise WorkflowConfigError(path if path else "(root)", "custom tags are not allowed")
+    elif isinstance(node, ScalarNode) and _is_custom_tag(node.tag):
+        raise WorkflowConfigError(path if path else "(root)", "custom tags are not allowed")
 
 
 def _strict_load(text: str) -> Any:

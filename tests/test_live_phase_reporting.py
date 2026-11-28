@@ -526,14 +526,11 @@ def test_production_attempt_writes_live_transcript_into_archive(
         entries=list(shown["manifest"]),
         fileobj=buffer,
     )
-    reader = tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r")
-    try:
+    with tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r") as reader:
         member = reader.getmember("transcript.jsonl")
         data = reader.extractfile(member)
         assert data is not None
         assert data.read() == live_bytes
-    finally:
-        reader.close()
 
 
 def test_production_attempt_without_archive_still_writes_transcript(

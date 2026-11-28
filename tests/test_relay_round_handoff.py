@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
+from support.fake_step_tracker import FakeStepTracker
+from support.markers import terminal_marker_text
 
 from coding_agent.inputs.claim import (
     ClaimConfig,
@@ -57,9 +60,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration
-from support.fake_step_tracker import FakeStepTracker
-from support.markers import terminal_marker_text
 
 NUMBER = 7
 SENDER_ATTEMPT = "triage#7/1"
@@ -287,7 +287,7 @@ def _publish_receiver_round(
     attempt_id: str,
 ) -> RoundHandoffOffer:
     """Decide and publish the relayed Attempt's ``no-changes`` round live."""
-    import coding_agent.worker.attempt_run as attempt_run
+    from coding_agent.worker import attempt_run
 
     ledger.open_step_execution(attempt_id, "work", 1)
     ledger.end_step_execution(

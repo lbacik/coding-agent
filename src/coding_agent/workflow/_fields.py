@@ -259,8 +259,12 @@ def schema_properties(
             continue
         prop = fragment_for(desc)
         prop["description"] = desc.description
-        if not desc.required and desc.schema_default:
-            if default is not MISSING and default is not None:
+        if (
+            not desc.required
+            and desc.schema_default
+            and default is not MISSING
+            and default is not None
+        ):
                 prop["default"] = default
         props[rest] = prop
     return props

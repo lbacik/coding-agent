@@ -516,8 +516,8 @@ def test_activation_binds_no_new_tool_and_subagents_stay_read_only(
     )
 
     step = _agent_step("tdd")
-    deps = _deps(_facts(), ScriptedModel([]), workspace, tmp_path,
-                 activation_registry=registry)
+    _unused_deps = _deps(_facts(), ScriptedModel([]), workspace, tmp_path,
+                         activation_registry=registry)
     names = bound_tool_names(step)
     assert ACTIVATION_TOOL_NAME in names
     assert "commit" not in " ".join(names)

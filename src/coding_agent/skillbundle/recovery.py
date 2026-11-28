@@ -97,12 +97,12 @@ def _check_core_paths(record: Mapping[str, object], attempt_id: str) -> None:
     """
     prompts = record.get("prompts")
     if isinstance(prompts, Mapping):
-        for locator in prompts.keys():
+        for locator in prompts:
             if not isinstance(locator, str) or not locator:
                 raise ArchiveRecoveryRefused(
                     attempt_id, "incompatible-core", f"bad prompt locator {locator!r}"
                 )
-            if locator.startswith("/") or locator.startswith("\\"):
+            if locator.startswith(("/", "\\")):
                 raise ArchiveRecoveryRefused(
                     attempt_id, "escaping-core", f"prompt locator {locator!r} escapes"
                 )
@@ -136,7 +136,7 @@ def _check_core_paths(record: Mapping[str, object], attempt_id: str) -> None:
                         raise ArchiveRecoveryRefused(
                             attempt_id, "incompatible-core", f"bad component path {path!r}"
                         )
-                    if path.startswith("/") or path.startswith("\\"):
+                    if path.startswith(("/", "\\")):
                         raise ArchiveRecoveryRefused(
                             attempt_id, "escaping-core", f"component path {path!r} escapes"
                         )

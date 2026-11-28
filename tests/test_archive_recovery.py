@@ -338,7 +338,7 @@ def test_recovery_uses_pinned_labels_not_current_file(tmp_path: Path) -> None:
 def test_validate_returns_required_blobs(tmp_path: Path) -> None:
     """The validator proves the archive holds what finalisation needs."""
     prompt_texts, deliveries, components, members = _startup_bytes()
-    ledger, store, tracker, claimed = _claim_with_components(
+    ledger, store, _tracker, claimed = _claim_with_components(
         tmp_path,
         prompt_texts=prompt_texts,
         members=members,
@@ -462,7 +462,7 @@ def test_symlinked_blob_refuses(tmp_path: Path) -> None:
     )
     try:
         archive = _archive_for(tmp_path, claimed.attempt_id)
-        stored = ledger.get_attempt(claimed.attempt_id)
+        _stored = ledger.get_attempt(claimed.attempt_id)
         blobs = ensure_archive_for_recovery(ledger=ledger, attempt_id=claimed.attempt_id)
         first_digest = next(iter(blobs.keys()))
         target = archive / "content" / first_digest
@@ -486,7 +486,7 @@ def test_symlinked_blob_refuses(tmp_path: Path) -> None:
 def test_escaping_core_refuses(tmp_path: Path) -> None:
     """A core with an escaping component path refuses."""
     prompt_texts, deliveries, components, members = _startup_bytes()
-    ledger, store, tracker, claimed = _claim_with_components(
+    ledger, store, _tracker, claimed = _claim_with_components(
         tmp_path,
         prompt_texts=prompt_texts,
         members=members,
@@ -529,7 +529,7 @@ def test_escaping_core_refuses(tmp_path: Path) -> None:
 def test_core_digest_mismatch_refuses(tmp_path: Path) -> None:
     """A tampered core digest refuses; current files never repair it."""
     prompt_texts, deliveries, components, members = _startup_bytes()
-    ledger, store, tracker, claimed = _claim_with_components(
+    ledger, store, _tracker, claimed = _claim_with_components(
         tmp_path,
         prompt_texts=prompt_texts,
         members=members,
@@ -557,7 +557,7 @@ def test_core_digest_mismatch_refuses(tmp_path: Path) -> None:
 def test_reference_index_mismatch_refuses(tmp_path: Path) -> None:
     """A reference index that disagrees with the record refuses."""
     prompt_texts, deliveries, components, members = _startup_bytes()
-    ledger, store, tracker, claimed = _claim_with_components(
+    ledger, store, _tracker, claimed = _claim_with_components(
         tmp_path,
         prompt_texts=prompt_texts,
         members=members,
@@ -586,7 +586,7 @@ def test_reference_index_mismatch_refuses(tmp_path: Path) -> None:
 def test_incompatible_version_refuses(tmp_path: Path) -> None:
     """A record with another version is incompatible, never converted."""
     prompt_texts, deliveries, components, members = _startup_bytes()
-    ledger, store, tracker, claimed = _claim_with_components(
+    ledger, store, _tracker, claimed = _claim_with_components(
         tmp_path,
         prompt_texts=prompt_texts,
         members=members,
@@ -675,7 +675,7 @@ def test_direct_settlement_entry_still_validates(tmp_path: Path) -> None:
     )
     try:
         archive = _archive_for(tmp_path, claimed.attempt_id)
-        stored = ledger.get_attempt(claimed.attempt_id)
+        _stored = ledger.get_attempt(claimed.attempt_id)
         first_digest = next(
             iter(
                 ensure_archive_for_recovery(
@@ -713,7 +713,7 @@ def test_recovery_halt_names_attempt_and_fault(tmp_path: Path) -> None:
     )
     try:
         archive = _archive_for(tmp_path, claimed.attempt_id)
-        stored = ledger.get_attempt(claimed.attempt_id)
+        _stored = ledger.get_attempt(claimed.attempt_id)
         first_digest = next(
             iter(
                 ensure_archive_for_recovery(

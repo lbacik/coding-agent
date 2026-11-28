@@ -240,7 +240,7 @@ def hard_handoff_note(
             )
         evidence = facts.get("evidence")
         if isinstance(evidence, Mapping) and evidence:
-            keys = sorted(str(key) for key in evidence.keys())[:50]
+            keys = sorted(str(key) for key in evidence)[:50]
             lines.append(f"Evidence: {', '.join(keys)}")
         spend = facts.get("spend")
         if isinstance(spend, Mapping) and spend:

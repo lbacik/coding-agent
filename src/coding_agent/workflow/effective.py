@@ -834,9 +834,10 @@ def _is_valid_steps_section(value: object) -> bool:
         if not _is_valid_thresholds_section(entry.get("context_thresholds")):
             return False
         agent = entry.get("agent")
-        if isinstance(agent, Mapping):
-            if not _is_valid_advisor_declaration(agent.get("advisor")):
-                return False
+        if isinstance(agent, Mapping) and not _is_valid_advisor_declaration(
+            agent.get("advisor")
+        ):
+            return False
     return True
 
 

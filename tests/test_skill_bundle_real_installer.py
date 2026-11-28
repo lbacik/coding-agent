@@ -491,7 +491,7 @@ def test_real_fresh_install_two_sources(
         assert content["algorithm"] == SKILL_TREE_ALGORITHM_V2
         assert content["sourceHash"] == content["installedHash"]
     implement_files = {f["path"]: f for f in by_name["implement"]["files"]}
-    assert set(["SKILL.md", ".hidden-notes", "docs/guide.md", "tools/run.sh"]) <= set(
+    assert {"SKILL.md", ".hidden-notes", "docs/guide.md", "tools/run.sh"} <= set(
         implement_files
     )
     assert implement_files["tools/run.sh"]["executable"] is True

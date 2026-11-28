@@ -176,13 +176,13 @@ def test_draft_included_where_configured() -> None:
 
 def test_filters_narrow_never_authorise() -> None:
     """INP-10: ``require-all``, ``require-any`` and ``exclude`` narrow."""
-    base = dict(
-        selection_label="agent:implement",
-        label_authorised=True,
-        blocker_open=False,
-        claim_in_force=False,
-        target_repo="octocat/sandbox",
-    )
+    base = {
+        "selection_label": "agent:implement",
+        "label_authorised": True,
+        "blocker_open": False,
+        "claim_in_force": False,
+        "target_repo": "octocat/sandbox",
+    }
     assert (
         exclusion_reason(
             _candidate(labels=("agent:implement", "small"),

@@ -1130,7 +1130,7 @@ def _figures_for_attempt(
         "cost_usd": _figure_generic(
             usage.get("cost_usd"),
             "usd",
-            basis="estimated" if estimated_reason is not None else "estimated",
+            basis="estimated",
             reason=estimated_reason,
         ),
         "tool_calls": tool_fig,

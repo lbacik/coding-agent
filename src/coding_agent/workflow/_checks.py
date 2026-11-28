@@ -2181,8 +2181,11 @@ def validate_defaults(
                         f"runtime-reserved {key!r} cannot route directly to `{category}`",
                     )
                     continue
-            elif parsed.step is not None and steps_raw is not None:
-                if parsed.step not in steps_raw:
+            elif (
+                parsed.step is not None
+                and steps_raw is not None
+                and parsed.step not in steps_raw
+            ):
                     problems.add(
                         f"{workflow_where}.defaults.routes.{key}",
                         f"unknown target {parsed.step!r}",
@@ -2713,9 +2716,9 @@ def check_limit_exceeded_acyclic(
     Runs over the typed ``Workflow`` and its effective Routes.
     """
     routes = {sid: workflow.effective_routes(sid) for sid in workflow.steps}
-    for step_id in routes:
+    for step_id, route in routes.items():
         chain = [step_id]
-        target = routes[step_id].get("limit-exceeded")
+        target = route.get("limit-exceeded")
         current = target.step if target is not None else None
         while isinstance(current, str):
             if current in chain:
@@ -3600,7 +3603,7 @@ def validate_configuration_text(
         if workflow.round_handoff is not None
     }
     if pickup_labels:
-        claimed_selection = set(selection_labels.values())
+        _claimed_selection = set(selection_labels.values())
         for wid, pickup in pickup_labels.items():
             for owner_id, owned in selection_labels.items():
                 if pickup == owned:

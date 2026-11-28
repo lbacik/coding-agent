@@ -100,7 +100,7 @@ def _is_source_identity(value: object) -> bool:
 def _is_rel_path(value: object) -> bool:
     if not isinstance(value, str) or not value:
         return False
-    if value.startswith("/") or value.startswith("\\"):
+    if value.startswith(("/", "\\")):
         return False
     if ".." in value.split("/"):
         return False

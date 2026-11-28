@@ -39,22 +39,22 @@ def _junit_report(cases: dict[str, bool]) -> str:
 
 
 def _profile(**overrides: object) -> ProjectProfile:
-    base: dict[str, object] = dict(
-        schema=2,
-        language="python",
-        working_directory=".",
-        toolchain=Toolchain(runtime="python", version="3.13", package_manager="uv"),
-        bootstrap="uv sync --frozen",
-        test_all="uv run pytest -q --junit-xml={evidence_dir}/test_all.xml",
-        test_targeted="uv run pytest -q --junit-xml={evidence_dir}/test_targeted.xml {path}",
-        evidence=Evidence(
+    base: dict[str, object] = {
+        "schema": 2,
+        "language": "python",
+        "working_directory": ".",
+        "toolchain": Toolchain(runtime="python", version="3.13", package_manager="uv"),
+        "bootstrap": "uv sync --frozen",
+        "test_all": "uv run pytest -q --junit-xml={evidence_dir}/test_all.xml",
+        "test_targeted": "uv run pytest -q --junit-xml={evidence_dir}/test_targeted.xml {path}",
+        "evidence": Evidence(
             format="junit-xml",
             test_all="{evidence_dir}/test_all.xml",
             test_targeted="{evidence_dir}/test_targeted.xml",
         ),
-        checks=(),
-        services=(),
-    )
+        "checks": (),
+        "services": (),
+    }
     base.update(overrides)
     return ProjectProfile(**base)  # type: ignore[arg-type]
 

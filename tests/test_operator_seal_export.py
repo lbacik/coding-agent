@@ -199,8 +199,7 @@ def test_export_sealed_tar_manifest_first(tmp_path: Path) -> None:
         )
         assert contract_documents.validate_export_manifest(document) == []
         raw = _export_tar_bytes(archive, document, entries)
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             members = reader.getmembers()
             assert members[0].name == "manifest.json"
             assert raw[:2] != b"\x1f\x8b"
@@ -224,8 +223,6 @@ def test_export_sealed_tar_manifest_first(tmp_path: Path) -> None:
                 assert manifest_by_path[relative]["sha256"] == hashlib.sha256(
                     content
                 ).hexdigest()
-        finally:
-            reader.close()
     finally:
         store.close()
         ledger.close()
@@ -259,12 +256,9 @@ def test_export_path_filters_and_unknown_is_not_found(tmp_path: Path) -> None:
         assert contract_documents.validate_export_manifest(document) == []
         assert [entry["path"] for entry in document["files"]] == ["a.txt"]
         raw = _export_tar_bytes(archive, document, filtered)
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             names = reader.getnames()
             assert names == ["manifest.json", "a.txt"]
-        finally:
-            reader.close()
         assert (
             attempt_archives.filter_manifest_entries(
                 list(shown["manifest"]), ["missing.txt"]
@@ -305,8 +299,7 @@ def test_unsealed_export_stays_readable(tmp_path: Path) -> None:
         )
         assert contract_documents.validate_export_manifest(document) == []
         raw = _export_tar_bytes(archive, document, entries)
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             names = reader.getnames()
             assert names[0] == "manifest.json"
             assert "notes.txt" in names
@@ -318,8 +311,6 @@ def test_unsealed_export_stays_readable(tmp_path: Path) -> None:
             assert manifest_doc["attempt"]["attempt_id"] == "#7/1"
             assert manifest_doc["attempt"]["sealed"] is False
             assert manifest_doc["attempt"]["sealed_at"] is None
-        finally:
-            reader.close()
         assert not (archive / "manifest.json").exists()
         shown2 = attempt_archives.show_attempt(
             ledger_path=tmp_path / "run-ledger.sqlite3",
@@ -364,27 +355,21 @@ def _check_export_members(raw: bytes, attempt_id: str) -> dict[str, Any]:
     member in size and sha256.
     """
     assert contract_producer_suite._check_export_stream(raw, attempt_id) == []
-    reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-    try:
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
         assert reader.getnames()[0] == "manifest.json"
         manifest_raw = reader.extractfile(reader.getmember("manifest.json"))
         assert manifest_raw is not None
         manifest_doc: dict[str, Any] = json.loads(
             manifest_raw.read().decode("utf-8")
         )
-    finally:
-        reader.close()
     assert contract_documents.validate_export_manifest(manifest_doc) == []
     assert manifest_doc["contract"] == agentctl.CONTRACT_VERSION
     assert manifest_doc["attempt"]["attempt_id"] == attempt_id
     members: dict[str, bytes] = {}
-    archive = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-    try:
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as archive:
         for member in archive:
             extracted = archive.extractfile(member)
             members[member.name] = extracted.read() if extracted is not None else b""
-    finally:
-        archive.close()
     files = manifest_doc["files"]
     assert isinstance(files, list)
     assert sorted(set(members) - {"manifest.json"}) == sorted(
@@ -541,11 +526,8 @@ def test_agentctl_export_streams_tar_first_member_manifest(
         assert code == 0
         raw = buffer.getvalue()
         assert len(raw) > 0
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             assert reader.getnames()[0] == "manifest.json"
-        finally:
-            reader.close()
     finally:
         store.close()
         ledger.close()
@@ -607,8 +589,7 @@ def test_agentctl_export_streams_through_pipe(
         os.close(read_fd)
         raw = b"".join(chunks)
         assert len(raw) > 0
-        reader = tarfile.open(fileobj=io.BytesIO(raw), mode="r")
-        try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as reader:
             names = reader.getnames()
             assert names[0] == "manifest.json"
             assert "a.txt" in names
@@ -616,8 +597,6 @@ def test_agentctl_export_streams_through_pipe(
             data = reader.extractfile(member)
             assert data is not None
             assert data.read() == b"hello"
-        finally:
-            reader.close()
     finally:
         store.close()
         ledger.close()

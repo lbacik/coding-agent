@@ -20,7 +20,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
 from support.effective_config import full_effective_configuration
@@ -1481,10 +1481,7 @@ class _FlakyCommentTracker(FakeStepTracker):
         return super().post_comment(number, input_type, body, marker)
 
 
-_SeededTrackerT = TypeVar("_SeededTrackerT", bound=FakeStepTracker)
-
-
-def _issue_tracker_with(
+def _issue_tracker_with[_SeededTrackerT: FakeStepTracker](
     flaky: _SeededTrackerT, *numbers_and_dates: tuple[int, str]
 ) -> _SeededTrackerT:
     """Seed ``flaky`` with labelled issue inputs like :func:`_tracker_with`."""

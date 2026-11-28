@@ -283,7 +283,7 @@ def test_ready_reached_only_after_recovery_settles(
         ).fetchall()
     finally:
         connection.close()
-    assert [str(row[0]) for row in rows][0] == "ready"
+    assert next(str(row[0]) for row in rows) == "ready"
 
 
 # --- Halts --------------------------------------------------------------------

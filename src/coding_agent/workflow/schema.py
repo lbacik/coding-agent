@@ -299,7 +299,7 @@ class ModelDecl:
         required=True,
         description="The environment-variable name holding the key.",
     )
-    prices: ModelPrices = described(
+    prices: ModelPrices = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "prices-usd-per-mtok",
         "custom",
         required=True,
@@ -747,7 +747,7 @@ class WorkflowStep:
     """One Workflow Step: exactly one executor plus the control keys (§2.3)."""
 
     id: str
-    agent: Agent | None = described(
+    agent: Agent | None = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "agent",
         "custom",
         required=False,
@@ -778,7 +778,7 @@ class WorkflowStep:
         ),
         default=1,
     )
-    limits: dict[str, float] = described(
+    limits: dict[str, float] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "limits",
         "custom",
         required=False,
@@ -796,7 +796,7 @@ class WorkflowStep:
         schema={"type": "boolean"},
         default=False,
     )
-    context_thresholds: ContextThresholds | None = described(
+    context_thresholds: ContextThresholds | None = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "context-thresholds",
         "custom",
         required=False,
@@ -807,7 +807,7 @@ class WorkflowStep:
         ),
         default=None,
     )
-    routes: dict[str, RouteTarget] = described(
+    routes: dict[str, RouteTarget] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "routes",
         "custom",
         required=True,
@@ -878,13 +878,13 @@ class Workflow:
         ),
         schema={"type": "string", "pattern": ID_PATTERN},
     )
-    input: InputDecl = described(
+    input: InputDecl = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "input",
         "custom",
         required=True,
         description="Which Workflow Inputs the Worker selects.",
     )
-    ceiling: AttemptCeiling = described(
+    ceiling: AttemptCeiling = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "limits",
         "custom",
         required=True,
@@ -900,7 +900,7 @@ class Workflow:
         ),
         default=DEFAULT_MAX_PARALLEL_SUBAGENTS,
     )
-    outcomes: dict[str, tuple[str, ...]] = described(
+    outcomes: dict[str, tuple[str, ...]] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "outcomes",
         "custom",
         required=False,
@@ -925,7 +925,7 @@ class Workflow:
         default=1,
     )
     defaults_routes: dict[str, RouteTarget] = field(default_factory=dict)
-    round_handoff: RoundHandoffConfig | None = described(
+    round_handoff: RoundHandoffConfig | None = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "round-handoff",
         "custom",
         required=False,
@@ -936,7 +936,7 @@ class Workflow:
         ),
         default=None,
     )
-    steps: dict[str, WorkflowStep] = described(
+    steps: dict[str, WorkflowStep] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "steps",
         "custom",
         required=True,

@@ -1037,7 +1037,7 @@ def run_subagent(
                 signal="cut-short",
                 end_context=compared,
             )
-        response_index += 1
+        response_index += 1  # noqa: SIM113 -- counts accepted responses only; early returns above skip it, so it is not the loop index
         # Anchor this conversation on the accepted response where it reports
         # complete usage; a response without usage leaves the anchor untouched.
         state.note_response(

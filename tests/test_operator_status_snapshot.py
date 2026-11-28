@@ -117,9 +117,7 @@ def test_current_attempt_shows_native_id_phase_and_fresh_activity(
             ledger.attempt_opened_at("#40/1")
         )
         assert str(current["started_at"]).endswith("Z")
-        activity = datetime.fromisoformat(
-            str(current["last_activity_at"]).replace("Z", "+00:00")
-        )
+        activity = datetime.fromisoformat(str(current["last_activity_at"]))
         assert before - activity < timedelta(seconds=120)
         assert activity <= after
         assert str(current["observed_at"]).endswith("Z")
@@ -849,9 +847,7 @@ def test_status_shows_current_attempt_while_model_blocked(
         # The live ``claim`` phase is not native and no Step Execution has
         # opened yet: the generic v1 shape echoes the live phase.
         assert current["native_phase"] == "claim"
-        activity = datetime.fromisoformat(
-            str(current["last_activity_at"]).replace("Z", "+00:00")
-        )
+        activity = datetime.fromisoformat(str(current["last_activity_at"]))
         assert datetime.now(UTC) - activity < timedelta(seconds=120)
         assert current["budget"]["enforced_tokens"] == "effective"
         assert {entry["name"] for entry in current["budget"]["limits"]} == {

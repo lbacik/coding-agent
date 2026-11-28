@@ -272,7 +272,7 @@ def _mutating_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
 def test_inventory_hidden_nested_overlay_not_delivered_are_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config, policy, bundle_dir, home, _ = _mutating_member(tmp_path, monkeypatch)
+    _config, _policy, bundle_dir, _home, _ = _mutating_member(tmp_path, monkeypatch)
     manifest = json.loads((bundle_dir / "manifest.json").read_bytes())
     paths = {str(f["path"]) for f in manifest["artifacts"][0]["files"]}
     assert {".hidden", "docs/nested.md", "agents/openai.yaml", "data/blob.bin"} <= paths
@@ -498,7 +498,7 @@ def test_wrong_source_and_missing_provenance_refuse(
 ) -> None:
     _with_env(monkeypatch)
     stored = DeclaredMember(name="alpha", source=SOURCE_A, commit=COMMIT_A)
-    config, policy, bundle_dir, home = _setup(tmp_path, [stored])
+    _config, _policy, bundle_dir, home = _setup(tmp_path, [stored])
     # Wrong source: declaration names another identity but provenance disagrees.
     wrong = DeclaredMember(name="alpha", source=SOURCE_B, commit=COMMIT_A)
     config_wrong = tmp_path / "workflow-wrong.yml"

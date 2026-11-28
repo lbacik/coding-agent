@@ -218,7 +218,7 @@ def _is_idempotent_request(method: str, path: str) -> bool:
     """
     if method in ("GET", "DELETE"):
         return True
-    return bool(method == "POST" and (path.endswith("/labels") or path.endswith("/assignees")))
+    return bool(method == "POST" and path.endswith(("/labels", "/assignees")))
 
 
 def request_with_retry(

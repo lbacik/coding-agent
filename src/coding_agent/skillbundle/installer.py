@@ -1078,7 +1078,7 @@ class FakeInstallerAdapter(InstallerAdapter):
         )
         effective_commit = resolved_commit
         if self.report_mode == "stale":
-            for (_src, _ref), candidate in self.resolutions.items():
+            for candidate in self.resolutions.values():
                 if candidate != resolved_commit:
                     effective_commit = candidate
                     break

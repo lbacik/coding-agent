@@ -489,7 +489,7 @@ def test_drift_keeps_pull_request_and_lists_it(ledger: RunLedger) -> None:
     _open_attempt(ledger)
     marker = _pr_marker()
     body = f"implementing\n{format_attempt_marker(marker)}"
-    opened = tracker.open_pull_request(
+    _opened = tracker.open_pull_request(
         title="t", head_branch="agent/branch", base_branch="main", body=body,
         marker=marker,
     )

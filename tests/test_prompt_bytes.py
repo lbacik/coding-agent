@@ -338,7 +338,7 @@ def test_read_prompt_text_rechecks_containment_every_run(
     _with_env(monkeypatch)
     (tmp_path / "policy.md").write_text("ok", encoding="utf-8")
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
-    cfg, faults = load_config(config)
+    cfg, _faults = load_config(config)
     assert cfg is not None
     workflow = cfg.workflows["review"]
     # Swap the validated file for an escaping symlink after validation.
@@ -364,7 +364,7 @@ def test_read_prompt_text_refuses_invalid_utf8_without_contents(
     _with_env(monkeypatch)
     secret = "SECRET-BYTES-MUST-NOT-APPEAR-4b1c"
     (tmp_path / "policy.md").write_bytes(secret.encode("utf-8") + b"\xff")
-    config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
+    _config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
 
     with pytest.raises(OSError) as excinfo:
         read_prompt_text(tmp_path, "policy.md")

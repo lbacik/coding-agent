@@ -846,7 +846,7 @@ def _origin_for_conversation(conversation: str) -> str:
     unit-test default — reads ``main``. No ``handoff`` origin is ever
     produced.
     """
-    if conversation.startswith("subagent:") or conversation.startswith("advisor:"):
+    if conversation.startswith(("subagent:", "advisor:")):
         return "subagent"
     return "main"
 

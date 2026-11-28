@@ -692,10 +692,7 @@ class OperatorListener:
         try:
             os.chmod(directory, 0o700)
         except PermissionError as exc:
-            try:
-                actual_uid = os.stat(directory).st_uid
-            except OSError:
-                raise
+            actual_uid = os.stat(directory).st_uid
             expected_uid = os.geteuid()
             if actual_uid != expected_uid:
                 raise PermissionError(

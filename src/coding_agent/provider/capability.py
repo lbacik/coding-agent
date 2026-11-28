@@ -396,20 +396,18 @@ def assert_provider_capability(
         report = ProviderCapabilityReport(
             pin_key=pin.key,
             ran_at=ran_at,
-            checks=tuple(
-                [
-                    CapabilityCheck(
-                        check=CHECK_PRICE,
-                        gating=True,
-                        outcome=OUTCOME_REFUSED,
-                        evidence=f"no Price Table entry for pinned model {pin.key!r}",
-                    ),
-                    _not_run(CHECK_TOOL_CALL_AUTO),
-                    _not_run(CHECK_TOOL_CALL_FORCED, gating=False),
-                    _not_run(CHECK_USAGE),
-                    _not_run(CHECK_IDENTITY),
-                    _not_run(CHECK_EFFORT),
-                ]
+            checks=(
+                CapabilityCheck(
+                    check=CHECK_PRICE,
+                    gating=True,
+                    outcome=OUTCOME_REFUSED,
+                    evidence=f"no Price Table entry for pinned model {pin.key!r}",
+                ),
+                _not_run(CHECK_TOOL_CALL_AUTO),
+                _not_run(CHECK_TOOL_CALL_FORCED, gating=False),
+                _not_run(CHECK_USAGE),
+                _not_run(CHECK_IDENTITY),
+                _not_run(CHECK_EFFORT),
             ),
         )
         raise ProviderCapabilityRefused(

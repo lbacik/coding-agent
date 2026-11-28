@@ -602,7 +602,7 @@ def _write_claim_writes(
     ``CLAIM_KIND``, and records both receipts through the shared helper.
     The single intent → write → receipt path both lanes share.
     """
-    assign_key = step_effect_key(attempt, CLAIM_STEP, CLAIM_EXECUTION, ASSIGN_ORDINAL)
+    _assign_key = step_effect_key(attempt, CLAIM_STEP, CLAIM_EXECUTION, ASSIGN_ORDINAL)
     ledger.record_step_effect_intent(
         attempt,
         CLAIM_STEP,

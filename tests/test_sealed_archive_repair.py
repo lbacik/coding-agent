@@ -122,8 +122,7 @@ def _verify_export_files(
     attempt_archives.write_export_tar(
         archive_dir=archive, document=document, entries=entries, fileobj=buffer
     )
-    reader = tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r")
-    try:
+    with tarfile.open(fileobj=io.BytesIO(buffer.getvalue()), mode="r") as reader:
         assert reader.getnames()[0] == "manifest.json"
         for entry in entries:
             member = reader.getmember(str(entry["path"]))
@@ -132,8 +131,6 @@ def _verify_export_files(
             content = data.read()
             assert len(content) == int(entry["size"])
             assert hashlib.sha256(content).hexdigest() == str(entry["sha256"])
-    finally:
-        reader.close()
     return document
 
 

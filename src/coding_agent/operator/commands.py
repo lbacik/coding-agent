@@ -609,7 +609,7 @@ def _parse_stored_moment(value: Any) -> datetime | None:
     if value is None:
         return None
     try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(str(value))
     except (TypeError, ValueError):
         return None
     if moment.tzinfo is None:

@@ -489,7 +489,7 @@ def test_invalid_inputs_exit_nonzero(
 ) -> None:
     """Unreadable config, missing member and bad policy each refuse."""
     members = [DeclaredMember(name="alpha", source=SOURCE_A, commit=COMMIT_A)]
-    config, policy, _, home = _setup(tmp_path, members)
+    config, _policy, _, home = _setup(tmp_path, members)
     missing_config = tmp_path / "nope.yml"
     assert (
         cli_main(

@@ -379,7 +379,7 @@ def test_unknown_annotation_kind_is_refused(
 ) -> None:
     """Only `ai-assisted` and `hard` spell the annotation kind."""
     _without_env(monkeypatch)
-    note = "" if kind != "soft" else ""
+    note = ""
     routes = (
         "        routes:\n"
         f"          pushed: {{end: unfinished, round-handoff: {{kind: {kind}{note}}}}}\n"
