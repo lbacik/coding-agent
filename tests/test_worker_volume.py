@@ -261,9 +261,8 @@ def test_a_second_holder_of_the_same_state_directory_is_refused(
 
 def test_the_lock_is_released_by_its_context_manager(tmp_path: Path) -> None:
     """The ``with`` form releases, so ``run_worker``'s early refusals unlock."""
-    with acquire_volume_lock(tmp_path / "state"):
-        with pytest.raises(VolumeLockHeld):
-            acquire_volume_lock(tmp_path / "state")
+    with acquire_volume_lock(tmp_path / "state"), pytest.raises(VolumeLockHeld):
+        acquire_volume_lock(tmp_path / "state")
     acquired = acquire_volume_lock(tmp_path / "state")
     acquired.release()
 

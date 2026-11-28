@@ -63,12 +63,12 @@ from coding_agent.inputs.errors import (
 )
 
 __all__ = [
-    "CredentialFailure",
-    "GitHubFailure",
-    "HostFailure",
     "INITIAL_BACKOFF_SECONDS",
     "MAX_IN_PLACE_ATTEMPTS",
     "MAX_IN_PLACE_WAIT_SECONDS",
+    "CredentialFailure",
+    "GitHubFailure",
+    "HostFailure",
     "PermissionRefusal",
     "RateLimitExhausted",
     "classify_github_failure",

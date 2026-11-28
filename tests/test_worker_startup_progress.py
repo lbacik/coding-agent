@@ -19,7 +19,6 @@ from support.fake_step_tracker import FakeStepTracker
 from support.scripted_model import ScriptedModel
 from worker_fakes import WorkerFakes, make_worker_ports
 
-import coding_agent.worker.supervisor as supervisor
 from coding_agent.identity.startup import Identity, StartupCheckFailed
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.capability import ProviderCapabilityRefused
@@ -28,6 +27,7 @@ from coding_agent.skillbundle.deployment import (
     RunVerificationRefusal,
     VerifiedRunInputs,
 )
+from coding_agent.worker import supervisor
 from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 
 IDENTITY = Identity(account_id=999, login="coding-agent")
@@ -439,7 +439,7 @@ def test_worker_startup_never_runs_the_write_probing_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`agent preflight` stays an operator command, never a startup action."""
-    import coding_agent.preflight.probes as probes
+    from coding_agent.preflight import probes
 
     def _forbidden(*args: object, **kwargs: object) -> object:
         raise AssertionError("preflight must not run during `agent run` startup")

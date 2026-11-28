@@ -481,8 +481,7 @@ def _run_resume(tokens: list[str], offline: bool) -> int:
 
 def _parse_next_issue(raw: str) -> int | None:
     """The validated priority issue number, or ``None`` where invalid."""
-    if raw.startswith("+"):
-        raw = raw[1:]
+    raw = raw.removeprefix("+")
     if not raw.isdigit():
         return None
     try:

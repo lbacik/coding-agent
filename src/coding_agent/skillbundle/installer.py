@@ -303,9 +303,9 @@ def installer_tree_v2_for_files(entries: list[tuple[str, bytes, bool]]) -> str:
     digest.update(b"agent-installer-tree-v2\x00")
     for rel, raw, executable in sorted(entries, key=lambda item: item[0].encode("utf-8")):
         path_bytes = rel.encode("utf-8")
-        digest.update(f"path {len(path_bytes)}\x00".encode("utf-8"))
+        digest.update(f"path {len(path_bytes)}\x00".encode())
         digest.update(path_bytes)
-        digest.update(f"\x00mode {'x' if executable else '-'}\x00content {len(raw)}\x00".encode("utf-8"))
+        digest.update(f"\x00mode {'x' if executable else '-'}\x00content {len(raw)}\x00".encode())
         digest.update(raw)
         digest.update(b"\x00")
     return digest.hexdigest()
@@ -1091,7 +1091,7 @@ class FakeInstallerAdapter(InstallerAdapter):
                         files = seed_files
                         break
             if files is None:
-                files = {"SKILL.md": (f"# {name}\n".encode("utf-8"), False)}
+                files = {"SKILL.md": (f"# {name}\n".encode(), False)}
             record: dict[str, Any] = {
                 "commit": effective_commit,
                 "files": dict(files),

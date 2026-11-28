@@ -249,9 +249,7 @@ def test_archive_module_is_a_leaf() -> None:
         for dependency in sorted(_imported_modules(tree, module)):
             if dependency == LEDGER_PREFIX or dependency.startswith(
                 LEDGER_PREFIX + "."
-            ):
-                offenders.append(f"{module} -> {dependency}")
-            elif dependency in _ARCHIVE_FORBIDDEN:
+            ) or dependency in _ARCHIVE_FORBIDDEN:
                 offenders.append(f"{module} -> {dependency}")
     assert not offenders, (
         "modules reachable from operator.archive that break its leaf shape: "

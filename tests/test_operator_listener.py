@@ -456,7 +456,7 @@ def test_malformed_engine_answer_is_internal(
             while not stop.is_set():
                 try:
                     conn, _ = server.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 except OSError:
                     return

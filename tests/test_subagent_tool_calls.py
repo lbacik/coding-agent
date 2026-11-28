@@ -490,7 +490,6 @@ def test_run_subagent_counts_unknown_calls_not_the_report() -> None:
 
     def _charge(count: int) -> None:
         charged.append(count)
-        return None
 
     model = ScriptedModel(
         [

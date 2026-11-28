@@ -355,7 +355,7 @@ def build_file_tools(workspace_root: Path) -> tuple[BaseTool, ...]:
             return f"Error: start_line {start_line} exceeds total_lines {total_lines}"
         final_line = min(end_line if end_line is not None else total_lines, total_lines)
         numbered: list[str] = []
-        delivered_bytes = len(f"total_lines={total_lines}\n".encode("utf-8"))
+        delivered_bytes = len(f"total_lines={total_lines}\n".encode())
         next_start_line: int | None = None
         for line_number in range(start_line, final_line + 1):
             rendered = f"{line_number}: {lines[line_number - 1]}"

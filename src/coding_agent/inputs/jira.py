@@ -1086,9 +1086,9 @@ def make_probe_transport(
 
 
 __all__ = [
+    "MARKER_PROPERTY_KEY",
     "JiraStartupResult",
     "JiraTracker",
-    "MARKER_PROPERTY_KEY",
     "StepTrackerError",
     "format_jira_marker",
     "jira_issue_tracker",

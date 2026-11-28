@@ -246,7 +246,7 @@ def test_shutdown_after_first_response_stops_step_and_finalises(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 1  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 1
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,
@@ -324,7 +324,7 @@ def test_shutdown_during_subagent_stops_member_and_skips_queued(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 2  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 2
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,
@@ -405,7 +405,7 @@ def test_stop_preempts_ready_subagent_report(
             _ai([_main_report()]),
         ]
     )
-    stopped = lambda: len(model.invocations) >= 2  # noqa: E731
+    stopped = lambda: len(model.invocations) >= 2
     deps = make_agent_step_deps(
         model=model,
         workspace=workspace,

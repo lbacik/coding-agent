@@ -762,7 +762,7 @@ def test_secret_values_and_excluded_markers_stay_out_of_the_core(
     validation digest are not identity: none appears in the canonical bytes."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-secret-value")
     raw = dumps_effective_canonical(_effective_record())
-    assert "sk-ant-test-secret-value".encode("utf-8") not in raw
+    assert b"sk-ant-test-secret-value" not in raw
     for marker in (b"image", b"verification", b"producer", b"validation"):
         assert marker not in raw
 

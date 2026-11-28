@@ -154,7 +154,7 @@ def tree_identity(workspace: Path) -> str:
     except OSError:
         completed = None
     if completed is None or completed.returncode != 0:
-        marker = hashlib.sha256(f"unreadable:{head}".encode("utf-8")).hexdigest()
+        marker = hashlib.sha256(f"unreadable:{head}".encode()).hexdigest()
         return f"dirty:{marker}"
     if not completed.stdout.strip():
         return head
@@ -162,7 +162,7 @@ def tree_identity(workspace: Path) -> str:
     material = "\0".join(
         f"{path}\0{digests.get(path)}" for path in sorted(digests)
     )
-    digest = hashlib.sha256(f"{head}\0{material}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{head}\0{material}".encode()).hexdigest()
     return f"dirty:{digest}"
 
 

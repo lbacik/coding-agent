@@ -110,7 +110,7 @@ def _with_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _expect_of(fixture: Path) -> str:
-    match = re.search(r"^# expect: (.+)$", fixture.read_text(encoding="utf-8"), re.M)
+    match = re.search(r"^# expect: (.+)$", fixture.read_text(encoding="utf-8"), re.MULTILINE)
     assert match is not None, f"{fixture.name} carries no '# expect:' line"
     return match.group(1)
 

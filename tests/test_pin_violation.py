@@ -529,7 +529,7 @@ def test_probe_mismatch_refuses_startup_with_no_attempt_opened(
 
         def bind_tools(
             self, tools: Any, tool_choice: str | None = None
-        ) -> "_ProbeModel":
+        ) -> _ProbeModel:
             return self
 
         def invoke(self, input: Any, **kwargs: Any) -> BaseMessage:
@@ -581,7 +581,7 @@ def test_probe_match_still_passes() -> None:
 
         def bind_tools(
             self, tools: Any, tool_choice: str | None = None
-        ) -> "_ProbeModel":
+        ) -> _ProbeModel:
             return self
 
         def invoke(self, input: Any, **kwargs: Any) -> BaseMessage:

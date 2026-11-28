@@ -562,7 +562,7 @@ class SubagentResult:
     to unknown tool names (§11.5 counts at request time) and including a batch
     whose crossing stopped the run (§11.5 still counts the requested calls).
     """
-    limit_fact: "LimitFact | None" = None
+    limit_fact: LimitFact | None = None
     """The tool-call crossing fact where a batch crossed a limit, else ``None``.
 
     Carried back to the spawn group so the calling Step Execution can end
@@ -882,7 +882,7 @@ def run_subagent(
         )
 
     billable_total = 0
-    tool_crossing: "LimitFact | None" = None
+    tool_crossing: LimitFact | None = None
     started = time.monotonic()
     """This run's start: every returned result carries the elapsed duration."""
 
@@ -890,7 +890,7 @@ def run_subagent(
         current: list[BaseMessage],
         reason: SubagentReason,
         *,
-        limit_fact: "LimitFact | None" = None,
+        limit_fact: LimitFact | None = None,
     ) -> SubagentResult:
         return SubagentResult(
             call_id=call_id,
@@ -913,7 +913,7 @@ def run_subagent(
     def _ceiling_result(
         current: list[BaseMessage],
         *,
-        limit_fact: "LimitFact | None" = None,
+        limit_fact: LimitFact | None = None,
     ) -> SubagentResult:
         return _no_report_result(current, "ceiling", limit_fact=limit_fact)
 

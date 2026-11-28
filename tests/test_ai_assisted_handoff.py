@@ -195,7 +195,7 @@ def _remote(
     work_sha: str | None = WORK,
     ancestor: bool = True,
 ) -> None:
-    import coding_agent.worker.attempt_run as attempt_run
+    from coding_agent.worker import attempt_run
 
     def _fake(**kwargs: Any) -> tuple[str | None, str | None, bool]:
         return WORK, work_sha, ancestor

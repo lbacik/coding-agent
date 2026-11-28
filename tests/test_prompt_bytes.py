@@ -318,7 +318,7 @@ def test_read_prompt_text_preserves_crlf_and_non_ascii(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _with_env(monkeypatch)
-    raw = "line one\r\nline two\r\ncafé naïve — ✓\r\n".encode("utf-8")
+    raw = "line one\r\nline two\r\ncafé naïve — ✓\r\n".encode()
     (tmp_path / "policy.md").write_bytes(raw)
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
 
@@ -380,7 +380,7 @@ def test_prompt_file_bytes_reach_model_byte_for_byte(
     from coding_agent.workflow.schema import Agent, WorkflowStep
 
     _with_env(monkeypatch)
-    raw = "first\r\nsecond\r\ncafé ✓\r\n".encode("utf-8")
+    raw = "first\r\nsecond\r\ncafé ✓\r\n".encode()
     (tmp_path / "policy.md").write_bytes(raw)
     config = _write_config(tmp_path, _minimal_config_with_prompts("policy.md"))
     cfg, faults = load_config(config)

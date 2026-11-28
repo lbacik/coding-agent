@@ -32,11 +32,11 @@ positional rule, so all of them are ``custom`` and listed by
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import MISSING, Field, dataclass
 from dataclasses import field as _dc_field
 from dataclasses import fields as _dc_fields
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 GUIDE = "docs/ops/workflow-configuration.md"
 """The operator guide every schema description points at."""

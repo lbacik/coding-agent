@@ -469,7 +469,7 @@ def validate_manifest_object(obj: object) -> tuple[dict[str, Any] | None, list[R
                         else:
                             seen_paths.add(key_bytes)
                         if prev_key is not None and key_bytes < prev_key:
-                            err(fwhere, f"file records must be sorted by UTF-8 path bytes")
+                            err(fwhere, "file records must be sorted by UTF-8 path bytes")
                         prev_key = key_bytes if prev_key is None or key_bytes > prev_key else prev_key
             tree = entry.get("treeSha256")
             if not is_hex64(tree):

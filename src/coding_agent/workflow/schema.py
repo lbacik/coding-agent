@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Union
 
 from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS, MAX_ROUNDS_CAP
 from coding_agent.workflow._fields import GUIDE, ID_PATTERN, described
@@ -567,7 +566,7 @@ class EnumType:
     values: tuple[str, ...]
 
 
-FieldType = Union[str, ListType, EnumType]
+FieldType = str | ListType | EnumType
 """A payload field type: a scalar name, `{list: T}` or `{enum: [...]}`."""
 
 

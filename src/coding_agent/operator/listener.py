@@ -761,7 +761,7 @@ class OperatorListener:
                 return
             try:
                 conn, _ = server.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 return
@@ -781,7 +781,7 @@ class OperatorListener:
             while not data.endswith(b"\n"):
                 try:
                     chunk = conn.recv(4096)
-                except socket.timeout:
+                except TimeoutError:
                     return
                 except OSError:
                     return

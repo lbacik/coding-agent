@@ -148,9 +148,7 @@ def full_effective_configuration(
     """
     if gateway_url_env is None and gateway_url_source is not None:
         gateway_url_env = (
-            gateway_url_source[len("env:"):]
-            if gateway_url_source.startswith("env:")
-            else gateway_url_source
+            gateway_url_source.removeprefix("env:")
         )
     config = WorkflowConfiguration(
         version=4,

@@ -2565,7 +2565,6 @@ def _run_advisor_call(
             response_models.append(gateway_identity_of(response).model_group)
         else:
             response_models.append(observed_response_model(response))
-        return None
 
     first_hold: AdmissionHold | None = hold
 
