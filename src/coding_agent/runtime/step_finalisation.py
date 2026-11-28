@@ -26,16 +26,27 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import SelectedComment
 
-from coding_agent.inputs.claim import attempt_finished_in_ledger, terminal_marker_for
-from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
+from coding_agent.inputs.claim import (
+    attempt_finished_in_ledger,
+    terminal_marker_for,
+    trusted_terminal_attempt_ids,
+)
+from coding_agent.inputs.numbering import parse_attempt_marker
+from coding_agent.inputs.port import (
+    CodeHostPort,
+    InputComment,
+    InputPort,
+    InputType,
+)
 from coding_agent.ledger.store import (
     STEP_EFFECT_STATUS_INTENT,
     STEP_TRANSITION_END,
+    AttemptPin,
     RunLedger,
     StepEffectRecord,
     StepTransitionRecord,
@@ -50,6 +61,7 @@ from coding_agent.runtime.effects.modules import TerminalCommentTarget
 from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.runtime.relay import (
     RELAY_MISSING_AUTHORISATION,
+    OriginAuthorisation,
     RelayRecord,
     parse_relay_block,
     render_relay_diagnostic,
@@ -61,6 +73,16 @@ from coding_agent.runtime.round_handoff import (
     parse_handoff_block,
     render_diagnostic_section,
     render_handoff_section,
+)
+from coding_agent.workflow.effective import (
+    effective_end_labels_for_all,
+    effective_relay_label,
+    effective_relay_target,
+    effective_selection_label,
+    effective_workflow_id,
+    is_full_effective_configuration,
+    round_handoff_policy,
+    route_round_handoff_kind,
 )
 
 TERMINAL_COMMENT_KIND = "terminal"
@@ -290,28 +312,16 @@ def pinned_handoff_eligibility(
     except Exception:
         return None
     try:
-        from coding_agent.workflow.effective import (
-            is_full_effective_configuration as _is_full,
-        )
-        from coding_agent.workflow.effective import (
-            round_handoff_policy as _round_handoff_policy,
-        )
-        from coding_agent.workflow.effective import (
-            route_round_handoff_kind as _route_kind,
-        )
-    except Exception:
-        return None
-    try:
-        if not _is_full(record):
+        if not is_full_effective_configuration(record):
             return None
         if not isinstance(record, Mapping):
             return None
-        policy = _round_handoff_policy(record)
+        policy = round_handoff_policy(record)
         if policy is None:
             return None
         if not ending_step or not step_result:
             return None
-        if _route_kind(record, ending_step, step_result) not in (
+        if route_round_handoff_kind(record, ending_step, step_result) not in (
             "ai-assisted",
             "hard",
         ):
@@ -359,38 +369,33 @@ def _missing_handoff_diagnostic(
 
 
 def _prepare_relay(
-    ledger: RunLedger, attempt_id: str, outcome: str
+    record: Mapping[str, Any] | None,
+    pin: AttemptPin | None,
+    *,
+    attempt_id: str,
+    outcome: str,
 ) -> tuple[str, str | None]:
     """The Relay section and the receiver's Relay Label for ``outcome`` (§22).
 
-    Reads the Attempt's pinned Effective Configuration, never the loaded
-    file: the outcome's declared Relay target with its Relay Label. The
-    record carries the originating human authorisation pinned at the
-    chain's first Claim; an Attempt that pinned none records no Relay, only
-    the ``missing-authorisation`` diagnostic, because a Relay never creates
-    an authorisation. ``("", None)`` where the outcome declares no Relay.
+    Reads the Attempt's pinned Effective Configuration passed down from the
+    path's single ledger load, never the loaded file: the outcome's declared
+    Relay target with its Relay Label. The record carries the originating
+    human authorisation pinned at the chain's first Claim; an Attempt that
+    pinned none records no Relay, only the ``missing-authorisation``
+    diagnostic, because a Relay never creates an authorisation. ``("", None)``
+    where the outcome declares no Relay or the Attempt pins no full-shape
+    record. A ``None`` pin reads the same as a pin without authorisation.
     """
+    if record is None:
+        return "", None
     try:
-        attempt = ledger.get_attempt(attempt_id)
-        record = attempt.effective_configuration
-        from coding_agent.workflow.effective import (
-            effective_relay_target,
-            effective_workflow_id,
-            is_full_effective_configuration,
-        )
-
-        if not isinstance(record, Mapping) or not is_full_effective_configuration(
-            record
-        ):
-            return "", None
         declared = effective_relay_target(record, outcome)
-        if declared is None:
-            return "", None
-        target_workflow, relay_label = declared
         source_workflow = effective_workflow_id(record)
-        pin = ledger.get_attempt_pin(attempt_id)
     except Exception:
         return "", None
+    if declared is None:
+        return "", None
+    target_workflow, relay_label = declared
     if (
         pin is None
         or not pin.selection_actor
@@ -411,10 +416,12 @@ def _prepare_relay(
         issue=pin.input_number,
         outcome=outcome,
         relay_label=relay_label,
-        origin_actor=pin.selection_actor,
-        origin_actor_id=pin.selection_actor_id,
-        origin_actor_type=pin.selection_actor_type or "",
-        origin_actor_at=pin.selection_actor_at or "",
+        origin=OriginAuthorisation(
+            actor=pin.selection_actor,
+            actor_id=pin.selection_actor_id,
+            actor_type=pin.selection_actor_type or "",
+            actor_at=pin.selection_actor_at or "",
+        ),
         identity_mode=pin.identity_mode or "",
     )
     return render_relay_section(relay), relay_label
@@ -431,28 +438,18 @@ def _replay_relay_label(stored_comment: str) -> str | None:
     return record.relay_label if record is not None else None
 
 
-def _pinned_relay_label(ledger: RunLedger, attempt_id: str) -> str | None:
-    """The Workflow's own pinned Relay Label, removed when its Attempt ends (§22)."""
-    try:
-        record = ledger.get_attempt(attempt_id).effective_configuration
-        from coding_agent.workflow.effective import (
-            effective_relay_label,
-            is_full_effective_configuration,
-        )
+def _relay_consumed(record: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The Relay Label this Attempt's own Workflow consumes, as a tuple (§22).
 
-        if not isinstance(record, Mapping) or not is_full_effective_configuration(
-            record
-        ):
-            return None
-        return effective_relay_label(record)
-    except Exception:
-        return None
-
-
-def _relay_consumed(ledger: RunLedger, attempt_id: str) -> tuple[str, ...]:
-    """The Relay Label this Attempt's own Workflow consumes, as a tuple (§22)."""
-    label = _pinned_relay_label(ledger, attempt_id)
-    return (label,) if label is not None else ()
+    The Workflow's own pinned Relay Label, removed when its Attempt ends.
+    ``()`` where the Attempt pins no full-shape record or declares no Relay
+    Label. The record arrives from the path's single ledger load; a fetch
+    failure propagates at the load, never as a silently skipped removal.
+    """
+    if record is None:
+        return ()
+    label = effective_relay_label(record)
+    return (label,) if label else ()
 
 
 def count_uncommitted_files(workspace: Path) -> int:
@@ -507,10 +504,6 @@ def other_claim_in_force(
     terminal comment ends its exact Attempt id; unknown ids without trusted
     terminal evidence stay in force.
     """
-    from coding_agent.inputs.claim import trusted_terminal_attempt_ids
-    from coding_agent.inputs.numbering import parse_attempt_marker
-    from coding_agent.inputs.port import InputComment
-
     comments = _tracker_comments(inputs, number, input_type)
     narrowed: list[InputComment] = [
         comment for comment in comments if isinstance(comment, InputComment)
@@ -646,44 +639,50 @@ def _remote_labels_and_assignees(
     return labels, assignees
 
 
-def _pinned_terminal_identity(
+def _pinned_full_record(
     ledger: RunLedger, attempt_id: str
+) -> Mapping[str, Any] | None:
+    """The Attempt's pinned full-shape Effective Configuration, if any (§2.10).
+
+    Reads the pinned record from the Run Ledger once per finalisation path,
+    never the currently loaded file. ``None`` where the Attempt pins no
+    full-shape record, so minimal test rows and legacy opens still finalise
+    on the caller's values. A ledger fetch failure propagates: finalisation
+    must not silently complete without a required Relay or label removal.
+    """
+    attempt = ledger.get_attempt(attempt_id)
+    record = attempt.effective_configuration
+    if not isinstance(record, Mapping):
+        return None
+    try:
+        if not is_full_effective_configuration(record):
+            return None
+    except Exception:
+        return None
+    return record
+
+
+def _pinned_terminal_identity(
+    record: Mapping[str, Any] | None,
 ) -> tuple[str | None, dict[str, tuple[str, ...]] | None]:
     """The pinned Selection Label and end-labels map, where pinned (§2.10).
 
-    Reads the Attempt's pinned Effective Configuration (``version: 4``) from
-    the Run Ledger, never the currently loaded file. ``(None, None)`` where
-    the Attempt holds no full-shape record: the caller falls back to its own
-    values so minimal test rows and legacy opens still finalise.
+    ``(None, None)`` where the Attempt holds no full-shape record: the caller
+    falls back to its own values so minimal test rows and legacy opens still
+    finalise.
     """
-    try:
-        attempt = ledger.get_attempt(attempt_id)
-    except Exception:
-        return None, None
-    record = attempt.effective_configuration
-    try:
-        from coding_agent.workflow.effective import (
-            effective_end_labels_for_all as _end_labels_for_all,
-        )
-        from coding_agent.workflow.effective import (
-            effective_selection_label as _selection_label,
-        )
-        from coding_agent.workflow.effective import (
-            is_full_effective_configuration as _is_full,
-        )
-    except Exception:
+    if record is None:
         return None, None
     try:
-        if not _is_full(record):
-            return None, None
-        return _selection_label(record), _end_labels_for_all(record)
+        return effective_selection_label(record), effective_end_labels_for_all(
+            record
+        )
     except Exception:
         return None, None
 
 
 def _resolve_terminal_plan(
-    ledger: RunLedger,
-    attempt_id: str,
+    record: Mapping[str, Any] | None,
     outcome: str,
     selection_label: str,
     end_labels_for: Mapping[str, Sequence[str]],
@@ -697,7 +696,7 @@ def _resolve_terminal_plan(
     consumed and the exact labels it applies even when the current Workflow
     Configuration differs.
     """
-    pinned_selection, pinned_map = _pinned_terminal_identity(ledger, attempt_id)
+    pinned_selection, pinned_map = _pinned_terminal_identity(record)
     resolved_selection = pinned_selection or selection_label
     if pinned_map is not None and outcome in pinned_map:
         return resolved_selection, tuple(pinned_map[outcome])
@@ -1220,8 +1219,9 @@ def finish_attempt(
                 reason=stored.reason,
                 finished=False,
             )
+        replay_record = _pinned_full_record(ledger, attempt_id)
         replay_selection, replay_end_labels = _resolve_terminal_plan(
-            ledger, attempt_id, stored.outcome, target.selection_label, end_labels_for
+            replay_record, stored.outcome, target.selection_label, end_labels_for
         )
         if stored.outcome == "unfinished":
             replay_pickup = _replay_pickup_label(stored.terminal_comment_body)
@@ -1241,7 +1241,7 @@ def finish_attempt(
             end_labels=replay_end_labels,
             comment_body=stored.terminal_comment_body,
             writes=stored.writes,
-            also_remove_labels=_relay_consumed(ledger, attempt_id),
+            also_remove_labels=_relay_consumed(replay_record),
         )
         ledger.set_attempt_state(attempt_id, "finished")
         return FinalisedAttempt(
@@ -1272,8 +1272,10 @@ def finish_attempt(
                         eligibility[0],
                     )
                 )
+    live_record = _pinned_full_record(ledger, attempt_id)
+    live_pin = ledger.get_attempt_pin(attempt_id) if live_record is not None else None
     relay_section, live_relay_label = _prepare_relay(
-        ledger, attempt_id, resolved.outcome
+        live_record, live_pin, attempt_id=attempt_id, outcome=resolved.outcome
     )
     section_parts = [part for part in (handoff_section, relay_section) if part]
     handoff_section = "\n\n".join(section_parts)
@@ -1321,7 +1323,7 @@ def finish_attempt(
             finished=False,
         )
     live_selection, live_end_labels = _resolve_terminal_plan(
-        ledger, attempt_id, resolved.outcome, target.selection_label, end_labels_for
+        live_record, resolved.outcome, target.selection_label, end_labels_for
     )
     if live_pickup is not None:
         live_end_labels = live_pickup
@@ -1338,7 +1340,7 @@ def finish_attempt(
         end_labels=live_end_labels,
         comment_body=comment,
         writes=writes,
-        also_remove_labels=_relay_consumed(ledger, attempt_id),
+        also_remove_labels=_relay_consumed(live_record),
     )
     ledger.set_attempt_state(attempt_id, "finished")
     return FinalisedAttempt(

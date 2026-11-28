@@ -12,13 +12,14 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from support.effective_config import make_test_record
+
 from coding_agent.workflow.effective import (
     effective_ceiling,
     effective_step_entry,
     effective_steps,
     is_full_effective_configuration,
     is_operation_step,
-    make_test_record,
     max_parallel_subagents,
     model_context_window_tokens,
     pin_default_usable_threshold,

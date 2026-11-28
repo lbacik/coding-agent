@@ -21,6 +21,10 @@ Model-free and network-free, like :mod:`coding_agent.runtime.round_handoff`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
+
+RelayReason = Literal["relay-label", "relay-replaced", "relay-undeclared"]
+"""Relay-lane ineligibility reasons (§22)."""
 
 RELAY_RECORD_VERSION = 1
 """The version of the Relay record this build writes and reads (§22).
@@ -34,7 +38,7 @@ RELAY_FENCE = "<!-- relay-record v1"
 RELAY_FENCE_CLOSE = "-->"
 """The closing line of the machine-readable record block (§22)."""
 
-RELAY_REASONS: tuple[str, ...] = (
+RELAY_REASONS: tuple[RelayReason, ...] = (
     "relay-label",
     "relay-replaced",
     "relay-undeclared",
@@ -54,12 +58,26 @@ authorisation to carry forward (§22)."""
 
 
 @dataclass(frozen=True)
+class OriginAuthorisation:
+    """The originating human authorisation a Relay carries (§22).
+
+    ``actor``/``actor_id`` are required (the Selection Label author of the
+    chain's first Claim); ``actor_type``/``actor_at`` ride only where pinned.
+    """
+
+    actor: str
+    actor_id: int
+    actor_type: str = ""
+    actor_at: str = ""
+
+
+@dataclass(frozen=True)
 class RelayRecord:
     """One parsed Relay record (§22).
 
-    ``origin_actor``/``origin_actor_id``/``origin_actor_type``/
-    ``origin_actor_at`` are the originating human authorisation;
-    ``identity_mode`` is the mode the chain's first Claim checked it under.
+    ``origin`` is the originating human authorisation carried forward
+    unchanged through every Relay; ``identity_mode`` is the mode the
+    chain's first Claim checked it under.
     """
 
     source_attempt: str
@@ -68,10 +86,7 @@ class RelayRecord:
     issue: int
     outcome: str
     relay_label: str
-    origin_actor: str
-    origin_actor_id: int
-    origin_actor_type: str = ""
-    origin_actor_at: str = ""
+    origin: OriginAuthorisation
     identity_mode: str = ""
 
 
@@ -84,13 +99,13 @@ def render_relay_block(record: RelayRecord) -> str:
         f"issue: {record.issue}",
         f"outcome: {record.outcome}",
         f"relay_label: {record.relay_label}",
-        f"origin_actor: {record.origin_actor}",
-        f"origin_actor_id: {record.origin_actor_id}",
+        f"origin_actor: {record.origin.actor}",
+        f"origin_actor_id: {record.origin.actor_id}",
     ]
-    if record.origin_actor_type:
-        fields.append(f"origin_actor_type: {record.origin_actor_type}")
-    if record.origin_actor_at:
-        fields.append(f"origin_actor_at: {record.origin_actor_at}")
+    if record.origin.actor_type:
+        fields.append(f"origin_actor_type: {record.origin.actor_type}")
+    if record.origin.actor_at:
+        fields.append(f"origin_actor_at: {record.origin.actor_at}")
     if record.identity_mode:
         fields.append(f"identity_mode: {record.identity_mode}")
     return RELAY_FENCE + "\n" + "\n".join(fields) + "\n" + RELAY_FENCE_CLOSE
@@ -106,9 +121,9 @@ def render_relay_section(record: RelayRecord) -> str:
                 f"{record.relay_label} ({record.outcome})"
             ),
             (
-                f"Originating authorisation: {record.origin_actor} "
-                f"(id {record.origin_actor_id})"
-                + (f" at {record.origin_actor_at}" if record.origin_actor_at else "")
+                f"Originating authorisation: {record.origin.actor} "
+                f"(id {record.origin.actor_id})"
+                + (f" at {record.origin.actor_at}" if record.origin.actor_at else "")
             ),
             render_relay_block(record),
         ]
@@ -174,9 +189,11 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         issue=issue,
         outcome=outcome,
         relay_label=relay_label,
-        origin_actor=origin_actor,
-        origin_actor_id=origin_actor_id,
-        origin_actor_type=fields.get("origin_actor_type", ""),
-        origin_actor_at=fields.get("origin_actor_at", ""),
+        origin=OriginAuthorisation(
+            actor=origin_actor,
+            actor_id=origin_actor_id,
+            actor_type=fields.get("origin_actor_type", ""),
+            actor_at=fields.get("origin_actor_at", ""),
+        ),
         identity_mode=fields.get("identity_mode", ""),
     )

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import make_test_record
 
 from coding_agent import agentctl
 from coding_agent.conformance.schemas import (
@@ -26,7 +27,6 @@ from coding_agent.conformance.schemas import (
     validate_result,
 )
 from coding_agent.operator.paths import STATE_DIR_ENV_VAR
-from coding_agent.workflow.effective import make_test_record
 
 
 def _run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:

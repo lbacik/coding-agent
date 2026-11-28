@@ -448,19 +448,24 @@ def test_closing_keyword_literal_lives_only_in_the_profile() -> None:
     assert offenders == []
 
 
-def test_marker_construction_lives_only_in_the_adapter() -> None:
-    """Core never renders marker text: the HTML comment is adapter-owned.
+def test_marker_construction_lives_only_in_the_marker_module() -> None:
+    """The Attempt Marker has one construction site: ``inputs/marker.py``.
 
-    The bare ``coding-agent attempt=`` fragment in ``inputs/comments.py``
-    is the Claim-time read-back parse, which stays core-owned by design.
+    The vendor-neutral structured marker renders today's HTML comment line
+    there, byte-identical to every receipt written before it; the GitHub
+    adapter delegates through its own ``format_marker``. The bare
+    ``coding-agent attempt=`` fragment in ``inputs/comments.py`` is the
+    Claim-time read-back parse, which stays core-owned by design.
     """
     offenders = [
         str(path.relative_to(_SRC_ROOT.parent.parent))
         for path in _python_files()
-        if path != _SRC_ROOT / "inputs" / "github.py"
+        if path != _SRC_ROOT / "inputs" / "marker.py"
         and "<!-- coding-agent attempt=" in path.read_text(encoding="utf-8")
     ]
     assert offenders == []
+    adapter = (_SRC_ROOT / "inputs" / "github.py").read_text(encoding="utf-8")
+    assert "from coding_agent.inputs.marker import format_attempt_marker" in adapter
 
 
 def test_workflows_paths_have_a_single_definition() -> None:

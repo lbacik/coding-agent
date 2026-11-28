@@ -39,6 +39,22 @@ class AttemptMarker:
     ordinal: int
 
 
+def format_attempt_marker(marker: AttemptMarker) -> str:
+    """Render an Attempt Marker to today's HTML comment line (§14.1, §14.4).
+
+    The single marker construction site: ``<!-- coding-agent attempt=…
+    kind=… step=… n=… ordinal=… -->`` with the empty-step placeholder
+    convention (``step=-``). Byte-identical to every receipt written before
+    the structured marker, so recovery keeps matching.
+    """
+    return (
+        f"<!-- coding-agent attempt={marker.attempt} kind={marker.kind} "
+        f"step={marker.step or '-'} n={marker.execution_number} "
+        f"ordinal={marker.ordinal} -->"
+    )
+
+
 __all__ = [
     "AttemptMarker",
+    "format_attempt_marker",
 ]

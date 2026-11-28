@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from coding_agent.runtime.relay import (
+    OriginAuthorisation,
     RelayRecord,
     parse_relay_block,
     render_relay_block,
@@ -18,10 +19,12 @@ RECORD = RelayRecord(
     issue=7,
     outcome="completed",
     relay_label="triaged",
-    origin_actor="alice",
-    origin_actor_id=42,
-    origin_actor_type="User",
-    origin_actor_at="2026-11-28T10:00:00Z",
+    origin=OriginAuthorisation(
+        actor="alice",
+        actor_id=42,
+        actor_type="User",
+        actor_at="2026-11-28T10:00:00Z",
+    ),
     identity_mode="dedicated",
 )
 
@@ -36,7 +39,7 @@ def test_optional_fields_may_be_absent() -> None:
     minimal = RelayRecord(
         source_attempt="a", source_workflow="s", target_workflow="t",
         issue=1, outcome="failed", relay_label="l",
-        origin_actor="bob", origin_actor_id=1,
+        origin=OriginAuthorisation(actor="bob", actor_id=1),
     )
 
     assert parse_relay_block(render_relay_block(minimal)) == minimal

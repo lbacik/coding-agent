@@ -31,18 +31,26 @@ otherwise intake falls through to the Selection lane and its actor test.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
+from typing import Literal
 
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
-    _execute_claim,
     in_force_claim_comments,
+    lane_readback_failure,
     terminal_marker_for,
 )
-from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.claim import (
+    execute_claim as execute_claim,  # noqa: PLC0414 -- re-exported; tests assert relay.execute_claim is claim.execute_claim
+)
+from coding_agent.inputs.claim import (
+    priority_issue_and_request as priority_issue_and_request,  # noqa: PLC0414 -- re-exported; tests assert relay.priority_issue_and_request is claim.priority_issue_and_request
+)
+from coding_agent.inputs.lane import LaneConfig
+from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.pinning import PinnedInput, pin_from_readback
 from coding_agent.inputs.port import (
@@ -69,32 +77,85 @@ __all__ = [
 RelayDiagnostic = Callable[[int, str], None]
 """Receives ``(issue number, reason)`` for an invalid Relay signal (§22)."""
 
+RelayExclusionReason = Literal[
+    "relay-label",
+    "relay-replaced",
+    "relay-undeclared",
+    "closed",
+    "assigned",
+    "blocker",
+    "claim",
+    "agent-pr",
+    "require-all",
+    "require-any",
+    "exclude",
+]
+"""Every reason ``relay_exclusion_reason`` can return (§22).
+
+The first three name the Relay signal itself; the shared guard reasons read
+the same as the Selection lane. The emitted values are unchanged — only the
+type is named so callers and tests can pin it.
+"""
+
 
 @dataclass(frozen=True)
-class RelayConfig:
+class RelayConfig(LaneConfig):
     """What one Relay sweep runs under (§22).
 
     ``workflow_id`` is the receiving Workflow; ``relay_label`` its resolved
-    Relay Label. ``agent_login``/``agent_id`` are the Agent Identity;
-    ``base_branch`` the configured base branch the Base Revision is read
-    against; ``effective_configuration`` the pinned record the Attempt opens
-    with — it also vouches for the Relays the Workflow receives. The
-    prompt/activation/profile blobs are the startup bytes the Claim archives
-    before its ledger transaction.
+    Relay Label. The shared lane fields (Agent Identity, base branch, pinned
+    Effective Configuration — which also vouches for the Relays the
+    Workflow receives — and startup blobs) ride the
+    :class:`~coding_agent.inputs.lane.LaneConfig` base.
     """
 
-    workflow_id: str
     relay_label: str
-    agent_login: str = ""
-    agent_id: int | None = None
-    base_branch: str = "main"
-    effective_configuration: Mapping[str, object] = field(default_factory=dict)
-    prompt_texts: Mapping[str, str] = field(default_factory=dict)
-    activation_deliveries: Mapping[str, str] = field(default_factory=dict)
-    activation_components: Mapping[str, Mapping[str, bytes]] = field(
-        default_factory=dict
-    )
-    profile_text: str | None = None
+
+    def __init__(
+        self,
+        workflow_id: str,
+        relay_label: str,
+        agent_login: str = "",
+        agent_id: int | None = None,
+        base_branch: str = "main",
+        effective_configuration: Mapping[str, object] | None = None,
+        prompt_texts: Mapping[str, str] | None = None,
+        activation_deliveries: Mapping[str, str] | None = None,
+        activation_components: Mapping[str, Mapping[str, bytes]] | None = None,
+        profile_text: str | None = None,
+    ) -> None:
+        """The pre-tidy positional order, shared fields included (§22).
+
+        The ``LaneConfig`` base keeps the shared fields keyword-only so the
+        lane label stays positional; this constructor restores the original
+        positional-or-keyword convention on top, so existing construction
+        (positional, keyword, ``dataclasses.replace``) keeps working
+        unchanged.
+        """
+        object.__setattr__(self, "workflow_id", workflow_id)
+        object.__setattr__(self, "relay_label", relay_label)
+        object.__setattr__(self, "agent_login", agent_login)
+        object.__setattr__(self, "agent_id", agent_id)
+        object.__setattr__(self, "base_branch", base_branch)
+        object.__setattr__(
+            self,
+            "effective_configuration",
+            {} if effective_configuration is None else effective_configuration,
+        )
+        object.__setattr__(
+            self, "prompt_texts", {} if prompt_texts is None else prompt_texts
+        )
+        object.__setattr__(
+            self,
+            "activation_deliveries",
+            {} if activation_deliveries is None else activation_deliveries,
+        )
+        object.__setattr__(
+            self,
+            "activation_components",
+            {} if activation_components is None else activation_components,
+        )
+        object.__setattr__(self, "profile_text", profile_text)
 
 
 def _valid_relay_config(config: RelayConfig) -> bool:
@@ -128,9 +189,7 @@ def newest_terminal_relay(
     newer writer's version all read as absent.
     """
     if format_marker is None:
-        from coding_agent.inputs.github import format_attempt_marker as _format
-
-        format_marker = _format
+        format_marker = format_attempt_marker
     if agent_id is None:
         return None
     best_id: int | None = None
@@ -175,7 +234,7 @@ def relay_exclusion_reason(
     require_all: Sequence[str] = (),
     require_any: Sequence[str] = (),
     exclude: Sequence[str] = (),
-) -> str | None:
+) -> RelayExclusionReason | None:
     """The reason ``candidate`` is ineligible for a Relay, or ``None`` (§22).
 
     Pure: the caller reads every guard input fresh. The Relay Label signal
@@ -285,52 +344,59 @@ def _relay_readback_failure(
     source comment. A superseded source, a removed Relay Label or a lost race
     releases the Claim — never model work on a stale signal.
     """
-    from coding_agent.inputs.claim import winning_claim
 
-    readback = inputs.fetch_input(candidate.number, candidate.input_type)
-    if not readback.is_open:
-        return "closed"
-    if relay.relay_label not in readback.labels:
-        return "relay-label"
-    others = tuple(
-        login for login in readback.assignees if login != relay.agent_login
-    )
-    if others:
-        return "assigned"
-    if relay.agent_login not in readback.assignees:
-        return "assignment-missing"
-    comments = inputs.list_comments(candidate.number, candidate.input_type)
-    winner = winning_claim(comments, ledger, agent_id, inputs.format_marker)
-    if winner is None or winner.comment_id != own_comment_id:
-        return "claim-lost"
-    current = newest_terminal_relay(
-        comments,
-        agent_id=agent_id,
-        workflow_id=relay.workflow_id,
-        relay_label=relay.relay_label,
-        issue_number=candidate.number,
-        format_marker=inputs.format_marker,
-    )
-    if (
-        current is None
-        or current[0] != record
-        or current[1].comment_id != source_comment_id
-    ):
-        return "relay-replaced"
-    guard = _relay_guard_reason(
+    def validate_source(
+        comments: Sequence[InputComment], source_agent_id: int | None
+    ) -> str | None:
+        current = newest_terminal_relay(
+            comments,
+            agent_id=source_agent_id,
+            workflow_id=relay.workflow_id,
+            relay_label=relay.relay_label,
+            issue_number=candidate.number,
+            format_marker=inputs.format_marker,
+        )
+        if (
+            current is None
+            or current[0] != record
+            or current[1].comment_id != source_comment_id
+        ):
+            return "relay-replaced"
+        return None
+
+    def guard_reason(exclude_comment_id: int | None) -> str | None:
+        return _relay_guard_reason(
+            inputs,
+            code_host,
+            ledger,
+            claim_config,
+            relay,
+            candidate,
+            record,
+            agent_id=agent_id,
+            exclude_comment_id=exclude_comment_id,
+        )
+
+    return lane_readback_failure(
         inputs,
-        code_host,
         ledger,
-        claim_config,
-        relay,
         candidate,
-        record,
+        lane_label=relay.relay_label,
+        lane_reason="relay-label",
+        agent_login=relay.agent_login,
         agent_id=agent_id,
-        exclude_comment_id=own_comment_id,
+        own_comment_id=own_comment_id,
+        validate_source=validate_source,
+        guard_reason=guard_reason,
+        allowed_guard_reasons=(
+            "blocker",
+            "claim",
+            "agent-pr",
+            "require-all",
+            "require-any",
+            "exclude",
+        ),
     )
-    if guard in ("blocker", "claim", "agent-pr", "require-all", "require-any", "exclude"):
-        return guard
-    return None
 
 
 def attempt_relay_claim(
@@ -350,7 +416,7 @@ def attempt_relay_claim(
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Claim one relayed candidate: intent, assign, comment, revalidate, pin (§22, §6.2).
 
-    A thin Relay-lane wrapper around :func:`coding_agent.inputs.claim._execute_claim`:
+    A thin Relay-lane wrapper around :func:`coding_agent.inputs.claim.execute_claim`:
     the lane supplies the source-comment revalidation and the pin finish
     (the record's originating human authorisation as the selection actor,
     the source Attempt id as the relay source); the core owns the ordered
@@ -375,22 +441,20 @@ def attempt_relay_claim(
         )
 
     def finish_pin(readback: TrackedInput, base_tip: str) -> PinnedInput:
-        from dataclasses import replace
-
         pin = pin_from_readback(
             readback,
             workflow_id=relay.workflow_id,
             base_tip=base_tip,
             merge_base=None,
-            selection_actor=record.origin_actor,
-            selection_actor_id=record.origin_actor_id,
-            selection_actor_type=record.origin_actor_type or None,
-            selection_actor_at=record.origin_actor_at or None,
+            selection_actor=record.origin.actor,
+            selection_actor_id=record.origin.actor_id,
+            selection_actor_type=record.origin.actor_type or None,
+            selection_actor_at=record.origin.actor_at or None,
             identity_mode=identity_mode,
         )
         return replace(pin, relay_source_attempt=record.source_attempt)
 
-    return _execute_claim(
+    return execute_claim(
         inputs,
         code_host,
         ledger,
@@ -407,14 +471,6 @@ def attempt_relay_claim(
         revalidate=revalidate,
         finish_pin=finish_pin,
     )
-
-
-def _priority_issue_and_request(
-    priority: CommandRecord | int | None,
-) -> tuple[int | None, str | None]:
-    from coding_agent.inputs.pickup import _priority_issue_and_request as split
-
-    return split(priority)
 
 
 def sweep_relay(
@@ -447,7 +503,7 @@ def sweep_relay(
     claim_agent_id = (
         relay.agent_id if relay.agent_id is not None else inputs.agent_id
     )
-    priority_issue, priority_request_id = _priority_issue_and_request(priority)
+    priority_issue, priority_request_id = priority_issue_and_request(priority)
     for candidate in sort_inputs(inputs.list_issue_candidates(relay.relay_label)):
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_terminal_relay(

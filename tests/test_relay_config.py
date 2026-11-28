@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from support.effective_config import make_test_record
 from support.workflow_config import load_config
 
 from coding_agent.workflow.effective import (
     effective_relay_declared,
     effective_relay_label,
     effective_relay_target,
-    make_test_record,
 )
 
 VALID = """\
