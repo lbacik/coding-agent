@@ -462,6 +462,21 @@ class AttemptPin:
     the ``selection_actor`` fields hold the originating human authorisation
     carried unchanged from the chain's first Claim.
     """
+    pickup_source_attempt: str | None = None
+    """The source Attempt of the pickup Claim this Continuation consumed, if any (§17).
+
+    ``None`` for ordinary selection and relayed Claims. For a pickup Claim it
+    names the offered source Attempt, so the round decision can reuse the
+    claimed offer's named ref and carry its counter forward.
+    """
+    pickup_ref: str | None = None
+    """The named remote ref the claimed offer serves its work commit at (§17)."""
+    pickup_work_commit: str | None = None
+    """The work commit the claimed offer publishes (§17)."""
+    pickup_used: int | None = None
+    """The pickups the claimed offer's series consumed before its round (§17)."""
+    pickup_limit: int | None = None
+    """The human-authorised limit the claimed offer's series keeps (§17)."""
 
 
 @dataclass(frozen=True)
@@ -839,6 +854,20 @@ class RunLedger:
             self._connection.execute(
                 "ALTER TABLE attempt_pins ADD COLUMN relay_source_attempt TEXT"
             )
+        # Additive: ledgers written before the Continuation counter fix hold
+        # no pickup source columns; a Continuation pin records the claimed
+        # offer's ref, work commit and counter evidence (§17).
+        for column, column_type in (
+            ("pickup_source_attempt", "TEXT"),
+            ("pickup_ref", "TEXT"),
+            ("pickup_work_commit", "TEXT"),
+            ("pickup_used", "INTEGER"),
+            ("pickup_limit", "INTEGER"),
+        ):
+            if column not in pin_columns:
+                self._connection.execute(
+                    f"ALTER TABLE attempt_pins ADD COLUMN {column} {column_type}"
+                )
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS attempt_merge_state (
@@ -1932,8 +1961,11 @@ class RunLedger:
                      base_tip, input_head, head_branch, base_branch,
                      selection_actor, selection_actor_id, selection_actor_type,
                      selection_actor_at, identity_mode, created_at,
-                     relay_source_attempt)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     relay_source_attempt,
+                     pickup_source_attempt, pickup_ref, pickup_work_commit,
+                     pickup_used, pickup_limit)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?)
                 """,
                 (
                     pin.attempt_id,
@@ -1955,6 +1987,11 @@ class RunLedger:
                     pin.identity_mode,
                     datetime.now(timezone.utc).isoformat(),
                     pin.relay_source_attempt,
+                    pin.pickup_source_attempt,
+                    pin.pickup_ref,
+                    pin.pickup_work_commit,
+                    pin.pickup_used,
+                    pin.pickup_limit,
                 ),
             )
             self._connection.commit()
@@ -1971,7 +2008,9 @@ class RunLedger:
                        title, body, fingerprint, base_revision,
                        base_tip, input_head, head_branch, base_branch,
                        selection_actor, selection_actor_id, selection_actor_type,
-                       selection_actor_at, identity_mode, relay_source_attempt
+                       selection_actor_at, identity_mode, relay_source_attempt,
+                       pickup_source_attempt, pickup_ref, pickup_work_commit,
+                       pickup_used, pickup_limit
                 FROM attempt_pins WHERE attempt_id = ?
                 """,
                 (attempt_id,),
@@ -1998,6 +2037,11 @@ class RunLedger:
             selection_actor_at=str(row[15]) if row[15] is not None else None,
             identity_mode=str(row[16]) if row[16] is not None else None,
             relay_source_attempt=str(row[17]) if row[17] is not None else None,
+            pickup_source_attempt=str(row[18]) if row[18] is not None else None,
+            pickup_ref=str(row[19]) if row[19] is not None else None,
+            pickup_work_commit=str(row[20]) if row[20] is not None else None,
+            pickup_used=int(row[21]) if row[21] is not None else None,
+            pickup_limit=int(row[22]) if row[22] is not None else None,
         )
 
     def record_pinned_comments(

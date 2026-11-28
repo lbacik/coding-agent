@@ -55,6 +55,21 @@ class PinnedInput:
     selection_actor_at: str | None = None
     identity_mode: IdentityMode | None = None
     relay_source_attempt: str | None = None
+    pickup_source_attempt: str | None = None
+    """The source Attempt of the pickup Claim this Continuation consumed, if any (§17).
+
+    ``None`` for ordinary selection and relayed Claims. For a pickup Claim it
+    names the offered source Attempt, so the round decision can reuse the
+    claimed offer's named ref and carry its counter forward.
+    """
+    pickup_ref: str | None = None
+    """The named remote ref the claimed offer serves its work commit at (§17)."""
+    pickup_work_commit: str | None = None
+    """The work commit the claimed offer publishes (§17)."""
+    pickup_used: int | None = None
+    """The pickups the claimed offer's series consumed before its round (§17)."""
+    pickup_limit: int | None = None
+    """The human-authorised limit the claimed offer's series keeps (§17)."""
 
 
 def pin_from_readback(
@@ -142,4 +157,9 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         selection_actor_at=pin.selection_actor_at,
         identity_mode=pin.identity_mode,
         relay_source_attempt=pin.relay_source_attempt,
+        pickup_source_attempt=pin.pickup_source_attempt,
+        pickup_ref=pin.pickup_ref,
+        pickup_work_commit=pin.pickup_work_commit,
+        pickup_used=pin.pickup_used,
+        pickup_limit=pin.pickup_limit,
     )

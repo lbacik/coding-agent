@@ -503,7 +503,10 @@ workflows:
   labels, and these signals are diagnosed before any model work. The
   Continuation opens its new Attempt branch exactly at the published work
   commit, keeps the recorded Base Revision, and starts with fresh
-  allowances and a fresh conversation; the note arrives only as the
+  allowances and a fresh conversation; the claim also pins the record's
+  named ref and counter evidence, so a clean Continuation republishes the
+  claimed ref where the remote still serves it at the workspace HEAD, and
+  its offer carries the claimed `used + 1` under the claimed limit. The note arrives only as the
   declared `round-handoff.note` input (absent on a fresh Attempt). It
   enters the graph at `start`, so `check-readiness` and the rest of the
   Workflow run again; there is no separate entry step for Continuations,
@@ -520,7 +523,9 @@ revisions but ordinary end labels. A series gets `max-automatic-pickups`
 automatic pickups under one human authorisation: the first human-authorised
 Attempt fixes the limit and starts the count at zero, and a changed
 deployed limit applies to the next human-authorised series, never to the
-running one. When a series is exhausted — or when the pickup signal is
+running one. Each claimed Continuation consumes exactly one pickup,
+whichever Worker claimed it; a lost Claim, a refused pickup or a recovered
+terminal write consumes none. When a series is exhausted — or when the pickup signal is
 otherwise spent — the human re-authorises it by clearing the Pickup Label,
 then re-applying the Selection Label, which opens a fresh human-authorised
 Attempt and a new series.
