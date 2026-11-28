@@ -46,3 +46,79 @@ markers = [
 [tool.mypy]
 python_version = "3.13"
 strict = true
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+select = [
+    # E9 (syntax errors) and F are the fail-safe baseline. The rest of the
+    # E family is deliberately *not* selected: the locked baseline reports
+    # no E violations (E501 line-too-long and E402 module-import-not-at-top
+    # are suppressed by ruff's default selection, the repo has no line-length
+    # convention, and several E402 sites are deliberate sys.path setups), so
+    # selecting "E" wholesale would flag ~1800 new violations beyond the
+    # baseline. Every other enforced code below is one the locked baseline
+    # currently reports -- no whole new rule families.
+    "E9",
+    "F",
+    "B009",
+    "B010",
+    "B017",
+    "BLE001",
+    "C405",
+    "C408",
+    "C409",
+    "C419",
+    "EXE001",
+    "FLY002",
+    "FURB162",
+    "FURB167",
+    "FURB188",
+    "I001",
+    "ISC004",
+    "PERF102",
+    "PIE810",
+    "PLC0206",
+    "PLC0414",
+    "PLR0402",
+    "PLR1711",
+    "PLW1510",
+    "PYI034",
+    "PYI041",
+    "RET501",
+    "RUF009",
+    "RUF015",
+    "RUF022",
+    "RUF034",
+    "RUF059",
+    "RUF100",
+    "S110",
+    "S112",
+    "SIM102",
+    "SIM103",
+    "SIM113",
+    "SIM114",
+    "SIM115",
+    "SIM117",
+    "SIM118",
+    "TRY004",
+    "TRY201",
+    "TRY203",
+    "UP007",
+    "UP012",
+    "UP017",
+    "UP035",
+    "UP037",
+    "UP041",
+    "UP047",
+]
+ignore = [
+    # Broad `except Exception` handlers and best-effort try-except-pass
+    # swallowing are deliberate at evidence/finalisation boundaries: those
+    # paths must never fail the run, so narrowing a handler or logging /
+    # re-raising would change runtime behaviour. Keep them globally ignored
+    # and justify any other suppression with a per-site `noqa` instead.
+    "BLE001",
+    "S110",
+]
