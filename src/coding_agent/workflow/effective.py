@@ -51,11 +51,14 @@ from coding_agent.provider.pinned_model import (
 )
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.skillbundle.activation import ActivationRegistry
-from coding_agent.skillbundle.member_identity import (  # re-exported
-    BundleMember,
+from coding_agent.skillbundle.member_identity import (
+    BundleMember as BundleMember,  # noqa: PLC0414 -- re-exported for tests.support.effective_config
 )
 from coding_agent.skillbundle.member_identity import (
     InventoryFile as InventoryFile,  # noqa: PLC0414 -- re-exported for tests.support.effective_config
+)
+from coding_agent.skillbundle.member_identity import (
+    MemberOverlay as MemberOverlay,  # noqa: PLC0414 -- re-exported for tests.test_effective_configuration_v2
 )
 from coding_agent.skillbundle.policy import PolicyReview
 from coding_agent.workflow.schema import (

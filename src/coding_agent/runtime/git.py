@@ -34,6 +34,12 @@ from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
     CodeHostProfile,
 )
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_PREFIX as WORKFLOWS_PATH_PREFIX,  # noqa: PLC0414 -- re-exported; tests assert runtime.git.WORKFLOWS_PATH_PREFIX
+)
+from coding_agent.inputs.profile import (
+    WORKFLOWS_PATH_ROOT as WORKFLOWS_PATH_ROOT,  # noqa: PLC0414 -- re-exported; tests assert runtime.git.WORKFLOWS_PATH_ROOT
+)
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
     Redactable,

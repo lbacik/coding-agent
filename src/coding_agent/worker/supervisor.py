@@ -48,9 +48,12 @@ from coding_agent.worker.run import (
 )
 from coding_agent.worker.startup import (
     Ready,
-    SkillDeploymentCheck,
-    StartupRefusal,
-    start,
+)
+from coding_agent.worker.startup import (
+    SkillDeploymentCheck as SkillDeploymentCheck,  # noqa: PLC0414 -- re-exported; tests and cli import supervisor.SkillDeploymentCheck
+)
+from coding_agent.worker.startup import (
+    StartupRefusal as StartupRefusal,  # noqa: PLC0414 -- re-exported; tests import supervisor.StartupRefusal
 )
 from coding_agent.worker.startup import (
     _emit_startup_event as _emit_startup_event,  # noqa: PLC0414 -- re-exported; tests call supervisor._emit_startup_event
@@ -60,6 +63,9 @@ from coding_agent.worker.startup import (
 )
 from coding_agent.worker.startup import (
     credential_env_vars as credential_env_vars,  # noqa: PLC0414 -- re-exported; tests call supervisor.credential_env_vars
+)
+from coding_agent.worker.startup import (
+    start as start,  # noqa: PLC0414 -- re-exported; tests call supervisor.start
 )
 
 
