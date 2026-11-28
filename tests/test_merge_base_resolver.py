@@ -329,6 +329,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
         ["git", "reflog", "expire", "--expire=now", "--all"],
         cwd=stale,
         capture_output=True,
+        check=False,
     )
     subprocess.run(
         ["git", "gc", "--prune=now", "--quiet"], cwd=stale, check=True
@@ -338,6 +339,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
             ["git", "cat-file", "-e", head],
             cwd=stale,
             capture_output=True,
+            check=False,
         ).returncode
         != 0
     )
@@ -350,6 +352,7 @@ def test_resolver_fetches_a_stale_mirror(tmp_path: Path) -> None:
             ["git", "cat-file", "-e", head],
             cwd=stale,
             capture_output=True,
+            check=False,
         ).returncode
         == 0
     )

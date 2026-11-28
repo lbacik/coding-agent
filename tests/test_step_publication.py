@@ -94,7 +94,8 @@ def ledger(tmp_path: Path) -> Iterator[RunLedger]:
 
 def _git(*args: str, cwd: Path) -> str:
     completed = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
@@ -117,6 +118,7 @@ def _init_bare(bare: Path) -> Path:
         ["git", "init", "-q", "--bare", str(bare)],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return bare

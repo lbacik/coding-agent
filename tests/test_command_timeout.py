@@ -230,5 +230,6 @@ def test_no_sleep_process_survives_the_group_kill() -> None:
         ["bash", "-c", "ps -eo args | grep '[s]leep 60' || true"],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert "sleep 60" not in before.stdout

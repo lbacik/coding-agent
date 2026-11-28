@@ -747,7 +747,7 @@ def test_startup_accepts_valid_target_profile_in_order(
 
 
 def _git(*args: str, cwd: Path) -> str:
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
 

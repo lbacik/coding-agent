@@ -150,6 +150,7 @@ def tree_identity(workspace: Path) -> str:
             cwd=workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
     except OSError:
         completed = None

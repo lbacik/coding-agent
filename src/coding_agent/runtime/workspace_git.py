@@ -223,6 +223,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             return False
@@ -243,6 +244,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             raise GitFailure(f"'git add -A' failed: {(completed.stderr or completed.stdout).strip()}")
@@ -284,6 +286,7 @@ class AttemptWorkspaceGit:
             cwd=self._workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
         if completed.returncode != 0:
             raise GitFailure(
@@ -309,6 +312,7 @@ class AttemptWorkspaceGit:
             ["git", "show", f":{path}"],
             cwd=self._workspace,
             capture_output=True,
+            check=False,
         )
         if result.returncode != 0:
             return None

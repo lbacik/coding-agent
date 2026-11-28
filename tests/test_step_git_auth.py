@@ -286,7 +286,8 @@ def test_commits_carry_the_construction_bound_identity(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     initialised = subprocess.run(
-        ["git", "init", "-q"], cwd=repo, capture_output=True, text=True
+        ["git", "init", "-q"], cwd=repo, capture_output=True, text=True,
+        check=False,
     )
     assert initialised.returncode == 0, initialised.stderr
     for key, value in (
@@ -298,11 +299,13 @@ def test_commits_carry_the_construction_bound_identity(tmp_path: Path) -> None:
             cwd=repo,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert configured.returncode == 0, configured.stderr
     (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
     staged = subprocess.run(
-        ["git", "add", "-A"], cwd=repo, capture_output=True, text=True
+        ["git", "add", "-A"], cwd=repo, capture_output=True, text=True,
+        check=False,
     )
     assert staged.returncode == 0, staged.stderr
     seeded = subprocess.run(
@@ -310,6 +313,7 @@ def test_commits_carry_the_construction_bound_identity(tmp_path: Path) -> None:
         cwd=repo,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert seeded.returncode == 0, seeded.stderr
     git = AttemptWorkspaceGit(
@@ -329,6 +333,7 @@ def test_commits_carry_the_construction_bound_identity(tmp_path: Path) -> None:
         cwd=repo,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert logged.returncode == 0, logged.stderr
     assert logged.stdout.strip().split("\x00") == [

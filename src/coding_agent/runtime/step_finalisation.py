@@ -468,6 +468,7 @@ def count_uncommitted_files(workspace: Path) -> int:
             cwd=workspace,
             capture_output=True,
             text=True,
+            check=False,
         )
     except OSError:
         return 0

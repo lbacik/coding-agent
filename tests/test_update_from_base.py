@@ -42,7 +42,8 @@ HEAD_BRANCH = "feature"
 
 def _git(*args: str, cwd: Path) -> str:
     completed = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
@@ -108,6 +109,7 @@ def _init_bare(bare: Path) -> Path:
         ["git", "init", "-q", "--bare", str(bare)],
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
     return bare
@@ -127,6 +129,7 @@ def _push_to_bare(repo: Path, bare: Path, sha: str, branch: str) -> None:
         cwd=repo,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
 
@@ -149,6 +152,7 @@ def _bare_sha(bare: Path, branch: str) -> str | None:
         ["git", "--git-dir", str(bare), "rev-parse", "--verify", f"refs/heads/{branch}"],
         capture_output=True,
         text=True,
+        check=False,
     )
     if completed.returncode != 0:
         return None
@@ -571,6 +575,7 @@ def test_shell_merge_head_never_becomes_a_parent(
         cwd=repo,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert merge.returncode == 0
     assert (repo / ".git" / "MERGE_HEAD").is_file()
@@ -835,6 +840,7 @@ def _strip_repo_identity(repo: Path) -> None:
             cwd=repo,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert probe.returncode != 0, key
 
