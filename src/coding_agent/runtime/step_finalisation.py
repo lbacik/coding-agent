@@ -147,9 +147,9 @@ def render_comments_disclosure(late: Sequence[SelectedComment]) -> str:
     if not late:
         return "Trusted comments after Claim: none"
     lines = [
-        "Trusted comments after Claim: "
+        ("Trusted comments after Claim: "
         f"{len(late)} (posted after the Claim read-back; "
-        "this Attempt never saw them)"
+        "this Attempt never saw them)")
     ]
     for item in late:
         lines.append(f"- #issuecomment-{item.comment.comment_id}")

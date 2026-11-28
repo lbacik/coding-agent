@@ -210,9 +210,9 @@ def hard_handoff_note(
     empty offer.
     """
     lines: list[str] = [
-        "Hard Handoff: the working conversation crossed its Hard Context "
+        ("Hard Handoff: the working conversation crossed its Hard Context "
         "Threshold (or the AI-assisted note could not be produced), so the "
-        "Worker ended the Step Execution with no further model request."
+        "Worker ended the Step Execution with no further model request.")
     ]
     for entry in context:
         if entry:

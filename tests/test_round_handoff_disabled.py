@@ -242,16 +242,16 @@ ANNOTATED_PUSHED = (
     ("routes", "expect"),
     [
         (
-            "        routes:\n"
+            ("        routes:\n"
             "          pushed: {end: completed,\n"
             "            round-handoff: {kind: hard}}\n"
-            "          no-changes: {end: completed}\n",
+            "          no-changes: {end: completed}\n"),
             "round-handoff",
         ),
         (
-            "        routes:\n"
+            ("        routes:\n"
             "          pushed: {step: writer, round-handoff: {kind: hard}}\n"
-            "          no-changes: {end: completed}\n",
+            "          no-changes: {end: completed}\n"),
             "round-handoff",
         ),
     ],

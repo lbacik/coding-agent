@@ -106,9 +106,9 @@ def baseline_outcome(report: BaselineReport) -> tuple[str, str] | None:
     if report.bootstrap.exit_code != 0:
         return (
             FAILED,
-            "infrastructure-failure: setup "
+            ("infrastructure-failure: setup "
             f"bootstrap {report.bootstrap.command!r} "
-            f"exited {report.bootstrap.exit_code}",
+            f"exited {report.bootstrap.exit_code}"),
         )
     failing: list[str] = []
     failure_ids: set[str] = set()

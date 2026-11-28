@@ -425,8 +425,8 @@ def build_read_change_tool(
                 commit_list = "\n".join(
                     [
                         *kept,
-                        f"... [{len(entries)} commits total; showing the first "
-                        f"{SUBAGENT_CHANGE_COMMIT_LIST_MAX_LINES}] ...",
+                        (f"... [{len(entries)} commits total; showing the first "
+                        f"{SUBAGENT_CHANGE_COMMIT_LIST_MAX_LINES}] ..."),
                     ]
                 )
             else:

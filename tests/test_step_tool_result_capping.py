@@ -198,12 +198,12 @@ def test_main_step_small_run_command_is_byte_for_byte(tmp_path: Path) -> None:
     )
     assert outcome.status == "reported"
     assert _tool_texts(model) == [
-        "run_command exit_code=0\n"
+        ("run_command exit_code=0\n"
         "command: echo hi\n"
         "timed_out: false\n"
         "stdout:\n"
         "ok\n"
-        "stderr:\n"
+        "stderr:\n")
     ]
 
 
