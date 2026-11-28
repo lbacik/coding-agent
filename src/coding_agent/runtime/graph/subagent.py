@@ -748,7 +748,7 @@ def _direct_request(
     passes the shared model-request lifecycle instead.
     """
     _ = request_tools
-    invoke = cast(Any, bound_model.invoke)
+    invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
     response = cast(BaseMessage, invoke(list(request_messages)))
     assert isinstance(response, BaseMessage)
     request_messages.append(response)

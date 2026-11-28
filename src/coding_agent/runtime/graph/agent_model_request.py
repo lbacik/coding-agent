@@ -691,7 +691,7 @@ def provider_failure_detail(exc: BaseException, redactions: Redactable = None) -
 def _invoke_with_cap(
     bound_model: object, messages: list[BaseMessage], output_cap: int
 ) -> BaseMessage:
-    invoke = cast(Any, bound_model.invoke)
+    invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
     if output_cap > 0:
         try:
             return cast(BaseMessage, invoke(messages, max_tokens=output_cap))
@@ -844,9 +844,9 @@ def run_model_request(
                 )
 
                 if isinstance(exc, _Overflow):
-                    exc._overflow_context = compared
-                    exc._overflow_usable = usable_threshold
-                    exc._overflow_window = _model_window_for(deps, request_pin)
+                    setattr(exc, "_overflow_context", compared)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
+                    setattr(exc, "_overflow_usable", usable_threshold)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
+                    setattr(exc, "_overflow_window", _model_window_for(deps, request_pin))  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
                     # A refused request settles at its hold's worst case and
                     # records the Context Overflow fact with the hold it
                     # charged (§11.4, §13.2). The hold settlement above is

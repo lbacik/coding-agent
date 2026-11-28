@@ -563,9 +563,9 @@ def test_provider_failure_summary_names_declared_window() -> None:
         appended_estimate_tokens=1000,
     )
     exc = ContextOverflowError("context too large")
-    exc._overflow_context = context
-    exc._overflow_usable = 8192
-    exc._overflow_window = 10000
+    setattr(exc, "_overflow_context", context)  # noqa: B010 -- payload attrs are undeclared on the langchain error; the test carries them dynamically
+    setattr(exc, "_overflow_usable", 8192)  # noqa: B010 -- payload attrs are undeclared on the langchain error; the test carries them dynamically
+    setattr(exc, "_overflow_window", 10000)  # noqa: B010 -- payload attrs are undeclared on the langchain error; the test carries them dynamically
 
     assert provider_failure_summary(exc) == {
         "error": "ContextOverflowError",

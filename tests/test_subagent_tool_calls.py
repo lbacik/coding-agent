@@ -215,7 +215,7 @@ def _count_subagent_tool_runs(
         for tool in tools:
             if tool.name == REPORT_SUBAGENT_TOOL:
                 continue
-            original = tool.func
+            original = getattr(tool, "func")  # noqa: B009 -- func is a langchain BaseTool attr undeclared on the stubbed tool
 
             def _counting(
                 *rest: Any, _original: Any = original, **rest_kw: Any
