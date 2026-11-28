@@ -39,7 +39,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from coding_agent.skillbundle.deployment import VerifiedRunInputs
@@ -1153,15 +1153,6 @@ def effective_end_labels_for_all(
     return mapping
 
 
-RelayOutcomeFilter = Literal["relay-label", "relay-replaced", "relay-undeclared"]
-"""The Relay-lane specific ineligibility reasons (§22).
-
-The shared guard reasons (``closed``, ``assigned``, ``blocker``, ``claim``,
-``agent-pr`` and the label requirements) read the same as the Selection lane;
-only these three name the Relay signal itself.
-"""
-
-
 @dataclass(frozen=True)
 class RelayEntry:
     """One declared Relay target: the receiving Workflow and its Relay Label (§22).
@@ -1196,6 +1187,8 @@ def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
     if not isinstance(relays, Mapping):
         return found
     for outcome, entry in relays.items():
+        if not isinstance(outcome, str):
+            continue
         if not isinstance(entry, Mapping):
             continue
         workflow = entry.get("workflow")
@@ -1204,7 +1197,7 @@ def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
             continue
         if not isinstance(label, str) or not label:
             continue
-        found[str(outcome)] = RelayEntry(workflow=workflow, label=label)
+        found[outcome] = RelayEntry(workflow=workflow, label=label)
     return found
 
 

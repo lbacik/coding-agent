@@ -30,7 +30,7 @@ otherwise intake falls through to the Selection lane and its actor test.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -39,10 +39,10 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
-    execute_claim,
+    execute_claim as execute_claim,
     in_force_claim_comments,
     lane_readback_failure,
-    priority_issue_and_request,
+    priority_issue_and_request as priority_issue_and_request,
     terminal_marker_for,
 )
 from coding_agent.inputs.lane import LaneConfig
@@ -106,6 +106,52 @@ class RelayConfig(LaneConfig):
     """
 
     relay_label: str
+
+    def __init__(
+        self,
+        workflow_id: str,
+        relay_label: str,
+        agent_login: str = "",
+        agent_id: int | None = None,
+        base_branch: str = "main",
+        effective_configuration: Mapping[str, object] | None = None,
+        prompt_texts: Mapping[str, str] | None = None,
+        activation_deliveries: Mapping[str, str] | None = None,
+        activation_components: Mapping[str, Mapping[str, bytes]] | None = None,
+        profile_text: str | None = None,
+    ) -> None:
+        """The pre-tidy positional order, shared fields included (§22).
+
+        The ``LaneConfig`` base keeps the shared fields keyword-only so the
+        lane label stays positional; this constructor restores the original
+        positional-or-keyword convention on top, so existing construction
+        (positional, keyword, ``dataclasses.replace``) keeps working
+        unchanged.
+        """
+        object.__setattr__(self, "workflow_id", workflow_id)
+        object.__setattr__(self, "relay_label", relay_label)
+        object.__setattr__(self, "agent_login", agent_login)
+        object.__setattr__(self, "agent_id", agent_id)
+        object.__setattr__(self, "base_branch", base_branch)
+        object.__setattr__(
+            self,
+            "effective_configuration",
+            {} if effective_configuration is None else effective_configuration,
+        )
+        object.__setattr__(
+            self, "prompt_texts", {} if prompt_texts is None else prompt_texts
+        )
+        object.__setattr__(
+            self,
+            "activation_deliveries",
+            {} if activation_deliveries is None else activation_deliveries,
+        )
+        object.__setattr__(
+            self,
+            "activation_components",
+            {} if activation_components is None else activation_components,
+        )
+        object.__setattr__(self, "profile_text", profile_text)
 
 
 def _valid_relay_config(config: RelayConfig) -> bool:

@@ -26,13 +26,13 @@ import pytest
 from coding_agent.inputs import claim as claim_module
 from coding_agent.inputs import pickup as pickup_module
 from coding_agent.inputs import relay as relay_module
-from coding_agent.inputs.claim import ClaimConfig, priority_issue_and_request
+from coding_agent.inputs.claim import priority_issue_and_request
 from coding_agent.inputs.lane import LaneConfig
 from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.pickup import PickupConfig
 from coding_agent.inputs.port import InputComment, TrackedInput
 from coding_agent.inputs.relay import RelayConfig, RelayExclusionReason
-from coding_agent.ledger.store import AttemptPin, RunLedger
+from coding_agent.ledger.store import AttemptPin, AttemptRecord, RunLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.relay import RelayReason
 from coding_agent.runtime.step_finalisation import (
@@ -63,7 +63,7 @@ RELAY_LABEL = "triaged"
 
 
 def _read_module(name: str) -> ast.Module:
-    return ast.parse((SRC_ROOT / f"{name}.py").read_text(encoding="utf-8"))
+    return ast.parse((SRC_ROOT / name).read_text(encoding="utf-8"))
 
 
 def _function_local_imports(tree: ast.Module) -> list[str]:
@@ -120,11 +120,51 @@ def test_lane_configs_share_the_common_base() -> None:
     assert PickupConfig("implement", "resume", 2).limit == 2
     assert RelayConfig("implement", RELAY_LABEL).relay_label == RELAY_LABEL
 
+    # The pre-tidy positional-or-keyword order survives the shared base:
+    # every shared field still accepts a positional value.
+    full_pickup = PickupConfig(
+        "implement",
+        "resume",
+        3,
+        "bot",
+        1001,
+        "stable",
+        {"k": "v"},
+        {"p": "q"},
+        {"d": "e"},
+        {"c": {}},
+        "profile",
+        None,
+    )
+    assert (full_pickup.agent_login, full_pickup.agent_id) == ("bot", 1001)
+    assert full_pickup.base_branch == "stable"
+    assert full_pickup.effective_configuration == {"k": "v"}
+    assert full_pickup.profile_text == "profile"
+    assert full_pickup.verify_remote is None
+    full_relay = RelayConfig(
+        "implement",
+        RELAY_LABEL,
+        "bot",
+        1001,
+        "stable",
+        {"k": "v"},
+        {"p": "q"},
+        {"d": "e"},
+        {"c": {}},
+        "profile",
+    )
+    assert (full_relay.agent_login, full_relay.agent_id) == ("bot", 1001)
+    assert full_relay.base_branch == "stable"
+    assert full_relay.effective_configuration == {"k": "v"}
+    assert full_relay.profile_text == "profile"
+
     # Shared fields replace independently of lane fields.
     moved = replace(pickup, agent_id=1001, base_branch="stable")
     assert (moved.agent_id, moved.base_branch) == (1001, "stable")
     assert (moved.pickup_label, moved.limit) == ("resume", 2)
     assert replace(relay, agent_login="bot").agent_login == "bot"
+    assert replace(full_pickup, limit=5).limit == 5
+    assert replace(full_relay, relay_label="other").relay_label == "other"
 
 
 # --- one public priority helper, one public executor --------------------------
@@ -202,7 +242,7 @@ def test_lane_modules_use_top_level_imports() -> None:
     # The marker formatter is adapter-independent; the adapter re-exports it.
     assert "coding_agent.inputs.marker" in _function_local_imports(
         _read_module("inputs/claim.py")
-    ) or True
+    )
     import coding_agent.inputs.github as github_module
 
     assert github_module.format_attempt_marker is format_attempt_marker
@@ -247,6 +287,13 @@ def test_adapter_marker_matches_the_structured_rendering() -> None:
 
 def test_terminal_relay_marker_default_matches_injection() -> None:
     """``format_marker=None`` falls back to the identical legacy rendering."""
+    from coding_agent.runtime.relay import (
+        OriginAuthorisation,
+        RelayRecord,
+        render_relay_section,
+    )
+    from support.markers import terminal_marker_text
+
     comments: Sequence[InputComment] = []
     assert (
         relay_module.newest_terminal_relay(
@@ -269,6 +316,42 @@ def test_terminal_relay_marker_default_matches_injection() -> None:
         )
         is None
     )
+
+    record = RelayRecord(
+        source_attempt=SENDER_ATTEMPT,
+        source_workflow="triage",
+        target_workflow="implement",
+        issue=NUMBER,
+        outcome="completed",
+        relay_label=RELAY_LABEL,
+        origin=OriginAuthorisation(actor="alice", actor_id=42),
+    )
+    trusted = InputComment(
+        comment_id=11,
+        body=terminal_marker_text(SENDER_ATTEMPT)
+        + "\n"
+        + render_relay_section(record),
+        author_login="coding-agent",
+        author_id=1001,
+    )
+    default = relay_module.newest_terminal_relay(
+        [trusted],
+        agent_id=1001,
+        workflow_id="implement",
+        relay_label=RELAY_LABEL,
+        issue_number=NUMBER,
+    )
+    injected = relay_module.newest_terminal_relay(
+        [trusted],
+        agent_id=1001,
+        workflow_id="implement",
+        relay_label=RELAY_LABEL,
+        issue_number=NUMBER,
+        format_marker=format_attempt_marker,
+    )
+    assert default is not None and injected is not None
+    assert default[0] == injected[0] == record
+    assert default[1] == injected[1] == trusted
 
 
 # --- typed relay entries ------------------------------------------------------
@@ -296,6 +379,10 @@ def test_effective_relay_entries_are_typed_and_defensive() -> None:
             },
         }
     }
+    # A non-string outcome key (untrusted pinned data) reads as absent,
+    # matching the old exact-lookup behaviour.
+    raw: Any = malformed
+    raw["workflow"]["relays"][7] = {"workflow": "implement", "label": RELAY_LABEL}
     assert list(effective_relay_entries(malformed).keys()) == ["ok"]
     assert effective_relay_target(malformed, "no-mapping") is None
     assert effective_relay_target(make_test_record(), "completed") is None
@@ -456,7 +543,7 @@ def test_finalisation_loads_the_pinned_record_once_per_path(
     loads = 0
     real_get_attempt = ledger.get_attempt
 
-    def _counting(attempt_id: str):  # type: ignore[no-untyped-def]
+    def _counting(attempt_id: str) -> AttemptRecord:
         nonlocal loads
         loads += 1
         return real_get_attempt(attempt_id)

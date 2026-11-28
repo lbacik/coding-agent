@@ -29,7 +29,7 @@ Agent Identity's numeric author id verifies.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -38,10 +38,10 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
-    execute_claim,
+    execute_claim as execute_claim,
     in_force_claim_comments,
     lane_readback_failure,
-    priority_issue_and_request,
+    priority_issue_and_request as priority_issue_and_request,
     terminal_marker_for,
 )
 from coding_agent.inputs.lane import LaneConfig
@@ -135,6 +135,56 @@ class PickupConfig(LaneConfig):
     ``pickup-unavailable``: no Claim opens and the Pickup Label is left
     untouched.
     """
+
+    def __init__(
+        self,
+        workflow_id: str,
+        pickup_label: str,
+        limit: int,
+        agent_login: str = "",
+        agent_id: int | None = None,
+        base_branch: str = "main",
+        effective_configuration: Mapping[str, object] | None = None,
+        prompt_texts: Mapping[str, str] | None = None,
+        activation_deliveries: Mapping[str, str] | None = None,
+        activation_components: Mapping[str, Mapping[str, bytes]] | None = None,
+        profile_text: str | None = None,
+        verify_remote: PickupRemoteVerifier | None = None,
+    ) -> None:
+        """The pre-tidy positional order, shared fields included (§8).
+
+        The ``LaneConfig`` base keeps the shared fields keyword-only so the
+        lane label and limit stay positional; this constructor restores the
+        original positional-or-keyword convention on top, so existing
+        construction (positional, keyword, ``dataclasses.replace``) keeps
+        working unchanged.
+        """
+        object.__setattr__(self, "workflow_id", workflow_id)
+        object.__setattr__(self, "pickup_label", pickup_label)
+        object.__setattr__(self, "limit", limit)
+        object.__setattr__(self, "agent_login", agent_login)
+        object.__setattr__(self, "agent_id", agent_id)
+        object.__setattr__(self, "base_branch", base_branch)
+        object.__setattr__(
+            self,
+            "effective_configuration",
+            {} if effective_configuration is None else effective_configuration,
+        )
+        object.__setattr__(
+            self, "prompt_texts", {} if prompt_texts is None else prompt_texts
+        )
+        object.__setattr__(
+            self,
+            "activation_deliveries",
+            {} if activation_deliveries is None else activation_deliveries,
+        )
+        object.__setattr__(
+            self,
+            "activation_components",
+            {} if activation_components is None else activation_components,
+        )
+        object.__setattr__(self, "profile_text", profile_text)
+        object.__setattr__(self, "verify_remote", verify_remote)
 
 
 def _valid_pickup_config(config: PickupConfig) -> bool:
