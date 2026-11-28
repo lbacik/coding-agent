@@ -74,7 +74,7 @@ def to_z_or_now(value: str | datetime | None) -> str:
 
 
 def figure(
-    value: float | None,
+    value: int | float | None,  # noqa: PYI041 -- token figures are ints in practice; float-only would misdocument the contract
     unit: str,
     basis: str,
     reason: str | None = None,
