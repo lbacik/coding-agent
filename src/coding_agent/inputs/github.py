@@ -39,8 +39,7 @@ import requests
 
 from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
 from coding_agent.github.errors import request_with_retry
-from coding_agent.inputs.errors import InputError, InputNotFound
-from coding_agent.inputs.errors import StepTrackerError as StepTrackerError
+from coding_agent.inputs.errors import InputError, InputNotFound, StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,

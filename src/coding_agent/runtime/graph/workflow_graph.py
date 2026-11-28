@@ -52,10 +52,8 @@ from coding_agent.provider.observed_identity import (
 )
 from coding_agent.runtime.exchange import ExchangeUnit
 from coding_agent.runtime.graph.agent_step import ShutdownRequested
-from coding_agent.runtime.graph.step_executor import StepExecutor
-from coding_agent.runtime.graph.step_executor import StepOutcome as StepOutcome
 from coding_agent.runtime.graph.step_executor import (
-    priors_from_ledger as priors_from_ledger,
+    StepExecutor,
 )
 from coding_agent.runtime.shutdown import is_shutdown_requested
 from coding_agent.runtime.step_finalisation import (

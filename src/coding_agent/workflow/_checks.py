@@ -60,9 +60,12 @@ from coding_agent.workflow.schema import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_ROUND_HANDOFF_PICKUP_LABEL,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
+    EFFORTS,
     FIELD_TYPES,
     HARD_CONTEXT_RESULT,
     INPUT_COMMENTS_REF,
+    INPUT_DRAFTS,
+    INPUT_TYPES,
     METERS,
     OPERATIONS,
     REQUIRABLE,
@@ -71,6 +74,7 @@ from coding_agent.workflow.schema import (
     ROUND_HANDOFF_NOTE_REF,
     RUNTIME_ONLY_OUTCOMES,
     SOFT_CONTEXT_RESULT,
+    TARGET_KINDS,
     TOOL_GROUPS,
     YAML_ENDS,
     Advisor,
@@ -98,18 +102,6 @@ from coding_agent.workflow.schema import (
     normalize_skill_source,
     result_names_for_step,
     threshold_results_for_policy,
-)
-from coding_agent.workflow.schema import (
-    EFFORTS as EFFORTS,
-)
-from coding_agent.workflow.schema import (
-    INPUT_DRAFTS as INPUT_DRAFTS,
-)
-from coding_agent.workflow.schema import (
-    INPUT_TYPES as INPUT_TYPES,
-)
-from coding_agent.workflow.schema import (
-    TARGET_KINDS as TARGET_KINDS,
 )
 
 ROUND_HANDOFF_FIELDS = frozenset({"pickup-label", "max-automatic-pickups"})
