@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import make_test_record
 from support.scripted_executor import ScriptedStepExecutor
 
 from coding_agent.ledger.store import RunLedger
@@ -34,7 +35,6 @@ from coding_agent.operator.live import LiveView
 from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.graph.agent_step import store_step_artifacts
 from coding_agent.runtime.graph.workflow_graph import run_workflow
-from support.effective_config import make_test_record
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,

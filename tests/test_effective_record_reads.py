@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from support.effective_config import make_test_record
+
 from coding_agent.workflow.effective import (
     effective_ceiling,
     effective_step_entry,
@@ -32,7 +34,6 @@ from coding_agent.workflow.effective import (
     selected_usable_thresholds,
     step_context_policy,
 )
-from support.effective_config import make_test_record
 
 
 def _legacy_limits_record(

@@ -81,8 +81,8 @@ from coding_agent.workflow.effective import (
     effective_selection_label,
     effective_workflow_id,
     is_full_effective_configuration,
-    route_round_handoff_kind,
     round_handoff_policy,
+    route_round_handoff_kind,
 )
 
 TERMINAL_COMMENT_KIND = "terminal"

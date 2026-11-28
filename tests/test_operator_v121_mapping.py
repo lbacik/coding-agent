@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from support.effective_config import make_test_record
 from support.markers import terminal_marker_text
 
 from coding_agent.ledger.reader import RunLedgerReader
@@ -40,7 +41,6 @@ from coding_agent.runtime.round_handoff import (
 )
 from coding_agent.runtime.step_finalisation import render_terminal_comment
 from coding_agent.runtime.transcript import work_conversation
-from support.effective_config import make_test_record
 
 ATTEMPT_ID = "implement#7/1"
 PIN_THRESHOLD = 50_000

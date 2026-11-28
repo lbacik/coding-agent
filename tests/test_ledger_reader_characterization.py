@@ -27,11 +27,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from support.effective_config import make_test_record
+
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.operator.live import LiveView
 from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.ceilings import UsageTotals
-from support.effective_config import make_test_record
 
 FIXED_NOW = "2026-11-10T08:00:00Z"
 FIXED_STARTED = "2026-11-09T08:00:00Z"

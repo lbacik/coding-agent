@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
+from support.effective_config import full_effective_configuration, make_test_record
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs import claim as claim_module
 from coding_agent.inputs import pickup as pickup_module
@@ -52,8 +54,6 @@ from coding_agent.workflow.schema import (
     Workflow,
     WorkflowStep,
 )
-from support.effective_config import full_effective_configuration, make_test_record
-from support.fake_step_tracker import FakeStepTracker
 
 SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "coding_agent"
 
@@ -74,7 +74,7 @@ def _function_local_imports(tree: ast.Module) -> list[str]:
         def __init__(self) -> None:
             self._type_checking = 0
 
-        def visit_If(self, node: ast.If) -> None:  # noqa: N802
+        def visit_If(self, node: ast.If) -> None:
             test = ast.dump(node.test)
             if "TYPE_CHECKING" in test:
                 self._type_checking += 1
@@ -86,14 +86,17 @@ def _function_local_imports(tree: ast.Module) -> list[str]:
             else:
                 self.generic_visit(node)
 
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
             for child in ast.walk(node):
                 if isinstance(child, ast.Import):
                     for alias in child.names:
                         found.append(alias.name)
-                elif isinstance(child, ast.ImportFrom):
-                    if child.module and self._type_checking == 0:
-                        found.append(child.module)
+                elif (
+                    isinstance(child, ast.ImportFrom)
+                    and child.module
+                    and self._type_checking == 0
+                ):
+                    found.append(child.module)
             # Do not recurse: nested defs are covered by walk.
 
     Visitor().visit(tree)
@@ -273,9 +276,16 @@ def test_lane_import_order_smoke() -> None:
 
 def test_adapter_marker_matches_the_structured_rendering() -> None:
     """The adapter delegates: marker bytes are identical either way."""
+    from coding_agent.github.client import GitHubClient
     from coding_agent.inputs.github import GitHubStepTracker
 
-    tracker = FakeStepTracker()
+    tracker = GitHubStepTracker(
+        owner="octocat",
+        repo="sandbox",
+        client=GitHubClient("github_pat_testtoken"),
+        agent_login="agent",
+        agent_id=1,
+    )
     marker = AttemptMarker(
         attempt=SENDER_ATTEMPT, kind="terminal", step="", execution_number=0, ordinal=0
     )
@@ -287,12 +297,13 @@ def test_adapter_marker_matches_the_structured_rendering() -> None:
 
 def test_terminal_relay_marker_default_matches_injection() -> None:
     """``format_marker=None`` falls back to the identical legacy rendering."""
+    from support.markers import terminal_marker_text
+
     from coding_agent.runtime.relay import (
         OriginAuthorisation,
         RelayRecord,
         render_relay_section,
     )
-    from support.markers import terminal_marker_text
 
     comments: Sequence[InputComment] = []
     assert (

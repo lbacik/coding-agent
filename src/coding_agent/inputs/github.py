@@ -42,7 +42,7 @@ from coding_agent.github.errors import request_with_retry
 from coding_agent.inputs.errors import InputError, InputNotFound
 from coding_agent.inputs.errors import StepTrackerError as StepTrackerError  # noqa: PLC0414 -- re-exported for one release (see note below); tests import github.StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
-from coding_agent.inputs.marker import format_attempt_marker as format_attempt_marker
+from coding_agent.inputs.marker import format_attempt_marker as format_attempt_marker  # noqa: PLC0414 -- re-exported; tests import github.format_attempt_marker
 from coding_agent.inputs.port import (
     AgentFacts,
     InputComment,

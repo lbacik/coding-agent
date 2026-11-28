@@ -46,7 +46,6 @@ if TYPE_CHECKING:
 
 from coding_agent.provider.config import PinPolicy, policy_for_pin
 from coding_agent.provider.pinned_model import (
-    DEFAULT_MAX_ROUNDS,
     MAX_ROUNDS_CAP,
     PinnedModel,
 )

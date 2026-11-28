@@ -21,12 +21,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import make_test_record
 
 from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
 from coding_agent.runtime.ceilings import UsageTotals
-from support.effective_config import make_test_record
 
 SNAPSHOT_LIMIT_BYTES = 256 * 1024
 

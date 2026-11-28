@@ -31,18 +31,22 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
-    execute_claim as execute_claim,
     in_force_claim_comments,
     lane_readback_failure,
-    priority_issue_and_request as priority_issue_and_request,
     terminal_marker_for,
+)
+from coding_agent.inputs.claim import (
+    execute_claim as execute_claim,  # noqa: PLC0414 -- re-exported; tests assert pickup.execute_claim is claim.execute_claim
+)
+from coding_agent.inputs.claim import (
+    priority_issue_and_request as priority_issue_and_request,  # noqa: PLC0414 -- re-exported; tests assert pickup.priority_issue_and_request is claim.priority_issue_and_request
 )
 from coding_agent.inputs.lane import LaneConfig
 from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
@@ -58,9 +62,6 @@ from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
-
-if TYPE_CHECKING:
-    from coding_agent.inputs.comments import PinnedComment
 
 PickupExclusionReason = Literal[
     "pickup-label",

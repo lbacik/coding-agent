@@ -28,6 +28,7 @@ from langchain_core.exceptions import ModelError, ModelRateLimitError
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
 from support.agent_step_deps import make_agent_step_deps
+from support.effective_config import make_test_record
 from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import BudgetSnapshot, LedgerRecord, RunLedger
@@ -51,7 +52,6 @@ from coding_agent.runtime.step_limits import (
     build_budgets,
     restore_budgets_from_usage,
 )
-from support.effective_config import make_test_record
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
