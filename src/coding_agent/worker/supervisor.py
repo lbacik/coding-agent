@@ -52,6 +52,15 @@ from coding_agent.worker.startup import (
     StartupRefusal,
     start,
 )
+from coding_agent.worker.startup import (
+    _emit_startup_event as _emit_startup_event,  # noqa: PLC0414 -- re-exported; tests call supervisor._emit_startup_event
+)
+from coding_agent.worker.startup import (
+    configured_pin as configured_pin,  # noqa: PLC0414 -- re-exported; tests call supervisor.configured_pin
+)
+from coding_agent.worker.startup import (
+    credential_env_vars as credential_env_vars,  # noqa: PLC0414 -- re-exported; tests call supervisor.credential_env_vars
+)
 
 
 def run_worker(

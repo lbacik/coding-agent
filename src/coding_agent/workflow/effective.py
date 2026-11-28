@@ -54,6 +54,9 @@ from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.skillbundle.member_identity import (  # re-exported
     BundleMember,
 )
+from coding_agent.skillbundle.member_identity import (
+    InventoryFile as InventoryFile,  # noqa: PLC0414 -- re-exported for tests.support.effective_config
+)
 from coding_agent.skillbundle.policy import PolicyReview
 from coding_agent.workflow.schema import (
     Agent,
