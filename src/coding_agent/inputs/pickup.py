@@ -29,7 +29,7 @@ Agent Identity's numeric author id verifies.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
 from coding_agent.inputs.authorisation import IdentityMode
@@ -37,11 +37,14 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
-    _execute_claim,
+    execute_claim,
     in_force_claim_comments,
+    lane_readback_failure,
+    priority_issue_and_request,
     terminal_marker_for,
 )
-from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.lane import LaneConfig
+from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.pinning import PinnedInput, pin_from_readback
 from coding_agent.inputs.port import (
@@ -86,7 +89,7 @@ and no Claim opens.
 
 
 @dataclass(frozen=True)
-class PickupConfig:
+class PickupConfig(LaneConfig):
     """What one pickup sweep runs under (§8).
 
     ``workflow_id`` is the claiming Workflow; ``pickup_label`` its
@@ -94,27 +97,14 @@ class PickupConfig:
     for the series state the confirmation pins — the in-flight offer's
     own ``used``/``limit`` counter governs eligibility, so a changed
     deployed limit applies to the next human-authorised series, never to
-    this one). ``agent_login``/``agent_id`` are the Agent Identity;
-    ``base_branch`` the configured base branch the Base Revision is read
-    against; ``effective_configuration`` the pinned record the Attempt
-    opens with; the prompt/activation/profile blobs are the startup bytes
-    the Claim archives before its ledger transaction.
+    this one). The shared lane fields (Agent Identity, base branch,
+    pinned Effective Configuration, startup blobs) ride the
+    :class:`~coding_agent.inputs.lane.LaneConfig` base.
     """
 
-    workflow_id: str
     pickup_label: str
     limit: int
-    agent_login: str = ""
-    agent_id: int | None = None
-    base_branch: str = "main"
-    effective_configuration: Mapping[str, object] = field(default_factory=dict)
-    prompt_texts: Mapping[str, str] = field(default_factory=dict)
-    activation_deliveries: Mapping[str, str] = field(default_factory=dict)
-    activation_components: Mapping[str, Mapping[str, bytes]] = field(
-        default_factory=dict
-    )
-    profile_text: str | None = None
-    verify_remote: PickupRemoteVerifier | None = None
+    verify_remote: PickupRemoteVerifier | None = field(default=None, kw_only=True)
     """The intake availability check, ``None`` where the build skips it (§8).
 
     Production verifies the offer's work commit, named ref and Base Revision
@@ -160,14 +150,12 @@ def newest_pickup_offer(
     identity is unknown. A forged author, a malformed marker, a mismatched
     record or a newer writer's version all read as absent.
 
-    ``format_marker`` renders the canonical terminal marker; the GitHub
+    ``format_marker`` renders the canonical terminal marker; the legacy
     rendering stands in where none is supplied. Production passes the
     tracker's own renderer.
     """
     if format_marker is None:
-        from coding_agent.inputs.github import format_attempt_marker as _format
-
-        format_marker = _format
+        format_marker = format_attempt_marker
     if agent_id is None:
         return None
     best_id: int | None = None
@@ -328,58 +316,57 @@ def _pickup_readback_failure(
     terminal record landed first), a consumed Pickup Label or a lost race
     releases the Claim — never model work on a stale offer.
     """
-    from coding_agent.inputs.claim import winning_claim
+    def validate_source(
+        comments: Sequence[InputComment], source_agent_id: int | None
+    ) -> str | None:
+        current = newest_pickup_offer(
+            comments,
+            agent_id=source_agent_id,
+            workflow_id=pickup.workflow_id,
+            issue_number=candidate.number,
+            format_marker=inputs.format_marker,
+        )
+        if (
+            current is None
+            or current[0].attempt != offer.attempt
+            or current[1].comment_id != source_comment_id
+        ):
+            return "pickup-replaced"
+        # The source is still current, but its revisions may have become
+        # unavailable since the sweep: a moved ref or a missing work commit or
+        # Base Revision releases the Claim with no pickup, never model work.
+        if not _remote_available(pickup, offer):
+            return "pickup-unavailable"
+        return None
 
-    readback = inputs.fetch_input(candidate.number, candidate.input_type)
-    if not readback.is_open:
-        return "closed"
-    if pickup.pickup_label not in readback.labels:
-        return "pickup-label"
-    others = tuple(
-        login for login in readback.assignees if login != pickup.agent_login
-    )
-    if others:
-        return "assigned"
-    if pickup.agent_login not in readback.assignees:
-        return "assignment-missing"
-    comments = inputs.list_comments(candidate.number, candidate.input_type)
-    winner = winning_claim(comments, ledger, agent_id, inputs.format_marker)
-    if winner is None or winner.comment_id != own_comment_id:
-        return "claim-lost"
-    current = newest_pickup_offer(
-        comments,
-        agent_id=agent_id,
-        workflow_id=pickup.workflow_id,
-        issue_number=candidate.number,
-        format_marker=inputs.format_marker,
-    )
-    if (
-        current is None
-        or current[0].attempt != offer.attempt
-        or current[1].comment_id != source_comment_id
-    ):
-        return "pickup-replaced"
-    # The source is still current, but its revisions may have become
-    # unavailable since the sweep: a moved ref or a missing work commit or
-    # Base Revision releases the Claim with no pickup, never model work.
-    if not _remote_available(pickup, offer):
-        return "pickup-unavailable"
-    guard = _pickup_guard_reason(
-        inputs,
-        code_host,
-        ledger,
-        claim_config,
-        pickup,
-        candidate,
-        offer,
-        agent_id=agent_id,
-        exclude_comment_id=own_comment_id,
-    )
+    def guard_reason(exclude_comment_id: int | None) -> str | None:
+        return _pickup_guard_reason(
+            inputs,
+            code_host,
+            ledger,
+            claim_config,
+            pickup,
+            candidate,
+            offer,
+            agent_id=agent_id,
+            exclude_comment_id=exclude_comment_id,
+        )
+
     # The read-back already proved openness, the signal, the assignment
     # and the race above; only the shared guards can still refuse here.
-    if guard in ("blocker", "claim", "agent-pr"):
-        return guard
-    return None
+    return lane_readback_failure(
+        inputs,
+        ledger,
+        candidate,
+        lane_label=pickup.pickup_label,
+        lane_reason="pickup-label",
+        agent_login=pickup.agent_login,
+        agent_id=agent_id,
+        own_comment_id=own_comment_id,
+        validate_source=validate_source,
+        guard_reason=guard_reason,
+        allowed_guard_reasons=("blocker", "claim", "agent-pr"),
+    )
 
 
 def attempt_pickup_claim(
@@ -413,7 +400,7 @@ def attempt_pickup_claim(
     offer so the Continuation opens at the exact published work commit
     with the pinned note as input data.
 
-    A thin pickup-lane wrapper around :func:`claim._execute_claim`: the
+    A thin pickup-lane wrapper around :func:`execute_claim`: the
     lane supplies the Round Handoff offer evidence, the pickup
     source-comment revalidation and the pickup pin finish (retained Base
     Revision, no merge-base resolution); the core owns the ordered
@@ -459,7 +446,7 @@ def attempt_pickup_claim(
             pickup_limit=offer.limit,
         )
 
-    return _execute_claim(
+    return execute_claim(
         inputs,
         code_host,
         ledger,
@@ -477,24 +464,6 @@ def attempt_pickup_claim(
         finish_pin=finish_pin,
         pickup_offer=offer,
     )
-
-
-def _priority_issue_and_request(
-    priority: CommandRecord | int | None,
-) -> tuple[int | None, str | None]:
-    """Split a sweep priority into its issue and settling request id."""
-    if priority is None:
-        return (None, None)
-    if isinstance(priority, bool):
-        return (0, None)
-    if isinstance(priority, int):
-        return (priority, None)
-    raw_issue = priority.arguments.get("issue")
-    try:
-        issue = int(str(raw_issue)) if not isinstance(raw_issue, bool) else 0
-    except (TypeError, ValueError):
-        issue = 0
-    return (issue, priority.request_id)
 
 
 def sweep_pickup(
@@ -528,7 +497,7 @@ def sweep_pickup(
     )
     listed = inputs.list_issue_candidates(pickup.pickup_label)
     ordered = sort_inputs(listed)
-    priority_issue, priority_request_id = _priority_issue_and_request(priority)
+    priority_issue, priority_request_id = priority_issue_and_request(priority)
     for candidate in ordered:
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_pickup_offer(

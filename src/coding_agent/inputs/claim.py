@@ -27,7 +27,7 @@ release or finish it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -136,7 +136,7 @@ def trusted_terminal_attempt_ids(
     where no renderer is supplied; production passes the tracker's own.
     """
     if format_marker is None:
-        from coding_agent.inputs.github import format_attempt_marker as _format
+        from coding_agent.inputs.marker import format_attempt_marker as _format
 
         format_marker = _format
     if agent_id is None:
@@ -310,7 +310,7 @@ def in_force_claim_comments(
     marker). Unknown ids without trusted terminal evidence stay in force.
     """
     if format_marker is None:
-        from coding_agent.inputs.github import format_attempt_marker as _fmt
+        from coding_agent.inputs.marker import format_attempt_marker as _fmt
 
         format_marker = _fmt
     trusted = trusted_terminal_attempt_ids(comments, agent_id, format_marker)
@@ -344,6 +344,68 @@ def winning_claim(
     if not in_force:
         return None
     return min(in_force, key=lambda comment: comment.comment_id)
+
+
+LaneSourceCheck = Callable[[Sequence[InputComment], int | None], str | None]
+"""Revalidate the lane's trusted source at the Claim read-back (§6.2, §8, §22).
+
+Receives the fresh comments and the resolved numeric Agent Identity; returns
+the failure reason where the source no longer holds, ``None`` where current.
+"""
+
+LaneGuardCheck = Callable[[int | None], str | None]
+"""Re-run the lane's guards at the Claim read-back (§6.2, §8, §22).
+
+Receives the own-Claim-comment exclusion; returns the guard reason or ``None``.
+"""
+
+
+def lane_readback_failure(
+    inputs: InputPort,
+    ledger: RunLedger,
+    candidate: TrackedInput,
+    *,
+    lane_label: str,
+    lane_reason: str,
+    agent_login: str,
+    agent_id: int | None,
+    own_comment_id: int,
+    validate_source: LaneSourceCheck,
+    guard_reason: LaneGuardCheck,
+    allowed_guard_reasons: Collection[str],
+) -> str | None:
+    """The shared Pickup/Relay Claim read-back skeleton (§6.2, §8, §22).
+
+    Runs the checks both intake lanes share in fixed order: the input is
+    open; the lane label is still present; no other assignee holds the
+    input and our own assignment is present; our own Claim Comment still
+    wins; the lane's trusted source is still current; then the lane's
+    guards, of which only ``allowed_guard_reasons`` can still refuse here.
+    The numeric identity resolves with the explicit ``is not None``
+    fallback, so a ``0`` id is never mistaken for unknown.
+    """
+    readback = inputs.fetch_input(candidate.number, candidate.input_type)
+    if not readback.is_open:
+        return "closed"
+    if lane_label not in readback.labels:
+        return lane_reason
+    others = tuple(login for login in readback.assignees if login != agent_login)
+    if others:
+        return "assigned"
+    if agent_login not in readback.assignees:
+        return "assignment-missing"
+    effective_agent_id = agent_id if agent_id is not None else inputs.agent_id
+    comments = inputs.list_comments(candidate.number, candidate.input_type)
+    winner = winning_claim(comments, ledger, effective_agent_id, inputs.format_marker)
+    if winner is None or winner.comment_id != own_comment_id:
+        return "claim-lost"
+    source_failure = validate_source(comments, effective_agent_id)
+    if source_failure is not None:
+        return source_failure
+    guard = guard_reason(own_comment_id)
+    if guard in allowed_guard_reasons:
+        return guard
+    return None
 
 
 def _guard_reason(
@@ -643,7 +705,7 @@ def _write_claim_writes(
     return posted
 
 
-def _execute_claim(
+def execute_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
     ledger: RunLedger,
@@ -917,7 +979,7 @@ def attempt_claim(
     (``None``) never resolves the priority — it stays ``accepted`` and is
     never used to reopen Intake.
 
-    A thin Selection-lane wrapper around :func:`_execute_claim`: the lane
+    A thin Selection-lane wrapper around :func:`execute_claim`: the lane
     supplies the Selection Label authorisation evidence, the Selection
     read-back revalidation and the Selection pin finish (merge-base
     resolution for pull-request inputs); the core owns the ordered
@@ -959,7 +1021,7 @@ def attempt_claim(
             identity_mode=identity_mode,
         )
 
-    return _execute_claim(
+    return execute_claim(
         inputs,
         code_host,
         ledger,
@@ -1066,7 +1128,7 @@ def _readback_failure(
     return None
 
 
-def _priority_issue_and_request(
+def priority_issue_and_request(
     priority: CommandRecord | int | None,
 ) -> tuple[int | None, str | None]:
     """Split a sweep priority into its issue and settling request id.
@@ -1087,6 +1149,9 @@ def _priority_issue_and_request(
     except (TypeError, ValueError):
         issue = 0
     return (issue, priority.request_id)
+
+
+_priority_issue_and_request = priority_issue_and_request
 
 
 def sweep_and_claim(
@@ -1171,7 +1236,7 @@ def sweep_and_claim(
     else:
         listed = inputs.list_pull_request_candidates(config.selection_label)
     ordered = sort_inputs(listed)
-    priority_issue, priority_request_id = _priority_issue_and_request(priority)
+    priority_issue, priority_request_id = priority_issue_and_request(priority)
     if priority_issue is not None:
         if priority_issue < 1:
             if priority_request_id is not None:

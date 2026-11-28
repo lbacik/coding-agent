@@ -42,6 +42,7 @@ from coding_agent.github.errors import request_with_retry
 from coding_agent.inputs.errors import InputError, InputNotFound
 from coding_agent.inputs.errors import StepTrackerError as StepTrackerError  # noqa: PLC0414 -- re-exported for one release (see note below); tests import github.StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.marker import format_attempt_marker as format_attempt_marker
 from coding_agent.inputs.port import (
     AgentFacts,
     InputComment,
@@ -80,21 +81,6 @@ def _write_error(method: str, path: str, response: requests.Response) -> StepTra
         method=method,
         path=path,
         status_code=status_code,
-    )
-
-
-def format_attempt_marker(marker: AttemptMarker) -> str:
-    """Render an Attempt Marker to today's HTML comment line (§14.1, §14.4).
-
-    The single marker construction site: ``<!-- coding-agent attempt=…
-    kind=… step=… n=… ordinal=… -->`` with the empty-step placeholder
-    convention (``step=-``). Byte-identical to every receipt written before
-    the structured marker, so recovery keeps matching.
-    """
-    return (
-        f"<!-- coding-agent attempt={marker.attempt} kind={marker.kind} "
-        f"step={marker.step or '-'} n={marker.execution_number} "
-        f"ordinal={marker.ordinal} -->"
     )
 
 
