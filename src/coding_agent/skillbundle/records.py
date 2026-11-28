@@ -94,9 +94,7 @@ def _is_source_identity(value: object) -> bool:
     host = parts.hostname or ""
     if not host:
         return False
-    if parts.path in ("", "/"):
-        return False
-    return True
+    return parts.path not in ("", "/")
 
 
 def _is_rel_path(value: object) -> bool:
@@ -106,9 +104,7 @@ def _is_rel_path(value: object) -> bool:
         return False
     if ".." in value.split("/"):
         return False
-    if "\x00" in value:
-        return False
-    return True
+    return "\x00" not in value
 
 
 def build_requirements(sources: list[dict[str, object]]) -> dict[str, object]:

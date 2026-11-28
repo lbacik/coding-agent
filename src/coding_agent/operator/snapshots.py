@@ -408,9 +408,7 @@ def _attention_for_attempt(
         return True
     if outcome_native in ("delivered", "abandoned"):
         return False
-    if lifecycle_state == "outcome-recorded" and has_pending:
-        return True
-    return False
+    return bool(lifecycle_state == "outcome-recorded" and has_pending)
 
 
 def attempt_summary(

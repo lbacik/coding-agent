@@ -128,9 +128,7 @@ def _is_valid_repo(value: str) -> bool:
     owner, _, repo = value.partition("/")
     if not owner or not repo or "/" in repo:
         return False
-    if " " in value or "\t" in value or "\n" in value:
-        return False
-    return True
+    return not (" " in value or "\t" in value or "\n" in value)
 
 
 def _parse_mutation_flags(
@@ -938,9 +936,7 @@ def _valid_identity(result: dict[str, Any]) -> bool:
             return False
     elif not isinstance(result.get("process_started_at"), str):
         return False
-    if "capabilities" not in result:
-        return False
-    return True
+    return "capabilities" in result
 
 
 def _valid_status(result: dict[str, Any]) -> bool:
@@ -956,9 +952,7 @@ def _valid_status(result: dict[str, Any]) -> bool:
         return False
     if "generated_at" not in result:
         return False
-    if "recent_events" not in result or "recent_commands" not in result:
-        return False
-    return True
+    return "recent_events" in result and "recent_commands" in result
 
 
 def _serve_identity(source: _sources.ReadSource) -> int:

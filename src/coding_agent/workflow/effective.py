@@ -786,9 +786,7 @@ def _is_valid_thresholds_section(value: object) -> bool:
         not isinstance(soft, int) or isinstance(soft, bool) or soft < 1
     ):
         return False
-    if set(value.keys()) - {"hard_tokens", "soft_tokens"}:
-        return False
-    return True
+    return not set(value.keys()) - {"hard_tokens", "soft_tokens"}
 
 
 def _is_valid_advisor_declaration(value: object) -> bool:
@@ -810,9 +808,7 @@ def _is_valid_advisor_declaration(value: object) -> bool:
     model = value.get("model")
     if model is not None and (not isinstance(model, str) or not model):
         return False
-    if set(value.keys()) - {"prompt", "model"}:
-        return False
-    return True
+    return not set(value.keys()) - {"prompt", "model"}
 
 
 def _is_valid_steps_section(value: object) -> bool:
@@ -861,9 +857,7 @@ def _is_valid_round_handoff_section(value: object) -> bool:
     limit = value.get("max_automatic_pickups")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         return False
-    if set(value.keys()) - {"pickup_label", "max_automatic_pickups"}:
-        return False
-    return True
+    return not set(value.keys()) - {"pickup_label", "max_automatic_pickups"}
 
 
 def _is_hex_digest(value: object, length: int) -> bool:
@@ -1078,13 +1072,7 @@ def _is_valid_pin_section(value: object) -> bool:
     if "max_rounds" not in value:
         return True
     max_rounds = value.get("max_rounds")
-    if (
-        type(max_rounds) is not int
-        or max_rounds < 1
-        or max_rounds > MAX_ROUNDS_CAP
-    ):
-        return False
-    return True
+    return type(max_rounds) is int and 1 <= max_rounds <= MAX_ROUNDS_CAP
 
 
 def require_full_effective_configuration(

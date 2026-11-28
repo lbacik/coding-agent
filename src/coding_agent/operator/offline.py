@@ -75,9 +75,7 @@ def instance_running(state_dir: Path) -> bool:
             except OSError as exc:
                 if exc.errno == errno.EINTR:
                     continue
-                if exc.errno in (errno.EWOULDBLOCK, errno.EACCES):
-                    return True
-                return False
+                return exc.errno in (errno.EWOULDBLOCK, errno.EACCES)
         else:
             return False
         try:

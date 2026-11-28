@@ -334,9 +334,7 @@ def _is_gateway_for(
         return request_pin.is_gateway
     if deps.is_gateway:
         return True
-    if deps.budgets.is_gateway:
-        return True
-    return False
+    return bool(deps.budgets.is_gateway)
 
 
 def _record_unreported_cache_write(deps: AgentStepDeps) -> None:

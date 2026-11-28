@@ -118,9 +118,7 @@ def _is_source_identity(value: object) -> bool:
     host = parts.hostname or ""
     if not host:
         return False
-    if parts.path in ("", "/"):
-        return False
-    return True
+    return parts.path not in ("", "/")
 
 
 def _is_valid_rel_path(value: object) -> bool:
@@ -134,9 +132,7 @@ def _is_valid_rel_path(value: object) -> bool:
         return False
     # Path-shaped names (containing a slash) are allowed for file records
     # (nested companions); bare skill-name checks happen elsewhere.
-    if "\x00" in value:
-        return False
-    return True
+    return "\x00" not in value
 
 
 def validate_policy_object(obj: object) -> tuple[SkillPolicy | None, list[PolicyError]]:

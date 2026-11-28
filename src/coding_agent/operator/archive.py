@@ -611,9 +611,7 @@ def _is_excluded(relative: Path) -> bool:
         return True
     if lowered.endswith(_EXCLUDED_FILE_SUFFIXES):
         return True
-    if name == "run-ledger.sqlite3" or name.startswith("run-ledger.sqlite3-"):
-        return True
-    return False
+    return bool(name == "run-ledger.sqlite3" or name.startswith("run-ledger.sqlite3-"))
 
 
 def _classify(relative: Path) -> ManifestKind:
