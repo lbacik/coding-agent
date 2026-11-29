@@ -813,14 +813,14 @@ def execute_claim(
             priority_request_id=priority_request_id,
         )
     pinned_comments: tuple[PinnedComment, ...] = ()
-    if content.comments_declared and candidate.input_type == "issue":
+    if content.comments_declared and readback.input_type == "issue":
         try:
             pinned_comments = pin_claim_comments(
                 inputs,
                 ledger,
                 attempt=attempt,
                 number=candidate.number,
-                input_type=candidate.input_type,
+                input_type=readback.input_type,
                 issue_author_id=readback.author_id,
                 agent_login=agent_login,
                 agent_id=claim_agent_id,
@@ -1011,7 +1011,7 @@ def attempt_claim(
         readback: TrackedInput, event: LabeledEvent | None, base_tip: str
     ) -> PinnedInput:
         merge_base: str | None = None
-        if candidate.input_type == "pull-request":
+        if readback.input_type == "pull-request":
             if readback.head_sha is None:
                 raise _ClaimPinFailure("head-missing")
             if merge_base_resolver is None:
