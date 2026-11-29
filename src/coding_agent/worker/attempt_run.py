@@ -10,7 +10,6 @@ credential-free form).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -21,7 +20,7 @@ from coding_agent.inputs.claim import ConfirmedClaim
 from coding_agent.inputs.gates import GateResult, check_gate
 from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
-from coding_agent.ledger.store import AttemptPin, BudgetSnapshot, RunLedger
+from coding_agent.ledger.store import BudgetSnapshot, RunLedger
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.services import SocketServiceProber
 from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
@@ -695,49 +694,6 @@ def _read_live_remote_evidence(
         except Exception:
             ancestor = False
     return work_commit, remote_sha, ancestor
-
-
-@dataclass(frozen=True)
-class _ClaimedPickup:
-    """The claimed offer's facts a Continuation round decides from (§17).
-
-    Recorded at Claim beside the Attempt pin, so the decision comes from
-    durable facts rather than in-process state: the incoming offer's named
-    ref and work commit (reused where a clean Continuation publishes without
-    a new commit) and its counter evidence (the new offer carries
-    ``used + 1`` under the incoming offer's limit).
-    """
-
-    source_attempt: str
-    ref: str
-    work_commit: str
-    used: int
-    limit: int
-
-
-def _claimed_pickup(pin: AttemptPin | None) -> _ClaimedPickup | None:
-    """The claimed pickup facts, or ``None`` for a fresh Attempt (§17).
-
-    A relayed Attempt records only its relay source, so it starts a fresh
-    series at zero; only a pickup Claim carries all five facts.
-    """
-    if pin is None:
-        return None
-    if (
-        not pin.pickup_source_attempt
-        or not pin.pickup_ref
-        or not pin.pickup_work_commit
-        or pin.pickup_used is None
-        or pin.pickup_limit is None
-    ):
-        return None
-    return _ClaimedPickup(
-        source_attempt=pin.pickup_source_attempt,
-        ref=pin.pickup_ref,
-        work_commit=pin.pickup_work_commit,
-        used=pin.pickup_used,
-        limit=pin.pickup_limit,
-    )
 
 
 def _decide_live_handoff(

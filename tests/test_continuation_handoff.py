@@ -56,7 +56,6 @@ from coding_agent.runtime.step_finalisation import (
     render_terminal_comment,
 )
 from coding_agent.worker import attempt_run as attempt_run_module
-from coding_agent.worker.attempt_run import _claimed_pickup
 from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
@@ -436,30 +435,78 @@ def _decision(step_result: str) -> WorkflowEnded:
 # --- the claimed facts behind the decision -------------------------------------------
 
 
-def test_claimed_pickup_needs_every_fact() -> None:
-    """Only a pickup Claim carries the ref and counter facts; relays stay fresh."""
-    assert _claimed_pickup(None) is None
-    assert _claimed_pickup(_pin(ONE)) is None
-    assert (
-        _claimed_pickup(
-            _pin(ONE, relay_source_attempt="implement#7/0", pickup_used=0)
+def test_incomplete_claim_starts_a_fresh_series(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relayed Attempt or a Claim missing any pickup fact starts at zero (§17).
+
+    Only a pickup Claim carrying all five facts counts as a Continuation;
+    anything else decides through the module as a fresh series under the
+    deployed limit, while the complete Claim advances the counter.
+    """
+    full: dict[str, Any] = {
+        "pickup_source_attempt": ONE,
+        "pickup_ref": REF_ONE,
+        "pickup_work_commit": WORK,
+        "pickup_used": 0,
+        "pickup_limit": 2,
+    }
+    variants: list[dict[str, Any]] = [
+        {},
+        {"relay_source_attempt": "implement#7/0", "pickup_used": 0},
+    ]
+    for fact in (
+        "pickup_source_attempt",
+        "pickup_ref",
+        "pickup_work_commit",
+        "pickup_used",
+        "pickup_limit",
+    ):
+        partial = dict(full)
+        del partial[fact]
+        variants.append(partial)
+
+    ledger = _ledger(tmp_path)
+    workflow = _workflow()
+    _remote_for(monkeypatch, {REF_TWO: (WORK, WORK, True)})
+    for index, overrides in enumerate(variants):
+        attempt = f"{WORKFLOW}#{NUMBER}/{10 + index}"
+        _open(ledger, attempt, workflow)
+        ledger.record_attempt_pin(_pin(attempt, **overrides))
+        _record_execution(ledger, attempt)
+        _record_push_receipt(ledger, attempt, ref=REF_TWO, revision=WORK)
+
+        decided = _decide_via_module(
+            ledger=ledger,
+            workflow=workflow,
+            result=_result(attempt, "pushed"),
+            number=NUMBER,
+            workspace_path=Path("/nonexistent"),
+            attempt_branch=REF_TWO,
+            canonical_remote="https://example.com/o/r.git",
         )
-        is None
+
+        assert isinstance(decided, RoundHandoffOffer), overrides
+        assert (decided.used, decided.limit) == (0, 2), overrides
+
+    attempt = f"{WORKFLOW}#{NUMBER}/{10 + len(variants)}"
+    _open(ledger, attempt, workflow)
+    ledger.record_attempt_pin(_pin(attempt, **full))
+    _record_execution(ledger, attempt)
+    _record_push_receipt(ledger, attempt, ref=REF_TWO, revision=WORK)
+
+    decided = _decide_via_module(
+        ledger=ledger,
+        workflow=workflow,
+        result=_result(attempt, "pushed"),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF_TWO,
+        canonical_remote="https://example.com/o/r.git",
     )
 
-    claimed = _claimed_pickup(
-        _pin(
-            TWO,
-            pickup_source_attempt=ONE,
-            pickup_ref=REF_ONE,
-            pickup_work_commit=WORK,
-            pickup_used=0,
-            pickup_limit=2,
-        )
-    )
-    assert claimed is not None
-    assert (claimed.ref, claimed.work_commit) == (REF_ONE, WORK)
-    assert (claimed.used, claimed.limit) == (0, 2)
+    assert isinstance(decided, RoundHandoffOffer)
+    assert (decided.used, decided.limit) == (1, 2)
 
 
 # --- the clean Continuation on a second Worker's state volume ------------------------

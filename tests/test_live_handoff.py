@@ -475,7 +475,21 @@ def test_live_decision_stays_ordinary_off_the_path(ledger: RunLedger) -> None:
         assert calls == {}, calls
 
 
-def test_live_decision_off_path_invokes_no_evidence_accessors() -> None:
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"pickup_label": None, "deployed_limit": None},
+        {"ended": False},
+        {"outcome": "completed"},
+        {"route_end": None},
+        {"route_end": "failed"},
+        {"annotation_kind": None},
+        {"annotation_kind": "soft"},
+    ],
+)
+def test_live_decision_off_path_invokes_no_evidence_accessors(
+    overrides: dict[str, Any],
+) -> None:
     """An ending that cannot publish follows its ordinary path with no lookup."""
 
     def _boom() -> Any:
@@ -484,26 +498,34 @@ def test_live_decision_off_path_invokes_no_evidence_accessors() -> None:
     def _boom_remote(ref: str, base: str | None) -> Any:
         raise AssertionError("remote must not be read off the publishing path")
 
-    workflow = _workflow(enable_handoff=False)
-    step = workflow.steps.get("publish")
-    assert step is not None
-    route = step.routes.get("pushed")
-    assert route is not None
+    facts: dict[str, Any] = {
+        "workflow_id": "implement",
+        "issue": NUMBER,
+        "attempt": ATTEMPT,
+        "attempt_branch": REF,
+        "outcome": "unfinished",
+        "ended": True,
+        "ending_step": "publish",
+        "step_result": "pushed",
+        "route_end": "unfinished",
+        "annotation_kind": "hard",
+        "pickup_label": PICKUP_LABEL,
+        "deployed_limit": 2,
+    }
+    facts.update(overrides)
     decided = decide_live_handoff(
-        workflow_id=workflow.id,
-        issue=NUMBER,
-        attempt=ATTEMPT,
-        attempt_branch=REF,
-        outcome="unfinished",
-        ended=True,
-        ending_step="publish",
-        step_result="pushed",
-        route_end=route.end,
-        annotation_kind=(
-            route.round_handoff.kind if route.round_handoff is not None else None
-        ),
-        pickup_label=None,
-        deployed_limit=None,
+        workflow_id=facts["workflow_id"],
+        issue=facts["issue"],
+        attempt=facts["attempt"],
+        attempt_branch=facts["attempt_branch"],
+        outcome=facts["outcome"],
+        ended=facts["ended"],
+        ending_step=facts["ending_step"],
+        step_result=facts["step_result"],
+        route_end=facts["route_end"],
+        annotation_kind=facts["annotation_kind"],
+        pickup_label=facts["pickup_label"],
+        deployed_limit=facts["deployed_limit"],
         read_claim=_boom,
         resolve_note=_boom,
         push_evidence=_boom,
@@ -651,6 +673,29 @@ def test_worker_wiring_stays_ordinary_without_a_remote_lookup(
         )
         is None
     )
+
+
+def test_worker_wiring_diagnoses_a_failed_push(
+    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Worker's production wiring surfaces the module's diagnostic."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+    _remote(monkeypatch, work_sha=None)
+
+    decided = _decide_live_handoff(
+        ledger=ledger,
+        workflow=_workflow(),
+        result=_result(),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF,
+        canonical_remote="https://example.com/o/r.git",
+    )
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "failed-push"
 
 
 # --- the git read-back -------------------------------------------------------------------------------

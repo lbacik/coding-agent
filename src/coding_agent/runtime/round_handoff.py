@@ -507,11 +507,14 @@ def decide_live_handoff(
         return None
     note_text = resolve_note()
     claim = read_claim()
-    base_revision = claim.base_revision if claim is not None else None
+    snapshot = claim if claim is not None else LiveClaim()
+    base_revision = snapshot.base_revision
     claimed = _live_claimed(claim)
     if claimed is not None:
-        used = claimed.pickup_used + 1 if claimed.pickup_used is not None else 0
-        limit = claimed.pickup_limit if claimed.pickup_limit is not None else deployed_limit
+        assert claimed.pickup_used is not None
+        assert claimed.pickup_limit is not None
+        used = claimed.pickup_used + 1
+        limit = claimed.pickup_limit
     else:
         used = 0
         limit = deployed_limit
@@ -583,13 +586,11 @@ def decide_live_handoff(
         push_landed=push_landed,
         remote_verified=remote_verified,
         landed_revision=landed_revision,
-        selection_actor=claim.selection_actor if claim is not None else None,
-        selection_actor_id=claim.selection_actor_id if claim is not None else None,
-        selection_actor_type=claim.selection_actor_type
-        if claim is not None
-        else None,
-        selection_actor_at=claim.selection_actor_at if claim is not None else None,
-        identity_mode=claim.identity_mode if claim is not None else None,
+        selection_actor=snapshot.selection_actor,
+        selection_actor_id=snapshot.selection_actor_id,
+        selection_actor_type=snapshot.selection_actor_type,
+        selection_actor_at=snapshot.selection_actor_at,
+        identity_mode=snapshot.identity_mode,
         used=used,
     )
     if preparation is None:
