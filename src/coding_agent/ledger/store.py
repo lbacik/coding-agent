@@ -57,7 +57,6 @@ import json
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -66,6 +65,22 @@ if TYPE_CHECKING:
     from coding_agent.inputs.comments import CommentRole, PinnedComment
     from coding_agent.operator.commands import CommandRecord
 
+from coding_agent.ledger import queries as _ledger_queries
+from coding_agent.ledger.records import (
+    AdmissionHoldRecord,
+    AttemptPin,
+    AttemptRecord,
+    BudgetSnapshot,
+    LedgerRecord,
+    MergePending,
+    OutcomeRecord,
+    PinnedCommentSet,
+    StepEffectRecord,
+    StepExecutionRecord,
+    StepTransitionRecord,
+    attempt_from_row,
+    outcome_from_row,
+)
 from coding_agent.operator import archive as attempt_archives
 from coding_agent.operator.commands import (
     complete_pending_stop,
@@ -97,8 +112,47 @@ from coding_agent.operator.store import (
     read_instance_repository,
     read_process_started_at,
 )
-from coding_agent.runtime.ceilings import LoopCeilings, OriginCell, UsageTotals
+from coding_agent.runtime.ceilings import LoopCeilings, UsageTotals
 from coding_agent.runtime.redaction import Redactable, registry_from
+
+__all__ = [
+    "ADMISSION_HOLD_CHARGED",
+    "ADMISSION_HOLD_HELD",
+    "ADMISSION_HOLD_SETTLED",
+    "CLAIM_CONFIRMED",
+    "FINISHED",
+    "LEDGER_SCHEMA_VERSION",
+    "OPEN",
+    "OUTCOME_RECORDED",
+    "RELEASED",
+    "STEP_EFFECT_STATUS_INTENT",
+    "STEP_EFFECT_STATUS_NOT_PERFORMED",
+    "STEP_EFFECT_STATUS_RECEIPT",
+    "STEP_EXECUTION_ENDED",
+    "STEP_EXECUTION_INTERRUPTED",
+    "STEP_EXECUTION_OPEN",
+    "STEP_TRANSITION_END",
+    "STEP_TRANSITION_REFUSED",
+    "STEP_TRANSITION_ROUTE",
+    "AdmissionHoldRecord",
+    "AttemptPin",
+    "AttemptRecord",
+    "AttemptState",
+    "BudgetSnapshot",
+    "LedgerRecord",
+    "MergePending",
+    "OutcomeRecord",
+    "PinnedCommentSet",
+    "RunLedger",
+    "StepEffectRecord",
+    "StepExecutionRecord",
+    "StepTransitionRecord",
+    "digest_effect_payload",
+    "digest_effective_configuration",
+    "legacy_unfinished_attempts",
+    "malformed_unfinished_attempts",
+    "step_effect_key",
+]
 
 OPEN = "open"
 CLAIM_CONFIRMED = "claim-confirmed"
@@ -126,55 +180,6 @@ limit-minus-remaining.
 """
 
 
-@dataclass(frozen=True)
-class BudgetSnapshot:
-    """The Attempt-wide meter values at one observable ledger boundary."""
-
-    elapsed_seconds: float
-    usage: UsageTotals
-    context: dict[str, Any] | None = None
-    """The main conversation's context (``used``/``peak``/``estimate``/
-    ``conversation``) with its cache counters (``cache_read``/``cache_input``/
-    ``responses_without_usage``) for the operator snapshot, if tracked.
-
-    ``None`` where the flusher tracks no context (older call sites): the
-    snapshot then reads the context figures ``unavailable``. ``Any`` values
-    keep the payload JSON-shaped without importing the budgets layer.
-    """
-    by_origin: dict[str, OriginCell] | None = None
-    """The Attempt spend per Usage Origin (``main``/``subagent``).
-
-    ``None`` where per-origin tracking is disabled — the last flush carried
-    no ``by_origin`` (an archived ledger) — so later flushes carry none and
-    per-origin figures stay ``unavailable``.
-    """
-
-    def remaining(self, ceilings: LoopCeilings) -> dict[str, float | int | None]:
-        """Return remaining capacity without inventing a limit for an unset meter."""
-        return {
-            "wall_clock_seconds": (
-                max(0.0, ceilings.max_wall_clock_seconds - self.elapsed_seconds)
-                if ceilings.max_wall_clock_seconds is not None
-                else None
-            ),
-            "cost_usd": (
-                max(0.0, ceilings.max_cost_usd - self.usage.cost_usd)
-                if ceilings.max_cost_usd is not None
-                else None
-            ),
-            "effective_tokens": (
-                max(0, ceilings.max_effective_tokens - self.usage.effective_tokens)
-                if ceilings.max_effective_tokens is not None
-                else None
-            ),
-            "tool_calls": (
-                max(0, ceilings.max_tool_calls - self.usage.tool_calls)
-                if ceilings.max_tool_calls is not None
-                else None
-            ),
-        }
-
-
 def digest_effective_configuration(settings: Mapping[str, object]) -> str:
     """Digest the Effective Configuration bytes the ledger pins per Attempt.
 
@@ -185,68 +190,6 @@ def digest_effective_configuration(settings: Mapping[str, object]) -> str:
     from coding_agent.workflow.effective import dumps_effective_canonical
 
     return hashlib.sha256(dumps_effective_canonical(dict(settings))).hexdigest()
-
-
-@dataclass(frozen=True)
-class LedgerRecord:
-    """One durable Run Ledger event, including the budget at its boundary."""
-
-    id: int
-    attempt_id: str
-    kind: str
-    detail: str | None
-    artifact_ref: str | None
-    diff_ref: str | None
-    remaining_budget: dict[str, float | int | None]
-    payload: dict[str, object]
-
-
-@dataclass(frozen=True)
-class AttemptRecord:
-    """One ``attempts`` row: the Attempt's lifecycle state and pinning.
-
-    Contract §5: the Fingerprint recorded at Claim time travels with the
-    Effective Configuration (L1-6 reads both back), and ``assigned_by_us``
-    records whether the Agent Identity's assignment is the Worker's own —
-    only then does ``terminal_writes`` remove it (C-OUT-1). At the Claim
-    boundary the ledger also records the Effective Configuration core (the
-    stored ``effective_configuration`` itself), its digest and the
-    content-reference index: every prompt, activation delivery and delivered
-    component digest the Attempt Archive holds, with ``not-delivered``
-    digests pinned but unarchived.
-    """
-
-    attempt_id: str
-    state: str
-    effective_configuration: dict[str, object]
-    effective_configuration_digest: str
-    fingerprint: str | None = None
-    base_revision: str | None = None
-    agent_identity_id: int | None = None
-    assigned_by_us: bool | None = None
-    content_refs: dict[str, object] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class OutcomeRecord:
-    """One ``outcomes`` row: the recorded Terminal Outcome and its reason.
-
-    Contract: ``docs/contract/mvp-runtime-contract.md`` §14 ("Recording
-    before publishing": the row carries the outcome, its reason, the rendered
-    comment and pull-request bodies and the list of writes it calls for.
-    ``pull_request_body`` is the rendered §15 body for a ready pull request
-    and an empty string where the Attempt opens none; ``writes`` lists the
-    §14 terminal writes in the order they are performed.
-
-    MVP row ids: REC-OUT-1, REC-OUT-2, P-DEL-1, C-OUT-1.
-    """
-
-    attempt_id: str
-    outcome: str
-    reason: str
-    pull_request_body: str = ""
-    terminal_comment_body: str = ""
-    writes: tuple[str, ...] = ()
 
 
 LEDGER_SCHEMA_VERSION = 1
@@ -331,190 +274,9 @@ def digest_effect_payload(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-@dataclass(frozen=True)
-class StepExecutionRecord:
-    """One ``step_executions`` row: a Step Execution's opening and ending.
-
-    Step-workflow contract §13.2 (matrix row REC-1): the opening — step,
-    sequence number and entry Route (previous step, Step Result) — is
-    written before the step starts; the end — the Step Result with its
-    payload, execution facts, usage and any ``limit-exceeded`` fact — is
-    committed before the router selects a successor. A Step Execution left
-    open by a process loss is closed as ``interrupted`` by recovery: a
-    runtime fact, never a Step Result, never routed.
-    """
-
-    attempt_id: str
-    step_id: str
-    seq: int
-    entry_from_step: str | None
-    entry_result: str | None
-    state: str
-    result: str | None = None
-    payload: dict[str, object] | None = None
-    facts: dict[str, object] | None = None
-    usage: dict[str, object] | None = None
-    limit_fact: dict[str, object] | None = None
-
-
-@dataclass(frozen=True)
-class StepTransitionRecord:
-    """One ``step_transitions`` row: the Route taken, a refused entry or a Workflow End.
-
-    Step-workflow contract §13.2 (matrix row REC-2, owned by S3): a refused
-    entry (``execution-ceiling``) creates no Step Execution; the End row
-    records the Workflow End the Attempt reached.
-    """
-
-    id: int
-    attempt_id: str
-    kind: str
-    from_step: str | None
-    result: str | None
-    to_step: str | None
-    to_end: str | None
-    reason: str | None = None
-
-
-@dataclass(frozen=True)
-class AdmissionHoldRecord:
-    """One ``admission_holds`` row: a worst-case hold and its settlement.
-
-    Step-workflow contract §11.4, §13.2 (matrix rows LIM-7, LIM-8): the
-    bound is held while the request is in flight so concurrent Sub-agents
-    cannot both pass on the same headroom, and settled with the actual
-    usage on response. A hold still open after a crash is charged its
-    worst case.
-    """
-
-    id: int
-    attempt_id: str
-    step_id: str
-    seq: int
-    hold_id: str
-    bound_tokens: int
-    bound_cost_usd: float
-    status: str
-
-
-@dataclass(frozen=True)
-class StepEffectRecord:
-    """One ``step_effects`` row: the intent or receipt of one external write.
-
-    Step-workflow contract §14.1 (matrix row REC-4): the key is
-    ``(Attempt id, step, Step Execution number, write ordinal)``; Claim and
-    finalisation writes, which belong to no step, use the reserved step
-    ``""`` with execution number 0. Contents are the exact rendered payload
-    and the expected target state, written after the Gate immediately
-    before the write; the receipt carries the remote sha, pull-request
-    number, review id or comment id. The key travels in the write's
-    Attempt Marker.
-    """
-
-    attempt_id: str
-    step_id: str
-    execution_number: int
-    ordinal: int
-    status: str
-    rendered_payload: str
-    expected_target: dict[str, object]
-    remote_id: str | None = None
-    payload_digest: str = ""
-
-
 def step_effect_key(attempt_id: str, step_id: str, execution_number: int, ordinal: int) -> str:
     """The Effect Intent key text ``(Attempt, step, n, ordinal)`` (§14.1)."""
     return f"{attempt_id}/{step_id or '<claim>'}/{execution_number}/{ordinal}"
-
-
-@dataclass(frozen=True)
-class AttemptPin:
-    """The input state pinned at Claim (step-workflow contract §5.1, §6, §7).
-
-    ``fingerprint`` is the digest of the read-back title and body; the same
-    content the model sees. ``base_revision`` is the base-branch tip at Claim
-    for an issue input, and the merge base of the pinned head and that tip
-    for a pull-request input. ``input_head``, ``head_branch`` and
-    ``base_branch`` are set only for pull-request inputs. ``selection_actor``
-    (login, numeric id, account type and time) and ``identity_mode`` record
-    the authorisation the Claim read-back checked (§5.1, INP-19, INP-20).
-    """
-
-    attempt_id: str
-    workflow_id: str
-    input_type: str
-    input_number: int
-    title: str
-    body: str
-    fingerprint: str
-    base_revision: str
-    base_tip: str | None = None
-    input_head: str | None = None
-    head_branch: str | None = None
-    base_branch: str | None = None
-    selection_actor: str | None = None
-    selection_actor_id: int | None = None
-    selection_actor_type: str | None = None
-    selection_actor_at: str | None = None
-    identity_mode: str | None = None
-    relay_source_attempt: str | None = None
-    """The source Attempt of the Relay this Claim consumed, if any (§22).
-
-    ``None`` for ordinary selection and pickup Claims. For a relayed Attempt
-    the ``selection_actor`` fields hold the originating human authorisation
-    carried unchanged from the chain's first Claim.
-    """
-    pickup_source_attempt: str | None = None
-    """The source Attempt of the pickup Claim this Continuation consumed, if any (§17).
-
-    ``None`` for ordinary selection and relayed Claims. For a pickup Claim it
-    names the offered source Attempt, so the round decision can reuse the
-    claimed offer's named ref and carry its counter forward.
-    """
-    pickup_ref: str | None = None
-    """The named remote ref the claimed offer serves its work commit at (§17)."""
-    pickup_work_commit: str | None = None
-    """The work commit the claimed offer publishes (§17)."""
-    pickup_used: int | None = None
-    """The pickups the claimed offer's series consumed before its round (§17)."""
-    pickup_limit: int | None = None
-    """The human-authorised limit the claimed offer's series keeps (§17)."""
-
-
-@dataclass(frozen=True)
-class PinnedCommentSet:
-    """The whole-set record of the Trusted Comments pinned at Claim (§7.4).
-
-    ``set_digest`` covers the canonical Archive blob; ``comment_count``
-    counts the pinned comments; the three numeric identity ids are the
-    selector inputs, kept so the terminal comment can disclose late
-    Trusted Comments the Attempt never saw.
-    """
-
-    attempt_id: str
-    set_digest: str
-    comment_count: int
-    issue_author_id: int | None = None
-    owner_id: int | None = None
-    agent_id: int | None = None
-
-
-@dataclass(frozen=True)
-class MergePending:
-    """The pending second parent of a pull-request Attempt (§10.8, ADR 0034).
-
-    Recorded by ``update-from-base`` after it merges the pinned Base Tip
-    into the workspace without committing: the tip itself, the automatic
-    merge result's tree, and the conflicted paths the model may resolve.
-    The next ``commit-and-push`` that creates a commit consumes it as the
-    merge commit's second parent. Durable in the Run Ledger, so recovery
-    can see it.
-    """
-
-    attempt_id: str
-    base_tip: str
-    auto_tree: str
-    conflicted_paths: tuple[str, ...]
 
 
 class RunLedger:
@@ -979,8 +741,6 @@ class RunLedger:
         accounting: an old row without the counter reads back as complete,
         never as a failure.
         """
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.get_responses_without_usage(
                 self._connection, attempt_id
@@ -1045,8 +805,6 @@ class RunLedger:
         Zero where the Attempt is unknown or predates the gateway metering:
         an old row without the counter reads back as exact, never as a bound.
         """
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.get_responses_with_unreported_cache_write(
                 self._connection, attempt_id
@@ -1059,8 +817,6 @@ class RunLedger:
         (:meth:`record_usage`): a Worker restart resumes the Attempt meter
         from the last flush instead of restarting from zero.
         """
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.get_latest_usage(self._connection, attempt_id)
 
@@ -1424,13 +1180,6 @@ class RunLedger:
                     (attempt_id,),
                 ).fetchone()
         assert row is not None, f"no attempts row for {attempt_id}"
-        return self._attempt_from_row(row)
-
-    @staticmethod
-    def _attempt_from_row(row: object) -> AttemptRecord:
-        """Rebuild an :class:`AttemptRecord` from an ``attempts`` row tuple."""
-        from coding_agent.ledger.queries import attempt_from_row
-
         return attempt_from_row(row)
 
     def unfinished_attempts(self) -> tuple[AttemptRecord, ...]:
@@ -1470,7 +1219,7 @@ class RunLedger:
                     ORDER BY rowid
                     """
                 ).fetchall()
-        return tuple(self._attempt_from_row(row) for row in rows)
+        return tuple(attempt_from_row(row) for row in rows)
 
     def attempt_opened_at(self, attempt_id: str) -> datetime:
         """When the Attempt opened in the Run Ledger (§11, L3-IMP-7).
@@ -2263,8 +2012,6 @@ class RunLedger:
 
     def has_unfinished_attempt(self) -> bool:
         """Whether intake must wait: an Attempt neither finished nor released (§3)."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.has_unfinished_attempt(self._connection)
 
@@ -2301,7 +2048,7 @@ class RunLedger:
                 (attempt_id,),
             ).fetchone()
             if existing is not None:
-                return self._outcome_from_row(existing)
+                return outcome_from_row(existing)
             ordered_writes = list(writes)
             redacted_reason = self._registry.redact(reason)
             redacted_pr_body = self._registry.redact(pull_request_body)
@@ -2341,13 +2088,6 @@ class RunLedger:
             terminal_comment_body=redacted_comment,
             writes=tuple(ordered_writes),
         )
-
-    @staticmethod
-    def _outcome_from_row(row: object) -> OutcomeRecord:
-        """Rebuild an :class:`OutcomeRecord` from an ``outcomes`` row tuple."""
-        from coding_agent.ledger.queries import outcome_from_row
-
-        return outcome_from_row(row)
 
     def record_halt(
         self, *, reason: str, detail: str, occurred_at: str | None = None
@@ -2452,8 +2192,6 @@ class RunLedger:
         return dict(record)
 
     def get_outcome(self, attempt_id: str) -> OutcomeRecord | None:
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.get_outcome(self._connection, attempt_id)
 
@@ -2531,13 +2269,6 @@ class RunLedger:
         )
 
     # --- Step-workflow recording (contract §13.2, §14.1; slice S2) ---
-
-    @staticmethod
-    def _step_execution_from_row(row: object) -> StepExecutionRecord:
-        """Rebuild a :class:`StepExecutionRecord` from a row tuple."""
-        from coding_agent.ledger.queries import step_execution_from_row
-
-        return step_execution_from_row(row)
 
     def open_step_execution(
         self,
@@ -2637,8 +2368,6 @@ class RunLedger:
         self, attempt_id: str, step_id: str, seq: int
     ) -> StepExecutionRecord | None:
         """Return one ``step_executions`` row by its ``(Attempt, step, n)`` key."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             for record in _ledger_queries.list_step_executions(
                 self._connection, attempt_id
@@ -2649,8 +2378,6 @@ class RunLedger:
 
     def list_step_executions(self, attempt_id: str) -> tuple[StepExecutionRecord, ...]:
         """Return every ``step_executions`` row for one Attempt, in open order."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.list_step_executions(self._connection, attempt_id)
 
@@ -2782,8 +2509,6 @@ class RunLedger:
 
     def list_step_transitions(self, attempt_id: str) -> tuple[StepTransitionRecord, ...]:
         """Return every ``step_transitions`` row for one Attempt, in order."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.list_step_transitions(self._connection, attempt_id)
 
@@ -2930,14 +2655,6 @@ class RunLedger:
             )
             self._connection.commit()
             return int(cursor.rowcount)
-
-    @staticmethod
-    @staticmethod
-    def _step_effect_from_row(row: object) -> StepEffectRecord:
-        """Rebuild a :class:`StepEffectRecord` from a ``step_effects`` row tuple."""
-        from coding_agent.ledger.queries import step_effect_from_row
-
-        return step_effect_from_row(row)
 
     def record_step_effect_intent(
         self,
@@ -3121,8 +2838,6 @@ class RunLedger:
         self, attempt_id: str, step_id: str, execution_number: int, ordinal: int
     ) -> StepEffectRecord | None:
         """Return one ``step_effects`` row by its intent key."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             for record in _ledger_queries.list_step_effects(
                 self._connection, attempt_id
@@ -3137,7 +2852,5 @@ class RunLedger:
 
     def list_step_effects(self, attempt_id: str) -> tuple[StepEffectRecord, ...]:
         """Return every ``step_effects`` row for one Attempt, in key order."""
-        from coding_agent.ledger import queries as _ledger_queries
-
         with self._lock:
             return _ledger_queries.list_step_effects(self._connection, attempt_id)

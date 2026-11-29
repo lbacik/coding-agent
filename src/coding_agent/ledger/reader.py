@@ -20,7 +20,7 @@ from types import TracebackType
 from typing import Any, Self
 
 from coding_agent.ledger import queries as _queries
-from coding_agent.ledger.store import (
+from coding_agent.ledger.records import (
     AttemptRecord,
     OutcomeRecord,
     StepEffectRecord,

@@ -23,121 +23,35 @@ import json
 import sqlite3
 from typing import Any
 
-from coding_agent.ledger.store import (
+from coding_agent.ledger.records import (
     AdmissionHoldRecord,
     AttemptRecord,
     OutcomeRecord,
     StepEffectRecord,
     StepExecutionRecord,
     StepTransitionRecord,
+    admission_hold_from_row,
+    attempt_from_row,
+    outcome_from_row,
+    step_effect_from_row,
+    step_execution_from_row,
+    step_transition_from_row,
 )
 
-
-def attempt_from_row(row: object) -> AttemptRecord:
-    """Rebuild an :class:`AttemptRecord` from an ``attempts`` row tuple."""
-    assert isinstance(row, tuple)
-
-    def _content_refs() -> dict[str, object]:
-        if len(row) <= 8 or row[8] is None:
-            return {}
-        try:
-            parsed: object = json.loads(str(row[8]))
-        except json.JSONDecodeError:
-            return {}
-        return dict(parsed) if isinstance(parsed, dict) else {}
-
-    return AttemptRecord(
-        attempt_id=str(row[0]),
-        state=str(row[1]),
-        effective_configuration=json.loads(str(row[2])),
-        effective_configuration_digest=str(row[3]),
-        fingerprint=str(row[4]) if row[4] is not None else None,
-        base_revision=str(row[5]) if row[5] is not None else None,
-        agent_identity_id=int(row[6]) if row[6] is not None else None,
-        assigned_by_us=bool(row[7]) if row[7] is not None else None,
-        content_refs=_content_refs(),
-    )
-
-
-def outcome_from_row(row: object) -> OutcomeRecord:
-    """Rebuild an :class:`OutcomeRecord` from an ``outcomes`` row tuple."""
-    assert isinstance(row, tuple)
-    raw_writes = str(row[5]) if len(row) > 5 and row[5] is not None else "[]"
-    try:
-        parsed = json.loads(raw_writes)
-    except json.JSONDecodeError:
-        parsed = []
-    writes = tuple(str(item) for item in parsed) if isinstance(parsed, list) else ()
-    return OutcomeRecord(
-        attempt_id=str(row[0]),
-        outcome=str(row[1]),
-        reason=str(row[2]),
-        pull_request_body=str(row[3]) if len(row) > 3 and row[3] is not None else "",
-        terminal_comment_body=str(row[4]) if len(row) > 4 and row[4] is not None else "",
-        writes=writes,
-    )
-
-
-def step_execution_from_row(row: object) -> StepExecutionRecord:
-    """Rebuild a :class:`StepExecutionRecord` from a row tuple."""
-    assert isinstance(row, tuple)
-
-    def _maybe_json(index: int) -> dict[str, object] | None:
-        if len(row) <= index or row[index] is None:
-            return None
-        parsed: object = json.loads(str(row[index]))
-        return parsed if isinstance(parsed, dict) else None
-
-    return StepExecutionRecord(
-        attempt_id=str(row[0]),
-        step_id=str(row[1]),
-        seq=int(row[2]),
-        entry_from_step=str(row[3]) if row[3] is not None else None,
-        entry_result=str(row[4]) if row[4] is not None else None,
-        state=str(row[5]),
-        result=str(row[6]) if row[6] is not None else None,
-        payload=_maybe_json(7),
-        facts=_maybe_json(8),
-        usage=_maybe_json(9),
-        limit_fact=_maybe_json(10),
-    )
-
-
-def step_effect_from_row(row: object) -> StepEffectRecord:
-    """Rebuild a :class:`StepEffectRecord` from a ``step_effects`` row tuple."""
-    assert isinstance(row, tuple)
-    raw_target = str(row[6]) if row[6] is not None else "{}"
-    try:
-        parsed: object = json.loads(raw_target)
-    except json.JSONDecodeError:
-        parsed = {}
-    expected = parsed if isinstance(parsed, dict) else {}
-    return StepEffectRecord(
-        attempt_id=str(row[0]),
-        step_id=str(row[1]),
-        execution_number=int(row[2]),
-        ordinal=int(row[3]),
-        status=str(row[4]),
-        rendered_payload=str(row[5]),
-        expected_target={str(key): value for key, value in expected.items()},
-        remote_id=str(row[7]) if row[7] is not None else None,
-        payload_digest=str(row[8]),
-    )
-
-
-def step_transition_from_row(row: object) -> StepTransitionRecord:
-    """Rebuild a :class:`StepTransitionRecord` from a row tuple."""
-    assert isinstance(row, tuple)
-    return StepTransitionRecord(
-        id=int(row[0]),
-        attempt_id=str(row[1]),
-        kind=str(row[2]),
-        from_step=str(row[3]) if row[3] is not None else None,
-        result=str(row[4]) if row[4] is not None else None,
-        to_step=str(row[5]) if row[5] is not None else None,
-        to_end=str(row[6]) if row[6] is not None else None,
-        reason=str(row[7]) if row[7] is not None else None,
-    )
+__all__ = [
+    "AdmissionHoldRecord",
+    "AttemptRecord",
+    "OutcomeRecord",
+    "StepEffectRecord",
+    "StepExecutionRecord",
+    "StepTransitionRecord",
+    "admission_hold_from_row",
+    "attempt_from_row",
+    "outcome_from_row",
+    "step_effect_from_row",
+    "step_execution_from_row",
+    "step_transition_from_row",
+]
 
 
 _ATTEMPT_COLUMNS = (
@@ -411,21 +325,6 @@ def list_all_outcomes(
     return {
         str(row[0]): {"outcome": str(row[1]), "reason": str(row[2])} for row in rows
     }
-
-
-def admission_hold_from_row(row: object) -> AdmissionHoldRecord:
-    """Rebuild an :class:`AdmissionHoldRecord` from a row tuple."""
-    assert isinstance(row, tuple)
-    return AdmissionHoldRecord(
-        id=int(row[0]),
-        attempt_id=str(row[1]),
-        step_id=str(row[2]),
-        seq=int(row[3]),
-        hold_id=str(row[4]),
-        bound_tokens=int(row[5]),
-        bound_cost_usd=float(row[6]),
-        status=str(row[7]),
-    )
 
 
 def count_events_by_kind(
