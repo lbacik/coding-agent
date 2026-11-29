@@ -610,6 +610,919 @@ def read_target_repository_profile(
     )
 
 
+@dataclass
+class _StartupState:
+    """Mutable cross-phase startup state for the named phases below.
+
+    Each field is written by exactly one phase and read by the ones
+    after it; phases take it as their single explicit input so the
+    contract order stays a call order in :func:`start`.
+    """
+
+    config: Path
+    workflow: str | None
+    state_dir: Path
+    skill_deployment: SkillDeploymentCheck
+    toolchain_matrix_path: Path | None
+    ports: WorkerPorts
+    stack: ExitStack
+    activation_registry: Any = None
+    advisor_ids: Any = None
+    api_key_env: str = None  # type: ignore[assignment]
+    assertion: Any = None
+    available: str = None  # type: ignore[assignment]
+    canonical_remote: str = None  # type: ignore[assignment]
+    ceilings: LoopCeilings = None  # type: ignore[assignment]
+    cfg: WorkflowConfiguration = None  # type: ignore[assignment]
+    claim_config: ClaimConfig = None  # type: ignore[assignment]
+    command_runner: Any = None
+    context_window: Any = None
+    detail: str = None  # type: ignore[assignment]
+    early_registry: SecretRegistry | None = None
+    enablement: Any = None
+    failed: Any = None
+    faults: Any = None
+    identity: Any = None
+    identity_mode: Any = None
+    ids: str = None  # type: ignore[assignment]
+    ledger: Any = None
+    ledger_path: Path = None  # type: ignore[assignment]
+    legacy: Any = None
+    live: LiveView | None = None
+    loaded: Any = None
+    malformed: Any = None
+    matrix: Any = None
+    mirror_dir: Path = None  # type: ignore[assignment]
+    model: Any = None
+    model_decl: ModelDecl = None  # type: ignore[assignment]
+    operator_listener: Any = None
+    operator_started_at: Any = None
+    output_cap: Any = None
+    owner: str = None  # type: ignore[assignment]
+    parsed_profile: Any = None
+    pickup_config: PickupConfig | None = None
+    pin: Any = None
+    pin_api_key: str = None  # type: ignore[assignment]
+    pin_model: Any = None
+    pin_models: dict[str, Any] = None  # type: ignore[assignment]
+    pin_policy: Any = None
+    pin_prices: dict[str, TokenPrices] = None  # type: ignore[assignment]
+    pinned_configuration: Any = None
+    pins: dict[str, PinnedModel] = None  # type: ignore[assignment]
+    policy: Any = None
+    price: Any = None
+    price_table: PriceTable = None  # type: ignore[assignment]
+    profile_deferred: bool = None  # type: ignore[assignment]
+    prompt_texts: Any = None
+    referenced_decls: Any = None
+    registry: SecretRegistry = None  # type: ignore[assignment]
+    relay_config: RelayConfig | None = None
+    repair_summary: Any = None
+    repo: str = None  # type: ignore[assignment]
+    resolved_matrix_path: Path = None  # type: ignore[assignment]
+    result: Any = None
+    run_inputs: VerifiedRunInputs = None  # type: ignore[assignment]
+    selected: Workflow = None  # type: ignore[assignment]
+    separator: str = None  # type: ignore[assignment]
+    startup: Any = None
+    startup_elapsed: float = None  # type: ignore[assignment]
+    startup_started: float = None  # type: ignore[assignment]
+    static_names: Any = None
+    store: OperatorStore | None = None
+    token: str = None  # type: ignore[assignment]
+    token_env: str = None  # type: ignore[assignment]
+    tracker: Any = None
+    unfinished: Any = None
+    uninstall_streams: Any = None
+    unknown_static: Any = None
+    volume_lock: Any = None
+    workspace_dir: Path = None  # type: ignore[assignment]
+
+
+def _startup_phase_configuration(state: _StartupState, config: Path, workflow: str | None) -> None:
+    """Validate the Workflow Configuration (step 1).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    # Step 1: the Workflow Configuration, validated the way ``agent config
+    # validate`` does (§2.7–§2.9, SKV3-01, SKV3-05). Only ``version: 4``
+    # runs: a ``version: 2`` file is refused here with a migration
+    # diagnostic before installation, live calls, Claim or GitHub writes,
+    # and a ``version: 1`` file with the drain instruction (§16.4). The
+    # whole file is always validated even though only one Workflow runs;
+    # the whole ``skills`` declaration always counts as the bundle
+    # membership (SKV3-05).
+    _log_startup_phase_started("configuration")
+    try:
+        state.loaded, state.faults = load_workflow_configuration(config, workflow)
+    except Exception as exc:
+        raise StartupRefused(
+            "configuration",
+            f"{config}: cannot validate the workflow configuration: {exc}",
+        )
+    if state.loaded is None:
+        state.detail = "; ".join(
+            f"{fault.path}: {fault.detail}" for fault in state.faults
+        ) or "invalid workflow configuration"
+        raise StartupRefused("configuration", f"{config}: {state.detail}")
+    state.cfg = state.loaded.config
+    if workflow is None or workflow not in state.cfg.workflows:
+        state.available = ", ".join(sorted(state.cfg.workflows))
+        raise StartupRefused(
+            "configuration",
+            f"{config}: unknown workflow {workflow!r}: available: {state.available}",
+        )
+    state.selected = state.cfg.workflows[workflow]
+    print(
+        "run: SIGTERM handling installed "
+        f"(shutdown_grace_seconds={state.cfg.worker.shutdown_grace_seconds})",
+        file=sys.stderr,
+    )
+    state.owner, state.separator, state.repo = state.cfg.target.repository.partition("/")
+    if not state.separator or not state.owner or not state.repo:
+        raise StartupRefused(
+            "configuration",
+            f"{config}: target.repository must be OWNER/REPO, "
+            f"got {state.cfg.target.repository!r}",
+        )
+    _log_startup_phase_ok("configuration")
+
+
+def _startup_phase_redaction_registry(state: _StartupState, config: Path) -> None:
+    """Build the secret redaction registry from credential names.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    # The redaction registry is built from the configuration's credential
+    # names right after validation: startup Contract Events and Halt details
+    # redact through it from the first event on.
+    state.referenced_decls = referenced_model_decls(
+        state.cfg, state.selected, source=str(config)
+    )
+    state.model_decl = state.referenced_decls[0]
+    try:
+        state.early_registry = SecretRegistry.from_environment(
+            credential_env_vars(
+                state.cfg.target.token_env,
+                *(decl.api_key_env for decl in state.referenced_decls),
+            )
+        )
+    except Exception:
+        state.early_registry = SecretRegistry({})
+
+
+def _startup_phase_volume_lock(state: _StartupState, state_dir: Path, stack: ExitStack) -> None:
+    """Take the exclusive volume lock (step 2).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    # Step 2: the exclusive volume lock on the state volume, taken right
+    # after validating the configuration (§4). A second process using the
+    # same state directory is refused here, before any GitHub call. The
+    # lock is held until the Worker exits.
+    _log_startup_phase_started("volume-lock")
+    try:
+        state.volume_lock = acquire_volume_lock(state_dir)
+    except VolumeLockHeld as exc:
+        raise StartupRefused("volume-lock", str(exc))
+    except OSError as exc:
+        raise StartupRefused(
+            "volume-lock",
+            f"cannot take the exclusive lock on {state_dir}: {exc}",
+        )
+    stack.callback(state.volume_lock.release)
+    _log_startup_phase_ok("volume-lock")
+
+
+def _startup_phase_operator_store(state: _StartupState, state_dir: Path, stack: ExitStack) -> None:
+    """Open the operator store and start the control listener (step 2b).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    # Step 2b: the operator store and control listener. The store opens
+    # right after the volume lock, in the ledger's SQLite file with separate
+    # tables and its own connection; the listener starts right after the
+    # store opens. Both stop only when the process exits, so a SIGTERM
+    # shutdown keeps serving reads until then.
+    from datetime import datetime
+
+    from coding_agent.operator.events import EVENT_PROCESS_STARTED
+
+    state.operator_started_at = datetime.now(UTC)
+    state.ledger_path = state_dir / "run-ledger.sqlite3"
+    state.store = OperatorStore(state.ledger_path)
+    stack.callback(state.store.close)
+    state.store.write_instance_metadata(
+        target_repository=state.cfg.target.repository,
+        backend=OPERATOR_BACKEND,
+        version=agent_version(),
+        process_started_at=state.operator_started_at,
+    )
+    state.live = LiveView(process_started_at=state.operator_started_at)
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_PROCESS_STARTED,
+        text=f"worker started on {state.cfg.target.repository}",
+        registry=state.early_registry,
+        agent_version=agent_version(),
+    )
+    state.operator_listener = OperatorListener(
+        ledger_path=state.ledger_path,
+        socket_path=worker_socket_path(state_dir),
+        live=state.live,
+        registry=state.early_registry,
+    )
+    stack.callback(state.operator_listener.stop)
+    try:
+        state.operator_listener.start()
+    except OSError as exc:
+        raise StartupRefused(
+            "operator-listener", f"cannot bind the operator socket: {exc}"
+        )
+
+
+def _startup_phase_toolchain_matrix(state: _StartupState, toolchain_matrix_path: Path | None) -> None:
+    """Load the Supported Toolchain Matrix.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+    _log_startup_phase_started("toolchain-matrix")
+    state.resolved_matrix_path = resolve_toolchain_matrix_path(toolchain_matrix_path)
+    state.live.set_startup_check("toolchain-matrix")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="toolchain-matrix",
+        registry=state.early_registry,
+        check="toolchain-matrix",
+        result="started",
+    )
+    try:
+        state.matrix = load_supported_toolchain_matrix(state.resolved_matrix_path)
+    except (
+        OSError,
+        json.JSONDecodeError,
+        MalformedToolchainMatrix,
+        ValueError,
+    ) as exc:
+        raise StartupRefused(
+            "toolchain-matrix",
+            "could not load the Supported Toolchain Matrix from "
+            f"{state.resolved_matrix_path}: {exc}",
+        )
+    _log_startup_phase_ok("toolchain-matrix")
+
+
+def _startup_phase_project_profile(state: _StartupState, config: Path) -> None:
+    """Check the instance-supplied Project Profile, unless deferred.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    # The instance-supplied Project Profile (ADR 0030): where the
+    # Workflow Configuration names `target.profile` its text was
+    # resolved at load; parse it with the schema-2 parser and assert
+    # its toolchain against the loaded matrix. A Toolchain Gap here is
+    # a fact about the deployment, never a per-Attempt `not-ready`
+    # result. Any failure is a Startup Refusal naming the phase.
+    _log_startup_phase_started("project-profile")
+    state.live.set_startup_check("project-profile")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="project-profile",
+        registry=state.early_registry,
+        check="project-profile",
+        result="started",
+    )
+    # Where the Workflow needs a Validation Contract and names no
+    # `target.profile`, the repository read is deferred to after
+    # `github-checks`: it needs the GitHub client and the tracker's base
+    # tip (ADR 0037). The started line and event above stand; `ok` (or
+    # the refusal) lands there. A Workflow that needs no Validation
+    # Contract keeps the exact `skipped` line.
+    state.profile_deferred = (
+        state.cfg.target.profile is None and state.selected.needs_validation_contract
+    )
+    if state.profile_deferred:
+        pass
+    elif state.cfg.target.profile is None:
+        _log_startup_phase_skipped(
+            "project-profile", "profile from Target Repository"
+        )
+    else:
+        from coding_agent.workflow.instance_profile import (
+            InstanceProfileError,
+            assert_instance_profile_toolchain,
+            parse_instance_profile,
+        )
+
+        try:
+            state.parsed_profile = parse_instance_profile(state.loaded.profile_text or "")
+        except InstanceProfileError as exc:
+            raise StartupRefused(
+                "project-profile",
+                f"{config}: target.profile: {exc}",
+            )
+        try:
+            assert_instance_profile_toolchain(state.parsed_profile, state.matrix)
+        except InstanceProfileError as exc:
+            raise StartupRefused(
+                "project-profile",
+                f"{config}: target.profile: {exc}",
+            )
+        _log_startup_phase_ok("project-profile")
+
+
+def _startup_phase_skill_bundle(state: _StartupState, skill_deployment: SkillDeploymentCheck, ports: WorkerPorts) -> None:
+    """Verify the Skill Bundle deployment (step 3).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    # Step 3: the Skill Bundle the steps activate. This repeats the full
+    # offline deployment verification before any secret or live check,
+    # then builds the activation registry from the same verified bytes.
+    # The build-only prepare path is unreachable from here.
+    _log_startup_phase_started("skill-bundle")
+    state.live.set_startup_check("skill-bundle")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="skill-bundle",
+        registry=state.early_registry,
+        check="skill-bundle",
+        result="started",
+    )
+    state.result = ports.skills.verify_run_inputs(
+        config=state.loaded,
+        policy=skill_deployment.policy,
+        bundle_dir=skill_deployment.bundle_dir,
+        home=skill_deployment.home,
+    )
+    if isinstance(state.result, RunVerificationRefusal):
+        if state.result.error is not None:
+            state.detail = (
+                "could not verify the Skill Bundle deployment: "
+                f"{state.result.error}"
+            )
+        else:
+            state.failed = "; ".join(str(fault) for fault in state.result.faults)
+            state.detail = (
+                "Skill Bundle deployment verification failed: "
+                f"{state.failed}"
+            )
+        raise StartupRefused("skill-bundle", state.detail)
+    state.run_inputs = state.result
+    _log_startup_phase_ok("skill-bundle")
+
+
+def _startup_phase_credentials(state: _StartupState, config: Path) -> None:
+    """Check the selected secrets' presence.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    # Selected-secret presence: the target token and the selected
+    # Workflow's model key only. A key used only by another Workflow
+    # never blocks startup. This runs after the local checks and
+    # before any live call, Attempt or GitHub write.
+    _log_startup_phase_started("credentials")
+    state.live.set_startup_check("credentials")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="credentials",
+        registry=state.early_registry,
+        check="credentials",
+        result="started",
+    )
+    state.token_env = state.cfg.target.token_env
+    state.api_key_env = state.model_decl.api_key_env
+    if not os.environ.get(state.token_env):
+        raise StartupRefused(
+            "credentials",
+            f"{config}: target.token-env: {state.token_env} is not set",
+        )
+    # Every referenced pin's key must be present: a key used only by
+    # another Workflow never blocks startup, but every pin the selected
+    # Workflow references does (§4.1).
+    for decl in state.referenced_decls:
+        if not os.environ.get(decl.api_key_env):
+            raise StartupRefused(
+                "credentials",
+                f"{config}: models.{decl.id}.api-key-env: "
+                f"{decl.api_key_env} is not set",
+            )
+    _log_startup_phase_ok("credentials")
+
+
+def _startup_phase_github_checks(state: _StartupState, config: Path, ports: WorkerPorts) -> None:
+    """Run the non-mutating GitHub checks (step 4).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    # Step 4: the non-mutating GitHub checks of §18.
+    _log_startup_phase_started("github-checks")
+    state.live.set_startup_check("github-checks")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="github-checks",
+        registry=state.early_registry,
+        check="github-checks",
+        result="started",
+    )
+    state.token_env = state.cfg.target.token_env
+    _token = os.environ.get(state.token_env)
+    if not _token:
+        raise StartupRefused(
+            "github-checks",
+            f"{config}: target.token-env: {state.token_env} is not set",
+        )
+    state.token = _token
+    try:
+        state.startup = ports.github.run_checks(state.token, state.owner, state.repo)
+    except (TokenRejected, StartupCheckFailed, requests.RequestException) as exc:
+        raise StartupRefused(
+            "github-checks", f"GitHub startup check failed: {exc}"
+        )
+    if not state.startup.push_allowed:
+        raise StartupRefused(
+            "github-checks",
+            f"permissions.push is not true on {state.owner}/{state.repo}",
+        )
+    state.identity = state.startup.identity
+    state.tracker = ports.github.make_tracker(
+        owner=state.owner,
+        repo=state.repo,
+        token=state.token,
+        identity=state.identity,
+    )
+    try:
+        state.identity_mode = ports.github.resolve_identity_mode(state.tracker, state.identity)
+    except Exception as exc:
+        raise StartupRefused(
+            "github-checks",
+            f"could not resolve the repository owner: {exc}",
+        )
+    _log_startup_phase_ok("github-checks")
+
+
+def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerPorts) -> None:
+    """Read the deferred Project Profile from the target repository.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.live is not None
+
+    if state.profile_deferred:
+        # The deferred Target Repository read: the Workflow needs a
+        # Validation Contract and names no `target.profile`, so the
+        # profile comes from the repository at the base tip (ADR 0037).
+        # Missing, unreadable or invalid content refuses here, naming
+        # the searched path and the revision read; toolchain and
+        # service fit stay in `check-readiness`.
+        state.live.set_startup_check("project-profile")
+        read_target_repository_profile(
+            github=ports.github,
+            token=state.token,
+            tracker=state.tracker,
+            owner=state.owner,
+            repo=state.repo,
+            base_branch=state.cfg.target.base_branch,
+        )
+        _log_startup_phase_ok("project-profile")
+
+
+def _startup_phase_provider_capability(state: _StartupState, config: Path, ports: WorkerPorts) -> None:
+    """Assert the Provider Capability for every distinct pin (step 5).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    # Step 5: the Provider Capability Assertion for every distinct pin
+    # the selected Workflow references, in that order — the Workflow's
+    # own pin first — each with its own output cap, effort and gateway
+    # identity, priced by the configuration alone (§2.9, §4.1).
+    _log_startup_phase_started("provider-capability")
+    state.live.set_startup_check("provider-capability")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="provider-capability",
+        registry=state.early_registry,
+        check="provider-capability",
+        result="started",
+    )
+    state.pins = {}
+    state.pin_prices = {}
+    state.pin_models = {}
+    state.price_table = {}
+    for decl in state.referenced_decls:
+        try:
+            state.pin, state.price = configured_pin(
+                decl,
+                gateway_url_resolver=ports.model.resolve_gateway_url,
+            )
+        except ValueError as exc:
+            # An env-sourced gateway address that is unset, empty or
+            # malformed (§4.1): the refusal names the variable, never the
+            # refused value, which may carry userinfo.
+            raise StartupRefused("provider-capability", f"{config}: {exc}")
+        state.price_table[state.pin.key] = state.price
+        _pin_api_key = os.environ.get(decl.api_key_env)
+        if not _pin_api_key:
+            raise StartupRefused(
+                "provider-capability",
+                f"{config}: models.{decl.id}.api-key-env: "
+                f"{decl.api_key_env} is not set",
+            )
+        state.pin_api_key = _pin_api_key
+        state.pin_model = ports.model.build_chat_model(state.pin, api_key=state.pin_api_key)
+        state.pin_policy = policy_for_pin(state.pin)
+        try:
+            state.assertion = ports.model.assert_provider_capability(
+                state.pin, state.pin_model, state.price_table, max_tokens=state.pin_policy.output_cap
+            )
+        except ProviderCapabilityRefused as exc:
+            if exc.report is not None:
+                _record_capability_report(
+                    state.store, decl.id, exc.report, registry=state.early_registry
+                )
+            raise StartupRefused(
+                "provider-capability",
+                f"provider-capability-refused: pin {decl.id!r}: {exc}",
+            )
+        _record_capability_report(
+            state.store, decl.id, state.assertion.report, registry=state.early_registry
+        )
+        state.pins[decl.id] = state.pin
+        state.pin_prices[decl.id] = state.price
+        state.pin_models[decl.id] = state.pin_model
+    state.pin = state.pins[state.model_decl.id]
+    state.price = state.pin_prices[state.model_decl.id]
+    state.model = state.pin_models[state.model_decl.id]
+    state.policy = policy_for_pin(state.pin)
+    state.output_cap = state.policy.output_cap
+    state.context_window = state.policy.context_window
+    if state.context_window is None:
+        raise StartupRefused(
+            "provider-capability",
+            "no context-window configuration for pinned model"
+            f" {state.pin.key!r}",
+        )
+    if state.output_cap is None:
+        raise StartupRefused(
+            "provider-capability",
+            "no output cap for pinned model"
+            f" {state.pin.key!r}",
+        )
+    _log_startup_phase_ok("provider-capability")
+    state.live.set_startup_check(None)
+
+
+def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: ExitStack) -> None:
+    """Open the Run Ledger and build the effective configuration (step 6).
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+
+    # Step 6: the Run Ledger. A ledger holding an unfinished legacy
+    # Attempt refuses startup here (REC-11, §16.4): before the tracker
+    # exists, so no GitHub write is possible. Unfinished step Attempts
+    # are settled by the poll loop before the first selection (§4.1,
+    # §16.1), so recovery precedes the first Claim and a failed
+    # recovery write is retried on the next poll cycle.
+    _log_startup_phase_started("run-ledger")
+    state.ceilings = configured_ceilings(state.selected)
+    assert state.early_registry is not None
+    state.registry = state.early_registry
+    state.ledger = RunLedger(
+        state_dir / "run-ledger.sqlite3", ceilings=state.ceilings, registry=state.registry
+    )
+    stack.callback(state.ledger.close)
+    stack.callback(checkpoint_or_ignore, state.ledger)
+    try:
+        from coding_agent.ledger.store import (
+            legacy_unfinished_attempts,
+            malformed_unfinished_attempts,
+        )
+
+        state.legacy = legacy_unfinished_attempts(state.ledger.unfinished_attempts())
+        if state.legacy:
+            state.ids = ", ".join(attempt.attempt_id for attempt in state.legacy)
+            state.detail = (
+                "the state volume holds unfinished MVP Attempt(s): "
+                f"{state.ids}; drain them with the last pre-change release "
+                "before upgrading (step-workflow contract §16.4)"
+            )
+            raise StartupRefused(
+                "run-ledger", state.detail, halt_reason=HALT_LEGACY_ATTEMPT
+            )
+        state.malformed = malformed_unfinished_attempts(state.ledger.unfinished_attempts())
+        if state.malformed:
+            state.ids = ", ".join(attempt.attempt_id for attempt in state.malformed)
+            state.detail = (
+                "the state volume holds a row that is not an Attempt Id: "
+                f"{state.ids}; it identifies no Attempt"
+            )
+            raise StartupRefused(
+                "run-ledger", state.detail, halt_reason=HALT_MALFORMED_ATTEMPT
+            )
+        state.unfinished = state.ledger.unfinished_attempts()
+    except StartupRefused:
+        raise
+    except Exception as exc:
+        raise StartupRefused(
+            "run-ledger",
+            f"cannot read the Run Ledger: {exc}",
+            halt_reason=HALT_RECOVERY_REFUSED,
+        )
+    # The run inputs come from the single skill-bundle read: the prompt
+    # texts decode from the verified prompt bytes, and the registry,
+    # members and contents are used as verified — never re-read, never
+    # copied. A prompt that changed after verification was already
+    # refused by the skill-bundle phase's time-of-check re-read.
+    state.prompt_texts = prompt_texts_from_run_inputs(state.run_inputs, state.selected)
+    # The activation registry comes from the same verified bytes step 3
+    # checked: static instructions resolve declared names only, and an
+    # unknown name refuses before any Attempt opens. The version-2
+    # identity core covers every available member, not just the static
+    # texts, with exact deliveries and framing version.
+    state.activation_registry = state.run_inputs.registry
+    state.static_names = skill_names_for_workflow(state.selected)
+    state.unknown_static = [
+        name for name in state.static_names if name not in state.activation_registry.bodies
+    ]
+    if state.unknown_static:
+        state.detail = f"could not read a skill file: {state.unknown_static[0]!r} is not in the activation registry"
+        raise StartupRefused("run-ledger", state.detail)
+    state.advisor_ids = [
+        pin_id
+        for pin_id in state.pins
+        if pin_id != state.model_decl.id and pin_id != state.selected.model
+    ]
+    state.pinned_configuration = build_effective_configuration(
+        state.run_inputs,
+        workflow=state.selected,
+        pin=state.pin,
+        prices=state.price,
+        advisor_pins={pin_id: state.pins[pin_id] for pin_id in state.advisor_ids},
+        advisor_prices={
+            pin_id: state.pin_prices[pin_id] for pin_id in state.advisor_ids
+        },
+    )
+    _log_startup_phase_ok("run-ledger")
+
+
+def _startup_phase_archive_repair(state: _StartupState, state_dir: Path) -> None:
+    """Sweep sealed-archive repairs, best-effort.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    # The sealed-archive repair sweep: archives sealed before the
+    # duplicate-``attempt_finished`` fix carry one trailing line past
+    # their manifest. Truncate those back to the sealed bytes before
+    # the first Claim (Intake opens no Claim until the poll loop
+    # selects), best-effort: a failure repairs nothing and never
+    # refuses startup or stops the sweep.
+    _log_startup_phase_started("archive-repair")
+    try:
+        from coding_agent.operator import archive as attempt_archives
+
+        state.repair_summary = attempt_archives.sweep_sealed_archive_repairs(state_dir)
+        print(
+            "run: archive repair: "
+            f"{state.repair_summary['repaired']} repaired of "
+            f"{state.repair_summary['scanned']} archives scanned",
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        print(f"run: archive repair skipped ({exc})", file=sys.stderr)
+    _log_startup_phase_ok("archive-repair")
+
+
+def _startup_phase_startup_recovery(state: _StartupState) -> None:
+    """Report recovery state and mark readiness.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_READY
+    _log_startup_phase_started("startup-recovery")
+    if state.unfinished:
+        print(
+            "run: the Run Ledger holds unfinished Attempts: "
+            + ", ".join(attempt.attempt_id for attempt in state.unfinished),
+            file=sys.stderr,
+        )
+        state.live.set_recovering(True)
+        _log_startup_phase_ok("startup-recovery")
+    else:
+        # Nothing to settle: readiness is reached before the first
+        # sweep, with the ``ready`` event. Where unfinished Attempts
+        # remain, the poll loop settles them first and marks readiness
+        # only after recovery.
+        state.live.set_recovering(False)
+        state.live.set_ready()
+        _emit_startup_event(
+            state.store,
+            event_type=EVENT_READY,
+            text="ready",
+            registry=state.registry,
+        )
+        _log_startup_phase_skipped(
+            "startup-recovery", "no unfinished Attempts in the Run Ledger"
+        )
+
+
+def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path, ports: WorkerPorts, stack: ExitStack) -> None:
+    """Assemble mirrors, runners and intake configs.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+
+    state.canonical_remote = ports.github.target_repository_url(state.owner, state.repo)
+    state.mirror_dir = state_dir / "mirrors" / state.owner / f"{state.repo}.git"
+    state.workspace_dir = state_dir / "workspaces" / state.owner / state.repo
+    state.command_runner = CredentialStrippedCommandRunner(
+        credential_env_vars(
+            state.token_env,
+            *(decl.api_key_env for decl in state.referenced_decls),
+        )
+    )
+    state.uninstall_streams = install_stream_redaction(state.registry)
+    stack.callback(state.uninstall_streams)
+
+    from coding_agent.inputs.comments import workflow_declares_input_comments
+
+    state.claim_config = ClaimConfig(
+        workflow_id=state.selected.id,
+        input_type=cast(InputType, state.selected.input.type),
+        selection_label=state.selected.input.label,
+        require_all=tuple(state.selected.input.require_all),
+        require_any=tuple(state.selected.input.require_any),
+        exclude=tuple(state.selected.input.exclude),
+        drafts=state.selected.input.drafts or "exclude",
+        skip_open_agent_pr=bool(state.selected.input.skip_open_agent_pr),
+        base_branch=state.cfg.target.base_branch,
+        agent_login=state.identity.login,
+        agent_id=state.identity.account_id,
+        effective_configuration=state.pinned_configuration,
+        prompt_texts=state.prompt_texts,
+        activation_deliveries=state.run_inputs.registry.bodies,
+        activation_components=state.run_inputs.contents,
+        profile_text=state.loaded.profile_text,
+        comments_declared=workflow_declares_input_comments(state.selected),
+    )
+    # The Round Handoff pickup lane runs ahead of the Selection
+    # Label sweep only for issue Workflows that opt in (§8): the
+    # resolved Pickup Label and the positive pickup limit come from
+    # the selected Workflow, never from the deployed file at sweep
+    # time. Anything else leaves the ordinary selection path alone.
+    state.pickup_config = None
+    state.enablement = state.selected.round_handoff
+    if state.enablement is not None and state.selected.input.type == "issue":
+        state.pickup_config = PickupConfig(
+            workflow_id=state.selected.id,
+            pickup_label=state.enablement.pickup_label,
+            limit=state.enablement.max_automatic_pickups,
+            agent_login=state.identity.login,
+            agent_id=state.identity.account_id,
+            base_branch=state.cfg.target.base_branch,
+            effective_configuration=state.pinned_configuration,
+            prompt_texts=state.prompt_texts,
+            activation_deliveries=state.run_inputs.registry.bodies,
+            activation_components=state.run_inputs.contents,
+            profile_text=state.loaded.profile_text,
+        )
+    # The Relay lane runs after pickup and ahead of selection only for
+    # issue Workflows that declare a Relay Label (§22). The pinned
+    # record vouches for the Relays the Workflow receives.
+    state.relay_config = None
+    if state.selected.input.relay_label is not None and state.selected.input.type == "issue":
+        state.relay_config = RelayConfig(
+            workflow_id=state.selected.id,
+            relay_label=state.selected.input.relay_label,
+            agent_login=state.identity.login,
+            agent_id=state.identity.account_id,
+            base_branch=state.cfg.target.base_branch,
+            effective_configuration=state.pinned_configuration,
+            prompt_texts=state.prompt_texts,
+            activation_deliveries=state.run_inputs.registry.bodies,
+            activation_components=state.run_inputs.contents,
+            profile_text=state.loaded.profile_text,
+        )
+    # The ``next issue N`` eligibility read gets its own tracker
+    # instance — never the Worker thread's. A fresh client per
+    # commit keeps even the transport separate.
+
+
+def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: WorkerPorts, stack: ExitStack) -> Ready:
+    """Configure intake, announce readiness and hand over Ready.
+
+    One named phase of :func:`start`; raises :class:`StartupRefused`
+    to refuse startup exactly as the inline phase did.
+    """
+    def _listener_tracker() -> CodeHostPort:
+        return ports.github.make_tracker(
+            owner=state.owner,
+            repo=state.repo,
+            token=state.token,
+            identity=state.identity,
+        )
+
+    state.operator_listener.configure_next_issue(
+        state.claim_config, _listener_tracker, state.ledger, state.identity_mode
+    )
+    state.operator_listener.configure_input_type(state.selected.input.type)
+    state.startup_elapsed = time.monotonic() - state.startup_started
+    print(
+        f"run: startup complete in {state.startup_elapsed:.2f}s",
+        file=sys.stderr,
+    )
+    print(
+        f"run: worker started on {state.owner}/{state.repo} as {state.identity.login} "
+        f"(workflow {state.selected.id!r})"
+    )
+    return Ready(
+        config=state.cfg,
+        workflow=state.selected,
+        model_decl=state.model_decl,
+        pins=state.pins,
+        pin_prices=state.pin_prices,
+        pin_models=state.pin_models,
+        matrix=state.matrix,
+        run_inputs=state.run_inputs,
+        activation_registry=state.activation_registry,
+        prompt_texts=state.prompt_texts,
+        registry=state.registry,
+        pin=state.pin,
+        price=state.price,
+        price_table=state.price_table,
+        model=state.model,
+        output_cap=state.output_cap,
+        context_window=state.context_window,
+        tracker=state.tracker,
+        ledger=state.ledger,
+        live=state.live,
+        claim_config=state.claim_config,
+        identity=state.identity,
+        identity_mode=state.identity_mode,
+        state_dir=state_dir,
+        mirror_dir=state.mirror_dir,
+        workspace_dir=state.workspace_dir,
+        canonical_remote=state.canonical_remote,
+        token=state.token,
+        token_env=state.token_env,
+        api_key_env=state.api_key_env,
+        owner=state.owner,
+        repo=state.repo,
+        command_runner=state.command_runner,
+        pinned_configuration=state.pinned_configuration,
+        pickup_config=state.pickup_config,
+        relay_config=state.relay_config,
+        _stack=stack,
+    )
+
+
+
 def start(
     *,
     config: Path,
@@ -636,696 +1549,43 @@ def start(
         file=sys.stderr,
     )
     install_shutdown_handlers()
-    stack = ExitStack()
-    store: OperatorStore | None = None
-    live: LiveView | None = None
-    early_registry: SecretRegistry | None = None
+    state = _StartupState(
+        config=config,
+        workflow=workflow,
+        state_dir=state_dir,
+        skill_deployment=skill_deployment,
+        toolchain_matrix_path=toolchain_matrix_path,
+        ports=ports,
+        stack=ExitStack(),
+    )
+    state.startup_started = startup_started
     try:
-        # Step 1: the Workflow Configuration, validated the way ``agent config
-        # validate`` does (§2.7–§2.9, SKV3-01, SKV3-05). Only ``version: 4``
-        # runs: a ``version: 2`` file is refused here with a migration
-        # diagnostic before installation, live calls, Claim or GitHub writes,
-        # and a ``version: 1`` file with the drain instruction (§16.4). The
-        # whole file is always validated even though only one Workflow runs;
-        # the whole ``skills`` declaration always counts as the bundle
-        # membership (SKV3-05).
-        _log_startup_phase_started("configuration")
-        try:
-            loaded, faults = load_workflow_configuration(config, workflow)
-        except Exception as exc:
-            raise StartupRefused(
-                "configuration",
-                f"{config}: cannot validate the workflow configuration: {exc}",
-            )
-        if loaded is None:
-            detail = "; ".join(
-                f"{fault.path}: {fault.detail}" for fault in faults
-            ) or "invalid workflow configuration"
-            raise StartupRefused("configuration", f"{config}: {detail}")
-        cfg = loaded.config
-        if workflow is None or workflow not in cfg.workflows:
-            available = ", ".join(sorted(cfg.workflows))
-            raise StartupRefused(
-                "configuration",
-                f"{config}: unknown workflow {workflow!r}: available: {available}",
-            )
-        selected = cfg.workflows[workflow]
-        print(
-            "run: SIGTERM handling installed "
-            f"(shutdown_grace_seconds={cfg.worker.shutdown_grace_seconds})",
-            file=sys.stderr,
-        )
-        owner, separator, repo = cfg.target.repository.partition("/")
-        if not separator or not owner or not repo:
-            raise StartupRefused(
-                "configuration",
-                f"{config}: target.repository must be OWNER/REPO, "
-                f"got {cfg.target.repository!r}",
-            )
-        _log_startup_phase_ok("configuration")
-        # The redaction registry is built from the configuration's credential
-        # names right after validation: startup Contract Events and Halt details
-        # redact through it from the first event on.
-        referenced_decls = referenced_model_decls(
-            cfg, selected, source=str(config)
-        )
-        model_decl = referenced_decls[0]
-        try:
-            early_registry = SecretRegistry.from_environment(
-                credential_env_vars(
-                    cfg.target.token_env,
-                    *(decl.api_key_env for decl in referenced_decls),
-                )
-            )
-        except Exception:
-            early_registry = SecretRegistry({})
-        # Step 2: the exclusive volume lock on the state volume, taken right
-        # after validating the configuration (§4). A second process using the
-        # same state directory is refused here, before any GitHub call. The
-        # lock is held until the Worker exits.
-        _log_startup_phase_started("volume-lock")
-        try:
-            volume_lock = acquire_volume_lock(state_dir)
-        except VolumeLockHeld as exc:
-            raise StartupRefused("volume-lock", str(exc))
-        except OSError as exc:
-            raise StartupRefused(
-                "volume-lock",
-                f"cannot take the exclusive lock on {state_dir}: {exc}",
-            )
-        stack.callback(volume_lock.release)
-        _log_startup_phase_ok("volume-lock")
-        # Step 2b: the operator store and control listener. The store opens
-        # right after the volume lock, in the ledger's SQLite file with separate
-        # tables and its own connection; the listener starts right after the
-        # store opens. Both stop only when the process exits, so a SIGTERM
-        # shutdown keeps serving reads until then.
-        from datetime import datetime
-
-        from coding_agent.operator.events import (
-            EVENT_PROCESS_STARTED,
-            EVENT_READY,
-            EVENT_STARTUP_CHECK,
-        )
-
-        operator_started_at = datetime.now(UTC)
-        ledger_path = state_dir / "run-ledger.sqlite3"
-        store = OperatorStore(ledger_path)
-        stack.callback(store.close)
-        store.write_instance_metadata(
-            target_repository=cfg.target.repository,
-            backend=OPERATOR_BACKEND,
-            version=agent_version(),
-            process_started_at=operator_started_at,
-        )
-        live = LiveView(process_started_at=operator_started_at)
-        _emit_startup_event(
-            store,
-            event_type=EVENT_PROCESS_STARTED,
-            text=f"worker started on {cfg.target.repository}",
-            registry=early_registry,
-            agent_version=agent_version(),
-        )
-        operator_listener = OperatorListener(
-            ledger_path=ledger_path,
-            socket_path=worker_socket_path(state_dir),
-            live=live,
-            registry=early_registry,
-        )
-        stack.callback(operator_listener.stop)
-        try:
-            operator_listener.start()
-        except OSError as exc:
-            raise StartupRefused(
-                "operator-listener", f"cannot bind the operator socket: {exc}"
-            )
-        _log_startup_phase_started("toolchain-matrix")
-        resolved_matrix_path = resolve_toolchain_matrix_path(toolchain_matrix_path)
-        live.set_startup_check("toolchain-matrix")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="toolchain-matrix",
-            registry=early_registry,
-            check="toolchain-matrix",
-            result="started",
-        )
-        try:
-            matrix = load_supported_toolchain_matrix(resolved_matrix_path)
-        except (
-            OSError,
-            json.JSONDecodeError,
-            MalformedToolchainMatrix,
-            ValueError,
-        ) as exc:
-            raise StartupRefused(
-                "toolchain-matrix",
-                "could not load the Supported Toolchain Matrix from "
-                f"{resolved_matrix_path}: {exc}",
-            )
-        _log_startup_phase_ok("toolchain-matrix")
-
-        # The instance-supplied Project Profile (ADR 0030): where the
-        # Workflow Configuration names `target.profile` its text was
-        # resolved at load; parse it with the schema-2 parser and assert
-        # its toolchain against the loaded matrix. A Toolchain Gap here is
-        # a fact about the deployment, never a per-Attempt `not-ready`
-        # result. Any failure is a Startup Refusal naming the phase.
-        _log_startup_phase_started("project-profile")
-        live.set_startup_check("project-profile")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="project-profile",
-            registry=early_registry,
-            check="project-profile",
-            result="started",
-        )
-        # Where the Workflow needs a Validation Contract and names no
-        # `target.profile`, the repository read is deferred to after
-        # `github-checks`: it needs the GitHub client and the tracker's base
-        # tip (ADR 0037). The started line and event above stand; `ok` (or
-        # the refusal) lands there. A Workflow that needs no Validation
-        # Contract keeps the exact `skipped` line.
-        profile_deferred = (
-            cfg.target.profile is None and selected.needs_validation_contract
-        )
-        if profile_deferred:
-            pass
-        elif cfg.target.profile is None:
-            _log_startup_phase_skipped(
-                "project-profile", "profile from Target Repository"
-            )
-        else:
-            from coding_agent.workflow.instance_profile import (
-                InstanceProfileError,
-                assert_instance_profile_toolchain,
-                parse_instance_profile,
-            )
-
-            try:
-                parsed_profile = parse_instance_profile(loaded.profile_text or "")
-            except InstanceProfileError as exc:
-                raise StartupRefused(
-                    "project-profile",
-                    f"{config}: target.profile: {exc}",
-                )
-            try:
-                assert_instance_profile_toolchain(parsed_profile, matrix)
-            except InstanceProfileError as exc:
-                raise StartupRefused(
-                    "project-profile",
-                    f"{config}: target.profile: {exc}",
-                )
-            _log_startup_phase_ok("project-profile")
-
-        # Step 3: the Skill Bundle the steps activate. This repeats the full
-        # offline deployment verification before any secret or live check,
-        # then builds the activation registry from the same verified bytes.
-        # The build-only prepare path is unreachable from here.
-        _log_startup_phase_started("skill-bundle")
-        live.set_startup_check("skill-bundle")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="skill-bundle",
-            registry=early_registry,
-            check="skill-bundle",
-            result="started",
-        )
-        result = ports.skills.verify_run_inputs(
-            config=loaded,
-            policy=skill_deployment.policy,
-            bundle_dir=skill_deployment.bundle_dir,
-            home=skill_deployment.home,
-        )
-        if isinstance(result, RunVerificationRefusal):
-            if result.error is not None:
-                detail = (
-                    "could not verify the Skill Bundle deployment: "
-                    f"{result.error}"
-                )
-            else:
-                failed = "; ".join(str(fault) for fault in result.faults)
-                detail = (
-                    "Skill Bundle deployment verification failed: "
-                    f"{failed}"
-                )
-            raise StartupRefused("skill-bundle", detail)
-        run_inputs: VerifiedRunInputs = result
-        _log_startup_phase_ok("skill-bundle")
-
-        # Selected-secret presence: the target token and the selected
-        # Workflow's model key only. A key used only by another Workflow
-        # never blocks startup. This runs after the local checks and
-        # before any live call, Attempt or GitHub write.
-        _log_startup_phase_started("credentials")
-        live.set_startup_check("credentials")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="credentials",
-            registry=early_registry,
-            check="credentials",
-            result="started",
-        )
-        token_env = cfg.target.token_env
-        api_key_env = model_decl.api_key_env
-        if not os.environ.get(token_env):
-            raise StartupRefused(
-                "credentials",
-                f"{config}: target.token-env: {token_env} is not set",
-            )
-        # Every referenced pin's key must be present: a key used only by
-        # another Workflow never blocks startup, but every pin the selected
-        # Workflow references does (§4.1).
-        for decl in referenced_decls:
-            if not os.environ.get(decl.api_key_env):
-                raise StartupRefused(
-                    "credentials",
-                    f"{config}: models.{decl.id}.api-key-env: "
-                    f"{decl.api_key_env} is not set",
-                )
-        _log_startup_phase_ok("credentials")
-
-        # Step 4: the non-mutating GitHub checks of §18.
-        _log_startup_phase_started("github-checks")
-        live.set_startup_check("github-checks")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="github-checks",
-            registry=early_registry,
-            check="github-checks",
-            result="started",
-        )
-        token_env = cfg.target.token_env
-        token = os.environ.get(token_env)
-        if not token:
-            raise StartupRefused(
-                "github-checks",
-                f"{config}: target.token-env: {token_env} is not set",
-            )
-        try:
-            startup = ports.github.run_checks(token, owner, repo)
-        except (TokenRejected, StartupCheckFailed, requests.RequestException) as exc:
-            raise StartupRefused(
-                "github-checks", f"GitHub startup check failed: {exc}"
-            )
-        if not startup.push_allowed:
-            raise StartupRefused(
-                "github-checks",
-                f"permissions.push is not true on {owner}/{repo}",
-            )
-        identity = startup.identity
-        tracker = ports.github.make_tracker(
-            owner=owner,
-            repo=repo,
-            token=token,
-            identity=identity,
-        )
-        try:
-            identity_mode = ports.github.resolve_identity_mode(tracker, identity)
-        except Exception as exc:
-            raise StartupRefused(
-                "github-checks",
-                f"could not resolve the repository owner: {exc}",
-            )
-        _log_startup_phase_ok("github-checks")
-
-        if profile_deferred:
-            # The deferred Target Repository read: the Workflow needs a
-            # Validation Contract and names no `target.profile`, so the
-            # profile comes from the repository at the base tip (ADR 0037).
-            # Missing, unreadable or invalid content refuses here, naming
-            # the searched path and the revision read; toolchain and
-            # service fit stay in `check-readiness`.
-            live.set_startup_check("project-profile")
-            read_target_repository_profile(
-                github=ports.github,
-                token=token,
-                tracker=tracker,
-                owner=owner,
-                repo=repo,
-                base_branch=cfg.target.base_branch,
-            )
-            _log_startup_phase_ok("project-profile")
-
-        # Step 5: the Provider Capability Assertion for every distinct pin
-        # the selected Workflow references, in that order — the Workflow's
-        # own pin first — each with its own output cap, effort and gateway
-        # identity, priced by the configuration alone (§2.9, §4.1).
-        _log_startup_phase_started("provider-capability")
-        live.set_startup_check("provider-capability")
-        _emit_startup_event(
-            store,
-            event_type=EVENT_STARTUP_CHECK,
-            text="provider-capability",
-            registry=early_registry,
-            check="provider-capability",
-            result="started",
-        )
-        pins: dict[str, PinnedModel] = {}
-        pin_prices: dict[str, TokenPrices] = {}
-        pin_models: dict[str, Any] = {}
-        price_table: PriceTable = {}
-        for decl in referenced_decls:
-            try:
-                pin, price = configured_pin(
-                    decl,
-                    gateway_url_resolver=ports.model.resolve_gateway_url,
-                )
-            except ValueError as exc:
-                # An env-sourced gateway address that is unset, empty or
-                # malformed (§4.1): the refusal names the variable, never the
-                # refused value, which may carry userinfo.
-                raise StartupRefused("provider-capability", f"{config}: {exc}")
-            price_table[pin.key] = price
-            pin_api_key = os.environ.get(decl.api_key_env)
-            if not pin_api_key:
-                raise StartupRefused(
-                    "provider-capability",
-                    f"{config}: models.{decl.id}.api-key-env: "
-                    f"{decl.api_key_env} is not set",
-                )
-            pin_model = ports.model.build_chat_model(pin, api_key=pin_api_key)
-            pin_policy = policy_for_pin(pin)
-            try:
-                assertion = ports.model.assert_provider_capability(
-                    pin, pin_model, price_table, max_tokens=pin_policy.output_cap
-                )
-            except ProviderCapabilityRefused as exc:
-                if exc.report is not None:
-                    _record_capability_report(
-                        store, decl.id, exc.report, registry=early_registry
-                    )
-                raise StartupRefused(
-                    "provider-capability",
-                    f"provider-capability-refused: pin {decl.id!r}: {exc}",
-                )
-            _record_capability_report(
-                store, decl.id, assertion.report, registry=early_registry
-            )
-            pins[decl.id] = pin
-            pin_prices[decl.id] = price
-            pin_models[decl.id] = pin_model
-        pin = pins[model_decl.id]
-        price = pin_prices[model_decl.id]
-        model = pin_models[model_decl.id]
-        policy = policy_for_pin(pin)
-        output_cap = policy.output_cap
-        context_window = policy.context_window
-        if context_window is None:
-            raise StartupRefused(
-                "provider-capability",
-                "no context-window configuration for pinned model"
-                f" {pin.key!r}",
-            )
-        if output_cap is None:
-            raise StartupRefused(
-                "provider-capability",
-                "no output cap for pinned model"
-                f" {pin.key!r}",
-            )
-        _log_startup_phase_ok("provider-capability")
-        live.set_startup_check(None)
-
-        # Step 6: the Run Ledger. A ledger holding an unfinished legacy
-        # Attempt refuses startup here (REC-11, §16.4): before the tracker
-        # exists, so no GitHub write is possible. Unfinished step Attempts
-        # are settled by the poll loop before the first selection (§4.1,
-        # §16.1), so recovery precedes the first Claim and a failed
-        # recovery write is retried on the next poll cycle.
-        _log_startup_phase_started("run-ledger")
-        ceilings = configured_ceilings(selected)
-        assert early_registry is not None
-        registry = early_registry
-        ledger = RunLedger(
-            state_dir / "run-ledger.sqlite3", ceilings=ceilings, registry=registry
-        )
-        stack.callback(ledger.close)
-        stack.callback(checkpoint_or_ignore, ledger)
-        try:
-            from coding_agent.ledger.store import (
-                legacy_unfinished_attempts,
-                malformed_unfinished_attempts,
-            )
-
-            legacy = legacy_unfinished_attempts(ledger.unfinished_attempts())
-            if legacy:
-                ids = ", ".join(attempt.attempt_id for attempt in legacy)
-                detail = (
-                    "the state volume holds unfinished MVP Attempt(s): "
-                    f"{ids}; drain them with the last pre-change release "
-                    "before upgrading (step-workflow contract §16.4)"
-                )
-                raise StartupRefused(
-                    "run-ledger", detail, halt_reason=HALT_LEGACY_ATTEMPT
-                )
-            malformed = malformed_unfinished_attempts(ledger.unfinished_attempts())
-            if malformed:
-                ids = ", ".join(attempt.attempt_id for attempt in malformed)
-                detail = (
-                    "the state volume holds a row that is not an Attempt Id: "
-                    f"{ids}; it identifies no Attempt"
-                )
-                raise StartupRefused(
-                    "run-ledger", detail, halt_reason=HALT_MALFORMED_ATTEMPT
-                )
-            unfinished = ledger.unfinished_attempts()
-        except StartupRefused:
-            raise
-        except Exception as exc:
-            raise StartupRefused(
-                "run-ledger",
-                f"cannot read the Run Ledger: {exc}",
-                halt_reason=HALT_RECOVERY_REFUSED,
-            )
-        # The run inputs come from the single skill-bundle read: the prompt
-        # texts decode from the verified prompt bytes, and the registry,
-        # members and contents are used as verified — never re-read, never
-        # copied. A prompt that changed after verification was already
-        # refused by the skill-bundle phase's time-of-check re-read.
-        prompt_texts = prompt_texts_from_run_inputs(run_inputs, selected)
-        # The activation registry comes from the same verified bytes step 3
-        # checked: static instructions resolve declared names only, and an
-        # unknown name refuses before any Attempt opens. The version-2
-        # identity core covers every available member, not just the static
-        # texts, with exact deliveries and framing version.
-        activation_registry = run_inputs.registry
-        static_names = skill_names_for_workflow(selected)
-        unknown_static = [
-            name for name in static_names if name not in activation_registry.bodies
-        ]
-        if unknown_static:
-            detail = f"could not read a skill file: {unknown_static[0]!r} is not in the activation registry"
-            raise StartupRefused("run-ledger", detail)
-        advisor_ids = [
-            pin_id
-            for pin_id in pins
-            if pin_id != model_decl.id and pin_id != selected.model
-        ]
-        pinned_configuration = build_effective_configuration(
-            run_inputs,
-            workflow=selected,
-            pin=pin,
-            prices=price,
-            advisor_pins={pin_id: pins[pin_id] for pin_id in advisor_ids},
-            advisor_prices={
-                pin_id: pin_prices[pin_id] for pin_id in advisor_ids
-            },
-        )
-        _log_startup_phase_ok("run-ledger")
-        # The sealed-archive repair sweep: archives sealed before the
-        # duplicate-``attempt_finished`` fix carry one trailing line past
-        # their manifest. Truncate those back to the sealed bytes before
-        # the first Claim (Intake opens no Claim until the poll loop
-        # selects), best-effort: a failure repairs nothing and never
-        # refuses startup or stops the sweep.
-        _log_startup_phase_started("archive-repair")
-        try:
-            from coding_agent.operator import archive as attempt_archives
-
-            repair_summary = attempt_archives.sweep_sealed_archive_repairs(state_dir)
-            print(
-                "run: archive repair: "
-                f"{repair_summary['repaired']} repaired of "
-                f"{repair_summary['scanned']} archives scanned",
-                file=sys.stderr,
-            )
-        except Exception as exc:
-            print(f"run: archive repair skipped ({exc})", file=sys.stderr)
-        _log_startup_phase_ok("archive-repair")
-        _log_startup_phase_started("startup-recovery")
-        if unfinished:
-            print(
-                "run: the Run Ledger holds unfinished Attempts: "
-                + ", ".join(attempt.attempt_id for attempt in unfinished),
-                file=sys.stderr,
-            )
-            live.set_recovering(True)
-            _log_startup_phase_ok("startup-recovery")
-        else:
-            # Nothing to settle: readiness is reached before the first
-            # sweep, with the ``ready`` event. Where unfinished Attempts
-            # remain, the poll loop settles them first and marks readiness
-            # only after recovery.
-            live.set_recovering(False)
-            live.set_ready()
-            _emit_startup_event(
-                store,
-                event_type=EVENT_READY,
-                text="ready",
-                registry=registry,
-            )
-            _log_startup_phase_skipped(
-                "startup-recovery", "no unfinished Attempts in the Run Ledger"
-            )
-
-        canonical_remote = ports.github.target_repository_url(owner, repo)
-        mirror_dir = state_dir / "mirrors" / owner / f"{repo}.git"
-        workspace_dir = state_dir / "workspaces" / owner / repo
-        command_runner = CredentialStrippedCommandRunner(
-            credential_env_vars(
-                token_env,
-                *(decl.api_key_env for decl in referenced_decls),
-            )
-        )
-        uninstall_streams = install_stream_redaction(registry)
-        stack.callback(uninstall_streams)
-
-        from coding_agent.inputs.comments import workflow_declares_input_comments
-
-        claim_config = ClaimConfig(
-            workflow_id=selected.id,
-            input_type=cast(InputType, selected.input.type),
-            selection_label=selected.input.label,
-            require_all=tuple(selected.input.require_all),
-            require_any=tuple(selected.input.require_any),
-            exclude=tuple(selected.input.exclude),
-            drafts=selected.input.drafts or "exclude",
-            skip_open_agent_pr=bool(selected.input.skip_open_agent_pr),
-            base_branch=cfg.target.base_branch,
-            agent_login=identity.login,
-            agent_id=identity.account_id,
-            effective_configuration=pinned_configuration,
-            prompt_texts=prompt_texts,
-            activation_deliveries=run_inputs.registry.bodies,
-            activation_components=run_inputs.contents,
-            profile_text=loaded.profile_text,
-            comments_declared=workflow_declares_input_comments(selected),
-        )
-        # The Round Handoff pickup lane runs ahead of the Selection
-        # Label sweep only for issue Workflows that opt in (§8): the
-        # resolved Pickup Label and the positive pickup limit come from
-        # the selected Workflow, never from the deployed file at sweep
-        # time. Anything else leaves the ordinary selection path alone.
-        pickup_config: PickupConfig | None = None
-        enablement = selected.round_handoff
-        if enablement is not None and selected.input.type == "issue":
-            pickup_config = PickupConfig(
-                workflow_id=selected.id,
-                pickup_label=enablement.pickup_label,
-                limit=enablement.max_automatic_pickups,
-                agent_login=identity.login,
-                agent_id=identity.account_id,
-                base_branch=cfg.target.base_branch,
-                effective_configuration=pinned_configuration,
-                prompt_texts=prompt_texts,
-                activation_deliveries=run_inputs.registry.bodies,
-                activation_components=run_inputs.contents,
-                profile_text=loaded.profile_text,
-            )
-        # The Relay lane runs after pickup and ahead of selection only for
-        # issue Workflows that declare a Relay Label (§22). The pinned
-        # record vouches for the Relays the Workflow receives.
-        relay_config: RelayConfig | None = None
-        if selected.input.relay_label is not None and selected.input.type == "issue":
-            relay_config = RelayConfig(
-                workflow_id=selected.id,
-                relay_label=selected.input.relay_label,
-                agent_login=identity.login,
-                agent_id=identity.account_id,
-                base_branch=cfg.target.base_branch,
-                effective_configuration=pinned_configuration,
-                prompt_texts=prompt_texts,
-                activation_deliveries=run_inputs.registry.bodies,
-                activation_components=run_inputs.contents,
-                profile_text=loaded.profile_text,
-            )
-        # The ``next issue N`` eligibility read gets its own tracker
-        # instance — never the Worker thread's. A fresh client per
-        # commit keeps even the transport separate.
-        def _listener_tracker() -> CodeHostPort:
-            return ports.github.make_tracker(
-                owner=owner,
-                repo=repo,
-                token=token,
-                identity=identity,
-            )
-
-        operator_listener.configure_next_issue(
-            claim_config, _listener_tracker, ledger, identity_mode
-        )
-        operator_listener.configure_input_type(selected.input.type)
-        startup_elapsed = time.monotonic() - startup_started
-        print(
-            f"run: startup complete in {startup_elapsed:.2f}s",
-            file=sys.stderr,
-        )
-        print(
-            f"run: worker started on {owner}/{repo} as {identity.login} "
-            f"(workflow {selected.id!r})"
-        )
-        return Ready(
-            config=cfg,
-            workflow=selected,
-            model_decl=model_decl,
-            pins=pins,
-            pin_prices=pin_prices,
-            pin_models=pin_models,
-            matrix=matrix,
-            run_inputs=run_inputs,
-            activation_registry=activation_registry,
-            prompt_texts=prompt_texts,
-            registry=registry,
-            pin=pin,
-            price=price,
-            price_table=price_table,
-            model=model,
-            output_cap=output_cap,
-            context_window=context_window,
-            tracker=tracker,
-            ledger=ledger,
-            live=live,
-            claim_config=claim_config,
-            identity=identity,
-            identity_mode=identity_mode,
-            state_dir=state_dir,
-            mirror_dir=mirror_dir,
-            workspace_dir=workspace_dir,
-            canonical_remote=canonical_remote,
-            token=token,
-            token_env=token_env,
-            api_key_env=api_key_env,
-            owner=owner,
-            repo=repo,
-            command_runner=command_runner,
-            pinned_configuration=pinned_configuration,
-            pickup_config=pickup_config,
-            relay_config=relay_config,
-            _stack=stack,
-        )
+        _startup_phase_configuration(state, config=config, workflow=workflow)
+        _startup_phase_redaction_registry(state, config=config)
+        _startup_phase_volume_lock(state, state_dir=state_dir, stack=state.stack)
+        _startup_phase_operator_store(state, state_dir=state_dir, stack=state.stack)
+        _startup_phase_toolchain_matrix(state, toolchain_matrix_path=toolchain_matrix_path)
+        _startup_phase_project_profile(state, config=config)
+        _startup_phase_skill_bundle(state, skill_deployment=skill_deployment, ports=ports)
+        _startup_phase_credentials(state, config=config)
+        _startup_phase_github_checks(state, config=config, ports=ports)
+        _startup_phase_project_profile_deferred(state, ports=ports)
+        _startup_phase_provider_capability(state, config=config, ports=ports)
+        _startup_phase_run_ledger(state, state_dir=state_dir, stack=state.stack)
+        _startup_phase_archive_repair(state, state_dir=state_dir)
+        _startup_phase_startup_recovery(state)
+        _startup_phase_finalize_ready_assemble(state, state_dir=state_dir, ports=ports, stack=state.stack)
+        return _startup_phase_finalize_ready(state, state_dir=state_dir, ports=ports, stack=state.stack)
     except StartupRefused as refused:
-        if store is not None:
+        if state.store is not None:
             _record_startup_halt(
-                store,
-                live,
+                state.store,
+                state.live,
                 reason=refused.halt_reason,
                 detail=refused.halt_detail,
-                registry=early_registry,
+                registry=state.early_registry,
             )
-        stack.close()
+        state.stack.close()
         elapsed = time.monotonic() - startup_started
         print(
             f"run: startup refused at {refused.phase} after {elapsed:.2f}s: {refused.message}",
@@ -1333,7 +1593,7 @@ def start(
         )
         return StartupRefusal(phase=refused.phase, message=refused.message)
     except BaseException:
-        stack.close()
+        state.stack.close()
         raise
 
 
