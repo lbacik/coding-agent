@@ -42,7 +42,7 @@ from coding_agent.runtime.redaction import Redactable, registry_from
 
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
-    from langchain_core.messages import AIMessage, BaseMessage
+    from langchain_core.messages import BaseMessage
     from langchain_core.tools import BaseTool
 
     from coding_agent.provider.pinned_model import InvokableToolModel

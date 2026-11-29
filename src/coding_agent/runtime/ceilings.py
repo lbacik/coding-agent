@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
+    from langchain_core.messages import BaseMessage, UsageMetadata
 
     from coding_agent.provider.price_table import TokenPrices
 

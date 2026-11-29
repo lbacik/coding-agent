@@ -25,7 +25,6 @@ from typing import Any
 from support.effective_config import make_test_record
 
 from coding_agent.ledger.store import RunLedger
-from coding_agent.operator import attempts as attempt_archives
 
 ATTEMPT_ID = "w#7/1"
 UNKNOWN_ATTEMPT_ID = "w#7/9"
