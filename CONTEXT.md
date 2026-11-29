@@ -81,7 +81,7 @@ The assignment of one Step Result name of one Workflow Step to the Workflow Step
 _Avoid_: edge, transition, branch, condition
 
 **Conversation Inheritance**:
-A Route's opt-in to carry the complete eligible conversation history from the agent Step Execution that selected it into the next agent Step Execution of the same Attempt. The receiver has its own instructions, tools and Step Result contract.
+A Route's opt-in to carry the complete eligible conversation history from the agent Step Execution that selected it into the next agent Step Execution of the same Attempt. The receiver has its own instructions, tools and Step Result contract. Out of a refused step entry (Execution Ceiling or budget admission), the receiver instead carries the refused step's latest executed Step Execution history held in memory, framed as reached via the refusal's `limit-exceeded` Route; a refused source that never executed, or whose latest execution holds no complete unit, still leaves the receiver with no eligible history.
 _Avoid_: Continuation, conversation compaction
 
 **Workflow End**:

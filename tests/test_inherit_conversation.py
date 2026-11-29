@@ -1204,10 +1204,10 @@ def test_run_workflow_inherited_route_carries_exact_source(
     assert second_marker not in second_opening
 
 
-def test_entry_refusal_after_ceiling_yields_error_history(
+def test_entry_refusal_after_ceiling_inherits_latest_history(
     workspace: Path, tmp_path: Path, ledger: RunLedger
 ) -> None:
-    """A refused source entry hands the receiver no eligible history."""
+    """A refused source entry hands the receiver its latest executed history."""
     first = _agent_step(
         "first",
         {"done": {"summary": "document"}},
@@ -1244,6 +1244,7 @@ def test_entry_refusal_after_ceiling_yields_error_history(
         [
             _ai([_report_call("done", {"summary": "first once"}, "r1")]),
             _ai([_report_call("done", {"summary": "second once"}, "r2")]),
+            _ai([_report_call("done", {"summary": "third via refusal"}, "r3")]),
         ]
     )
     attempt = _facts()
@@ -1255,8 +1256,411 @@ def test_entry_refusal_after_ceiling_yields_error_history(
         ledger=ledger,
         step_executor=executor,
     )
-    # first#1 -> second#1 -> first refused -> third errors on empty history.
+    # first#1 -> second#1 -> first refused -> third inherits first#1.
+    assert result.outcome == "completed"
+    assert result.ending_step == "third"
+    assert result.step_result == "done"
+    assert len(model.invocations) == 3
+    third_opening = " ".join(
+        str(message.content)
+        + " "
+        + json.dumps(
+            [
+                {"name": call.get("name"), "args": call.get("args")}
+                for call in (message.tool_calls or [])
+            ]
+            if isinstance(message, AIMessage)
+            else []
+        )
+        for message in model.invocations[2]
+    )
+    assert "first once" in third_opening
+    assert "Prior work from step first#1" in third_opening
+    assert "reached via result limit-exceeded" in third_opening
+    assert "refused entry created no Step Execution" in third_opening
+
+
+def test_refused_source_that_never_executed_still_errors(
+    workspace: Path, tmp_path: Path, ledger: RunLedger
+) -> None:
+    """A refused step with no prior execution leaves no eligible history.
+
+    A ceiling refusal without any executed Step Execution cannot inherit:
+    the receiver records ``error`` before any model request, exactly as a
+    genuinely history-less entry does.
+    """
+    model = ScriptedModel([_ai([_report_call("done", {})])])
+    attempt = _facts()
+    deps = _deps(attempt, model, workspace, tmp_path, ledger=ledger)
+    inherited = InheritedConversation(
+        source_step="first",
+        source_seq=1,
+        source_result="limit-exceeded",
+        opening_tail=(),
+        units=(),
+        refused_source=True,
+    )
+    outcome = run_agent_step(
+        _agent_step("third", {"done": {}}), 1, deps, {}, inherited
+    )
+    assert outcome.status == "error"
+    assert model.invocations == []
+    assert "first#1" in outcome.detail
+
+
+def test_refused_source_uses_latest_only_without_search_back(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Only the latest executed execution is eligible: no search-back.
+
+    ``first#1`` records history while ``first#2`` records none; after the
+    ceiling refusal the receiver must see the empty latest execution and
+    record ``error`` rather than searching back to ``first#1``.
+    """
+    from coding_agent.runtime.exchange import ExchangeUnit
+    from coding_agent.runtime.graph.step_executor import StepOutcome
+
+    first = _agent_step(
+        "first",
+        {"done": {"summary": "document"}},
+        max_executions=2,
+        routes={
+            "done": RouteTarget(step="second"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(step="third", inherit_conversation=True),
+        },
+    )
+    second = _agent_step(
+        "second",
+        {"done": {"summary": "document"}},
+        max_executions=2,
+        routes={
+            "done": RouteTarget(step="first"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    third = _agent_step(
+        "third",
+        {"done": {"summary": "document"}},
+        routes={
+            "done": RouteTarget(end="completed"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    workflow = _workflow(
+        "implement", {"first": first, "second": second, "third": third}, "first"
+    )
+    seen: list[InheritedConversation | None] = []
+
+    class _SequencedExecutor:
+        def execute(
+            self,
+            step: WorkflowStep,
+            seq: int,
+            attempt_id: str,
+            ledger: RunLedger,
+            inherited: InheritedConversation | None = None,
+        ) -> StepOutcome:
+            if step.id == "third":
+                seen.append(inherited)
+                return StepOutcome(
+                    result="error",
+                    payload=None,
+                    facts={},
+                    usage={},
+                    limit_fact=None,
+                )
+            if step.id == "first" and seq == 1:
+                older = _ai(content="older work")
+                return StepOutcome(
+                    result="done",
+                    payload={},
+                    facts={},
+                    usage={},
+                    limit_fact=None,
+                    history=(ExchangeUnit(older, ()),),
+                )
+            return StepOutcome(
+                result="done",
+                payload={},
+                facts={},
+                usage={},
+                limit_fact=None,
+            )
+
+    result = run_workflow(
+        workflow=workflow,
+        attempt_id="implement#7/1",
+        ledger=ledger,
+        step_executor=_SequencedExecutor(),
+    )
+    # first#1 -> second#1 -> first#2 (empty) -> second#2 -> first refused.
     assert result.outcome == "failed"
     assert result.ending_step == "third"
     assert result.step_result == "error"
-    assert len(model.invocations) == 2
+    assert len(seen) == 1
+    received = seen[0]
+    assert received is not None
+    assert received.source_step == "first"
+    assert received.source_seq == 2
+    assert received.source_result == "limit-exceeded"
+    assert received.refused_source is True
+    assert received.units == ()
+
+
+def test_budget_refusal_inherits_latest_history(
+    workspace: Path,
+    tmp_path: Path,
+    ledger: RunLedger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget-admission refusal inherits like a ceiling refusal."""
+    from coding_agent.provider.price_table import TokenPrices
+    from coding_agent.runtime.step_limits import LimitFact, build_budgets
+
+    first = _agent_step(
+        "first",
+        {"done": {"summary": "document"}},
+        max_executions=5,
+        routes={
+            "done": RouteTarget(step="second"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(step="third", inherit_conversation=True),
+        },
+    )
+    second = _agent_step(
+        "second",
+        {"done": {"summary": "document"}},
+        routes={
+            "done": RouteTarget(step="first"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    third = _agent_step(
+        "third",
+        {"done": {"summary": "document"}},
+        routes={
+            "done": RouteTarget(end="completed"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    from dataclasses import replace as _replace
+
+    workflow = _replace(
+        _workflow(
+            "implement",
+            {"first": first, "second": second, "third": third},
+            "first",
+        ),
+        ceiling=AttemptCeiling(
+            cost_usd=1000,
+            effective_tokens=10000000,
+            tool_calls=1000,
+            wall_clock_minutes=60,
+        ),
+    )
+    model = ScriptedModel(
+        [
+            _ai([_report_call("done", {"summary": "first once"}, "r1")]),
+            _ai([_report_call("done", {"summary": "second once"}, "r2")]),
+            _ai([_report_call("done", {"summary": "third via budget"}, "r3")]),
+        ]
+    )
+    attempt = _facts()
+    budgets = build_budgets(
+        workflow,
+        prices=TokenPrices(input=1.0, output=1.0, cache_read=0.1, cache_write=1.0),
+        output_cap=0,
+        attempt_id=attempt.attempt_id,
+    )
+    # Refuse only ``first``'s re-entry by budget admission: the first entry
+    # runs, the second is refused with reason ``limit-exceeded`` while the
+    # Execution Ceiling (5) stays out of the way.
+    entries = {"first": 0}
+    original_check_entry = budgets.check_entry
+
+    def _refuse_first_reentry(
+        step_id: str, *, is_operation: bool = False
+    ) -> LimitFact | None:
+        if step_id == "first" and not is_operation:
+            entries["first"] += 1
+            if entries["first"] > 1:
+                return LimitFact(
+                    scope="step",
+                    dimensions=("tool-calls",),
+                    limit={"tool-calls": 1.0},
+                    spend={"tool-calls": 2.0},
+                    moment="entry-refusal",
+                )
+        return original_check_entry(step_id, is_operation=is_operation)
+
+    monkeypatch.setattr(budgets, "check_entry", _refuse_first_reentry)
+    deps = _deps(
+        attempt, model, workspace, tmp_path, ledger=ledger, budgets=budgets
+    )
+    executor = ProductionStepExecutor(agent_deps=deps)
+    result = run_workflow(
+        workflow=workflow,
+        attempt_id=attempt.attempt_id,
+        ledger=ledger,
+        step_executor=executor,
+        budgets=budgets,
+    )
+    assert result.outcome == "completed"
+    assert result.ending_step == "third"
+    assert result.step_result == "done"
+    assert len(model.invocations) == 3
+    refused = [
+        (record.to_step, record.reason)
+        for record in ledger.list_step_transitions(attempt.attempt_id)
+        if record.kind == "refused"
+    ]
+    assert refused == [("first", "limit-exceeded")]
+    third_opening = " ".join(
+        str(message.content)
+        + " "
+        + json.dumps(
+            [
+                {"name": call.get("name"), "args": call.get("args")}
+                for call in (message.tool_calls or [])
+            ]
+            if isinstance(message, AIMessage)
+            else []
+        )
+        for message in model.invocations[2]
+    )
+    assert "first once" in third_opening
+    assert "Prior work from step first#1" in third_opening
+    assert "reached via result limit-exceeded" in third_opening
+
+
+def test_fresh_route_after_refusal_carries_no_history(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """A scalar Route after a refusal still enters fresh."""
+    from support.scripted_executor import ScriptedStepExecutor
+
+    first = _agent_step(
+        "first",
+        {"done": {"summary": "document"}},
+        max_executions=1,
+        routes={
+            "done": RouteTarget(step="second"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(step="third"),
+        },
+    )
+    second = _agent_step(
+        "second",
+        {"done": {"summary": "document"}},
+        routes={
+            "done": RouteTarget(step="first"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    third = _agent_step(
+        "third",
+        {"done": {"summary": "document"}},
+        routes={
+            "done": RouteTarget(end="completed"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    workflow = _workflow(
+        "implement", {"first": first, "second": second, "third": third}, "first"
+    )
+    executor = ScriptedStepExecutor(
+        {"first": ["done"], "second": ["done"], "third": ["done"]}
+    )
+    result = run_workflow(
+        workflow=workflow,
+        attempt_id="implement#7/1",
+        ledger=ledger,
+        step_executor=executor,
+    )
+    assert result.outcome == "completed"
+    assert executor.seen_inherited == [None, None, None]
+
+
+def test_validate_ceiling_refusal_reaches_ai_handoff_with_history(
+    workspace: Path, tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Three failed validations, then the inheriting receiver writes the note."""
+    implement = _agent_step(
+        "implement",
+        {"done": {"note": "document"}},
+        max_executions=5,
+        routes={
+            "done": RouteTarget(step="validate"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    validate = _agent_step(
+        "validate",
+        {"passed": {}, "failed": {}},
+        max_executions=3,
+        routes={
+            "passed": RouteTarget(end="completed"),
+            "failed": RouteTarget(step="implement"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(step="ai-handoff", inherit_conversation=True),
+        },
+    )
+    handoff = _agent_step(
+        "ai-handoff",
+        {"handoff": {"note": "document"}},
+        routes={
+            "handoff": RouteTarget(end="completed"),
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+    )
+    workflow = _workflow(
+        "implement",
+        {"implement": implement, "validate": validate, "ai-handoff": handoff},
+        "implement",
+    )
+    model = ScriptedModel(
+        [
+            _ai([_report_call("done", {"note": "implement round 1"}, "i1")]),
+            _ai([_report_call("failed", {}, "v1")]),
+            _ai([_report_call("done", {"note": "implement round 2"}, "i2")]),
+            _ai([_report_call("failed", {}, "v2")]),
+            _ai([_report_call("done", {"note": "implement round 3"}, "i3")]),
+            _ai([_report_call("failed", {}, "v3")]),
+            _ai([_report_call("done", {"note": "implement round 4"}, "i4")]),
+            _ai(
+                [
+                    _report_call(
+                        "handoff", {"note": "ai-written handoff note"}, "h1"
+                    )
+                ]
+            ),
+        ]
+    )
+    attempt = _facts()
+    deps = _deps(attempt, model, workspace, tmp_path, ledger=ledger)
+    executor = ProductionStepExecutor(agent_deps=deps)
+    result = run_workflow(
+        workflow=workflow,
+        attempt_id=attempt.attempt_id,
+        ledger=ledger,
+        step_executor=executor,
+    )
+    assert result.outcome == "completed"
+    assert result.ending_step == "ai-handoff"
+    assert result.step_result == "handoff"
+    assert len(model.invocations) == 8
+    handoff_opening = " ".join(
+        str(message.content) for message in model.invocations[7]
+    )
+    assert "Prior work from step validate#3" in handoff_opening
+    assert "reached via result limit-exceeded" in handoff_opening
+    assert "refused entry created no Step Execution" in handoff_opening
