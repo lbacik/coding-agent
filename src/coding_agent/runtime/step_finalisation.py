@@ -703,6 +703,42 @@ def _resolve_terminal_plan(
     return resolved_selection, tuple(end_labels_for.get(outcome, ()))
 
 
+def _resolve_terminal_labels(
+    record: Mapping[str, Any] | None,
+    outcome: str,
+    stored_comment: str,
+    fallback_selection: str,
+    fallback_end_labels: Mapping[str, Sequence[str]],
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Resolve the terminal labels from the recorded outcome row (§15, §16.1).
+
+    The single resolver for the live-finish path (after the write-once
+    record call) and the restart/replay path (from the loaded row): its
+    only inputs are recorded facts — the authoritative outcome, the stored
+    terminal comment body and the Attempt's pinned full Effective
+    Configuration — plus the caller's labels as the legacy fallback for
+    rows without pins. Step 1 is the pinned-identity resolution
+    (:func:`_resolve_terminal_plan`); step 2 replaces the step-1 end
+    labels with the stored comment's own valid non-exhausted Pickup Label
+    for a recorded ``unfinished`` outcome; step 3 appends the stored
+    comment's own Relay Label. The consumed labels to remove are the
+    Workflow's own pinned Relay Label, unchanged. The comment parsing
+    reuses the existing block semantics: exhausted, diagnostic,
+    malformed, forged, truncated or absent blocks keep the step-1 labels.
+    """
+    selection, end_labels = _resolve_terminal_plan(
+        record, outcome, fallback_selection, fallback_end_labels
+    )
+    if outcome == "unfinished":
+        pickup = _replay_pickup_label(stored_comment)
+        if pickup is not None:
+            end_labels = (pickup,)
+    relay = _replay_relay_label(stored_comment)
+    if relay is not None:
+        end_labels = (*end_labels, relay)
+    return selection, end_labels, _relay_consumed(record)
+
+
 def perform_terminal_writes(
     *,
     inputs: InputPort,
@@ -1192,12 +1228,19 @@ def finish_attempt(
     perform the terminal writes with the end labels of the outcome actually
     recorded or replayed; mark the Attempt ``finished``.
 
-    A live non-exhausted offer replaces the configured end labels with its
-    exact Pickup Label; an exhausted offer or a diagnostic keeps the
-    configured labels. A live ``unfinished`` end that is eligible from the
-    pinned configuration but carries no prepared offer records the
-    ``missing-handoff`` diagnostic (the push landed before preparation) and
-    keeps ordinary labels with no pickup after restart.
+    Both the live-finish path and the replay path resolve the terminal
+    labels from the recorded row with :func:`_resolve_terminal_labels`:
+    a valid non-exhausted offer in the stored comment replaces the
+    configured end labels with its exact Pickup Label for a recorded
+    ``unfinished`` outcome; an exhausted offer or a diagnostic keeps the
+    configured labels, as does any non-``unfinished`` outcome; a recorded
+    Relay appends its receiver Relay Label. A live ``unfinished`` end that
+    is eligible from the pinned configuration but carries no prepared
+    offer records the ``missing-handoff`` diagnostic (the push landed
+    before preparation) and keeps ordinary labels with no pickup after
+    restart. The live path resolves from the returned record — never the
+    locally rendered comment — so redaction or a pre-existing row still
+    finalises exactly what recovery replays.
 
     :class:`CredentialFailed` records ``interrupted`` /
     ``credential-failure`` but performs no terminal writes and leaves the
@@ -1220,16 +1263,15 @@ def finish_attempt(
                 finished=False,
             )
         replay_record = _pinned_full_record(ledger, attempt_id)
-        replay_selection, replay_end_labels = _resolve_terminal_plan(
-            replay_record, stored.outcome, target.selection_label, end_labels_for
+        replay_selection, replay_end_labels, replay_consumed = (
+            _resolve_terminal_labels(
+                replay_record,
+                stored.outcome,
+                stored.terminal_comment_body,
+                target.selection_label,
+                end_labels_for,
+            )
         )
-        if stored.outcome == "unfinished":
-            replay_pickup = _replay_pickup_label(stored.terminal_comment_body)
-            if replay_pickup is not None:
-                replay_end_labels = (replay_pickup,)
-        replay_relay = _replay_relay_label(stored.terminal_comment_body)
-        if replay_relay is not None:
-            replay_end_labels = (*replay_end_labels, replay_relay)
         perform_terminal_writes(
             inputs=inputs,
             code_host=code_host,
@@ -1241,7 +1283,7 @@ def finish_attempt(
             end_labels=replay_end_labels,
             comment_body=stored.terminal_comment_body,
             writes=stored.writes,
-            also_remove_labels=_relay_consumed(replay_record),
+            also_remove_labels=replay_consumed,
         )
         ledger.set_attempt_state(attempt_id, "finished")
         return FinalisedAttempt(
@@ -1251,12 +1293,9 @@ def finish_attempt(
             finished=True,
         )
     handoff_section = ""
-    live_pickup: tuple[str, ...] | None = None
     if resolved.outcome == "unfinished":
         if isinstance(handoff, RoundHandoffOffer):
             handoff_section = render_handoff_section(handoff)
-            if not handoff.exhausted:
-                live_pickup = (handoff.pickup_label,)
         elif isinstance(handoff, HandoffDiagnostic):
             handoff_section = render_diagnostic_section(handoff)
         elif handoff is None:
@@ -1274,7 +1313,7 @@ def finish_attempt(
                 )
     live_record = _pinned_full_record(ledger, attempt_id)
     live_pin = ledger.get_attempt_pin(attempt_id) if live_record is not None else None
-    relay_section, live_relay_label = _prepare_relay(
+    relay_section, _ = _prepare_relay(
         live_record, live_pin, attempt_id=attempt_id, outcome=resolved.outcome
     )
     section_parts = [part for part in (handoff_section, relay_section) if part]
@@ -1308,7 +1347,7 @@ def finish_attempt(
         comments_section=comments_section,
     )
     writes = terminal_writes_for_outcome()
-    ledger.record_terminal_outcome(
+    recorded = ledger.record_terminal_outcome(
         attempt_id,
         outcome=resolved.outcome,
         reason=resolved.reason,
@@ -1318,17 +1357,17 @@ def finish_attempt(
     if isinstance(decision, CredentialFailed):
         return FinalisedAttempt(
             attempt_id=attempt_id,
-            outcome=resolved.outcome,
-            reason=resolved.reason,
+            outcome=recorded.outcome,
+            reason=recorded.reason,
             finished=False,
         )
-    live_selection, live_end_labels = _resolve_terminal_plan(
-        live_record, resolved.outcome, target.selection_label, end_labels_for
+    live_selection, live_end_labels, live_consumed = _resolve_terminal_labels(
+        live_record,
+        recorded.outcome,
+        recorded.terminal_comment_body,
+        target.selection_label,
+        end_labels_for,
     )
-    if live_pickup is not None:
-        live_end_labels = live_pickup
-    if live_relay_label is not None:
-        live_end_labels = (*live_end_labels, live_relay_label)
     perform_terminal_writes(
         inputs=inputs,
         code_host=code_host,
@@ -1338,14 +1377,14 @@ def finish_attempt(
         input_type=target.input_type,
         selection_label=live_selection,
         end_labels=live_end_labels,
-        comment_body=comment,
-        writes=writes,
-        also_remove_labels=_relay_consumed(live_record),
+        comment_body=recorded.terminal_comment_body,
+        writes=recorded.writes,
+        also_remove_labels=live_consumed,
     )
     ledger.set_attempt_state(attempt_id, "finished")
     return FinalisedAttempt(
         attempt_id=attempt_id,
-        outcome=resolved.outcome,
-        reason=resolved.reason,
+        outcome=recorded.outcome,
+        reason=recorded.reason,
         finished=True,
     )
