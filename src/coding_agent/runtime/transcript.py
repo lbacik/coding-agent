@@ -35,15 +35,17 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
-
-from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.tools import BaseTool
+from typing import TYPE_CHECKING, Any, cast
 
 from coding_agent.operator.archive import derive_tool_artifacts
-from coding_agent.provider.pinned_model import InvokableToolModel
 from coding_agent.runtime.redaction import Redactable, registry_from
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import LanguageModelInput
+    from langchain_core.messages import BaseMessage
+    from langchain_core.tools import BaseTool
+
+    from coding_agent.provider.pinned_model import InvokableToolModel
 
 TRANSCRIPT_FILE_NAME = "transcript.jsonl"
 """The transcript's file name inside the Attempt's evidence directory."""
@@ -198,6 +200,8 @@ class TranscriptWriter:
 
 def serialize_message(message: BaseMessage) -> dict[str, object]:
     """One message as a JSON-ready record: its type, content and calls."""
+    from langchain_core.messages import AIMessage
+
     record: dict[str, object] = {"type": message.type, "content": message.content}
     if isinstance(message, AIMessage):
         record["tool_calls"] = [
@@ -215,6 +219,8 @@ def serialize_message(message: BaseMessage) -> dict[str, object]:
 
 def _new_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
     """The messages after the last assistant turn, or all where there is none."""
+    from langchain_core.messages import AIMessage
+
     for index in range(len(messages) - 1, -1, -1):
         if isinstance(messages[index], AIMessage):
             return list(messages[index + 1 :])
@@ -402,6 +408,8 @@ class TranscriptModel:
             request.update(self._first_request_extra)
             self._first_request_extra = None
         if isinstance(input, Sequence) and not isinstance(input, str):
+            from langchain_core.messages import BaseMessage
+
             messages = [m for m in input if isinstance(m, BaseMessage)]
             request["message_count"] = len(messages)
             request["new_messages"] = [serialize_message(m) for m in _new_messages(messages)]
@@ -409,7 +417,9 @@ class TranscriptModel:
             request["input"] = input
         self._writer.write(request)
         try:
-            inner_invoke = cast(Callable[..., BaseMessage], self._inner.invoke)
+            inner_invoke = cast(
+                "Callable[..., BaseMessage]", self._inner.invoke
+            )
             response = (
                 inner_invoke(input, **kwargs) if kwargs else self._inner.invoke(input)
             )

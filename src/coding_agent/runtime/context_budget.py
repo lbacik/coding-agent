@@ -327,11 +327,11 @@ def admission_floor(
 def code_owned_margins() -> tuple[int, int]:
     """The code-owned safety margin and request overhead (ADR 0032).
 
-    Imported lazily so the workflow validator — which depends on this
-    module, never the reverse — stays free of the provider-adapter import
-    at load time.
+    Imported lazily from the shared margins leaf — never from the
+    provider adapters — so the workflow validator and the operator read
+    path stay free of the ``langchain`` import at load time.
     """
-    from coding_agent.provider.pinned_model import (
+    from coding_agent.provider.model_margins import (
         REQUEST_OVERHEAD_TOKENS,
         SAFETY_MARGIN_TOKENS,
     )

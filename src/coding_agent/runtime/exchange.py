@@ -1,9 +1,18 @@
+"""One assistant turn plus its tool results: the compaction grain.
+
+The module imports nothing but the standard library: message types are
+type-checking-only, so the operator read path reaches the conversation
+helpers without importing ``langchain``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+if TYPE_CHECKING:
+    from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 
 @dataclass(frozen=True)

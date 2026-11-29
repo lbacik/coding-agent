@@ -44,7 +44,7 @@ from coding_agent.operator.store import (
     read_last_halt,
     read_provider_capability_reports,
 )
-from coding_agent.workflow.effective import (
+from coding_agent.workflow.effective_reads import (
     effective_ceiling,
     is_operation_step,
     model_context_window_tokens,

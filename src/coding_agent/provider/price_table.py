@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
-from coding_agent.provider.pinned_model import PinnedModel
+if TYPE_CHECKING:
+    from coding_agent.provider.pinned_model import PinnedModel
 
 
 @dataclass(frozen=True)
@@ -24,5 +26,17 @@ class TokenPrices:
 PriceTable = dict[str, TokenPrices]
 
 
-def price_for(table: PriceTable, pin: PinnedModel) -> TokenPrices | None:
+class _PinnedKey(Protocol):
+    """The only pin surface the price lookup needs: its price-table key."""
+
+    @property
+    def key(self) -> str: ...
+
+
+def price_for(table: PriceTable, pin: PinnedModel | _PinnedKey) -> TokenPrices | None:
+    """The pin's prices from ``table``, or ``None`` where unpinned.
+
+    Takes only the pin's ``key``: a structural read, so the ledger read
+    path never imports the pinned-model adapter to price a stored record.
+    """
     return table.get(pin.key)

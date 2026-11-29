@@ -14,12 +14,15 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
-from langchain_core.messages import BaseMessage, UsageMetadata
-from langchain_core.tools import BaseTool
+if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage, UsageMetadata
+    from langchain_core.tools import BaseTool
 
-from coding_agent.runtime.exchange import ExchangeUnit, flatten
+    from coding_agent.runtime.exchange import ExchangeUnit
+
+from coding_agent.runtime.exchange import flatten
 
 
 def estimate_tokens(text: str) -> int:
@@ -231,7 +234,7 @@ class ConversationContextState:
         raw = getattr(response, "usage_metadata", None)
         if not isinstance(raw, dict):
             return
-        breakdown = usage_breakdown(cast(UsageMetadata, raw))
+        breakdown = usage_breakdown(cast("UsageMetadata", raw))
         self.anchor_input_tokens = breakdown.input_tokens
         self.anchor_request_ref = ref
         self.anchor_message_count = max(0, message_count)
