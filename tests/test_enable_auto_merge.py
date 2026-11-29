@@ -454,7 +454,7 @@ def test_repository_setting_off_is_unavailable(
     record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
     assert record is not None
     assert record.status == "not-performed"
-    assert "unavailable" in (record.reason or "")
+    assert "unavailable" in record.rendered_payload
 
 
 def test_draft_delivery_pr_is_unavailable_without_a_write(
@@ -653,8 +653,9 @@ def test_settlement_records_a_landed_write(
     _crash_intent(ledger, opened.number, head)
     intent = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
     assert intent is not None
-    assert module_for_intent(intent) is not None
-    assert module_for_intent(intent).operation == "enable-auto-merge"
+    module = module_for_intent(intent)
+    assert module is not None
+    assert module.operation == "enable-auto-merge"
     assert (
         settle_step_effect(
             inputs=tracker,
@@ -750,3 +751,43 @@ def test_settlement_refuses_a_moved_head(
         == "not-performed"
     )
     assert _enable_calls(tracker) == 0
+
+def test_closed_match_is_refetched_for_its_merged_flag() -> None:
+    """The list read carries no `merged` flag: a closed match is re-read by number."""
+    from unittest.mock import MagicMock, patch
+
+    from coding_agent.github.client import GitHubClient
+    from coding_agent.inputs.github import GitHubStepTracker
+
+    tracker = GitHubStepTracker(
+        owner="octocat",
+        repo="sandbox",
+        client=GitHubClient(
+            "github_pat_testtoken", base_url="https://api.github.test"
+        ),
+        agent_login="coding-agent",
+        agent_id=1001,
+    )
+    listed = {
+        "number": 101,
+        "state": "closed",
+        "title": "Add a greeting",
+        "body": "Implements the greeting.",
+        "draft": False,
+        "head": {"sha": "a" * 40, "ref": ATTEMPT_BRANCH},
+        "base": {"ref": "main"},
+        "user": {"login": "coding-agent", "id": 1001},
+        "html_url": "https://github.test/octocat/sandbox/pull/101",
+    }
+    single = {**listed, "merged": True, "node_id": "PR_node_101"}
+    list_response = MagicMock(status_code=200)
+    list_response.json.return_value = [listed]
+    single_response = MagicMock(status_code=200)
+    single_response.json.return_value = single
+    with patch.object(
+        GitHubStepTracker, "_request", side_effect=[list_response, single_response]
+    ):
+        found = tracker.find_delivery_pull_request(ATTEMPT_BRANCH)
+    assert found is not None
+    assert found.number == 101
+    assert found.merged is True

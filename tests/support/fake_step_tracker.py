@@ -403,8 +403,9 @@ class FakeStepTracker:
     def find_delivery_pull_request(
         self, head_branch: str
     ) -> InputPullRequest | None:
-        """Find our open delivery pull request for ``head_branch``."""
+        """Find our delivery pull request for ``head_branch`` (open preferred)."""
         self._record("find_delivery_pull_request", head_branch)
+        fallback: InputPullRequest | None = None
         for candidate in self.opened_pull_requests:
             if candidate.head_branch != head_branch:
                 continue
@@ -414,7 +415,9 @@ class FakeStepTracker:
                 continue
             if candidate.state == "open":
                 return candidate
-        return None
+            if fallback is None:
+                fallback = candidate
+        return fallback
 
     def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
         """Read the fake pull request's auto-merge state."""

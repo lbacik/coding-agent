@@ -470,11 +470,14 @@ class CodeHostPort(IssueTrackerPort, Protocol):
     def find_delivery_pull_request(
         self, head_branch: str
     ) -> InputPullRequest | None:
-        """Find our open delivery pull request for ``head_branch`` (§10.9).
+        """Find our delivery pull request for ``head_branch`` (§10.9).
 
         The Attempt branch names exactly one pull request; the lookup
         filters by the Agent Identity like every other receipt lookup, but
         needs no Attempt Marker — the auto-merge write carries none.
+        Open is preferred; a closed or merged pull request is still
+        returned so the caller can report `unavailable` or
+        `already-enabled` with its number instead of `None`.
         """
         ...
 

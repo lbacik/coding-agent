@@ -1010,18 +1010,24 @@ class GitHubStepTracker:
     def find_delivery_pull_request(
         self, head_branch: str
     ) -> InputPullRequest | None:
-        """Find our open delivery pull request for ``head_branch`` (§10.9).
+        """Find our delivery pull request for ``head_branch`` (§10.9).
 
         The Attempt branch names exactly one pull request; the lookup
         filters by the Agent Identity like every other receipt lookup, but
         needs no Attempt Marker — the auto-merge write carries none.
+        Open is preferred; a closed or merged pull request is still
+        returned so the caller can report `unavailable` or
+        `already-enabled` with its number instead of `None`. A closed
+        match is re-fetched by number: the list response carries no
+        `merged` flag, so only the single pull-request read tells a
+        merged pull request apart from a merely closed one.
         """
         response = self._request(
             "GET",
             f"/repos/{self.owner}/{self.repo}/pulls",
             params={
                 "head": f"{self.owner}:{head_branch}",
-                "state": "open",
+                "state": "all",
                 "per_page": _PAGE_SIZE,
                 "page": 1,
             },
@@ -1033,6 +1039,7 @@ class GitHubStepTracker:
             )
         batch = response.json()
         items = batch if isinstance(batch, list) else []
+        fallback: InputPullRequest | None = None
         for entry in items:
             if not isinstance(entry, dict):
                 continue
@@ -1043,7 +1050,12 @@ class GitHubStepTracker:
                 continue
             if candidate.state == "open":
                 return candidate
-        return None
+            if fallback is None:
+                fallback = candidate
+        if fallback is None:
+            return None
+        authoritative = self.fetch_pull_request(fallback.number)
+        return authoritative if authoritative is not None else fallback
 
     def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
         """Read the pull request's native auto-merge state (§10.9, §14.2).
