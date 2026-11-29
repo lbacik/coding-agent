@@ -432,11 +432,15 @@ def test_direct_openai_adapter_surfaces_the_reported_reasoning_effort() -> None:
     seam, so a reported effort reaches ``response_metadata`` there too."""
     import httpx
     from langchain_openai import ChatOpenAI
+
+    from coding_agent.provider.pinned_model import _install_responses_effort_hook
     from support.fake_gateway import (
         FakeGatewayTransport,
         queue_responder,
         recording_response,
     )
+
+    _install_responses_effort_hook()
 
     transport = FakeGatewayTransport(
         queue_responder([recording_response("litellm_probe_ok_reported_high_200.json")])
