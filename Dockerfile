@@ -155,6 +155,11 @@ FROM base AS deployment
 ARG PHP_MINOR=8.4
 ARG PNPM_VERSION=9.15.4
 ARG COMPOSER_VERSION=2.8.9
+# The phar's SHA256 (from https://getcomposer.org/download/<version>/composer.phar.sha256sum),
+# pinned alongside the version above. Overriding COMPOSER_VERSION via
+# --build-arg requires passing the matching COMPOSER_SHA256 as well.
+# The phar is architecture-independent, so one checksum covers amd64 and arm64.
+ARG COMPOSER_SHA256=8e8829ec2b97fcb05158236984bc252bef902e7b8ff65555a1eeda4ec13fb82b
 # No SKILLS_* build args and no secret build args: the Skill Bundle
 # membership comes from the baked `docker/deployment/workflow.yml`, and the
 # build runs with no Worker GitHub/model secrets set (SKV3-20, image).
@@ -189,14 +194,14 @@ RUN curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/sury
          php${PHP_MINOR}-pgsql \
     && rm -rf /var/lib/apt/lists/*
 
-# Composer, pinned to one version, verified against its published installer
-# signature before it is trusted to run.
-RUN curl -fsSL https://getcomposer.org/installer -o /tmp/composer-setup.php \
-    && EXPECTED_SIGNATURE="$(curl -fsSL https://composer.github.io/installer.sig)" \
-    && ACTUAL_SIGNATURE="$(php -r "echo hash_file('sha384', '/tmp/composer-setup.php');")" \
-    && [ "$EXPECTED_SIGNATURE" = "$ACTUAL_SIGNATURE" ] \
-    && php /tmp/composer-setup.php --version=${COMPOSER_VERSION} --install-dir=/usr/local/bin --filename=composer \
-    && rm /tmp/composer-setup.php
+# Composer, pinned to one version, verified against its pinned SHA256 before it
+# is trusted to run. Downloaded as a phar directly with plain curl, which
+# sends no Accept-Encoding header: the previous PHP-installer path requested
+# a gzip variant and getcomposer.org serves an empty body for some versioned
+# phars (e.g. 2.8.9), which broke the build.
+RUN curl -fsSL "https://getcomposer.org/download/${COMPOSER_VERSION}/composer.phar" -o /usr/local/bin/composer \
+    && echo "${COMPOSER_SHA256}  /usr/local/bin/composer" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/composer
 
 # pnpm, pinned to one version. Not Corepack: since Node 22's bundled Corepack
 # (>=0.31), `prepare --activate` installs a shim that still resolves and
