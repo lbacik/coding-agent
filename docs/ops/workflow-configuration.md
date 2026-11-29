@@ -483,7 +483,11 @@ workflows:
   note, Pickup Label, authorisation and counter evidence). A failed push, a
   missing note, missing Claim authorisation evidence or a revision the
   remote cannot serve leaves a `round-handoff: no pickup (<reason>)`
-  diagnostic with ordinary end labels instead.
+  diagnostic with ordinary end labels instead. Where a loop ends at its
+  Execution Ceiling (or a budget admission), an inheriting Route out of the
+  refused step entry still carries the refused step's latest executed
+  conversation held in memory (contract §8), so the round can still publish
+  an AI-assisted note instead of falling through to the hard note.
 - **Validation** (`agent config validate` refuses startup otherwise):
   `round-handoff` appears only in `issue` Workflows; the Workflow needs at
   least one reachable publishing Route; the optional
