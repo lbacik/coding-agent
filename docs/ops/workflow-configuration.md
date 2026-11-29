@@ -1019,10 +1019,13 @@ steps:
   bound to that same tree. The PR head is the verified claimed ref at the
   validated commit — the Attempt branch where that branch remotely serves
   HEAD — so the PR includes the inherited diff without a manufactured
-  commit. The check re-runs immediately before the write and on every
-  in-place retry and recovery replay before settlement; post-intent
-  movement settles the intent `not-performed` rather than opening from a
-  moved ref.
+  commit. The live check re-runs immediately before the write and on
+  every in-place retry; post-intent movement detected there settles the
+  intent `not-performed` rather than opening from a moved ref. Restart
+  settlement without workspace access cannot re-resolve the remote ref,
+  so it replays the persisted pin only (recorded revision equals the
+  claimed work commit, named ref present) — a ref that moves inside the
+  crash window is the residual race below.
 - **Route coverage is mandatory.** `open-pull-request` always produces
   `unavailable-revision` now (a moved, missing or unverifiable claimed
   ref, base or diff on the inherited path), so every `open-pull-request`
