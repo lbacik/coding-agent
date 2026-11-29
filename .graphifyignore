@@ -1,0 +1,4 @@
+# graphify scope: only src/ and docs/
+/*
+!/src/
+!/docs/
