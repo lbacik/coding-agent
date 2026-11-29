@@ -1206,7 +1206,7 @@ def test_policy_record_shape_and_digest_sensitivity() -> None:
 _OLD_V4_NO_THRESHOLDS_BYTES = (
     '{"activations":{},"file":{"model":"sonnet","skills":[],"target":{"base_branch":"main",'
     '"kind":"github","repository":"example-owner/example-repo","token_env":"GITHUB_TOKEN"},'
-    '"worker":{"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0,"command_timeout_seconds":600.0}},'
+    '"worker":{"command_timeout_seconds":600.0,"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0}},'
     '"pinned_model":{"api_key_env":"ANTHROPIC_API_KEY","context_threshold_tokens":80000,'
     '"context_window":{"request_overhead_tokens":1000,"safety_margin_tokens":1000,'
     '"threshold_tokens":80000},"effort":"medium","endpoint":"messages","gateway_kind":null,'
@@ -1227,10 +1227,10 @@ _OLD_V4_NO_THRESHOLDS_BYTES = (
     '"with_requires":[]}}}}'
 )
 """Historical golden bytes: the canonical v4 record with no step declaring
-`context-thresholds`, recorded before #606 so later changes prove they keep
-old bytes stable."""
+`context-thresholds`, recorded before #606 (worker entry extended by #759)
+so later changes prove they keep old bytes stable."""
 
-_OLD_V4_NO_THRESHOLDS_DIGEST = "2412f192590a4ebb806021f35e11019b93a051ca6b3a9c0fd961486b6156d739"
+_OLD_V4_NO_THRESHOLDS_DIGEST = "8d46121f832875a563b1782238b29e0df8afa8ff4968b8a05a20e628e030d9cd"
 """The SHA-256 of the golden bytes above."""
 
 
