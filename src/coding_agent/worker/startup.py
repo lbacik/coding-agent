@@ -1189,7 +1189,8 @@ def start(
             credential_env_vars(
                 token_env,
                 *(decl.api_key_env for decl in referenced_decls),
-            )
+            ),
+            timeout_seconds=cfg.worker.command_timeout_seconds,
         )
         uninstall_streams = install_stream_redaction(registry)
         stack.callback(uninstall_streams)

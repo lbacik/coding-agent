@@ -61,6 +61,7 @@ LEAF_KINDS = frozenset(
         "int_ge_1",
         "int_1_32",
         "str_list",
+        "command_timeout",
     }
 )
 """The closed generic-kind set: every listed kind has exactly one check
@@ -224,6 +225,14 @@ def fragment_for(desc: FieldDescriptor) -> dict[str, Any]:
         from coding_agent.provider.pinned_model import MAX_ROUNDS_CAP
 
         return {"type": "integer", "minimum": 1, "maximum": MAX_ROUNDS_CAP}
+    if desc.kind == "command_timeout":
+        from coding_agent.workflow.schema import MAX_COMMAND_TIMEOUT_SECONDS
+
+        return {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
+        }
     if desc.kind == "str_list":
         return {
             "type": "array",

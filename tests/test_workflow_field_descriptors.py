@@ -206,11 +206,13 @@ def test_custom_total_is_reported() -> None:
     ``max-rounds`` pin round bound (``int_1_32``) — generic, so the custom
     count still stays 14. The 47th leaf is the ``relay-label``
     (``nonempty_str``) Relay opt-in (#716) — generic, so the custom count
+    still stays 14. The 48th leaf is the ``command-timeout-seconds``
+    worker timeout (``command_timeout``) — generic, so the custom count
     still stays 14.
     """
     found = _custom_leaves()
     assert len(found) == 14, f"custom set changed: {sorted(found)}"
-    assert _leaf_total() == 47, f"leaf total changed: {_leaf_total()}"
+    assert _leaf_total() == 48, f"leaf total changed: {_leaf_total()}"
 
 
 def test_containers_are_pinned() -> None:
@@ -255,10 +257,11 @@ def test_containers_are_pinned() -> None:
 def test_custom_share_stays_small() -> None:
     """Custom leaves stay near a quarter of the file's leaves (#466).
 
-    The denominator is the whole file's leaf total (46 after the Round
-    Handoff enablement leaves and the ``max-rounds`` pin leaf), not a slice
+    The denominator is the whole file's leaf total (48 after the Round
+    Handoff enablement leaves, the ``max-rounds`` pin leaf, the Relay
+    opt-in and the ``command-timeout-seconds`` worker timeout), not a slice
     subtotal. Byte-identity and the bespoke contract fault texts force
-    14/46 — past a strict quarter, so this bound documents the deliberate
+    14/48 — past a strict quarter, so this bound documents the deliberate
     exception rather than the original tripwire: any growth past it fails
     here and in the pinned set above. If that happens, stop and report back
     on #466 instead of adding more customs: the descriptor language may
@@ -266,7 +269,7 @@ def test_custom_share_stays_small() -> None:
     """
     customs = len(_custom_leaves())
     total = _leaf_total()
-    assert total == 47, f"leaf total changed: {total}"
+    assert total == 48, f"leaf total changed: {total}"
     assert customs / total <= 0.35, (
         f"{customs}/{total} leaves are custom: report back on #466"
     )
@@ -295,7 +298,11 @@ def test_derived_vocabulary_matches_literals() -> None:
     assert PRICES_FIELDS == {"input", "output", "cache-read", "cache-write"}
     assert PRICES_FIELDS == {desc.key for desc in descriptors(ModelPrices)}
 
-    assert WORKER_FIELDS == {"poll-interval-seconds", "shutdown-grace-seconds"}
+    assert WORKER_FIELDS == {
+        "poll-interval-seconds",
+        "shutdown-grace-seconds",
+        "command-timeout-seconds",
+    }
     assert WORKER_FIELDS == {desc.key for desc in descriptors(WorkerSettings)}
     assert [desc.key for desc in descriptors(WorkerSettings) if desc.required] == []
 
@@ -419,6 +426,7 @@ def test_described_map_preserves_declaration_order() -> None:
     assert list(described_map(WorkerSettings)) == [
         "poll-interval-seconds",
         "shutdown-grace-seconds",
+        "command-timeout-seconds",
     ]
     assert list(described_map(SkillBundleRequirement)) == [
         "source",
@@ -491,6 +499,8 @@ def _valid_value(kind: str) -> object:
         return 1.5
     if kind in ("positive_int", "int_ge_1", "int_1_32"):
         return 2
+    if kind == "command_timeout":
+        return 600.0
     if kind == "str_list":
         return ["a"]
     raise AssertionError(f"no sample value for kind {kind!r}")
@@ -545,6 +555,8 @@ def test_schema_defaults_come_from_dataclass_defaults() -> None:
     worker = schema_properties(WorkerSettings)
     assert worker["poll-interval-seconds"]["default"] == 60.0
     assert worker["shutdown-grace-seconds"]["default"] == 30.0
+    assert worker["command-timeout-seconds"]["default"] == 600.0
+    assert worker["command-timeout-seconds"]["maximum"] == 3600.0
 
     skills = schema_properties(SkillBundleRequirement)
     assert "default" not in skills["source"]

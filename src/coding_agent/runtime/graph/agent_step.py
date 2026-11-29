@@ -142,7 +142,12 @@ from coding_agent.skillbundle.activation import (
     deliver_activation,
 )
 from coding_agent.validate.harness import CommandContext
-from coding_agent.validate.runner import CommandRunner
+from coding_agent.validate.runner import (
+    DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    CommandRunner,
+    ExecutedCommand,
+    clamp_timeout,
+)
 from coding_agent.workflow.schema import (
     HARD_CONTEXT_RESULT,
     INPUT_COMMENTS_REF,
@@ -1526,13 +1531,66 @@ def _build_read_change_tool(deps: AgentStepDeps, step: WorkflowStep) -> BaseTool
     )
 
 
+def _step_command_runner(deps: AgentStepDeps, step: WorkflowStep) -> CommandRunner:
+    """One step's runner: configured timeout capped to remaining time (§11.5).
+
+    The base runner carries the operator-configured per-command timeout;
+    every workspace command the step runs — ``shell``, ``test_targeted``
+    and ``run_check`` — sees ``min(configured, remaining step / pool /
+    reserve time)``. The cap is computed per call so a long step observes
+    shrinking remaining time; where remaining is exhausted the loop bars
+    the call before it runs, so a non-positive cap falls back to the base
+    timeout and never constructs an invalid runner.
+    """
+
+    base = deps.runner
+    budgets = deps.budgets
+    step_id = step.id
+
+    class _BudgetCappedRunner:
+        @property
+        def timeout_seconds(self) -> float:
+            try:
+                allowed = budgets.command_timeout_for(step_id)
+            except Exception:
+                base_timeout = getattr(
+                    base, "timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
+                )
+                return float(base_timeout)
+            if allowed <= 0:
+                base_timeout = getattr(
+                    base, "timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
+                )
+                return float(base_timeout)
+            return allowed
+
+        def run(
+            self,
+            command: str,
+            *,
+            cwd: Path,
+            timeout_seconds: float | None = None,
+        ) -> ExecutedCommand:
+            try:
+                allowed = budgets.command_timeout_for(step_id)
+            except Exception:
+                return base.run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+            if allowed <= 0:
+                return base.run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+            return base.run(
+                command, cwd=cwd, timeout_seconds=clamp_timeout(timeout_seconds, allowed)
+            )
+
+    runner: CommandRunner = _BudgetCappedRunner()
+    return runner
+
+
 def _build_run_command_tool(deps: AgentStepDeps, step: WorkflowStep) -> BaseTool:
     """The step's ``run_command``: the credential-free command runner (§9.4)."""
-    _ = step
     working_directory = _production_working_directory(deps)
     inner = build_toolset_run_command_tool(
         working_directory,
-        deps.runner,
+        _step_command_runner(deps, step),
         workspace_root=deps.workspace,
         attempt_id=deps.attempt.attempt_id,
         redactions=deps.redactions,
@@ -1587,14 +1645,13 @@ def _record_test_targeted_evidence(deps: AgentStepDeps, path: str, result: str) 
 
 def _build_test_targeted_tool(deps: AgentStepDeps, step: WorkflowStep) -> BaseTool:
     """The step's ``test_targeted``: the Validation Contract command (§9.4)."""
-    _ = step
     profile = deps.profile
     assert profile is not None, (
         "the tests tool group needs a pinned Validation Contract"
     )
     working_directory = _production_working_directory(deps)
     context = CommandContext(
-        deps.runner,
+        _step_command_runner(deps, step),
         working_directory,
         deps.evidence_dir,
         workspace_root=deps.workspace,
@@ -1633,7 +1690,6 @@ def _build_run_check_tool(
     toolset builder's contract. Otherwise it delegates to the toolset
     builder and tracks the call for the Execution Summary.
     """
-    _ = step
     profile = deps.profile
     assert profile is not None, (
         "the tests tool group needs a pinned Validation Contract"
@@ -1644,7 +1700,7 @@ def _build_run_check_tool(
     inner = build_toolset_run_check_tool(
         profile,
         working_directory,
-        deps.runner,
+        _step_command_runner(deps, step),
         deps.evidence_dir,
         workspace_root=deps.workspace,
         attempt_id=deps.attempt.attempt_id,

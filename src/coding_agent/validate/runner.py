@@ -118,6 +118,41 @@ def clamp_timeout(requested: float | None, code_owned: float) -> float:
     return requested
 
 
+class CappedCommandRunner:
+    """A step-scoped view of a base runner capped to remaining time (§11.5).
+
+    The base runner carries the operator-configured per-command timeout;
+    this wrapper caps it to ``min(configured, remaining step / pool /
+    reserve time)`` for one step. A model-requested shorter timeout is
+    still honoured via :func:`clamp_timeout`; the process-group kill
+    (P-CMD-1) and the timeout-as-tool-result (L3-ERR-14) behaviour stay in
+    the base runner.
+    """
+
+    def __init__(self, base: CommandRunner, timeout_seconds: float) -> None:
+        self._base = base
+        self._timeout_seconds = _require_positive_timeout(timeout_seconds)
+
+    @property
+    def timeout_seconds(self) -> float:
+        """This step's effective per-command timeout (§11.5)."""
+        return self._timeout_seconds
+
+    def run(
+        self, command: str, *, cwd: Path, timeout_seconds: float | None = None
+    ) -> ExecutedCommand:
+        return self._base.run(
+            command,
+            cwd=cwd,
+            timeout_seconds=clamp_timeout(timeout_seconds, self._timeout_seconds),
+        )
+
+
+def capped_runner(base: CommandRunner, timeout_seconds: float) -> CommandRunner:
+    """One step's runner: ``base`` capped to ``timeout_seconds`` (§11.5)."""
+    return CappedCommandRunner(base, timeout_seconds)
+
+
 def run_command_with_timeout(
     command: str,
     *,

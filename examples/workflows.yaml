@@ -40,6 +40,7 @@ skills:                                 # the Skill Bundle membership: every `sk
 worker:                                 # optional; these are the defaults
   poll-interval-seconds: 60             # idle sleep between sweeps (spends the owner's rate limit)
   shutdown-grace-seconds: 30            # time to finalise after SIGTERM; keep below the stop timeout
+  command-timeout-seconds: 600          # per-command timeout (min with remaining time); raise on a slow host
 
 workflows:
 

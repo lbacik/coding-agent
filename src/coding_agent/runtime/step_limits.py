@@ -1349,6 +1349,7 @@ def build_budgets(
     record_hold_sink: HoldRecordSink | None = None,
     settle_hold_sink: HoldSettleSink | None = None,
     flush_usage_sink: UsageFlushSink | None = None,
+    code_owned_command_timeout: float | None = None,
 ) -> AttemptBudgets:
     """One Attempt's live budgets for ``workflow`` (§11.2–§11.3)."""
     resolved_clock: Clock = clock if clock is not None else time.monotonic
@@ -1364,6 +1365,11 @@ def build_budgets(
         opened_at=resolved_clock() if opened_at is None else opened_at,
         clock=resolved_clock,
         is_gateway=is_gateway,
+        code_owned_command_timeout=(
+            DEFAULT_CODE_OWNED_COMMAND_TIMEOUT_SECONDS
+            if code_owned_command_timeout is None
+            else code_owned_command_timeout
+        ),
     )
 
 

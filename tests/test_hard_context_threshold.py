@@ -1206,7 +1206,7 @@ def test_policy_record_shape_and_digest_sensitivity() -> None:
 _OLD_V4_NO_THRESHOLDS_BYTES = (
     '{"activations":{},"file":{"model":"sonnet","skills":[],"target":{"base_branch":"main",'
     '"kind":"github","repository":"example-owner/example-repo","token_env":"GITHUB_TOKEN"},'
-    '"worker":{"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0}},'
+    '"worker":{"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0,"command_timeout_seconds":600.0}},'
     '"pinned_model":{"api_key_env":"ANTHROPIC_API_KEY","context_threshold_tokens":80000,'
     '"context_window":{"request_overhead_tokens":1000,"safety_margin_tokens":1000,'
     '"threshold_tokens":80000},"effort":"medium","endpoint":"messages","gateway_kind":null,'

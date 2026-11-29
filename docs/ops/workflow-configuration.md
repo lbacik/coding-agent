@@ -53,7 +53,7 @@ target: {...}      # the Target Repository
 models: {...}      # Pinned Model definitions, referenced by id
 skills: [...]      # optional Skill Bundle membership (missing or [] = empty bundle)
 workflows: {...}   # Workflow id -> Workflow
-worker: {...}      # optional: poll interval and shutdown grace
+worker: {...}      # optional: poll interval, shutdown grace, command timeout
 ```
 
 ## File-level fields
@@ -255,8 +255,16 @@ each release tag and after each LiteLLM upgrade.
   owner's shared GitHub rate limit. `worker.shutdown-grace-seconds`
   (default 30) is the time the live Attempt has to finalise after SIGTERM;
   keep it below your deployment's stop timeout (see
-  [Stopping the Worker](#stopping-the-worker)). Both are recorded in the
-  Effective Configuration.
+  [Stopping the Worker](#stopping-the-worker)).
+  `worker.command-timeout-seconds` (default 600, at most 3600) is the
+  per-command timeout: every workspace command (readiness bootstrap,
+  `run-validation`, the `tests` tools and `shell`) runs in its own process
+  group with `min(configured, remaining step / pool / reserve time)`. On
+  expiry the whole process group is killed. Raise it on a slow or shared
+  host where the fixed 600 s bound times out a correct tree (for example a
+  full suite that needs 460–600 s on an idle host and more while another
+  Worker is busy); lower it to fail fast on a hung command. All three are
+  recorded in the Effective Configuration.
 
 ### Instance-supplied Project Profile (`target.profile`)
 

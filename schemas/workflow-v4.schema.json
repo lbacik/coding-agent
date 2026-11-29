@@ -324,6 +324,13 @@
       "additionalProperties": false,
       "description": "Optional worker settings. See docs/ops/workflow-configuration.md.",
       "properties": {
+        "command-timeout-seconds": {
+          "default": 600.0,
+          "description": "Per-command timeout in seconds: every workspace command (readiness bootstrap, run-validation, the tests tools and shell) runs in its own process group with min(configured, remaining step / pool / reserve time). Raise it on a slow or shared host where the fixed 600 s bound times out a correct tree.",
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        },
         "poll-interval-seconds": {
           "default": 60.0,
           "description": "Idle sleep between selection sweeps.",
