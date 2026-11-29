@@ -48,7 +48,7 @@ from coding_agent.inputs.retry import (
     MAX_IN_PLACE_ATTEMPTS,
     MAX_IN_PLACE_WAIT_SECONDS,
 )
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.protocols import StepEffectLedger
 
 if TYPE_CHECKING:
     from coding_agent.runtime.effects.modules import EffectModule
@@ -161,7 +161,7 @@ def drive_effect(
     *,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: StepEffectLedger,
     attempt_id: str,
     step_id: str,
     seq: int,

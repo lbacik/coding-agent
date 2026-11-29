@@ -43,11 +43,11 @@ from coding_agent.inputs.port import (
     InputPort,
     InputType,
 )
+from coding_agent.ledger.protocols import FinalisationLedger
 from coding_agent.ledger.store import (
     STEP_EFFECT_STATUS_INTENT,
     STEP_TRANSITION_END,
     AttemptPin,
-    RunLedger,
     StepEffectRecord,
     StepTransitionRecord,
 )
@@ -180,7 +180,7 @@ def render_comments_disclosure(late: Sequence[SelectedComment]) -> str:
 
 def late_trusted_comments(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: FinalisationLedger,
     *,
     attempt_id: str,
     number: int,
@@ -294,7 +294,7 @@ def render_terminal_comment(
 
 
 def pinned_handoff_eligibility(
-    ledger: RunLedger, attempt_id: str, ending_step: str, step_result: str
+    ledger: FinalisationLedger, attempt_id: str, ending_step: str, step_result: str
 ) -> tuple[str, int] | None:
     """The pinned Pickup Label and series limit for an eligible end, if any (§8).
 
@@ -490,7 +490,7 @@ def _tracker_comments(
 
 def other_claim_in_force(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: FinalisationLedger,
     attempt_id: str,
     number: int,
     input_type: InputType,
@@ -530,7 +530,7 @@ def other_claim_in_force(
 
 
 def _record_terminal_intent(
-    ledger: RunLedger,
+    ledger: FinalisationLedger,
     attempt_id: str,
     ordinal: int,
     payload: str,
@@ -549,7 +549,7 @@ def _record_terminal_intent(
 
 
 def _record_terminal_receipt(
-    ledger: RunLedger, attempt_id: str, ordinal: int, remote_id: str | None
+    ledger: FinalisationLedger, attempt_id: str, ordinal: int, remote_id: str | None
 ) -> None:
     ledger.record_step_effect_receipt(
         attempt_id,
@@ -561,7 +561,7 @@ def _record_terminal_receipt(
 
 
 def _terminal_effect(
-    ledger: RunLedger, attempt_id: str, ordinal: int
+    ledger: FinalisationLedger, attempt_id: str, ordinal: int
 ) -> StepEffectRecord | None:
     """The terminal intent row for one ordinal, if it is a terminal row.
 
@@ -585,7 +585,7 @@ def _terminal_effect(
 
 
 def _has_terminal_receipt(
-    ledger: RunLedger, attempt_id: str, ordinal: int
+    ledger: FinalisationLedger, attempt_id: str, ordinal: int
 ) -> bool:
     """Whether a terminal write already holds its Effect Receipt (§15.2).
 
@@ -599,7 +599,7 @@ def _has_terminal_receipt(
 
 
 def _has_terminal_intent(
-    ledger: RunLedger, attempt_id: str, ordinal: int
+    ledger: FinalisationLedger, attempt_id: str, ordinal: int
 ) -> bool:
     """Whether a terminal write already holds an Effect Intent without receipt.
 
@@ -640,7 +640,7 @@ def _remote_labels_and_assignees(
 
 
 def _pinned_full_record(
-    ledger: RunLedger, attempt_id: str
+    ledger: FinalisationLedger, attempt_id: str
 ) -> Mapping[str, Any] | None:
     """The Attempt's pinned full-shape Effective Configuration, if any (§2.10).
 
@@ -743,7 +743,7 @@ def perform_terminal_writes(
     *,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: FinalisationLedger,
     attempt_id: str,
     number: int,
     input_type: InputType,
@@ -1041,7 +1041,7 @@ def _needs_settlement(intent: StepEffectRecord) -> bool:
     return module_for_intent(intent) is not None
 
 
-def _refuse_unsettled(ledger: RunLedger, attempt_id: str) -> None:
+def _refuse_unsettled(ledger: FinalisationLedger, attempt_id: str) -> None:
     """Refuse to finish while a settleable Effect Intent has no receipt (§14.2).
 
     Settling stays the caller's job: a restarted Worker settles before it
@@ -1062,7 +1062,7 @@ def _refuse_unsettled(ledger: RunLedger, attempt_id: str) -> None:
 
 
 def recorded_workflow_end(
-    ledger: RunLedger, attempt_id: str
+    ledger: FinalisationLedger, attempt_id: str
 ) -> StepTransitionRecord | None:
     """The last recorded Workflow End fact for one Attempt, if any (§8.2)."""
     last: StepTransitionRecord | None = None
@@ -1072,7 +1072,7 @@ def recorded_workflow_end(
     return last
 
 
-def limit_fact_text(ledger: RunLedger, attempt_id: str) -> str:
+def limit_fact_text(ledger: FinalisationLedger, attempt_id: str) -> str:
     """The ledger's limit-fact description for the terminal comment (§15.3)."""
     try:
         for record in ledger.list_step_executions(attempt_id):
@@ -1164,7 +1164,7 @@ def _resolve_decision(
     )
 
 
-def _landed_summaries(ledger: RunLedger, attempt_id: str) -> list[str]:
+def _landed_summaries(ledger: FinalisationLedger, attempt_id: str) -> list[str]:
     summaries: list[str] = []
     for effect in ledger.list_step_effects(attempt_id):
         if effect.status != "receipt":
@@ -1177,7 +1177,7 @@ def _landed_summaries(ledger: RunLedger, attempt_id: str) -> list[str]:
     return summaries
 
 
-def _not_performed_summaries(ledger: RunLedger, attempt_id: str) -> list[str]:
+def _not_performed_summaries(ledger: FinalisationLedger, attempt_id: str) -> list[str]:
     summaries: list[str] = []
     for effect in ledger.list_step_effects(attempt_id):
         if effect.status != "not-performed":
@@ -1193,7 +1193,7 @@ def finish_attempt(
     *,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: FinalisationLedger,
     attempt_id: str,
     target: FinalisationTarget,
     decision: AttemptDecision,
