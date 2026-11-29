@@ -587,9 +587,9 @@ The first-release catalog is closed (#285 point 7), extended by one operation fo
 | --- | --- | --- | --- |
 | `check-readiness` | both | Project Profile, toolchain, services, then `bootstrap` | `ready` / `not-ready` |
 | `run-validation` | both | The pinned Validation Contract on the current tree | `passed` / `failed` |
-| `commit-and-push` | both | Persist the workspace as a commit and push it | `pushed` / `no-changes`, and `stale-head` in a `pull-request` Workflow |
+| `commit-and-push` | both | Persist the workspace as a commit and push it | `pushed` / `no-changes`, and `stale-head` in a `pull-request` Workflow; with `with.report-inherited-work: true`, also `no-changes-with-handoff` / `unavailable-revision` on a claimed Continuation with a clean tree |
 | `update-from-base` | `pull-request` | Merge the pinned Base Tip into the workspace without committing | `merged` / `conflicted` / `up-to-date` |
-| `open-pull-request` | `issue` | Open a pull request from the pushed revision | `opened` / `already-open` |
+| `open-pull-request` | `issue` | Open a pull request from the pushed revision | `opened` / `already-open` / `unavailable-revision` |
 | `publish-review` | `pull-request` | Publish a review against the Input Head | `published` / `stale-head` |
 | `post-comment` | both | Post a comment on the input | `posted` |
 
@@ -627,6 +627,8 @@ It runs the pinned Validation Contract (`test_all` and every check) on the curre
 - **The pending second parent** is consumed by the first `commit-and-push` that creates a commit, whether or not the push then lands. It survives `stale-head` and `error` ends that create no commit. An Attempt that ends without pushing discards it.
 - **Strict merge-commit rule:** a merge commit's tree may differ from the recorded automatic merge result only in the conflicted paths; any other difference ends `error` and names the paths. A Workflow that also fixes tests does that work in a later, single-parent commit.
 - **Unresolved conflicts:** a line in a conflicted path beginning with exactly seven `<` (`<<<<<<<`), `=` (`=======`) or `>` (`>>>>>>>`) characters ends `error` and names the paths. No new result is added to the `commit-and-push` catalog.
+
+**Inherited work:** where the step opts in with `with.report-inherited-work: true` and the Attempt is a claimed Continuation with a clean tree and no new commit, the runtime verifies the Claim-pinned handoff coordinates (workspace HEAD is the claimed work commit, the claimed named ref still resolves remotely to exactly that commit, the recorded Base Revision is an ancestor of HEAD, the base-to-HEAD tree diff is nonempty) instead of reporting plain `no-changes`: every coordinate holds yields `no-changes-with-handoff` carrying the inherited revision and ref; any miss yields `unavailable-revision` with the actionable diagnostic — never plain `no-changes`. Ordinary Attempts keep plain `no-changes` with the flag on or off.
 - **Issue input:** pushes the Attempt branch `agent/<workflow>/<issue>/<n>-<slug>`, **fast-forward only, never forced**.
 - **Pull-request input:** pushes to the pull request's head branch as a **compare-and-swap against the current Input Head**. A landed push advances the Input Head. A remote head that moved yields **`stale-head`**; nothing is ever force-pushed.
 - **`pushed`** carries the pushed revision.
@@ -642,6 +644,7 @@ It runs the pinned Validation Contract (`test_all` and every check) on the curre
 - **Draft:** per `with.draft`, default ready.
 - **Closing keyword** (#288 point 4): a ready pull request (`with.draft: false`, the default) carries `Closes #<issue>`; a draft carries the non-closing `Part of #<issue>`. There is no parameter for it. On another Issue Tracker the ready body carries the tracker's key link only (Jira: the issue key), never an implicit state transition: any tracker-side transition is an explicit, separately-gated Runtime Operation with its own Effect Intent under §14 and [ADR 0028](../adr/0028-every-external-write-is-an-intent-settled-once.md), never an implicit side effect of opening the pull request ([ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)). Transitions the tracker's own development integration performs on its own are that external system's business, not the Worker's.
 - **`already-open`:** the Attempt's pull request already exists and is open.
+- **Inherited head:** a claimed Continuation that carries the Claim-pinned handoff coordinates and a clean, validated tree opens the pull request from the verified inherited head — the Attempt branch where that branch remotely serves the workspace HEAD, else the verified claimed ref — without a manufactured commit. Before any write the runtime re-verifies, on the exact tree being published, that the claimed ref resolves to the validated HEAD, that the recorded Base Revision is an ancestor, that the base-to-HEAD diff is nonempty, and that `requires` holds bound to that same tree; the live check re-runs immediately before the write and on every in-place retry and recovery replay before settlement. Any miss yields **`unavailable-revision`** with the actionable diagnostic and no Effect Intent is written; a ref that moves after the intent settles that intent `not-performed` (a previously landed pull request stays a receipt). Restart settlement without workspace access cannot re-resolve the remote ref and replays the persisted pin only (recorded revision equals the claimed work commit, named ref present). The host API offers no atomic head precondition: the read-back narrows but does not eliminate the check-to-create race, and a ref that moves inside the crash window before a restart is that same race.
 
 ### 10.6 `publish-review`
 

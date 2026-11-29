@@ -139,9 +139,16 @@ workflows:
 
       push:                                         # role: Finish
         operation: commit-and-push
+        with:
+          # A clean verification-only Continuation reports the verified
+          # inherited Round Handoff work instead of plain `no-changes`, so
+          # the next route can still open its pull request.
+          report-inherited-work: true
         routes:
           pushed: open-pr
+          no-changes-with-handoff: open-pr
           no-changes: {end: blocked}
+          unavailable-revision: {end: blocked}
 
       open-pr:
         operation: open-pull-request              # title: fixed runtime template over the issue title
@@ -153,6 +160,9 @@ workflows:
           opened: {end: completed}
           already-open: {end: completed}
           requirement-unmet: hard-handoff
+          # The inherited head the Continuation claimed is gone (moved,
+          # missing or unverifiable): nothing to publish, no retry.
+          unavailable-revision: {end: blocked}
 
       explain-blocked:
         operation: post-comment

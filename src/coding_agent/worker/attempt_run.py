@@ -399,9 +399,20 @@ def run_attempt(
                 workspace.path, canonical_remote, helper=helper, redact=registry
             ),
         )
+        claimed_handoff_ref = (
+            claimed.pickup_offer.ref if claimed.pickup_offer is not None else None
+        )
+        claimed_handoff_commit = (
+            claimed.pickup_offer.work_commit
+            if claimed.pickup_offer is not None
+            else None
+        )
         local_runner = LocalOperationRunner(
             git=workspace_git,
             start_commit=start_commit,
+            claimed_work_commit=claimed_handoff_commit,
+            claimed_ref=claimed_handoff_ref,
+            claimed_base_revision=pin_facts.base_revision,
             matrix=ready.matrix,
             service_env={},
             prober=SocketServiceProber(),
@@ -489,6 +500,9 @@ def run_attempt(
             issue_title=pin_facts.title,
             base_branch=ready.config.target.base_branch,
             base_revision=pin_facts.base_revision,
+            claimed_work_commit=claimed_handoff_commit,
+            claimed_ref=claimed_handoff_ref,
+            claimed_base_revision=pin_facts.base_revision,
         )
         step_executor = ProductionStepExecutor(
             agent_deps=deps,

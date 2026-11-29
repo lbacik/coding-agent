@@ -73,6 +73,7 @@ from coding_agent.runtime.step_operations import (
     OperationExecution,
     ValidationRegistry,
     tree_identity,
+    verify_claimed_handoff,
 )
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
 from coding_agent.workflow.schema import WorkflowStep
@@ -95,7 +96,9 @@ OPEN_PULL_REQUEST_KIND = "open-pull-request"
 PUBLISH_REVIEW_KIND = "publish-review"
 POST_COMMENT_KIND = "post-comment"
 
-OpenPullRequestResultName = Literal["opened", "already-open", "requirement-unmet", "error"]
+OpenPullRequestResultName = Literal[
+    "opened", "already-open", "unavailable-revision", "requirement-unmet", "error"
+]
 PublishReviewResultName = Literal["published", "stale-head", "requirement-unmet", "error"]
 PostCommentResultName = Literal["posted", "requirement-unmet", "error"]
 
@@ -429,6 +432,9 @@ def run_open_pull_request(
     ledger: RunLedger | None = None,
     step_id: str = "open-pull-request",
     seq: int = 1,
+    claimed_work_commit: str | None = None,
+    claimed_ref: str | None = None,
+    claimed_base_revision: str | None = None,
 ) -> OpenPullRequestOutcome:
     """Open a pull request from the pushed revision (§10.5).
 
@@ -441,6 +447,27 @@ def run_open_pull_request(
     runs before the write and Drift or withdrawal raises :class:`GateFailed`.
     Every attempted write records its Effect Intent before the write and its
     Receipt — or its ``not-performed`` settlement — after it (§14.1).
+
+    A claimed Continuation carries no new commit, so where the Claim pins
+    handoff coordinates (work commit, named ref and Base Revision, never
+    model-supplied) the inherited path verifies them on the exact tree being
+    published — clean workspace, HEAD is the claimed work commit, the
+    claimed ref still resolves remotely to exactly that commit, the recorded
+    Base Revision is an ancestor, the base-to-HEAD diff is nonempty, and the
+    configured ``requires`` holds bound to that same tree — and opens the
+    pull request from the verified inherited head without a manufactured
+    commit. The head is the Attempt branch where that branch remotely serves
+    the workspace HEAD, else the verified claimed ref. Any verification miss
+    yields ``unavailable-revision`` with the actionable diagnostic and no
+    Effect Intent is written; a ref that moves after the intent settles that
+    intent ``not-performed`` per the settlement rules instead of claiming no
+    intent existed (a previously landed PR stays a receipt). The persisted
+    inherited intent carries the Claim-pinned coordinates, so settlement
+    replays the pin.
+
+    The host API offers no atomic head precondition: the read-back narrows
+    but does not eliminate the check-to-create race between the final
+    re-verification and the write.
     """
     tree = tree_id if tree_id is not None else tree_identity(git.workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
@@ -506,6 +533,52 @@ def run_open_pull_request(
             facts={"tree_id": tree},
             detail=f"error: could not read HEAD: {exc!r}",
         )
+    inherited = (
+        claimed_work_commit is not None
+        and claimed_ref is not None
+        and claimed_base_revision is not None
+    )
+    head_branch = attempt_branch
+    inherited_facts: dict[str, object] = {}
+    if inherited:
+        assert claimed_work_commit is not None
+        assert claimed_ref is not None
+        assert claimed_base_revision is not None
+        verification = verify_claimed_handoff(
+            git,
+            claimed_work_commit=claimed_work_commit,
+            claimed_ref=claimed_ref,
+            claimed_base_revision=claimed_base_revision,
+            tree_id=tree,
+        )
+        if not verification.ok:
+            return OpenPullRequestOutcome(
+                result="unavailable-revision",
+                revision=revision,
+                pull_number=None,
+                pull_url=None,
+                facts={
+                    **verification.facts,
+                    "tree_id": tree,
+                    "branch": attempt_branch,
+                    "revision": revision,
+                },
+                detail=verification.reason,
+            )
+        try:
+            attempt_remote = git.remote_sha(attempt_branch)
+        except Exception:
+            attempt_remote = None
+        if attempt_remote is not None and attempt_remote == revision:
+            head_branch = attempt_branch
+        else:
+            head_branch = claimed_ref
+        inherited_facts = {
+            "claimed_ref": claimed_ref,
+            "claimed_work_commit": claimed_work_commit,
+            "base_revision": claimed_base_revision,
+            "inherited": True,
+        }
     marker = AttemptMarker(
         attempt=attempt_id,
         kind=OPEN_PULL_REQUEST_KIND,
@@ -528,6 +601,55 @@ def run_open_pull_request(
         effect_marker=code_host.format_marker(marker),
         max_body_chars=code_host.profile.max_body_chars,
     )
+    def _recheck() -> str | None:
+        """Re-verify the inherited pin immediately before each write (§10.5).
+
+        The module ``check`` replays only the persisted pin; this live
+        re-resolution — the claimed ref still serving the validated HEAD,
+        the recorded Base Revision still an ancestor, the diff still
+        nonempty, on an unchanged clean tree with the ``requires`` evidence
+        still bound — runs before the first write and every in-place retry.
+        A refusal records ``not-performed`` with its reason and no write is
+        attempted. ``None`` on the ordinary path: there is no pin to keep.
+        """
+        if not inherited:
+            return None
+        assert claimed_work_commit is not None
+        assert claimed_ref is not None
+        assert claimed_base_revision is not None
+        try:
+            still_clean = git.is_clean()
+        except Exception as exc:
+            return f"unavailable-revision: could not read the working tree: {exc!r}"
+        if not still_clean:
+            return (
+                "unavailable-revision: the working tree is dirty; "
+                "the inherited pull request needs the validated tree"
+            )
+        try:
+            current_tree = tree_identity(git.workspace)
+        except Exception as exc:
+            return f"unavailable-revision: could not read the workspace tree: {exc!r}"
+        if current_tree != tree:
+            return (
+                "unavailable-revision: the workspace tree changed since "
+                "validation; the inherited pull request needs the validated tree"
+            )
+        reverified = verify_claimed_handoff(
+            git,
+            claimed_work_commit=claimed_work_commit,
+            claimed_ref=claimed_ref,
+            claimed_base_revision=claimed_base_revision,
+            tree_id=current_tree,
+        )
+        if not reverified.ok:
+            return reverified.reason
+        if with_requires and not registry.holds(with_requires, current_tree):
+            return (
+                "requirement-unmet: no passed run-validation is bound to this tree"
+            )
+        return None
+
     outcome = drive_effect(
         inputs=inputs,
         code_host=code_host,
@@ -540,15 +662,20 @@ def run_open_pull_request(
         input_type="issue",
         module=OPEN_PULL_REQUEST,
         target=PullRequestTarget(
-            head_branch=attempt_branch,
+            head_branch=head_branch,
             base_branch=base_branch,
             title=title,
             draft=draft,
             revision=revision,
+            claimed_ref=claimed_ref or "",
+            claimed_work_commit=claimed_work_commit or "",
+            claimed_base_revision=claimed_base_revision or "",
+            inherited=inherited,
         ),
         body=body,
         intent_payload=f"open-pull-request {attempt_id}: {title} from {revision}\n{body}",
         record_intent=True,
+        recheck=_recheck,
     )
     if isinstance(outcome, (Landed, Performed)):
         pull: InputPullRequest = outcome.effect
@@ -560,11 +687,12 @@ def run_open_pull_request(
                 pull_url=pull.url,
                 facts={
                     "tree_id": tree,
-                    "branch": attempt_branch,
+                    "branch": head_branch,
                     "revision": revision,
                     "pull_number": pull.number,
                     "pull_url": pull.url,
                     "pull_state": pull.state,
+                    **inherited_facts,
                 },
                 detail=f"already-open: pull request #{pull.number} already carries this Attempt",
             )
@@ -575,11 +703,12 @@ def run_open_pull_request(
             pull_url=pull.url,
             facts={
                 "tree_id": tree,
-                "branch": attempt_branch,
+                "branch": head_branch,
                 "revision": revision,
                 "pull_number": pull.number,
                 "pull_url": pull.url,
                 "draft": draft,
+                **inherited_facts,
             },
             detail=f"opened: pull request #{pull.number} from {revision}",
         )
@@ -593,16 +722,39 @@ def run_open_pull_request(
             revision=revision,
             pull_number=None,
             pull_url=None,
-            facts={"tree_id": tree, "branch": attempt_branch, "revision": revision},
+            facts={"tree_id": tree, "branch": head_branch, "revision": revision},
             detail=reason,
         )
     assert isinstance(outcome, NotPerformed)
+    if outcome.reason.startswith("unavailable-revision"):
+        return OpenPullRequestOutcome(
+            result="unavailable-revision",
+            revision=revision,
+            pull_number=None,
+            pull_url=None,
+            facts={
+                "tree_id": tree,
+                "branch": head_branch,
+                "revision": revision,
+                **inherited_facts,
+            },
+            detail=outcome.reason,
+        )
+    if outcome.reason.startswith("requirement-unmet"):
+        return OpenPullRequestOutcome(
+            result="requirement-unmet",
+            revision=None,
+            pull_number=None,
+            pull_url=None,
+            facts={"tree_id": tree, "requires": [list(pair) for pair in with_requires]},
+            detail=outcome.reason,
+        )
     return OpenPullRequestOutcome(
         result="error",
         revision=revision,
         pull_number=None,
         pull_url=None,
-        facts={"tree_id": tree, "branch": attempt_branch, "revision": revision},
+        facts={"tree_id": tree, "branch": head_branch, "revision": revision},
         detail=f"error: {outcome.reason}",
     )
 
@@ -971,6 +1123,9 @@ class PublishingOperationRunner:
     base_branch: str = "main"
     base_revision: str = ""
     claim_active: bool = True
+    claimed_work_commit: str | None = None
+    claimed_ref: str | None = None
+    claimed_base_revision: str | None = None
 
     def run(
         self,
@@ -1049,6 +1204,9 @@ class PublishingOperationRunner:
             ledger=ledger,
             step_id=step.id,
             seq=seq,
+            claimed_work_commit=self.claimed_work_commit,
+            claimed_ref=self.claimed_ref,
+            claimed_base_revision=self.claimed_base_revision,
         )
         payload: dict[str, object] = {"result": outcome.result}
         if outcome.revision is not None:

@@ -93,6 +93,7 @@ def settle_step_effect(
     input_type: InputType,
     gate: GateCheck | None = None,
     claim_active: bool = True,
+    verify: Callable[[], str | None] | None = None,
 ) -> str:
     """Settle one intent without a receipt by key lookup (REC-5 … REC-8) (§14.2).
 
@@ -107,6 +108,15 @@ def settle_step_effect(
     the consecutive-failure halt. :class:`CredentialFailure` propagates: the
     caller records ``interrupted`` / ``credential-failure`` and halts
     (REC-17).
+
+    Where ``verify`` is supplied it re-verifies the write's factual
+    preconditions immediately before the absent write is performed: a
+    refusal settles ``"not-performed"``. The module ``check`` always
+    replays from the persisted target; ``verify`` is the caller's live
+    re-resolution (for example, the claimed ref still serving the
+    recorded revision), available only where the caller can reach the
+    remote. Restart settlement without workspace access passes ``None``
+    and replays the persisted pin only.
     """
     if intent.status != "intent":
         return intent.status
@@ -132,6 +142,7 @@ def settle_step_effect(
         record_intent=False,
         gate=gate,
         claim_active=claim_active,
+        recheck=verify,
     )
     if isinstance(outcome, Landed):
         return "receipt"
@@ -153,6 +164,7 @@ def settle_open_step_effects(
     input_type: InputType,
     gate: GateCheck | None = None,
     claim_active: bool = True,
+    verify: Callable[[], str | None] | None = None,
 ) -> dict[str, int]:
     """Settle every intent without a receipt (REC-5 … REC-8) (§14.2).
 
@@ -160,6 +172,11 @@ def settle_open_step_effects(
     anything; landed writes record the receipt, absent writes are performed
     once where the preconditions hold and recorded ``not-performed``
     otherwise. Returns the settlement counts.
+
+    Where ``verify`` is supplied it re-verifies each absent write's factual
+    preconditions immediately before the write is performed (see
+    :func:`settle_step_effect`); restart callers without workspace access
+    pass ``None`` and settlement replays the persisted pin only.
     """
     settled = {"receipt": 0, "performed": 0, "not-performed": 0}
     for intent in ledger.list_step_effects(attempt_id):
@@ -184,6 +201,7 @@ def settle_open_step_effects(
             input_type=input_type,
             gate=gate,
             claim_active=claim_active,
+            verify=verify,
         )
         if outcome in settled:
             settled[outcome] += 1

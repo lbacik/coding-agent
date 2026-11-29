@@ -737,8 +737,12 @@
                     "properties": {
                       "with": {
                         "additionalProperties": false,
-                        "description": "Parameters for `commit-and-push` (allowed: requires, no required keys). See docs/ops/workflow-configuration.md.",
+                        "description": "Parameters for `commit-and-push` (allowed: report-inherited-work, requires, no required keys). See docs/ops/workflow-configuration.md.",
                         "properties": {
+                          "report-inherited-work": {
+                            "description": "Report verified inherited Round Handoff work on `commit-and-push`: a clean verification-only Continuation ends `no-changes-with-handoff` instead of `no-changes`, or `unavailable-revision` where the claimed work is gone. See docs/ops/workflow-configuration.md.",
+                            "type": "boolean"
+                          },
                           "requires": {
                             "description": "Requirable evidence (first release: `run-validation: passed` only).",
                             "items": {
@@ -1097,15 +1101,17 @@
                         },
                         "type": "object"
                       },
-                      "description": "The closed set of Step Results, each a payload mapping. Reserved names (error, limit-exceeded, requirement-unmet, stale-head) cannot be declared. See docs/ops/workflow-configuration.md.",
+                      "description": "The closed set of Step Results, each a payload mapping. Reserved names (error, limit-exceeded, no-changes-with-handoff, requirement-unmet, stale-head, unavailable-revision) cannot be declared. See docs/ops/workflow-configuration.md.",
                       "minProperties": 1,
                       "propertyNames": {
                         "not": {
                           "enum": [
                             "error",
                             "limit-exceeded",
+                            "no-changes-with-handoff",
                             "requirement-unmet",
-                            "stale-head"
+                            "stale-head",
+                            "unavailable-revision"
                           ]
                         },
                         "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
@@ -1323,6 +1329,10 @@
                     },
                     "draft": {
                       "description": "Open the pull request as a draft.",
+                      "type": "boolean"
+                    },
+                    "report-inherited-work": {
+                      "description": "Report verified inherited Round Handoff work on `commit-and-push`: a clean verification-only Continuation ends `no-changes-with-handoff` instead of `no-changes`, or `unavailable-revision` where the claimed work is gone. See docs/ops/workflow-configuration.md.",
                       "type": "boolean"
                     },
                     "requires": {
