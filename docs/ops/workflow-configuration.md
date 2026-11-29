@@ -650,7 +650,10 @@ or a **Workflow End** `{end: completed|blocked|unfinished|failed}`.
   all enter fresh, and all three spellings canonicalise identically. The
   flag must be a boolean, both ends must be agent steps, end targets stay
   disjoint (`{end: ...}` never carries it), and `defaults.routes` names
-  scalar step ids and Workflow Ends only.
+  scalar step ids and Workflow Ends only. Out of a refused step entry the
+  receiver inherits the refused step's latest executed history, framed as
+  reached via `limit-exceeded`; a refused source with no executed history
+  still yields `error` before any model request.
 - **Round Handoff annotations are step-local.** An `unfinished` Workflow End
   Route for `pushed` or `no-changes` from an issue Workflow's
   `commit-and-push` step may carry
@@ -679,7 +682,12 @@ routes:
 Execution is created, and routing follows **that step's** `limit-exceeded`
 Route. This is what ends a loop with no declared success. There is no retry
 construct: a retry is a Route back to the same step, bounded by its ceiling
-(for example `error: publish` with `max-executions: 2`).
+(for example `error: publish` with `max-executions: 2`). A budget-admission
+refusal behaves the same way. An inheriting Route out of a refused step
+still inherits the refused step's latest executed conversation held in
+memory; only a refused step that never executed, or whose latest execution
+holds no complete unit, leaves the receiver with no eligible history
+(contract §8).
 
 ## Agent steps
 
@@ -691,7 +699,14 @@ A Route that opts into Conversation Inheritance (`inherit-conversation:
 true`) is the one exception: the receiver opens with the Attempt Header
 and Workflow Input, then the source framing and its complete Exchange
 Units, then a Worker-authored entry frame carrying the receiver's own
-declared inputs, Step Result contract and instructions.
+declared inputs, Step Result contract and instructions. Where the source
+entry was refused (Execution Ceiling or budget admission), the receiver
+instead opens with the refused step's latest executed conversation,
+framed as reached via the refusal's `limit-exceeded` Route — the refusal
+itself created no Step Execution. A refused source with no prior execution,
+or whose latest execution holds no complete unit, still leaves the
+receiver with no eligible history: it records `error` before any model
+request.
 
 ```yaml
 agent:

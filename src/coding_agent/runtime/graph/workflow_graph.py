@@ -123,9 +123,12 @@ class WorkflowRunContext:
     refused_last: set[str] = field(default_factory=set)
     """Steps whose latest entry was a ceiling/admission refusal (§8).
 
-    A refusal creates no Step Execution, so an inheriting Route out of it
-    carries no eligible history: the receiver records ``error`` and follows
-    its effective Route. Cleared when the step next executes.
+    A refusal creates no Step Execution. An inheriting Route out of a
+    refused step carries the refused step's latest *executed* Step
+    Execution history held in memory; only where that step never executed
+    in this Attempt, or its latest execution holds no complete unit, does
+    the receiver record ``error`` before any model request and follow its
+    effective Route. Cleared when the step next executes.
     """
     is_stopped: Callable[[], bool] = field(
         default_factory=lambda: is_shutdown_requested
@@ -447,9 +450,19 @@ def _make_step_node(workflow: Workflow, step: WorkflowStep) -> Any:
                     and incoming.inherit_conversation
                 ):
                     if prev_step_id in context.refused_last:
-                        prev_seq = int(counts.get(prev_step_id, 0)) + 1
-                        units: tuple[ExchangeUnit, ...] = ()
-                        tail: tuple[BaseMessage, ...] = ()
+                        latest = int(counts.get(prev_step_id, 0))
+                        if latest > 0:
+                            prev_seq = latest
+                            units = context.histories.get(
+                                (prev_step_id, prev_seq), ()
+                            )
+                            tail = context.opening_tails.get(
+                                (prev_step_id, prev_seq), ()
+                            )
+                        else:
+                            prev_seq = 1
+                            units = ()
+                            tail = ()
                     else:
                         prev_seq = int(counts.get(prev_step_id, 0))
                         units = context.histories.get((prev_step_id, prev_seq), ())
@@ -464,6 +477,7 @@ def _make_step_node(workflow: Workflow, step: WorkflowStep) -> Any:
                         source_result=prev_result,
                         opening_tail=tuple(tail),
                         units=tuple(units),
+                        refused_source=prev_step_id in context.refused_last,
                     )
         outcome = context.step_executor.execute(
             step, seq, attempt_id, context.ledger, inherited
