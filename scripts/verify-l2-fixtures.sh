@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verifies issue #18's "Done when" (L2-1, L2-2) against the test-only
-# reference deployment image (`--target deployment`): the three fixtures
+# reference deployment image (`docker/deployment/Dockerfile`, built FROM the
+# locally built base): the three fixtures
 # under fixtures/l2/{python,php,typescript} bootstrap and validate for
 # real, inside a container from this image, via `agent
 # validate` (S2c). Exercises `bootstrap`, `test_all`, every named `check`
@@ -13,6 +14,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+BASE_IMAGE_TAG="${BASE_IMAGE_TAG:-coding-agent:base}"
 IMAGE_TAG="${IMAGE_TAG:-coding-agent:verify}"
 VOLUME_NAME="coding-agent-verify-l2-$$"
 FAILED=0
@@ -23,8 +25,11 @@ fail() { echo "[FAIL] $1" >&2; FAILED=1; }
 cleanup() { docker volume rm -f "$VOLUME_NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
+echo "Building base image ${BASE_IMAGE_TAG}..."
+docker build -t "$BASE_IMAGE_TAG" .
 echo "Building reference deployment image ${IMAGE_TAG}..."
-docker build --target deployment -t "$IMAGE_TAG" .
+docker build -f docker/deployment/Dockerfile \
+  --build-arg "BASE_IMAGE=${BASE_IMAGE_TAG}" -t "$IMAGE_TAG" .
 
 docker volume create "$VOLUME_NAME" >/dev/null
 

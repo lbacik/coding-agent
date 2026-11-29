@@ -5,8 +5,10 @@
 # read-only root filesystem, writable /tmp, one named volume at
 # /var/lib/coding-agent — so nothing here grants the agent anything the
 # plain `docker run` invocations do not. `agent` runs the base image;
-# `worker` and `validate` build the `deployment` target, the
-# reference/example deployment image (test-only, not a production image).
+# `worker` and `validate` build the test-only reference deployment image from
+# `docker/deployment/Dockerfile` (a derived image `FROM` the locally built
+# base — build `agent` first on a fresh checkout so `coding-agent:dev`
+# exists — never a production base).
 name: coding-agent
 
 x-agent: &agent
@@ -52,7 +54,9 @@ services:
     <<: *agent
     build:
       context: .
-      target: deployment
+      dockerfile: docker/deployment/Dockerfile
+      args:
+        BASE_IMAGE: coding-agent:dev
     image: coding-agent:deployment
     volumes:
       - state:/var/lib/coding-agent
@@ -75,7 +79,7 @@ services:
   # The Worker (step-workflow contract §4): `agent run` against the baked
   # `version: 4` Workflow Configuration at /etc/coding-agent/workflow.yml,
   # with the baked prompts, skill-policy.json, prepared bundle records and
-  # Supported Toolchain Matrix the `deployment` target built in. It selects,
+  # Supported Toolchain Matrix the reference deployment image built in. It selects,
   # claims and runs the selected Workflow's inputs one Attempt at a time
   # until it halts; a startup refusal or a halt exits non-zero, and it is
   # never restarted automatically, so a Credential Failure cannot loop.
@@ -96,7 +100,9 @@ services:
     <<: *agent
     build:
       context: .
-      target: deployment
+      dockerfile: docker/deployment/Dockerfile
+      args:
+        BASE_IMAGE: coding-agent:dev
     image: coding-agent:deployment
     restart: "no"
     # Discovery labels (operator contract §2.1, adoption step 4, #245): they

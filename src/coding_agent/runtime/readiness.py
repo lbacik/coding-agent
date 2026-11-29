@@ -34,10 +34,7 @@ from coding_agent.profile.readiness import (
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.profile.services import ServiceProber
 from coding_agent.profile.substitution import render_command
-from coding_agent.profile.toolchain import (
-    SupportedToolchainMatrix,
-    load_toolchain_matrix,
-)
+from coding_agent.profile.toolchain import SupportedToolchainMatrix
 from coding_agent.runtime.acceptance import (
     AcceptanceCriterion,
     parse_acceptance_criteria,
@@ -55,35 +52,6 @@ from coding_agent.validate.runner import CommandRunner
 
 PROFILE_RELPATH = "docs/agents/project-profile.yml"
 
-
-def default_toolchain_matrix() -> SupportedToolchainMatrix:
-    """The image's Supported Toolchain Matrix for Attempts without explicit
-    configuration (contract §7, [ADR 0001](../../docs/adr/0001-pinned-toolchain-matrix.md)).
-
-    MVP row ids: L2-12.
-    """
-    return load_toolchain_matrix(
-        {
-            "schema": 2,
-            "toolchains": {
-                "python": {
-                    "version": "3.13.9",
-                    "package_managers": {"uv": {"version": "0.5.29"}},
-                },
-                "php": {
-                    "version": "8.4.27",
-                    "package_managers": {"composer": {"version": "2.8.9"}},
-                },
-                "node": {
-                    "version": "22.23.2",
-                    "package_managers": {
-                        "npm": {"version": "10.9.4"},
-                        "pnpm": {"version": "9.15.4"},
-                    },
-                },
-            },
-        }
-    )
 
 ReadinessClassification = Literal[
     "ready",

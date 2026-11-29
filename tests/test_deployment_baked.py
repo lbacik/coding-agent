@@ -1,14 +1,16 @@
 """The baked v3 reference-deployment inputs stay coherent offline.
 
-Contract: the `deployment` image target bakes `docker/deployment/` (a
-`version: 4` Workflow Configuration, its prompt files, and the reviewed
-skill-policy.json) and the build runs `agent config validate` secret-free
-(SKV3-20, image), `prepare-skill-bundle --mode install` as the runtime
-user, and `verify-skill-bundle` against the final roots after the last
-relevant copy. These tests pin the baked inputs' offline half: the
-committed files validate with no Worker GitHub/model secrets set, declare
-exactly the four reviewed members at the pinned commit, name only prompt
-files that exist beside the configuration, and match the policy reviews.
+Contract: the test-only reference deployment image
+(`docker/deployment/Dockerfile`, built `FROM` the locally built base)
+bakes `docker/deployment/` (a `version: 4` Workflow Configuration, its
+prompt files, and the reviewed skill-policy.json) and the build runs
+`agent config validate` secret-free (SKV3-20, image),
+`prepare-skill-bundle --mode install` as the runtime user, and
+`verify-skill-bundle` against the final roots after the last relevant copy.
+These tests pin the baked inputs' offline half: the committed files validate
+with no Worker GitHub/model secrets set, declare exactly the four reviewed
+members at the pinned commit, name only prompt files that exist beside the
+configuration, and match the policy reviews.
 """
 
 from __future__ import annotations
