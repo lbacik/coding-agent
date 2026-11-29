@@ -106,7 +106,13 @@ guarantee where the operation builds its own context.
 CheckReadinessResultName = Literal["ready", "not-ready", "error"]
 RunValidationResultName = Literal["passed", "failed"]
 CommitPushResultName = Literal[
-    "pushed", "no-changes", "stale-head", "requirement-unmet", "error"
+    "pushed",
+    "no-changes",
+    "no-changes-with-handoff",
+    "unavailable-revision",
+    "stale-head",
+    "requirement-unmet",
+    "error",
 ]
 UpdateFromBaseResultName = Literal["merged", "conflicted", "up-to-date", "error"]
 
@@ -533,6 +539,188 @@ class CommitPushOutcome:
     detail: str
 
 
+@dataclass(frozen=True)
+class ClaimedHandoffVerification:
+    """The verified Claim-pinned handoff coordinates (§8, §10.4, §10.5).
+
+    Model-free: every coordinate comes from the runtime Claim pin, never
+    from model output. ``ok`` holds exactly where the workspace HEAD is
+    the claimed work commit, the claimed named ref still resolves remotely
+    to exactly that commit, the recorded Base Revision is an ancestor of
+    HEAD, and the base-to-HEAD tree diff is nonempty. Otherwise ``reason``
+    names the actionable diagnostic and ``facts`` carries the evidence
+    (claimed ref, expected vs resolved SHAs, base revision,
+    diff-empty vs unverifiable distinction).
+    """
+
+    ok: bool
+    head: str | None
+    remote_sha: str | None
+    ancestor: bool | None
+    reason: str
+    facts: dict[str, object]
+
+
+def verify_claimed_handoff(
+    git: AttemptWorkspaceGit,
+    *,
+    claimed_work_commit: str,
+    claimed_ref: str,
+    claimed_base_revision: str,
+    tree_id: str | None = None,
+) -> ClaimedHandoffVerification:
+    """Verify the Claim-pinned handoff coordinates on the exact tree (§8).
+
+    Re-resolves the claimed named ref remotely and the Base Revision
+    ancestry locally, on the workspace HEAD as it stands now. Any failure
+    — a moved or missing ref, an unverifiable base, an empty diff —
+    yields ``ok=False`` with an actionable ``reason`` and diagnostic
+    ``facts``; it never raises for an expected verification miss (only
+    for an unreadable workspace, which the caller reports as ``error``).
+    """
+    base_facts: dict[str, object] = {
+        "claimed_ref": claimed_ref,
+        "claimed_work_commit": claimed_work_commit,
+        "base_revision": claimed_base_revision,
+    }
+    if tree_id is not None:
+        base_facts["tree_id"] = tree_id
+    try:
+        head = git.head_sha()
+    except Exception as exc:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=None,
+            remote_sha=None,
+            ancestor=None,
+            reason=f"unavailable-revision: could not read HEAD: {exc!r}",
+            facts={**base_facts},
+        )
+    if head != claimed_work_commit:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=None,
+            ancestor=None,
+            reason=(
+                "unavailable-revision: the workspace HEAD "
+                f"{head} is not the claimed work commit "
+                f"{claimed_work_commit}"
+            ),
+            facts={**base_facts, "head": head},
+        )
+    try:
+        remote = git.remote_sha(claimed_ref)
+    except Exception as exc:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=None,
+            ancestor=None,
+            reason=(
+                f"unavailable-revision: could not resolve the claimed ref "
+                f"{claimed_ref!r} remotely: {exc!r}"
+            ),
+            facts={**base_facts, "head": head},
+        )
+    if remote is None:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=None,
+            ancestor=None,
+            reason=(
+                f"unavailable-revision: the claimed ref {claimed_ref!r} "
+                f"no longer serves a revision remotely"
+            ),
+            facts={**base_facts, "head": head, "resolved": None},
+        )
+    if remote != head:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=remote,
+            ancestor=None,
+            reason=(
+                f"unavailable-revision: the claimed ref {claimed_ref!r} "
+                f"moved: it resolves to {remote}, not the validated "
+                f"workspace HEAD {head}"
+            ),
+            facts={**base_facts, "head": head, "resolved": remote},
+        )
+    try:
+        ancestor = git.is_ancestor(claimed_base_revision, head)
+    except Exception as exc:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=remote,
+            ancestor=None,
+            reason=(
+                "unavailable-revision: the recorded Base Revision "
+                f"{claimed_base_revision} is unverifiable in history: {exc!r}"
+            ),
+            facts={**base_facts, "head": head, "resolved": remote},
+        )
+    if not ancestor:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=remote,
+            ancestor=False,
+            reason=(
+                "unavailable-revision: the recorded Base Revision "
+                f"{claimed_base_revision} is not an ancestor of the "
+                f"validated HEAD {head}"
+            ),
+            facts={**base_facts, "head": head, "resolved": remote},
+        )
+    try:
+        changed = git.diff_names(claimed_base_revision, head)
+    except Exception as exc:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=remote,
+            ancestor=True,
+            reason=(
+                "unavailable-revision: the base-to-HEAD diff is "
+                f"unverifiable: {exc!r}"
+            ),
+            facts={**base_facts, "head": head, "resolved": remote},
+        )
+    if not changed:
+        return ClaimedHandoffVerification(
+            ok=False,
+            head=head,
+            remote_sha=remote,
+            ancestor=True,
+            reason=(
+                "unavailable-revision: the base-to-HEAD diff is empty: "
+                f"no inherited work to deliver from {claimed_ref!r}"
+            ),
+            facts={
+                **base_facts,
+                "head": head,
+                "resolved": remote,
+                "empty_diff": True,
+            },
+        )
+    return ClaimedHandoffVerification(
+        ok=True,
+        head=head,
+        remote_sha=remote,
+        ancestor=True,
+        reason="",
+        facts={
+            **base_facts,
+            "head": head,
+            "resolved": remote,
+            "changed_files": len(changed),
+        },
+    )
+
+
 def _is_workflows_path(path: str, *, profile: CodeHostProfile = GITHUB_PROFILE) -> bool:
     """Whether ``path`` is the workflows directory or a file under it (§10.4)."""
     return profile.is_workflows_path(path)
@@ -617,6 +805,10 @@ def run_commit_and_push(
     step_id: str = "commit-and-push",
     seq: int = 1,
     commit_summary: str | None = None,
+    report_inherited_work: bool = False,
+    claimed_work_commit: str | None = None,
+    claimed_ref: str | None = None,
+    claimed_base_revision: str | None = None,
 ) -> CommitPushOutcome:
     """Persist the workspace as a commit and push it (§10.4).
 
@@ -653,6 +845,15 @@ def run_commit_and_push(
     against the new revision sees the validation of the content the commit
     was made from. The facts carry the link: ``tree_id`` is the pre-commit
     identity, ``revision`` the new commit.
+
+    Where the step opts in with ``report-inherited-work`` and the Attempt
+    is a claimed Continuation (Claim-pinned work commit, named ref and
+    Base Revision all present), a clean tree with nothing to push verifies
+    the inherited handoff work instead of reporting plain ``no-changes``:
+    all coordinates verified yields ``no-changes-with-handoff`` carrying
+    the inherited revision and ref; any miss yields ``unavailable-revision``
+    with the actionable diagnostic. With the flag off — or without a
+    claim — the clean tree keeps today's ``no-changes`` exactly.
     """
     tree = tree_id if tree_id is not None else tree_identity(git.workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
@@ -690,6 +891,67 @@ def run_commit_and_push(
             ledger.record_step_effect_not_performed(
                 attempt_id, step_id, seq, 0, reason=reason
             )
+
+    def _clean_no_changes(current: str, plain_detail: str) -> CommitPushOutcome:
+        """The clean-tree outcome: plain or inherited-work (§10.4).
+
+        Byte-for-byte today's ``no-changes`` unless the step opted in with
+        ``report-inherited-work`` and the Attempt carries Claim-pinned
+        handoff coordinates: then the inherited work is verified on this
+        exact tree, yielding ``no-changes-with-handoff`` where every
+        coordinate holds and ``unavailable-revision`` — never plain
+        ``no-changes`` — where any fails, so a missing ref cannot mask as
+        emptiness.
+        """
+        if (
+            report_inherited_work
+            and claimed_work_commit is not None
+            and claimed_ref is not None
+            and claimed_base_revision is not None
+        ):
+            verification = verify_claimed_handoff(
+                git,
+                claimed_work_commit=claimed_work_commit,
+                claimed_ref=claimed_ref,
+                claimed_base_revision=claimed_base_revision,
+                tree_id=tree,
+            )
+            head = verification.head if verification.head is not None else current
+            if verification.ok:
+                return CommitPushOutcome(
+                    result="no-changes-with-handoff",
+                    revision=head,
+                    facts={
+                        "tree_id": tree,
+                        "branch": branch,
+                        "revision": head,
+                        "claimed_ref": claimed_ref,
+                        "claimed_work_commit": claimed_work_commit,
+                        "base_revision": claimed_base_revision,
+                        "inherited": True,
+                    },
+                    detail=(
+                        "no-changes-with-handoff: the workspace is clean and "
+                        f"serves verified inherited work from {claimed_ref!r} "
+                        f"at {head}"
+                    ),
+                )
+            return CommitPushOutcome(
+                result="unavailable-revision",
+                revision=head,
+                facts={
+                    **verification.facts,
+                    "branch": branch,
+                    "revision": head,
+                },
+                detail=verification.reason,
+            )
+        return CommitPushOutcome(
+            result="no-changes",
+            revision=current,
+            facts={"tree_id": tree, "branch": branch, "revision": current},
+            detail=plain_detail,
+        )
 
     if input_type not in ("issue", "pull-request"):
         return CommitPushOutcome(
@@ -754,11 +1016,9 @@ def run_commit_and_push(
             )
         if input_type == "issue":
             if remote == current:
-                return CommitPushOutcome(
-                    result="no-changes",
-                    revision=current,
-                    facts={"tree_id": tree, "branch": branch, "revision": current},
-                    detail="no-changes: the workspace is clean and the branch is up to date",
+                return _clean_no_changes(
+                    current,
+                    "no-changes: the workspace is clean and the branch is up to date",
                 )
             if remote is not None:
                 return CommitPushOutcome(
@@ -768,11 +1028,9 @@ def run_commit_and_push(
                     detail="error: the remote branch moved; the push is not performed",
                 )
             if current == start_commit:
-                return CommitPushOutcome(
-                    result="no-changes",
-                    revision=current,
-                    facts={"tree_id": tree, "branch": branch, "revision": current},
-                    detail="no-changes: the workspace is clean and the Attempt made no commit",
+                return _clean_no_changes(
+                    current,
+                    "no-changes: the workspace is clean and the Attempt made no commit",
                 )
             _intent(
                 f"commit-and-push {attempt_id}: push {current} to {branch}",
@@ -805,11 +1063,9 @@ def run_commit_and_push(
                 detail="stale-head: the remote head differs from the Input Head",
             )
         if remote == current:
-            return CommitPushOutcome(
-                result="no-changes",
-                revision=current,
-                facts={"tree_id": tree, "branch": branch, "revision": current},
-                detail="no-changes: the workspace is clean and the head is up to date",
+            return _clean_no_changes(
+                current,
+                "no-changes: the workspace is clean and the head is up to date",
             )
         _intent(
             f"commit-and-push {attempt_id}: push {current} to {branch}",
@@ -1343,6 +1599,9 @@ class LocalOperationRunner:
     input_number: int = 0
     gate: GateChecker | None = None
     profile_text_override: str | None = None
+    claimed_work_commit: str | None = None
+    claimed_ref: str | None = None
+    claimed_base_revision: str | None = None
     _profile: ProjectProfile | None = field(default=None, init=False, repr=False)
     _profile_loaded: bool = field(default=False, init=False, repr=False)
     _profile_error: str | None = field(default=None, init=False, repr=False)
@@ -1523,6 +1782,10 @@ class LocalOperationRunner:
             ledger=ledger,
             step_id=step.id,
             seq=seq,
+            report_inherited_work=step.with_report_inherited_work,
+            claimed_work_commit=self.claimed_work_commit,
+            claimed_ref=self.claimed_ref,
+            claimed_base_revision=self.claimed_base_revision,
         )
         if (
             outcome_push.result == "pushed"

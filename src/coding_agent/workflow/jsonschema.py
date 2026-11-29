@@ -88,7 +88,7 @@ def _sorted_required(required: frozenset[str]) -> list[str]:
 
 
 def _with_properties() -> dict[str, Any]:
-    """The shared `with` parameter shapes (body/draft/requires)."""
+    """The shared `with` parameter shapes (body/draft/requires/report-inherited-work)."""
     return {
         "body": {
             "type": "string",
@@ -102,6 +102,16 @@ def _with_properties() -> dict[str, Any]:
         "draft": {
             "type": "boolean",
             "description": "Open the pull request as a draft.",
+        },
+        "report-inherited-work": {
+            "type": "boolean",
+            "description": (
+                "Report verified inherited Round Handoff work on "
+                "`commit-and-push`: a clean verification-only Continuation "
+                "ends `no-changes-with-handoff` instead of `no-changes`, "
+                "or `unavailable-revision` where the claimed work is gone. "
+                f"See {GUIDE}."
+            ),
         },
         "requires": {
             "type": "array",
@@ -614,7 +624,9 @@ def build_workflow_json_schema() -> dict[str, Any]:
     """
     forbidden = _forbidden_results()
     assert forbidden
-    assert WITH_FIELDS == frozenset({"body", "draft", "requires"})
+    assert WITH_FIELDS == frozenset(
+        {"body", "draft", "requires", "report-inherited-work"}
+    )
     assert not (set(TOOL_GROUPS) & set(ALWAYS_PRESENT_TOOLS))
     route_target = _route_target_schema(allow_inherit=True)
     defaults_route_target = _route_target_schema(allow_inherit=False)

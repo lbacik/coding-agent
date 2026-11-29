@@ -175,6 +175,7 @@ def drive_effect(
     record_intent: bool,
     gate: Callable[[], GateResult] | None = None,
     claim_active: bool = True,
+    recheck: Callable[[], str | None] | None = None,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
     max_attempts: int = MAX_IN_PLACE_ATTEMPTS,
@@ -199,6 +200,14 @@ def drive_effect(
     the tracker's own class, exactly like an exhausted rate limit.
     ``now`` and ``sleep`` are injectable so tests script the clock instead
     of sleeping.
+
+    Where ``recheck`` is supplied it re-verifies the write's factual
+    preconditions immediately before every perform — the first write and
+    every in-place retry alike: a refusal records ``not-performed`` with
+    its reason and no write is attempted. The module ``check`` still runs
+    once up front (and settlement replays it from the persisted target);
+    ``recheck`` is the caller's live re-resolution, which the wire ports
+    cannot perform.
     """
     if record_intent:
         ledger.record_step_effect_intent(
@@ -258,6 +267,18 @@ def drive_effect(
     performs = 0
     waited_seconds = 0.0
     while True:
+        if recheck is not None:
+            try:
+                refused = recheck()
+            except CredentialFailure:
+                raise
+            except Exception as exc:
+                return Failed(exc)
+            if refused is not None:
+                ledger.record_step_effect_not_performed(
+                    attempt_id, step_id, seq, ordinal, reason=refused
+                )
+                return NotPerformed(refused)
         try:
             written = module.perform(inputs, code_host, ctx, target, body, marker)
         except CredentialFailure:

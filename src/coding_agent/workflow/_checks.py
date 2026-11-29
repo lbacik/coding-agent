@@ -169,7 +169,7 @@ optional soft bound (§3)."""
 AGENT_FIELDS = frozenset({"instructions", "tools", "inputs", "results", "advisor"})
 ADVISOR_FIELDS = frozenset({"prompt", "model"})
 """Allowed `agent.advisor` keys: the Advisor's prompt file and its pin (§9)."""
-WITH_FIELDS = frozenset({"body", "draft", "requires"})
+WITH_FIELDS = frozenset({"body", "draft", "requires", "report-inherited-work"})
 
 UNSUPPORTED_STEP_KEYS = {
     "model": "a per-step `model` is reserved for a later release; "
@@ -1759,6 +1759,7 @@ def validate_step(
     with_body: str | None = None
     with_draft: bool | None = None
     with_requires: list[tuple[str, str]] = []
+    with_report_inherited_work: bool = False
 
     if is_agent:
         agent_raw = mapping["agent"]
@@ -1885,6 +1886,21 @@ def validate_step(
             )
             if draft is not None:
                 with_draft = draft
+        if "report-inherited-work" in with_mapping:
+            if operation != "commit-and-push":
+                problems.add(
+                    f"{step_where}.with.report-inherited-work",
+                    "'report-inherited-work' applies only to `commit-and-push` steps",
+                )
+            else:
+                inherited = bool_at(
+                    with_mapping["report-inherited-work"],
+                    f"{step_where}.with.report-inherited-work",
+                    problems,
+                    "'report-inherited-work'",
+                )
+                if inherited is not None:
+                    with_report_inherited_work = inherited
         for index, item in enumerate(with_mapping.get("requires") or []):
             pair: tuple[str, str] | None = None
             if isinstance(item, dict) and len(item) == 1:
@@ -1959,7 +1975,12 @@ def validate_step(
         return None
     with_requires_tuple = tuple(with_requires)
     result_names = result_names_for_step(
-        agent, policy, operation, with_requires_tuple, input_type
+        agent,
+        policy,
+        operation,
+        with_requires_tuple,
+        input_type,
+        with_report_inherited_work,
     )
     effective_defaults = default_routes_for_step(dict(defaults_routes), result_names)
     for key in routes_mapping:
@@ -2096,6 +2117,7 @@ def validate_step(
         with_body=with_body,
         with_draft=with_draft,
         with_requires=tuple(with_requires),
+        with_report_inherited_work=with_report_inherited_work,
         context_thresholds=policy,
         max_executions=max_executions,
         limits=limits,

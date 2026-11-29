@@ -49,7 +49,12 @@ soft Usable Threshold without crossing the hard one. Steps without the
 policy keep it as an ordinary business result spelling.
 """
 
-CONDITIONAL_RESULTS: tuple[str, ...] = ("requirement-unmet", "stale-head")
+CONDITIONAL_RESULTS: tuple[str, ...] = (
+    "requirement-unmet",
+    "stale-head",
+    "no-changes-with-handoff",
+    "unavailable-revision",
+)
 """Catalog results a step produces only under a condition (§2.4, §3)."""
 
 YAML_ENDS: dict[str, bool] = {
@@ -163,7 +168,7 @@ OPERATIONS: dict[str, OperationSpec] = {
     ),
     "commit-and-push": OperationSpec(
         business=("pushed", "no-changes"),
-        with_keys=frozenset({"requires"}),
+        with_keys=frozenset({"requires", "report-inherited-work"}),
         input_type=None,
         needs_body=False,
     ),
@@ -699,6 +704,7 @@ def result_names_for_step(
     operation: str | None,
     with_requires: tuple[tuple[str, str], ...],
     input_type: str | None,
+    with_report_inherited_work: bool = False,
 ) -> list[str]:
     """Every result name a step can produce: business plus reserved (§3).
 
@@ -707,8 +713,12 @@ def result_names_for_step(
     spellings wherever the step carries a ``context-thresholds`` policy
     (via :func:`threshold_results_for_policy`); an ``operation`` step's
     catalog results (with the conditional ``stale-head`` and
-    ``requirement-unmet`` where they apply); then the runtime-reserved
-    ``error`` and ``limit-exceeded`` every step can produce.
+    ``requirement-unmet`` where they apply, the inherited-work pair
+    ``no-changes-with-handoff``/``unavailable-revision`` where the
+    ``commit-and-push`` step opts in with ``report-inherited-work``, and
+    the ``open-pull-request`` ``unavailable-revision`` always); then the
+    runtime-reserved ``error`` and ``limit-exceeded`` every step can
+    produce.
     """
     if agent is not None:
         names = list(agent.results)
@@ -720,6 +730,11 @@ def result_names_for_step(
             names.append("stale-head")
         if with_requires:
             names.append("requirement-unmet")
+        if operation == "commit-and-push" and with_report_inherited_work:
+            names.append("no-changes-with-handoff")
+            names.append("unavailable-revision")
+        if operation == "open-pull-request":
+            names.append("unavailable-revision")
     names.extend(RESERVED_RESULTS)
     return names
 
@@ -768,6 +783,7 @@ class WorkflowStep:
     with_body: str | None = None
     with_draft: bool | None = None
     with_requires: tuple[tuple[str, str], ...] = ()
+    with_report_inherited_work: bool = False
     max_executions: int = described(
         "max-executions",
         "positive_int",
@@ -827,6 +843,7 @@ class WorkflowStep:
             self.operation,
             self.with_requires,
             input_type,
+            self.with_report_inherited_work,
         )
 
 

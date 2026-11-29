@@ -93,6 +93,7 @@ def settle_step_effect(
     input_type: InputType,
     gate: GateCheck | None = None,
     claim_active: bool = True,
+    verify: Callable[[], str | None] | None = None,
 ) -> str:
     """Settle one intent without a receipt by key lookup (REC-5 … REC-8) (§14.2).
 
@@ -107,6 +108,15 @@ def settle_step_effect(
     the consecutive-failure halt. :class:`CredentialFailure` propagates: the
     caller records ``interrupted`` / ``credential-failure`` and halts
     (REC-17).
+
+    Where ``verify`` is supplied it re-verifies the write's factual
+    preconditions immediately before the absent write is performed: a
+    refusal settles ``"not-performed"``. The module ``check`` always
+    replays from the persisted target; ``verify`` is the caller's live
+    re-resolution (for example, the claimed ref still serving the
+    recorded revision), available only where the caller can reach the
+    remote. Restart settlement without workspace access passes ``None``
+    and replays the persisted pin only.
     """
     if intent.status != "intent":
         return intent.status
@@ -132,6 +142,7 @@ def settle_step_effect(
         record_intent=False,
         gate=gate,
         claim_active=claim_active,
+        recheck=verify,
     )
     if isinstance(outcome, Landed):
         return "receipt"

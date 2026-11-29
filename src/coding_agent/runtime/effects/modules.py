@@ -113,6 +113,10 @@ class PullRequestTarget:
     title: str
     draft: bool
     revision: str = ""
+    claimed_ref: str = ""
+    claimed_work_commit: str = ""
+    claimed_base_revision: str = ""
+    inherited: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Serialise to today's ``expected_target`` dict (§14.1)."""
@@ -123,6 +127,10 @@ class PullRequestTarget:
             "revision": self.revision,
             "draft": self.draft,
             "title": self.title,
+            "claimed_ref": self.claimed_ref,
+            "claimed_work_commit": self.claimed_work_commit,
+            "claimed_base_revision": self.claimed_base_revision,
+            "inherited": self.inherited,
         }
 
     @classmethod
@@ -133,12 +141,26 @@ class PullRequestTarget:
         title = data.get("title")
         draft = data.get("draft")
         revision = data.get("revision")
+        claimed_ref = data.get("claimed_ref")
+        claimed_work_commit = data.get("claimed_work_commit")
+        claimed_base_revision = data.get("claimed_base_revision")
+        inherited = data.get("inherited")
         return cls(
             head_branch=head if isinstance(head, str) else "",
             base_branch=base if isinstance(base, str) else "main",
             title=title if isinstance(title, str) else "",
             draft=draft if isinstance(draft, bool) else False,
             revision=revision if isinstance(revision, str) else "",
+            claimed_ref=claimed_ref if isinstance(claimed_ref, str) else "",
+            claimed_work_commit=(
+                claimed_work_commit if isinstance(claimed_work_commit, str) else ""
+            ),
+            claimed_base_revision=(
+                claimed_base_revision
+                if isinstance(claimed_base_revision, str)
+                else ""
+            ),
+            inherited=inherited if isinstance(inherited, bool) else False,
         )
 
 
@@ -432,8 +454,32 @@ class PullRequestEffect:
         ctx: EffectContext,
         target: PullRequestTarget,
     ) -> str | None:
-        """No precondition beyond the lookup: a closed own PR is a receipt."""
-        _ = (inputs, code_host, ctx, target)
+        """The inherited pin check, else no precondition (§10.5, §14.2).
+
+        An ordinary pull request has no precondition beyond the lookup: a
+        closed own PR is a receipt. An inherited pull request (published
+        from a verified claimed ref without a manufactured commit) must
+        carry its Claim-pinned coordinates in the persisted target: the
+        recorded revision must equal the claimed work commit and the
+        claimed ref must be present. A target that lost its pin refuses
+        with ``unavailable-revision`` instead of publishing from an
+        unverifiable head. Live ref re-resolution (the remote still
+        serving the claimed ref at the validated HEAD) runs on the
+        forward path and on every in-place retry through the caller's
+        re-verification, which the wire ports cannot perform; this check
+        is what settlement replays from the persisted target.
+        """
+        _ = (inputs, code_host, ctx)
+        if not target.inherited:
+            return None
+        if not target.claimed_ref:
+            return "unavailable-revision: the persisted intent names no claimed ref"
+        if not target.revision or target.revision != target.claimed_work_commit:
+            return (
+                "unavailable-revision: the persisted intent revision "
+                f"{target.revision!r} is not the claimed work commit "
+                f"{target.claimed_work_commit!r}"
+            )
         return None
 
     def perform(
