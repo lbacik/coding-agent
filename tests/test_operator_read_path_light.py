@@ -188,7 +188,8 @@ def _run_probe(tmp_path: Path) -> dict[str, Any]:
         env=env,
     )
     assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    result: dict[str, Any] = json.loads(completed.stdout)
+    return result
 
 
 def test_attempts_list_and_show_stay_light(tmp_path: Path) -> None:
