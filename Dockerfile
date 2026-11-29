@@ -43,7 +43,7 @@
 # the agent-installer runtime), not Target Project toolchains. Target Project
 # toolchain pins (PHP minor, pnpm, Composer) live on the reference
 # deployment's own build file at `docker/deployment/Dockerfile`.
-ARG PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:ed86c82274b3c69b52fb5820f358f0bd7df0b603332cb5c6e32bd220c3e6e
+ARG PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e
 ARG NODE_MAJOR=22
 ARG NODE_VERSION=22.23.2-1nodesource1
 ARG UV_VERSION=0.5.29

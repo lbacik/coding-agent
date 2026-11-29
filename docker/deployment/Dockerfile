@@ -49,6 +49,17 @@ ARG COMPOSER_SHA256=8e8829ec2b97fcb05158236984bc252bef902e7b8ff65555a1eeda4ec13f
 
 USER root
 
+# Deployment-only fetch utilities, installed here in the deployment's own
+# build — never in the reusable base. curl provisions the Sury key/source
+# and the Composer phar below; unzip unpacks the zip distributions Composer
+# installs at runtime. gnupg is deliberately absent: the Sury key ships as a
+# ready keyring file and the Composer phar is verified by its pinned SHA256,
+# so no keyring operation needs the gpg CLI here either.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl \
+      unzip \
+    && rm -rf /var/lib/apt/lists/*
+
 # PHP, from Sury (Debian bookworm has no 8.4 in its own repos), pinned to one
 # minor version via the package names (php<minor>-*), with the extension set
 # common Composer projects need. There is deliberately no exact patch pin:
