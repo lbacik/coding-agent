@@ -20,6 +20,30 @@ from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 
+from coding_agent.provider.model_margins import (
+    REQUEST_OVERHEAD_TOKENS,
+    SAFETY_MARGIN_TOKENS,
+)
+
+__all__ = [
+    "DEFAULT_MAX_ROUNDS",
+    "ENDPOINTS",
+    "GATEWAY_BASE_PATHS",
+    "GATEWAY_ENDPOINTS",
+    "GATEWAY_KINDS",
+    "MAX_ROUNDS_CAP",
+    "PROVIDER_ENDPOINTS",
+    "REQUEST_OVERHEAD_TOKENS",
+    "SAFETY_MARGIN_TOKENS",
+    "GatewayKind",
+    "InvokableToolModel",
+    "PinnedModel",
+    "build_chat_model",
+    "canonical_gateway_url",
+    "gateway_base_url",
+    "resolve_gateway_url",
+]
+
 Provider = Literal["anthropic", "openai"]
 Endpoint = Literal["messages", "responses"]
 Effort = Literal["low", "medium", "high"]
@@ -56,12 +80,6 @@ GATEWAY_ENDPOINTS: dict[GatewayKind, Endpoint] = {
     "litellm": "responses",
 }
 """The admissible endpoint per gateway kind, drawn from ``ENDPOINTS``."""
-
-SAFETY_MARGIN_TOKENS = 1_000
-"""The code-owned safety margin every pin's threshold must exceed (§2.1)."""
-
-REQUEST_OVERHEAD_TOKENS = 1_000
-"""The code-owned request overhead every pin's threshold must exceed (§2.1)."""
 
 DEFAULT_MAX_ROUNDS = 8
 """The default round bound for one Advisor or Sub-agent run (§8, §9).

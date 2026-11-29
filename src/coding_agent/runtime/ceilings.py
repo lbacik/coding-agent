@@ -18,11 +18,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
-from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
+if TYPE_CHECKING:
+    from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
 
-from coding_agent.provider.price_table import TokenPrices
+    from coding_agent.provider.price_table import TokenPrices
 
 # Anthropic's TTL-specific cache-write buckets. When either is non-zero the
 # adapter zeroes the generic ``cache_creation`` (to avoid double counting it),
@@ -85,12 +86,14 @@ def response_has_unreported_gateway_cache_write(
     message: BaseMessage, *, is_gateway: bool
 ) -> bool:
     """Whether one assistant turn is a gateway unreported cache write (§11.4)."""
+    from langchain_core.messages import AIMessage
+
     if not is_gateway:
         return False
     if not isinstance(message, AIMessage):
         return False
     raw = getattr(message, "usage_metadata", None)
-    metadata = cast(UsageMetadata, raw) if isinstance(raw, dict) else None
+    metadata = cast("UsageMetadata", raw) if isinstance(raw, dict) else None
     return has_unreported_gateway_cache_write(metadata, is_gateway=is_gateway)
 
 
@@ -552,10 +555,12 @@ def response_usage(
     cache-write field, the uncached remainder prices at max(input,
     cache-write) while token buckets stay as reported.
     """
+    from langchain_core.messages import AIMessage
+
     if not isinstance(message, AIMessage):
         return UsageTotals()
     raw_usage = getattr(message, "usage_metadata", None)
-    metadata = cast(UsageMetadata, raw_usage) if isinstance(raw_usage, dict) else None
+    metadata = cast("UsageMetadata", raw_usage) if isinstance(raw_usage, dict) else None
     breakdown = usage_breakdown(metadata)
     unreported = has_unreported_gateway_cache_write(metadata, is_gateway=is_gateway)
     if price is None:
@@ -622,6 +627,8 @@ def response_has_complete_usage(message: BaseMessage) -> bool:
     which would let partial usage under-charge. A non-assistant message
     spends nothing, so its absent usage is vacuously complete.
     """
+    from langchain_core.messages import AIMessage
+
     if not isinstance(message, AIMessage):
         return True
     raw = getattr(message, "usage_metadata", None)
@@ -646,6 +653,8 @@ def response_lacks_usage_metadata(message: BaseMessage) -> bool:
     a dict missing a count — still reads as present here; the Step Execution
     judges completeness separately (``response_has_complete_usage``).
     """
+    from langchain_core.messages import AIMessage
+
     if not isinstance(message, AIMessage):
         return False
     return not isinstance(getattr(message, "usage_metadata", None), dict)

@@ -1396,251 +1396,33 @@ def collect_claim_blobs(
     return blobs
 
 
-# --- Typed record reads (tolerant) ---
+# --- Typed record reads (tolerant): single implementation ---
 #
-# Each reader takes the Effective Configuration record itself
-# (``Mapping | None``), never a status/detail wrapper, and returns a
-# best-effort value for display and operator code: a missing or malformed
-# record reads as absent, never as zero and never as a refusal. The
-# legacy-shape rules live here and nowhere else — new keys beat legacy
-# keys, ``effective_tokens`` beats raw ``tokens``, and a boolean is never
-# numeric. Recovery keeps refusing through
-# :func:`is_full_effective_configuration` / :func:`require_full_effective_configuration`
-# above; these readers do not gate on it.
+# The canonical tolerant readers live in
+# :mod:`coding_agent.workflow.effective_reads` — the light module the
+# operator read path imports directly, without the provider adapters, the
+# Skill Bundle or ``langchain``. They are re-exported here so existing
+# importers keep working against the one implementation.
 
-
-def _as_float_meter(value: object) -> float | None:
-    """``value`` as a float where it is a real number, else ``None``."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
-
-
-def _as_int_meter(value: object) -> int | None:
-    """``value`` as an int where it is a real number, else ``None``."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    return None
-
-
-def _as_usable_number(value: object) -> int | float | None:
-    """``value`` as a usable token count, or ``None`` where not numeric."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return value
-    return None
-
-
-def _workflow_section(record: Mapping[str, object] | None) -> Mapping[str, Any]:
-    """The record's ``workflow`` section, or ``{}`` where none is pinned."""
-    if isinstance(record, Mapping):
-        workflow = record.get("workflow")
-        if isinstance(workflow, Mapping):
-            return workflow
-    return {}
-
-
-def effective_ceiling(record: Mapping[str, object] | None) -> dict[str, Any]:
-    """The Attempt Ceiling from the pinned Effective Configuration (§11.2).
-
-    Reads the pinned ``workflow.ceiling`` (``cost_usd``,
-    ``effective_tokens``, ``tool_calls``, ``wall_clock_minutes`` → seconds),
-    falling back to the legacy ``workflow.limits`` shape and the pre-v4
-    ``tokens`` meter rows older releases carry; a missing or non-numeric
-    meter reads as ``None`` rather than zero so an absent ceiling is never
-    mistaken for a spent one. The canonical reader: every ceiling consumer
-    asks this question so current and legacy shapes cannot diverge again.
-    """
-    workflow = _workflow_section(record)
-    raw_ceiling: object = workflow.get("ceiling")
-    if not isinstance(raw_ceiling, Mapping):
-        raw_ceiling = workflow.get("limits")
-    limits: Mapping[str, object] = (
-        raw_ceiling if isinstance(raw_ceiling, Mapping) else {}
-    )
-    wall_minutes = _as_float_meter(limits.get("wall_clock_minutes"))
-    effective = _as_int_meter(limits.get("effective_tokens"))
-    if effective is None:
-        effective = _as_int_meter(limits.get("tokens"))
-    return {
-        "cost_usd": _as_float_meter(limits.get("cost_usd")),
-        "effective_tokens": effective,
-        "tool_calls": _as_int_meter(limits.get("tool_calls")),
-        "wall_clock_seconds": (
-            wall_minutes * 60.0 if wall_minutes is not None else None
-        ),
-    }
-
-
-def effective_steps(record: Mapping[str, object] | None) -> Mapping[str, Any]:
-    """The record's ``workflow.steps`` mapping, or ``{}`` where none is pinned."""
-    steps = _workflow_section(record).get("steps")
-    return steps if isinstance(steps, Mapping) else {}
-
-
-def effective_step_entry(
-    record: Mapping[str, object] | None, step_id: str | None
-) -> Mapping[str, Any]:
-    """The record's entry for ``step_id``, or ``{}`` where none is pinned."""
-    if not step_id:
-        return {}
-    entry = effective_steps(record).get(step_id)
-    return entry if isinstance(entry, Mapping) else {}
-
-
-def step_context_policy(
-    record: Mapping[str, object] | None, step_id: str | None
-) -> Mapping[str, Any] | None:
-    """The step's ``context_thresholds`` policy record, if configured."""
-    policy = effective_step_entry(record, step_id).get("context_thresholds")
-    return policy if isinstance(policy, Mapping) else None
-
-
-def is_operation_step(
-    record: Mapping[str, object] | None, step_id: str | None
-) -> bool:
-    """Whether ``step_id`` is an operation (non-agent) step."""
-    entry = effective_step_entry(record, step_id)
-    if not entry:
-        return False
-    if entry.get("operation") is not None:
-        return True
-    return entry.get("agent") is None
-
-
-def pinned_model_section(
-    record: Mapping[str, object] | None,
-) -> Mapping[str, Any]:
-    """The record's pinned-model section, or ``{}`` where none is pinned."""
-    if isinstance(record, Mapping):
-        pinned = record.get("pinned_model")
-        if isinstance(pinned, Mapping):
-            return pinned
-    return {}
-
-
-def pinned_context_window(
-    record: Mapping[str, object] | None,
-) -> Mapping[str, Any]:
-    """The pinned ``context_window`` triple, or ``{}`` where none is pinned."""
-    window = pinned_model_section(record).get("context_window")
-    return window if isinstance(window, Mapping) else {}
-
-
-def model_context_window_tokens(
-    record: Mapping[str, object] | None,
-) -> int | float | None:
-    """The Pinned Model's Model Context Window, or ``None`` where unpinned.
-
-    The pin's ``model_context_window_tokens`` (§16): the largest request
-    the model accepts, published as ``context_window``.
-    """
-    return _as_usable_number(
-        pinned_model_section(record).get("model_context_window_tokens")
-    )
-
-
-def pinned_context_threshold_tokens(
-    record: Mapping[str, object] | None,
-) -> int | float | None:
-    """The pinned Context Threshold, or ``None`` where none is pinned.
-
-    The ``context_window.threshold_tokens`` from the record (mirrored as
-    ``pinned_model.context_threshold_tokens``).
-    """
-    threshold: object = pinned_context_window(record).get("threshold_tokens")
-    if threshold is None:
-        threshold = pinned_model_section(record).get("context_threshold_tokens")
-    return _as_usable_number(threshold)
-
-
-def record_context_margins(
-    record: Mapping[str, object] | None,
-) -> tuple[Any, Any]:
-    """The safety margin and request overhead in force, with code defaults."""
-    from coding_agent.runtime.context_budget import code_owned_margins
-
-    default_safety, default_overhead = code_owned_margins()
-    window = pinned_context_window(record)
-    safety = _as_usable_number(window.get("safety_margin_tokens"))
-    if safety is None:
-        safety = default_safety
-    overhead = _as_usable_number(window.get("request_overhead_tokens"))
-    if overhead is None:
-        overhead = default_overhead
-    return safety, overhead
-
-
-def pin_default_usable_threshold(
-    record: Mapping[str, object] | None,
-) -> int | float | None:
-    """The pin-default Usable Threshold, or ``None`` where unpinned.
-
-    The pin's Context Threshold less the safety margin and the request
-    overhead (§16), published as ``context_threshold`` for steps without
-    their own policy. Steps with a policy resolve through
-    :func:`selected_usable_thresholds`.
-    """
-    from coding_agent.runtime.context_budget import pin_usable_threshold
-
-    threshold = pinned_context_threshold_tokens(record)
-    if threshold is None:
-        return None
-    safety, overhead = record_context_margins(record)
-    return pin_usable_threshold(threshold, safety, overhead)
-
-
-def selected_usable_thresholds(
-    record: Mapping[str, object] | None, step_id: str | None
-) -> tuple[Any, Any]:
-    """The selected and optional hard Usable Thresholds (§16 v1.2.1).
-
-    Returns ``(selected, hard_or_None)`` where ``selected`` is the current
-    agent Step Execution's soft Usable Threshold where the step configures
-    one, else its hard or the pin-default Usable Threshold. Where a step
-    configures both soft and hard thresholds, the hard Usable Threshold is
-    also returned for ``native.context_hard_usable_threshold_tokens``.
-    Threshold figures use configured tokens.
-    """
-    from coding_agent.runtime.context_budget import (
-        hard_usable_threshold,
-        select_usable_threshold,
-        soft_usable_threshold,
-    )
-
-    safety, overhead = record_context_margins(record)
-    policy = step_context_policy(record, step_id)
-    if policy is not None:
-        hard_raw = _as_usable_number(policy.get("hard_tokens"))
-        soft_raw = _as_usable_number(policy.get("soft_tokens"))
-        hard_usable = (
-            hard_usable_threshold(hard_raw, safety, overhead)
-            if hard_raw is not None
-            else None
-        )
-        soft_usable = (
-            soft_usable_threshold(soft_raw, safety, overhead)
-            if soft_raw is not None
-            else None
-        )
-        if hard_raw is not None and soft_raw is not None:
-            return (
-                select_usable_threshold(soft_usable, hard_usable, None),
-                hard_usable,
-            )
-        if hard_raw is not None:
-            return (hard_usable, None)
-        if soft_raw is not None:
-            # Defensive: validation requires hard alongside soft.
-            return (soft_usable, None)
-    return (pin_default_usable_threshold(record), None)
+from coding_agent.workflow.effective_reads import (
+    effective_ceiling,
+    effective_step_entry,
+    effective_steps,
+    is_operation_step,
+    max_parallel_subagents,
+    model_context_window_tokens,
+    pin_default_usable_threshold,
+    pinned_context_threshold_tokens,
+    pinned_context_window,
+    pinned_model_section,
+    project_profile_section,
+    record_context_margins,
+    route_round_handoff_kind,
+    round_handoff_policy,
+    round_handoff_section,
+    selected_usable_thresholds,
+    step_context_policy,
+)
 
 
 def round_handoff_section(
