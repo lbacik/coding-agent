@@ -33,7 +33,7 @@ A **Workflow** is process policy: a configured graph of Workflow Steps, its Rout
 | **Model** (inside an `agent` executor, and its Sub-agents) | Reasoning, workspace file edits, commands through the `shell` and `tests` groups | **No, never** |
 
 - **No tool given to the model mutates GitHub.** Labels, comments, assignments, reviews and pull requests are written only by the runtime. There are no GitHub read tools for the model in the first release (#280).
-- **There is no merge operation and no approval.** The never-merge rule is enforced by their absence (§10).
+- **There is no merge operation and no approval.** The never-merge rule is enforced by their absence (§10): the Worker never merges anything itself. The one exception is `enable-auto-merge` (§10.9), which asks GitHub to merge the delivery pull request once the repository's own gate (required checks, reviews) is satisfied — native auto-merge, never a Worker-side merge.
 - **No framework checkpoint.** The graph is compiled with `checkpointer=None`; the Run Ledger is the only durable authority (§13).
 - **One Worker runs exactly one Workflow** against one Target Repository and one state volume. Two scenarios are two Workflows and two Workers (#286).
 - **The Worker owns the tool loop.** The model layer is always a Pinned Model called through a provider adapter inside a loop the runtime runs. A third-party coding agent that runs its own loop is out of scope ([ADR 0023](../adr/0023-the-worker-drives-only-models-whose-tool-loop-it-owns.md)).
@@ -581,7 +581,7 @@ A Runtime Operation is deterministic code with no model call. Its results are ru
 
 ### 10.1 Catalog and preconditions
 
-The first-release catalog is closed (#285 point 7), extended by one operation for `pull-request` Workflows only by [ADR 0034](../adr/0034-a-pull-request-takes-its-base-only-through-a-runtime-merge-of-the-base-tip.md):
+The first-release catalog is closed (#285 point 7), extended by one operation for `pull-request` Workflows only by [ADR 0034](../adr/0034-a-pull-request-takes-its-base-only-through-a-runtime-merge-of-the-base-tip.md) and by the native auto-merge operation for `issue` Workflows by [ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md):
 
 | Operation | Input type | Purpose | Results |
 | --- | --- | --- | --- |
@@ -590,6 +590,7 @@ The first-release catalog is closed (#285 point 7), extended by one operation fo
 | `commit-and-push` | both | Persist the workspace as a commit and push it | `pushed` / `no-changes`, and `stale-head` in a `pull-request` Workflow; with `with.report-inherited-work: true`, also `no-changes-with-handoff` / `unavailable-revision` on a claimed Continuation with a clean tree |
 | `update-from-base` | `pull-request` | Merge the pinned Base Tip into the workspace without committing | `merged` / `conflicted` / `up-to-date` |
 | `open-pull-request` | `issue` | Open a pull request from the pushed revision | `opened` / `already-open` / `unavailable-revision` |
+| `enable-auto-merge` | `issue` | Turn on GitHub native auto-merge for the delivery pull request (§10.9) | `enabled` / `already-enabled` / `unavailable` |
 | `publish-review` | `pull-request` | Publish a review against the Input Head | `published` / `stale-head` |
 | `post-comment` | both | Post a comment on the input | `posted` |
 
@@ -665,6 +666,36 @@ It posts one comment on the input issue or pull request, with the named `documen
 - A second call while a parent is pending ends `error` ("merge already pending"); the pending parent must be consumed by `commit-and-push` first. Where the Base Tip cannot be fetched or merged for an operational reason, the operation ends `error`.
 
 **Rows:** OP-1 … OP-26, STEP-15.
+
+### 10.9 `enable-auto-merge`
+
+`issue` Workflows only ([ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md)). It turns on
+GitHub's native auto-merge for the Attempt's own delivery pull request — the open pull request from the Attempt
+branch — so GitHub merges once the repository's own gate (branch protection or rulesets: required checks, reviews)
+is satisfied. The Worker never merges anything itself; a direct merge and an approval stay out of the catalog.
+
+- **`with.method`** is `merge` / `squash` / `rebase`, default `squash`: how GitHub merges once the gate is
+  satisfied.
+- **`requires`** is supported like every other publishing operation: the evidence must hold for the pushed revision
+  being published, else the step ends `requirement-unmet` with no write.
+- **Static refusal:** `config validate` refuses the operation where the Workflow holds no non-draft
+  `open-pull-request` step, because GitHub rejects auto-merge on drafts. The runtime re-checks draft state live
+  before the write.
+- **Preconditions before the write** (after the Gate: active Claim, no withdrawal or Drift): the delivery pull
+  request exists, is open and ready, and its head still equals the pushed revision. Any miss ends **`unavailable`**
+  with no Effect Intent. "Allow auto-merge" being off in the repository, or an ineligible pull request, is likewise
+  `unavailable` — a repository setting, never an operational error. Operational failures end `error`.
+- **`enabled`:** auto-merge was turned on for the delivery pull request, through its own Effect Intent and Receipt.
+- **`already-enabled`:** the pull request already has auto-merge enabled, or is already merged — including the
+  reversal case: a human-disabled auto-merge is never re-created, so a prior `enable-auto-merge` receipt for the
+  Attempt ends `already-enabled` without a new write (§14.2, §14.3).
+- **`unavailable`:** no delivery pull request, a draft or closed one, a moved head, or the repository setting off.
+  Nothing was written and no Intent exists, so a later retry re-checks from scratch.
+- The operation crosses the code-host port like every other publication (§14.1); the auto-merge receipt adds no
+  operator-contract projection field — `delivery.pull_request` (§19) still comes only from the `open-pull-request`
+  receipt.
+
+**Rows:** OP-27, OP-28.
 
 ## 11. Limits
 
@@ -796,7 +827,7 @@ The Archive also holds the pinned instruction content: the Attempt's Effective C
 
 ### 14.1 Effect Intent and Effect Receipt
 
-**Every external write** — pushes, pull requests, reviews, comments, labels, assignments and the Claim Comment — has an **Effect Intent** and an **Effect Receipt** ([ADR 0028](../adr/0028-every-external-write-is-an-intent-settled-once.md)). This replaces the MVP's Attempt-level Delivery Intent.
+**Every external write** — pushes, pull requests, reviews, comments, labels, assignments, auto-merge enablements and the Claim Comment — has an **Effect Intent** and an **Effect Receipt** ([ADR 0028](../adr/0028-every-external-write-is-an-intent-settled-once.md)). This replaces the MVP's Attempt-level Delivery Intent.
 
 - **Key:** `(Attempt id, step, Step Execution number, write ordinal)`, carried in the write's Attempt Marker. Claim and finalisation writes, which belong to no step, use reserved key positions.
 - **Contents:** the exact rendered payload and the expected target state (the revision to push, the head a compare-and-swap expects, the addressed input).
@@ -813,7 +844,7 @@ For an intent without a receipt:
 3. if it is absent, check the operation's factual preconditions again (active Claim, no withdrawal, revision or head compare-and-swap);
 4. if they hold, perform the write once; otherwise record it **`not-performed`** with its reason.
 
-- **Reversal is not absence.** A human-closed own pull request is never re-created ([ADR 0003](../adr/0003-delivery-intent.md)'s rule, retained).
+- **Reversal is not absence.** A human-closed own pull request is never re-created ([ADR 0003](../adr/0003-delivery-intent.md)'s rule, retained). A human-disabled auto-merge is likewise a reversal: settlement that finds no `autoMergeRequest` on the pull request but a prior `enable-auto-merge` receipt for the Attempt ends `already-enabled` and never re-creates the request (§10.9).
 - **A compare-and-swap push to a pull-request head:** a remote head equal to the intended commit means landed; equal to the expected head means absent; anything else is foreign and yields `stale-head` or Drift, never a forced push.
 - **Lookups filter by the Agent Identity's numeric id** and the marker; a write by another account carrying our marker is not our receipt. Comment lookups read the full, paginated list.
 
@@ -957,7 +988,7 @@ A Continuation is a new Attempt on the same Target Issue that starts from the ex
 
 Retained from the MVP, with the Attempt id and branch of §6.3.
 
-- **The Agent Identity is the Target Repository owner's own GitHub account** ([ADR 0005](../adr/0005-agent-identity-is-the-repository-owner.md)), authenticated with a fine-grained personal access token scoped to the single Target Repository, with the Workflows permission withheld, and recognised by its **numeric account id**, resolved once at startup by `GET /user`. This is the GitHub arrangement — the only one this release runs — and it is unchanged. Where the Issue Tracker and the Code Host are separate systems there are two Agent Identities instead — a tracker account and a code-host account — with two secrets (`target.tracker.token-env`, `target.code_host.token-env`; §2.11). Each is recognised by its own numeric id on its own side, and neither identity ever writes through the other side's port ([ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)).
+- **The Agent Identity is the Target Repository owner's own GitHub account** ([ADR 0005](../adr/0005-agent-identity-is-the-repository-owner.md)), authenticated with a fine-grained personal access token scoped to the single Target Repository, with the Workflows permission withheld, and recognised by its **numeric account id**, resolved once at startup by `GET /user`. This is the GitHub arrangement — the only one this release runs — and it is unchanged. Enabling native auto-merge (§10.9) needs pull-request write access on the Agent Identity's token — the same scope `open-pull-request` already requires, for PAT and App identities alike — so no new credential is needed. Where the Issue Tracker and the Code Host are separate systems there are two Agent Identities instead — a tracker account and a code-host account — with two secrets (`target.tracker.token-env`, `target.code_host.token-env`; §2.11). Each is recognised by its own numeric id on its own side, and neither identity ever writes through the other side's port ([ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)).
 - **The identity mode is detected, not configured** (#288 point 1). At startup the Worker compares the Agent Identity's numeric id (`GET /user`) with the Target Repository owner's id (`GET /repos/{owner}/{repo}`). Equal ids are a **shared identity** (ADR 0005); different ids are a **dedicated identity** ([#11](https://github.com/lbacik/coding-agent/issues/11)). The mode decides the Selection Label actor test (§5.1). No YAML key controls it. This detection is GitHub-tracker-specific: on any other tracker there is no repository-owner identity to compare against, so the dedicated-only rule of §5.1 applies without detection.
 - **Two structural abstentions.** The Worker never edits an input's title or body, and never applies a Selection Label. The second is **enforced, not assumed:** static validation refuses an end label equal to any Workflow's Selection Label in the same file (§3), and a runtime guard keeps the Worker from ever writing its own Workflow's Selection Label. Relay (§22) leaves this abstention unchanged: it applies a distinct Relay Label, never a Selection Label, and it is same-file only. A Relay never crosses configuration files, so the residual gap below is not widened by it.
 - **Residual gap, documented rather than closed.** Under a shared identity, a second Worker running a *different* configuration file could apply an end label that is this Workflow's Selection Label, and the actor test would accept it. Keeping Selection Labels disjoint from end labels across files is the operator's responsibility, stated in [the operator guide](../ops/workflow-configuration.md). A dedicated identity closes the gap.
@@ -974,7 +1005,7 @@ The native vocabulary is producer-owned, so it changes in one producer slice, S9
 - **`attempt_id`:** `<workflow>#<N>/<n>`.
 - **`outcome.native`:** the Terminal Outcome (§15.1).
 - **`outcome.reason`:** the limit or error fact when there is one; otherwise the Workflow End with the step and Step Result that reached it.
-- **`delivery.pull_request`:** only a pull request **created** by the Attempt, from the `open-pull-request` receipt. Published reviews and comments have no field in major 1.
+- **`delivery.pull_request`:** only a pull request **created** by the Attempt, from the `open-pull-request` receipt. Published reviews and comments have no field in major 1, and the `enable-auto-merge` receipt adds none either: auto-merge changes how the delivery pull request lands, never what the Attempt delivered.
 - **`attention_required`:** `true` for `failed`, `unfinished`, `blocked`, `interrupted` (a SIGTERM-ended `shutdown` included) and `internal-failure`, and whenever an effect is unsettled or `not-performed`; `false` for `completed`, `withdrawn` and `drift`.
 - **Native phase:** the step id plus the Step Execution number.
 - **Budget:** the four meters with effective tokens, limits from the Attempt Ceiling.
@@ -1013,7 +1044,7 @@ This section replaces the MVP contract's §19 (#285 point 12).
 - Isolation of validation commands from runtime state ([ADR 0018](../adr/0018-runtime-owned-validation-authenticates-the-invocation-not-the-code.md)).
 - Allow/deny command patterns for `shell` ([ADR 0025](../adr/0025-withholding-a-shell-only-disguises-execution.md)).
 - Second-vendor adapters (a Jira Issue Tracker; further Code Hosts). The terms, authorisation, closing, input identity, credential discipline and configuration shape are decided ([ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md), §§2.11, 5.1, 6.3, 10.5, 14.1, 18); the adapters and the version 5 migration themselves are future work.
-- Approve / request-changes; merge / auto-merge.
+- Approve / request-changes; merge (direct). Native auto-merge is in the catalog (§10.9); a Worker-side merge stays out.
 - GitHub read tools for the model.
 - Comments or reviews as inputs; fork pull requests as inputs. Each needs its own trust decision.
 - `requires` beyond `run-validation: passed`.

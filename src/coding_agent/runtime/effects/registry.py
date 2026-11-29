@@ -14,6 +14,7 @@ from typing import Any
 
 from coding_agent.ledger.store import StepEffectRecord
 from coding_agent.runtime.effects.modules import (
+    AutoMergeEffect,
     CommentEffect,
     EffectModule,
     PullRequestEffect,
@@ -30,6 +31,9 @@ PUBLISH_REVIEW = ReviewEffect()
 OPEN_PULL_REQUEST = PullRequestEffect()
 """The ``open-pull-request`` Effect module (§10.5)."""
 
+ENABLE_AUTO_MERGE = AutoMergeEffect()
+"""The ``enable-auto-merge`` Effect module (§10.9)."""
+
 TERMINAL_COMMENT = TerminalCommentEffect()
 """The terminal-comment Effect module (§15.3)."""
 
@@ -37,8 +41,9 @@ STEP_EFFECT_MODULES: dict[str, EffectModule[Any]] = {
     "post-comment": POST_COMMENT,
     "publish-review": PUBLISH_REVIEW,
     "open-pull-request": OPEN_PULL_REQUEST,
+    "enable-auto-merge": ENABLE_AUTO_MERGE,
 }
-"""Each step operation that writes through an Effect module (§10.5–§10.7)."""
+"""Each step operation that writes through an Effect module (§10.5–§10.9)."""
 
 TERMINAL_EFFECT_MODULES: dict[str, EffectModule[Any]] = {
     "terminal-comment": TERMINAL_COMMENT,

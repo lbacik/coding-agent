@@ -239,6 +239,7 @@ def _step_record(step: WorkflowStep) -> dict[str, object]:
         "operation": step.operation,
         "with_body": step.with_body,
         "with_draft": step.with_draft,
+        "with_method": step.with_method,
         "with_requires": [list(pair) for pair in step.with_requires],
         "max_executions": step.max_executions,
         "limits": dict(sorted(step.limits.items())),

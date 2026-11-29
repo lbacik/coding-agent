@@ -88,7 +88,7 @@ def _sorted_required(required: frozenset[str]) -> list[str]:
 
 
 def _with_properties() -> dict[str, Any]:
-    """The shared `with` parameter shapes (body/draft/requires/report-inherited-work)."""
+    """The shared `with` parameter shapes (body/draft/method/requires/report-inherited-work)."""
     return {
         "body": {
             "type": "string",
@@ -102,6 +102,14 @@ def _with_properties() -> dict[str, Any]:
         "draft": {
             "type": "boolean",
             "description": "Open the pull request as a draft.",
+        },
+        "method": {
+            "type": "string",
+            "enum": ["merge", "squash", "rebase"],
+            "description": (
+                "How GitHub merges once the gate is satisfied "
+                "(`enable-auto-merge` only, default `squash`)."
+            ),
         },
         "report-inherited-work": {
             "type": "boolean",
@@ -625,7 +633,7 @@ def build_workflow_json_schema() -> dict[str, Any]:
     forbidden = _forbidden_results()
     assert forbidden
     assert WITH_FIELDS == frozenset(
-        {"body", "draft", "requires", "report-inherited-work"}
+        {"body", "draft", "method", "requires", "report-inherited-work"}
     )
     assert not (set(TOOL_GROUPS) & set(ALWAYS_PRESENT_TOOLS))
     route_target = _route_target_schema(allow_inherit=True)
