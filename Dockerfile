@@ -164,7 +164,17 @@ ENV PATH="/opt/agent-installer/node_modules/.bin:${PATH}"
 WORKDIR /opt/coding-agent
 COPY pyproject.toml uv.lock ./
 COPY src ./src
-RUN uv sync --frozen --no-dev
+# Compile bytecode at build time: the reference deployment mounts the root
+# filesystem read-only, so an interpreter that starts without usable `.pyc`
+# files recompiles every imported module from source on each `agentctl`
+# invocation (issue #730: `attempts list` took 13–17 s on Pi-class hardware,
+# almost all of it import time). `--compile-bytecode` covers the venv's
+# installed dependencies; the explicit `compileall` covers this project's
+# own sources, which `uv sync` installs editable (outside the venv), so the
+# venv pass alone would leave them uncompiled. Derived images (the
+# `deployment` target and downstream ones) inherit these layers.
+RUN uv sync --frozen --no-dev --compile-bytecode \
+ && /opt/coding-agent/.venv/bin/python -m compileall -q /opt/coding-agent/src
 ENV PATH="/opt/coding-agent/.venv/bin:${PATH}"
 # Operator contract CLI (issue #247, adoption step 4): the contract CLI is
 # served from /usr/local/bin/agentctl so `docker exec --user agent` reaches

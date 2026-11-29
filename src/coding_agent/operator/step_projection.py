@@ -27,7 +27,7 @@ from coding_agent.runtime.ceilings import (
     OriginCell,
     origin_cell_from_readable,
 )
-from coding_agent.workflow.effective import effective_ceiling
+from coding_agent.workflow.effective_reads import effective_ceiling
 
 if TYPE_CHECKING:
     pass

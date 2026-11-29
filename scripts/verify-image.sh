@@ -165,6 +165,25 @@ else
 fi
 rm -f /tmp/verify-base-absent.log
 
+echo "--- base image: ships usable bytecode for project sources and dependencies ---"
+# The reference deployment mounts the root filesystem read-only, so an image
+# without `.pyc` files recompiles every imported module from source on each
+# `agentctl` call (issue #730: 13–17 s `attempts list` on Pi-class hardware).
+# Inspect the finished image, not the build log: a cached build step prints
+# nothing, so the log alone can never be the acceptance proof here.
+if docker run --rm "$BASE_IMAGE_TAG" bash -c '
+    set -e
+    ls /opt/coding-agent/src/coding_agent/operator/__pycache__/snapshots.cpython-*.pyc >/dev/null
+    ls /opt/coding-agent/src/coding_agent/workflow/__pycache__/effective_reads.cpython-*.pyc >/dev/null
+    ls /opt/coding-agent/src/coding_agent/runtime/__pycache__/ceilings.cpython-*.pyc >/dev/null
+    ls /opt/coding-agent/.venv/lib/python*/site-packages/langchain_core/__pycache__/language_models.cpython-*.pyc >/dev/null
+  ' >/tmp/verify-base-bytecode.log 2>&1; then
+  pass "base ships __pycache__ for coding_agent sources and langchain_core"
+else
+  fail "base image misses compiled bytecode: $(cat /tmp/verify-base-bytecode.log)"
+fi
+rm -f /tmp/verify-base-bytecode.log
+
 echo "--- base image: the default command needs no Workflow Configuration ---"
 if docker run --rm "$BASE_IMAGE_TAG" >/tmp/verify-base-cmd.log 2>&1; then
   if grep -qi 'usage\|commands' /tmp/verify-base-cmd.log; then
@@ -257,6 +276,21 @@ assert set(toolchains['php']['package_managers']) == {'composer'}
 assert set(toolchains['node']['package_managers']) == {'pnpm', 'npm'}
 " && pass "deployment matrix publishes python 3.13 / php 8.4 / node 22 with their package managers" \
   || fail "deployment matrix missing, malformed, or off the pinned versions"
+
+echo "--- deployment image: inherits usable bytecode from the base ---"
+# The deployment image builds FROM the base, so it must carry the same
+# `__pycache__` layers (issue #730: read-only rootfs + no bytecode made
+# every `agentctl` call recompile from source).
+if docker run --rm "$IMAGE_TAG" bash -c '
+    set -e
+    ls /opt/coding-agent/src/coding_agent/operator/__pycache__/snapshots.cpython-*.pyc >/dev/null
+    ls /opt/coding-agent/.venv/lib/python*/site-packages/langchain_core/__pycache__/language_models.cpython-*.pyc >/dev/null
+  ' >/tmp/verify-bytecode.log 2>&1; then
+  pass "deployment inherits __pycache__ for coding_agent sources and langchain_core"
+else
+  fail "deployment image misses compiled bytecode: $(cat /tmp/verify-bytecode.log)"
+fi
+rm -f /tmp/verify-bytecode.log
 
 echo "--- deployment image: read-only root filesystem, volume, and /tmp ---"
 if docker run --rm --read-only --tmpfs /tmp --user 1000:1000 \

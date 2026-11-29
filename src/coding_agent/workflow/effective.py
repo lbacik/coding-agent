@@ -1405,6 +1405,7 @@ def collect_claim_blobs(
 # importers keep working against the one implementation.
 
 from coding_agent.workflow.effective_reads import (
+    _workflow_section,
     effective_ceiling,
     effective_step_entry,
     effective_steps,
@@ -1423,95 +1424,3 @@ from coding_agent.workflow.effective_reads import (
     selected_usable_thresholds,
     step_context_policy,
 )
-
-
-def round_handoff_section(
-    record: Mapping[str, object] | None,
-) -> Mapping[str, Any]:
-    """The record's ``workflow.round_handoff`` section, or ``{}`` where absent."""
-    section = _workflow_section(record).get("round_handoff")
-    return section if isinstance(section, Mapping) else {}
-
-
-def round_handoff_policy(
-    record: Mapping[str, object] | None,
-) -> tuple[str, int] | None:
-    """The pinned Pickup Label and series limit, if Round Handoff is enabled.
-
-    The ``round_handoff`` enablement section (the resolved ``pickup_label``
-    and the positive ``max_automatic_pickups`` limit). ``None`` where the
-    record pins no well-shaped section — Round Handoff stays disabled.
-    """
-    section = round_handoff_section(record)
-    if not section:
-        return None
-    pickup_label = section.get("pickup_label")
-    limit = section.get("max_automatic_pickups")
-    if not isinstance(pickup_label, str) or not pickup_label:
-        return None
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        return None
-    return pickup_label, limit
-
-
-def route_round_handoff_kind(
-    record: Mapping[str, object] | None,
-    ending_step: str | None,
-    step_result: str | None,
-) -> str | None:
-    """The taken Route's ``round_handoff`` kind, if the end publishes one."""
-    if not ending_step or not step_result:
-        return None
-    step = effective_step_entry(record, ending_step)
-    if not step:
-        return None
-    routes = step.get("routes")
-    if not isinstance(routes, Mapping):
-        return None
-    route = routes.get(step_result)
-    if not isinstance(route, Mapping):
-        return None
-    annotation = route.get("round_handoff")
-    if not isinstance(annotation, Mapping):
-        return None
-    kind = annotation.get("kind")
-    return kind if isinstance(kind, str) and kind else None
-
-
-def project_profile_section(record: Mapping[str, object] | None) -> Any:
-    """The record's raw ``project_profile`` section, or ``None`` where absent.
-
-    Returns the section untouched so the caller keeps the existing
-    missing/malformed semantics: absent reads as "profile from the Target
-    Repository", while a malformed section stays the caller's refusal.
-    """
-    if not isinstance(record, Mapping):
-        return None
-    return record.get("project_profile")
-
-
-def max_parallel_subagents(record: Mapping[str, object] | None) -> int:
-    """The Attempt's ``max_parallel_subagents`` (§2.1, §8, ADR 0020).
-
-    Reads ``workflow.max_parallel_subagents`` from the record where present
-    (falling back to the legacy ``workflow.limits.max_parallel_subagents``
-    rows older releases carry), else the contract default of 2. A missing,
-    non-integer or ``< 1`` value falls back to 2: the strict parser refuses
-    such files before any Attempt runs (C-CFG-4), so a fallback here only
-    covers scripted tests and older records.
-    """
-    from coding_agent.workflow.schema import DEFAULT_MAX_PARALLEL_SUBAGENTS
-
-    if record is None:
-        return DEFAULT_MAX_PARALLEL_SUBAGENTS
-    workflow = _workflow_section(record)
-    if not workflow:
-        return DEFAULT_MAX_PARALLEL_SUBAGENTS
-    value: object = workflow.get("max_parallel_subagents")
-    if value is None:
-        limits = workflow.get("limits")
-        if isinstance(limits, Mapping):
-            value = limits.get("max_parallel_subagents")
-    if isinstance(value, bool) or type(value) is not int or value < 1:
-        return DEFAULT_MAX_PARALLEL_SUBAGENTS
-    return value
