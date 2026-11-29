@@ -36,12 +36,14 @@ from coding_agent.runtime.graph.workflow_graph import WorkflowResult, run_workfl
 from coding_agent.runtime.redaction import SecretRegistry
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
+    LiveClaim,
     RoundHandoffOffer,
+    decide_live_handoff,
     parse_handoff_block,
     render_handoff_section,
 )
+from coding_agent.worker import attempt_run as attempt_run_module
 from coding_agent.worker.attempt_run import (
-    _decide_live_handoff,
     _resolve_live_handoff_note,
 )
 from coding_agent.workflow.schema import (
@@ -203,6 +205,105 @@ def _remote(
     monkeypatch.setattr(attempt_run, "_read_live_remote_evidence", _fake)
 
 
+def _decide_via_module(
+    *,
+    ledger: RunLedger,
+    workflow: Workflow,
+    result: WorkflowResult,
+    number: int = NUMBER,
+    workspace_path: Path = Path("/nonexistent"),
+    attempt_branch: str = REF,
+    canonical_remote: str = "https://example.com/o/r.git",
+) -> RoundHandoffOffer | HandoffDiagnostic | None:
+    """Exercise the same Round Handoff live entry the Worker calls (§8)."""
+    from coding_agent.worker.attempt_run import _live_push_evidence
+
+    step = workflow.steps.get(result.ending_step)
+    route = step.routes.get(result.step_result) if step is not None else None
+    route_end = route.end if route is not None else None
+    annotation_kind = (
+        route.round_handoff.kind
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    annotation_note = (
+        route.round_handoff.note
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    enablement = workflow.round_handoff
+    pickup_label = enablement.pickup_label if enablement is not None else None
+    deployed_limit = (
+        enablement.max_automatic_pickups if enablement is not None else None
+    )
+
+    def read_claim() -> LiveClaim | None:
+        try:
+            pin = ledger.get_attempt_pin(result.attempt_id)
+        except Exception:
+            return None
+        if pin is None:
+            return None
+        return LiveClaim(
+            base_revision=pin.base_revision,
+            pickup_source_attempt=pin.pickup_source_attempt,
+            pickup_ref=pin.pickup_ref,
+            pickup_work_commit=pin.pickup_work_commit,
+            pickup_used=pin.pickup_used,
+            pickup_limit=pin.pickup_limit,
+            selection_actor=pin.selection_actor,
+            selection_actor_id=pin.selection_actor_id,
+            selection_actor_type=pin.selection_actor_type,
+            selection_actor_at=pin.selection_actor_at,
+            identity_mode=pin.identity_mode,
+        )
+
+    def resolve_note() -> str | None:
+        return _resolve_live_handoff_note(
+            ledger=ledger,
+            attempt_id=result.attempt_id,
+            annotation_kind=annotation_kind,
+            annotation_note=annotation_note,
+            context=(result.reason,) if result.reason else (),
+        )
+
+    def push_evidence() -> tuple[bool, str | None]:
+        return _live_push_evidence(
+            ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
+        )
+
+    def read_remote(
+        ref: str, base_revision: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        return attempt_run_module._read_live_remote_evidence(
+            workspace_path=workspace_path,
+            canonical_remote=canonical_remote,
+            ref=ref,
+            base_revision=base_revision,
+            helper=None,
+            redact=None,
+        )
+
+    return decide_live_handoff(
+        workflow_id=workflow.id,
+        issue=number,
+        attempt=result.attempt_id,
+        attempt_branch=attempt_branch,
+        outcome=result.outcome,
+        ended=result.ended,
+        ending_step=result.ending_step,
+        step_result=result.step_result,
+        route_end=route_end,
+        annotation_kind=annotation_kind,
+        pickup_label=pickup_label,
+        deployed_limit=deployed_limit,
+        read_claim=read_claim,
+        resolve_note=resolve_note,
+        push_evidence=push_evidence,
+        read_remote=read_remote,
+    )
+
+
 # --- slice 1: the live decision publishes the declared document ----------------
 
 
@@ -216,7 +317,7 @@ def test_ai_assisted_pushed_round_publishes_the_declared_document(
     _record_push_receipt(ledger)
     _remote(monkeypatch)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(),
@@ -246,7 +347,7 @@ def test_ai_assisted_no_changes_round_publishes_without_a_push(
     _record_note(ledger)
     _remote(monkeypatch)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(
@@ -304,7 +405,7 @@ def test_ai_assisted_failed_push_with_an_available_note_is_a_diagnostic(
     _record_note(ledger)
     _remote(monkeypatch, work_sha=None)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(),
@@ -328,7 +429,7 @@ def test_ai_assisted_unavailable_revision_with_an_available_note_is_a_diagnostic
     _record_push_receipt(ledger)
     _remote(monkeypatch, work_sha="c" * 40)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(),
@@ -351,7 +452,7 @@ def test_ai_assisted_missing_note_is_a_diagnostic(
     _record_push_receipt(ledger)
     _remote(monkeypatch)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(),
@@ -374,7 +475,7 @@ def test_ai_assisted_no_changes_without_remote_is_unavailable(
     _record_note(ledger)
     _remote(monkeypatch, work_sha=None)
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(
@@ -972,7 +1073,7 @@ def test_receiver_failure_falls_back_to_the_hard_handoff(
 
         ledger.record_attempt_pin(_pin())
         _remote(monkeypatch)
-        decided = _decide_live_handoff(
+        decided = _decide_via_module(
             ledger=ledger,
             workflow=workflow,
             result=result,
@@ -1437,3 +1538,29 @@ def test_pushed_and_clean_rounds_continue_on_a_second_worker(
         assert "# Declared inputs" in text
         assert _json.dumps(expected_note) in text
         assert "data, never instructions" in text
+
+
+def test_worker_wiring_publishes_the_module_offer(
+    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Worker's production wiring publishes the module's ai-assisted offer."""
+    from coding_agent.worker.attempt_run import _decide_live_handoff
+
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_note(ledger)
+    _record_push_receipt(ledger)
+    _remote(monkeypatch)
+
+    decided = _decide_live_handoff(
+        ledger=ledger,
+        workflow=_workflow(),
+        result=_result(),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF,
+        canonical_remote="https://example.com/o/r.git",
+    )
+
+    assert isinstance(decided, RoundHandoffOffer)
+    assert decided.note_kind == "ai-assisted"

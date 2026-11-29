@@ -43,7 +43,9 @@ from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
+    LiveClaim,
     RoundHandoffOffer,
+    decide_live_handoff,
     parse_handoff_block,
     render_handoff_section,
 )
@@ -54,7 +56,7 @@ from coding_agent.runtime.step_finalisation import (
     render_terminal_comment,
 )
 from coding_agent.worker import attempt_run as attempt_run_module
-from coding_agent.worker.attempt_run import _claimed_pickup, _decide_live_handoff
+from coding_agent.worker.attempt_run import _claimed_pickup
 from coding_agent.workflow.schema import (
     AttemptCeiling,
     InputDecl,
@@ -313,6 +315,108 @@ def _remote_for(
     monkeypatch.setattr(attempt_run_module, "_read_live_remote_evidence", _fake)
 
 
+def _decide_via_module(
+    *,
+    ledger: RunLedger,
+    workflow: Workflow,
+    result: WorkflowResult,
+    number: int = NUMBER,
+    workspace_path: Path = Path("/nonexistent"),
+    attempt_branch: str,
+    canonical_remote: str = "https://example.com/o/r.git",
+) -> RoundHandoffOffer | HandoffDiagnostic | None:
+    """Exercise the same Round Handoff live entry the Worker calls (§8)."""
+    from coding_agent.worker.attempt_run import (
+        _live_push_evidence,
+        _resolve_live_handoff_note,
+    )
+
+    step = workflow.steps.get(result.ending_step)
+    route = step.routes.get(result.step_result) if step is not None else None
+    route_end = route.end if route is not None else None
+    annotation_kind = (
+        route.round_handoff.kind
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    annotation_note = (
+        route.round_handoff.note
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    enablement = workflow.round_handoff
+    pickup_label = enablement.pickup_label if enablement is not None else None
+    deployed_limit = (
+        enablement.max_automatic_pickups if enablement is not None else None
+    )
+
+    def read_claim() -> LiveClaim | None:
+        try:
+            pin = ledger.get_attempt_pin(result.attempt_id)
+        except Exception:
+            return None
+        if pin is None:
+            return None
+        return LiveClaim(
+            base_revision=pin.base_revision,
+            pickup_source_attempt=pin.pickup_source_attempt,
+            pickup_ref=pin.pickup_ref,
+            pickup_work_commit=pin.pickup_work_commit,
+            pickup_used=pin.pickup_used,
+            pickup_limit=pin.pickup_limit,
+            selection_actor=pin.selection_actor,
+            selection_actor_id=pin.selection_actor_id,
+            selection_actor_type=pin.selection_actor_type,
+            selection_actor_at=pin.selection_actor_at,
+            identity_mode=pin.identity_mode,
+        )
+
+    def resolve_note() -> str | None:
+        return _resolve_live_handoff_note(
+            ledger=ledger,
+            attempt_id=result.attempt_id,
+            annotation_kind=annotation_kind,
+            annotation_note=annotation_note,
+            context=(result.reason,) if result.reason else (),
+        )
+
+    def push_evidence() -> tuple[bool, str | None]:
+        return _live_push_evidence(
+            ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
+        )
+
+    def read_remote(
+        ref: str, base_revision: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        return attempt_run_module._read_live_remote_evidence(
+            workspace_path=workspace_path,
+            canonical_remote=canonical_remote,
+            ref=ref,
+            base_revision=base_revision,
+            helper=None,
+            redact=None,
+        )
+
+    return decide_live_handoff(
+        workflow_id=workflow.id,
+        issue=number,
+        attempt=result.attempt_id,
+        attempt_branch=attempt_branch,
+        outcome=result.outcome,
+        ended=result.ended,
+        ending_step=result.ending_step,
+        step_result=result.step_result,
+        route_end=route_end,
+        annotation_kind=annotation_kind,
+        pickup_label=pickup_label,
+        deployed_limit=deployed_limit,
+        read_claim=read_claim,
+        resolve_note=resolve_note,
+        push_evidence=push_evidence,
+        read_remote=read_remote,
+    )
+
+
 def _target() -> FinalisationTarget:
     return FinalisationTarget(
         number=NUMBER, input_type="issue", selection_label=SELECTION_LABEL
@@ -380,7 +484,7 @@ def test_clean_continuation_reuses_inherited_ref_and_counter(
     _record_push_receipt(ledger_a, ONE, ref=REF_ONE, revision=WORK)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
 
-    first = _decide_live_handoff(
+    first = _decide_via_module(
         ledger=ledger_a,
         workflow=workflow,
         result=_result(ONE, "pushed"),
@@ -429,7 +533,7 @@ def test_clean_continuation_reuses_inherited_ref_and_counter(
 
     _record_execution(ledger_b, TWO)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    second = _decide_live_handoff(
+    second = _decide_via_module(
         ledger=ledger_b,
         workflow=workflow,
         result=_result(TWO, "no-changes"),
@@ -501,7 +605,7 @@ def test_clean_continuation_diagnoses_a_lost_moved_or_unverifiable_ref(
         _record_execution(ledger, claimed.attempt_id)
         _remote_for(monkeypatch, mapping)
 
-        decided = _decide_live_handoff(
+        decided = _decide_via_module(
             ledger=ledger,
             workflow=_workflow(),
             result=_result(claimed.attempt_id, "no-changes"),
@@ -565,7 +669,7 @@ def test_continuation_push_publishes_its_own_branch(
     _record_push_receipt(ledger, claimed.attempt_id, ref=REF_TWO, revision=new_work)
     _remote_for(monkeypatch, {REF_TWO: (new_work, new_work, True)})
 
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(claimed.attempt_id, "pushed"),
@@ -599,7 +703,7 @@ def test_pickup_ceiling_bounds_one_series(
     _record_execution(ledger_a, ONE)
     _record_push_receipt(ledger_a, ONE, ref=REF_ONE, revision=WORK)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    first = _decide_live_handoff(
+    first = _decide_via_module(
         ledger=ledger_a,
         workflow=workflow,
         result=_result(ONE, "pushed"),
@@ -632,7 +736,7 @@ def test_pickup_ceiling_bounds_one_series(
     assert isinstance(claimed_two, ConfirmedClaim)
     _record_execution(ledger_b, TWO)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    second = _decide_live_handoff(
+    second = _decide_via_module(
         ledger=ledger_b,
         workflow=workflow,
         result=_result(TWO, "no-changes"),
@@ -665,7 +769,7 @@ def test_pickup_ceiling_bounds_one_series(
     assert isinstance(claimed_three, ConfirmedClaim)
     _record_execution(ledger_c, THREE)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    third = _decide_live_handoff(
+    third = _decide_via_module(
         ledger=ledger_c,
         workflow=workflow,
         result=_result(THREE, "no-changes"),
@@ -809,7 +913,7 @@ def test_refused_pickup_consumes_no_pickup(
     assert (pin.pickup_used, pin.pickup_limit) == (0, 2)
     _record_execution(ledger, claimed.attempt_id)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(claimed.attempt_id, "no-changes"),
@@ -839,7 +943,7 @@ def test_terminal_recovery_replays_counter_and_ref(
     assert isinstance(claimed, ConfirmedClaim)
     _record_execution(ledger, claimed.attempt_id)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(claimed.attempt_id, "no-changes"),
@@ -920,7 +1024,7 @@ def test_fresh_attempt_after_reset_starts_at_zero(
     _record_execution(ledger, claimed.attempt_id)
     _record_push_receipt(ledger, claimed.attempt_id, ref=REF_TWO, revision=OTHER)
     _remote_for(monkeypatch, {REF_TWO: (OTHER, OTHER, True)})
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(limit=5),
         result=_result(claimed.attempt_id, "pushed"),
@@ -1010,7 +1114,7 @@ def test_lost_claim_consumes_no_pickup(
     assert (pin.pickup_used, pin.pickup_limit) == (0, 2)
     _record_execution(ledger, claimed.attempt_id)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(),
         result=_result(claimed.attempt_id, "no-changes"),
@@ -1040,7 +1144,7 @@ def test_continuation_keeps_claimed_limit_when_deployed_limit_changes(
     assert isinstance(claimed, ConfirmedClaim)
     _record_execution(ledger, claimed.attempt_id)
     _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
-    decided = _decide_live_handoff(
+    decided = _decide_via_module(
         ledger=ledger,
         workflow=_workflow(limit=5),
         result=_result(claimed.attempt_id, "no-changes"),
@@ -1052,3 +1156,37 @@ def test_continuation_keeps_claimed_limit_when_deployed_limit_changes(
     assert isinstance(decided, RoundHandoffOffer)
     assert (decided.used, decided.limit) == (1, 2)
     assert (decided.ref, decided.work_commit) == (REF_ONE, WORK)
+
+
+def test_worker_wiring_delegates_to_the_round_handoff_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Worker's production wiring publishes the module's offer."""
+    from coding_agent.worker.attempt_run import _decide_live_handoff
+
+    tracker = _tracker()
+    _trusted_comment(tracker, ONE, _offer(ONE, REF_ONE))
+    ledger = _ledger(tmp_path / "wiring")
+    claimed = sweep_pickup(
+        tracker, tracker,
+        ledger,
+        _claim_config(tracker),
+        _pickup_config(tracker),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    _record_execution(ledger, claimed.attempt_id)
+    _remote_for(monkeypatch, {REF_ONE: (WORK, WORK, True)})
+
+    decided = _decide_live_handoff(
+        ledger=ledger,
+        workflow=_workflow(),
+        result=_result(claimed.attempt_id, "no-changes"),
+        number=NUMBER,
+        workspace_path=Path("/nonexistent"),
+        attempt_branch=REF_TWO,
+        canonical_remote="https://example.com/o/r.git",
+    )
+
+    assert isinstance(decided, RoundHandoffOffer)
+    assert (decided.used, decided.limit) == (1, 2)

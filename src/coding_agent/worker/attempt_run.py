@@ -48,10 +48,10 @@ from coding_agent.runtime.redaction import (
 )
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
+    LiveClaim,
     RoundHandoffOffer,
     SummaryInput,
-    build_live_preparation,
-    decide_handoff,
+    decide_live_handoff,
     hard_handoff_note,
     truncate_note,
 )
@@ -752,148 +752,99 @@ def _decide_live_handoff(
     helper: GitCredentialHelper | None = None,
     redact: Redactable = None,
 ) -> RoundHandoffOffer | HandoffDiagnostic | None:
-    """Decide the live round: offer, diagnostic, or no handoff at all (§8).
+    """Decide the live round through the Round Handoff module (§8).
 
-    ``None`` off the publishing path — Round Handoff disabled, a
-    non-``unfinished`` outcome, or a taken end carrying no publishing
-    annotation — so the Attempt keeps its ordinary terminal path. Otherwise
-    the note, the push receipt and the remote read-back become one
-    preparation for :func:`decide_handoff`, which diagnoses whatever the
-    round failed to publish.
-
-    A Continuation ending on a publishing ``no-changes`` Route reuses the
-    claimed offer's named ref where the remote still serves it at exactly
-    the workspace HEAD (which must be the claimed work commit) with the
-    recorded Base Revision verifiable in its history — no new commit and no
-    new remote branch. Any other Continuation publishes its own Attempt
-    branch. Every Continuation offer carries the claimed ``used + 1`` under
-    the claimed limit; a fresh Attempt starts at zero under the deployed
-    limit.
+    Production wiring only: extracts the taken Route and enablement facts,
+    builds the lazy Git and Run Ledger accessors — keeping all network,
+    checkout and credential handling outside the module — and calls
+    :func:`round_handoff.decide_live_handoff` unconditionally. The module
+    owns eligibility, the counter, ref selection and diagnostic
+    interpretation; this wrapper performs none of its own.
     """
-    enablement = workflow.round_handoff
-    if enablement is None:
-        return None
-    if not (result.ended and result.outcome == "unfinished"):
-        return None
     step = workflow.steps.get(result.ending_step)
     route = step.routes.get(result.step_result) if step is not None else None
-    annotation = (
-        route.round_handoff
-        if route is not None and route.end == "unfinished"
+    route_end = route.end if route is not None else None
+    annotation_kind = (
+        route.round_handoff.kind
+        if route is not None and route.round_handoff is not None
         else None
     )
-    if annotation is None or annotation.kind not in ("ai-assisted", "hard"):
-        return None
-    note = _resolve_live_handoff_note(
-        ledger=ledger,
-        attempt_id=result.attempt_id,
-        annotation_kind=annotation.kind,
-        annotation_note=annotation.note,
-        context=(result.reason,) if result.reason else (),
+    annotation_note = (
+        route.round_handoff.note
+        if route is not None and route.round_handoff is not None
+        else None
     )
-    pin = None
-    try:
-        pin = ledger.get_attempt_pin(result.attempt_id)
-    except Exception:
-        pin = None
-    base_revision = pin.base_revision if pin is not None else None
-    claimed = _claimed_pickup(pin)
-    if claimed is not None:
-        used = claimed.used + 1
-        limit = claimed.limit
-    else:
-        used = 0
-        limit = enablement.max_automatic_pickups
-    push_landed, landed_revision = _live_push_evidence(
-        ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
+    enablement = workflow.round_handoff
+    pickup_label = enablement.pickup_label if enablement is not None else None
+    deployed_limit = (
+        enablement.max_automatic_pickups if enablement is not None else None
     )
-    ref = attempt_branch
-    if claimed is not None and result.step_result == "no-changes":
-        # A clean Continuation publishes without a push: where the remote
-        # still serves the claimed offer's named ref at exactly the
-        # workspace HEAD — the claimed work commit — the round reuses that
-        # ref instead of the unpushed Attempt branch. Anything else falls
-        # through to the Attempt branch read-back, which diagnoses the
-        # round as unavailable-revision.
-        work_commit, remote_sha, ancestor = _read_live_remote_evidence(
+
+    def read_claim() -> LiveClaim | None:
+        try:
+            pin = ledger.get_attempt_pin(result.attempt_id)
+        except Exception:
+            return None
+        if pin is None:
+            return None
+        return LiveClaim(
+            base_revision=pin.base_revision,
+            pickup_source_attempt=pin.pickup_source_attempt,
+            pickup_ref=pin.pickup_ref,
+            pickup_work_commit=pin.pickup_work_commit,
+            pickup_used=pin.pickup_used,
+            pickup_limit=pin.pickup_limit,
+            selection_actor=pin.selection_actor,
+            selection_actor_id=pin.selection_actor_id,
+            selection_actor_type=pin.selection_actor_type,
+            selection_actor_at=pin.selection_actor_at,
+            identity_mode=pin.identity_mode,
+        )
+
+    def resolve_note() -> str | None:
+        return _resolve_live_handoff_note(
+            ledger=ledger,
+            attempt_id=result.attempt_id,
+            annotation_kind=annotation_kind,
+            annotation_note=annotation_note,
+            context=(result.reason,) if result.reason else (),
+        )
+
+    def push_evidence() -> tuple[bool, str | None]:
+        return _live_push_evidence(
+            ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
+        )
+
+    def read_remote(
+        ref: str, base_revision: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        return _read_live_remote_evidence(
             workspace_path=workspace_path,
             canonical_remote=canonical_remote,
-            ref=claimed.ref,
+            ref=ref,
             base_revision=base_revision,
             helper=helper,
             redact=redact,
         )
-        if (
-            work_commit is not None
-            and work_commit == claimed.work_commit
-            and remote_sha == work_commit
-            and ancestor
-        ):
-            ref = claimed.ref
-        else:
-            work_commit, remote_sha, ancestor = _read_live_remote_evidence(
-                workspace_path=workspace_path,
-                canonical_remote=canonical_remote,
-                ref=attempt_branch,
-                base_revision=base_revision,
-                helper=helper,
-                redact=redact,
-            )
-    else:
-        work_commit, remote_sha, ancestor = _read_live_remote_evidence(
-            workspace_path=workspace_path,
-            canonical_remote=canonical_remote,
-            ref=attempt_branch,
-            base_revision=base_revision,
-            helper=helper,
-            redact=redact,
-        )
-    if (
-        remote_sha is not None
-        and work_commit is not None
-        and remote_sha == work_commit
-    ):
-        push_landed = True
-        landed_revision = landed_revision or remote_sha
-    if result.step_result == "no-changes":
-        # A clean tree publishes without a push: the remote verification
-        # below is the publication, so no push receipt is required. A ref
-        # the remote cannot serve still diagnoses as unavailable-revision
-        # rather than failed-push.
-        push_landed = True
-    remote_verified = (
-        work_commit is not None
-        and base_revision is not None
-        and remote_sha == work_commit
-        and ancestor
-    )
-    preparation = build_live_preparation(
+
+    return decide_live_handoff(
         workflow_id=workflow.id,
         issue=number,
         attempt=result.attempt_id,
+        attempt_branch=attempt_branch,
         outcome=result.outcome,
+        ended=result.ended,
         ending_step=result.ending_step,
         step_result=result.step_result,
-        pickup_label=enablement.pickup_label,
-        limit=limit,
-        annotation_kind=annotation.kind,
-        note_text=note,
-        work_commit=work_commit,
-        ref=ref,
-        base_revision=base_revision,
-        push_landed=push_landed,
-        remote_verified=remote_verified,
-        landed_revision=landed_revision,
-        selection_actor=pin.selection_actor if pin is not None else None,
-        selection_actor_id=pin.selection_actor_id if pin is not None else None,
-        selection_actor_type=pin.selection_actor_type if pin is not None else None,
-        selection_actor_at=pin.selection_actor_at if pin is not None else None,
-        identity_mode=pin.identity_mode if pin is not None else None,
-        used=used,
+        route_end=route_end,
+        annotation_kind=annotation_kind,
+        pickup_label=pickup_label,
+        deployed_limit=deployed_limit,
+        read_claim=read_claim,
+        resolve_note=resolve_note,
+        push_evidence=push_evidence,
+        read_remote=read_remote,
     )
-    if preparation is None:
-        return None
-    return decide_handoff(preparation)
 
 
 def _finalise_live_attempt(

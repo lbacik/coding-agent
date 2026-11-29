@@ -25,7 +25,7 @@ module never touches the network or the git checkout itself.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 ROUND_HANDOFF_RECORD_VERSION = 1
@@ -416,6 +416,185 @@ def decide_handoff(
         selection_actor_at=preparation.selection_actor_at or "",
         identity_mode=preparation.identity_mode or "",
     )
+
+
+@dataclass(frozen=True)
+class LiveClaim:
+    """The Claim facts the live decision reads lazily (§8, §17).
+
+    A snapshot of the Attempt pin the caller supplies through a lazy
+    accessor: the Base Revision the work builds on, the five claimed-pickup
+    facts where a pickup Claim carries them, and the portable selection and
+    identity actor evidence. ``None`` from the accessor means no pin could
+    be read — a fresh Attempt with no authorisation evidence.
+    """
+
+    base_revision: str | None = None
+    pickup_source_attempt: str | None = None
+    pickup_ref: str | None = None
+    pickup_work_commit: str | None = None
+    pickup_used: int | None = None
+    pickup_limit: int | None = None
+    selection_actor: str | None = None
+    selection_actor_id: int | None = None
+    selection_actor_type: str | None = None
+    selection_actor_at: str | None = None
+    identity_mode: str | None = None
+
+
+def _live_claimed(claim: LiveClaim | None) -> LiveClaim | None:
+    """The claimed offer's facts, or ``None`` for a fresh series (§17).
+
+    A relayed Attempt records only its relay source, so it starts a fresh
+    series at zero; only a pickup Claim carrying all five facts counts as
+    a Continuation.
+    """
+    if claim is None:
+        return None
+    if (
+        not claim.pickup_source_attempt
+        or not claim.pickup_ref
+        or not claim.pickup_work_commit
+        or claim.pickup_used is None
+        or claim.pickup_limit is None
+    ):
+        return None
+    return claim
+
+
+def decide_live_handoff(
+    *,
+    workflow_id: str,
+    issue: int,
+    attempt: str,
+    attempt_branch: str,
+    outcome: str,
+    ended: bool,
+    ending_step: str,
+    step_result: str,
+    route_end: str | None,
+    annotation_kind: str | None,
+    pickup_label: str | None,
+    deployed_limit: int | None,
+    read_claim: Callable[[], LiveClaim | None],
+    resolve_note: Callable[[], str | None],
+    push_evidence: Callable[[], tuple[bool, str | None]],
+    read_remote: Callable[[str, str | None], tuple[str | None, str | None, bool]],
+) -> RoundHandoffOffer | HandoffDiagnostic | None:
+    """Decide the live round from the taken Route through the outcome (§8).
+
+    The one live entry the Worker calls unconditionally: enablement facts
+    (``pickup_label``/``deployed_limit``), taken-Route facts (``outcome``,
+    ``ended``, ``ending_step``, ``step_result``, ``route_end``,
+    ``annotation_kind``) and lazy Git and Run Ledger evidence. Off the
+    publishing path — disabled, not ended, a non-``unfinished`` outcome, a
+    missing Route, a non-publishing Route end, or an annotation kind outside
+    the two publishing kinds — returns ``None`` without invoking any
+    evidence accessor, so the Attempt keeps its ordinary terminal path with
+    no remote ref lookup. On the publishing path resolves the note,
+    computes the counter, selects the ref, interprets push and remote
+    evidence, and returns either an offer (possibly exhausted) or one of
+    the closed diagnostics. Recorded outcomes and diagnostic precedence are
+    unchanged; only ownership moves here from the Worker.
+    """
+    if pickup_label is None or deployed_limit is None:
+        return None
+    if not (ended and outcome == "unfinished"):
+        return None
+    if route_end != "unfinished":
+        return None
+    if annotation_kind not in ("ai-assisted", "hard"):
+        return None
+    note_text = resolve_note()
+    claim = read_claim()
+    base_revision = claim.base_revision if claim is not None else None
+    claimed = _live_claimed(claim)
+    if claimed is not None:
+        used = claimed.pickup_used + 1 if claimed.pickup_used is not None else 0
+        limit = claimed.pickup_limit if claimed.pickup_limit is not None else deployed_limit
+    else:
+        used = 0
+        limit = deployed_limit
+    push_landed, landed_revision = push_evidence()
+    ref = attempt_branch
+    work_commit: str | None
+    remote_sha: str | None
+    ancestor: bool
+    if claimed is not None and step_result == "no-changes":
+        # A clean Continuation publishes without a push: where the remote
+        # still serves the claimed offer's named ref at exactly the
+        # workspace HEAD — the claimed work commit — the round reuses that
+        # ref instead of the unpushed Attempt branch. Anything else falls
+        # through to the Attempt branch read-back, which diagnoses the
+        # round as unavailable-revision.
+        assert claimed.pickup_ref is not None
+        assert claimed.pickup_work_commit is not None
+        work_commit, remote_sha, ancestor = read_remote(
+            claimed.pickup_ref, base_revision
+        )
+        if (
+            work_commit is not None
+            and work_commit == claimed.pickup_work_commit
+            and remote_sha == work_commit
+            and ancestor
+        ):
+            ref = claimed.pickup_ref
+        else:
+            work_commit, remote_sha, ancestor = read_remote(
+                attempt_branch, base_revision
+            )
+    else:
+        work_commit, remote_sha, ancestor = read_remote(
+            attempt_branch, base_revision
+        )
+    if (
+        remote_sha is not None
+        and work_commit is not None
+        and remote_sha == work_commit
+    ):
+        push_landed = True
+        landed_revision = landed_revision or remote_sha
+    if step_result == "no-changes":
+        # A clean tree publishes without a push: the remote verification
+        # below is the publication, so no push receipt is required. A ref
+        # the remote cannot serve still diagnoses as unavailable-revision
+        # rather than failed-push.
+        push_landed = True
+    remote_verified = (
+        work_commit is not None
+        and base_revision is not None
+        and remote_sha == work_commit
+        and ancestor
+    )
+    preparation = build_live_preparation(
+        workflow_id=workflow_id,
+        issue=issue,
+        attempt=attempt,
+        outcome=outcome,
+        ending_step=ending_step,
+        step_result=step_result,
+        pickup_label=pickup_label,
+        limit=limit,
+        annotation_kind=annotation_kind,
+        note_text=note_text,
+        work_commit=work_commit,
+        ref=ref,
+        base_revision=base_revision,
+        push_landed=push_landed,
+        remote_verified=remote_verified,
+        landed_revision=landed_revision,
+        selection_actor=claim.selection_actor if claim is not None else None,
+        selection_actor_id=claim.selection_actor_id if claim is not None else None,
+        selection_actor_type=claim.selection_actor_type
+        if claim is not None
+        else None,
+        selection_actor_at=claim.selection_actor_at if claim is not None else None,
+        identity_mode=claim.identity_mode if claim is not None else None,
+        used=used,
+    )
+    if preparation is None:
+        return None
+    return decide_handoff(preparation)
 
 
 def _landed_suffix(preparation: HandoffPreparation) -> str:

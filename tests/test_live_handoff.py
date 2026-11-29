@@ -21,8 +21,10 @@ from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
     HandoffDiagnostic,
+    LiveClaim,
     RoundHandoffOffer,
     build_live_preparation,
+    decide_live_handoff,
 )
 from coding_agent.worker.attempt_run import (
     _decide_live_handoff,
@@ -183,6 +185,109 @@ def _remote(
     monkeypatch.setattr(attempt_run, "_read_live_remote_evidence", _fake)
 
 
+def _claim_from_ledger(ledger: RunLedger) -> LiveClaim | None:
+    try:
+        pin = ledger.get_attempt_pin(ATTEMPT)
+    except Exception:
+        return None
+    if pin is None:
+        return None
+    return LiveClaim(
+        base_revision=pin.base_revision,
+        pickup_source_attempt=pin.pickup_source_attempt,
+        pickup_ref=pin.pickup_ref,
+        pickup_work_commit=pin.pickup_work_commit,
+        pickup_used=pin.pickup_used,
+        pickup_limit=pin.pickup_limit,
+        selection_actor=pin.selection_actor,
+        selection_actor_id=pin.selection_actor_id,
+        selection_actor_type=pin.selection_actor_type,
+        selection_actor_at=pin.selection_actor_at,
+        identity_mode=pin.identity_mode,
+    )
+
+
+def _decide_via_module(
+    ledger: RunLedger,
+    workflow: Workflow,
+    result: WorkflowResult,
+    *,
+    number: int = NUMBER,
+    attempt_branch: str = REF,
+    work_sha: str | None = WORK,
+    ancestor: bool = True,
+    calls: dict[str, int] | None = None,
+) -> RoundHandoffOffer | HandoffDiagnostic | None:
+    """Exercise the same live entry the Worker calls (§8)."""
+    step = workflow.steps.get(result.ending_step)
+    route = step.routes.get(result.step_result) if step is not None else None
+    route_end = route.end if route is not None else None
+    annotation_kind = (
+        route.round_handoff.kind
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    annotation_note = (
+        route.round_handoff.note
+        if route is not None and route.round_handoff is not None
+        else None
+    )
+    enablement = workflow.round_handoff
+    pickup_label = enablement.pickup_label if enablement is not None else None
+    deployed_limit = (
+        enablement.max_automatic_pickups if enablement is not None else None
+    )
+
+    def read_claim() -> LiveClaim | None:
+        if calls is not None:
+            calls["claim"] = calls.get("claim", 0) + 1
+        return _claim_from_ledger(ledger)
+
+    def resolve_note() -> str | None:
+        if calls is not None:
+            calls["note"] = calls.get("note", 0) + 1
+        return _resolve_live_handoff_note(
+            ledger=ledger,
+            attempt_id=ATTEMPT,
+            annotation_kind=annotation_kind,
+            annotation_note=annotation_note,
+            context=(result.reason,) if result.reason else (),
+        )
+
+    def push_evidence() -> tuple[bool, str | None]:
+        if calls is not None:
+            calls["push"] = calls.get("push", 0) + 1
+        return _live_push_evidence(
+            ledger=ledger, attempt_id=ATTEMPT, ref=attempt_branch
+        )
+
+    def read_remote(
+        ref: str, base_revision: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        if calls is not None:
+            calls["remote"] = calls.get("remote", 0) + 1
+        return WORK, work_sha, ancestor
+
+    return decide_live_handoff(
+        workflow_id=workflow.id,
+        issue=number,
+        attempt=result.attempt_id,
+        attempt_branch=attempt_branch,
+        outcome=result.outcome,
+        ended=result.ended,
+        ending_step=result.ending_step,
+        step_result=result.step_result,
+        route_end=route_end,
+        annotation_kind=annotation_kind,
+        pickup_label=pickup_label,
+        deployed_limit=deployed_limit,
+        read_claim=read_claim,
+        resolve_note=resolve_note,
+        push_evidence=push_evidence,
+        read_remote=read_remote,
+    )
+
+
 # --- the pure preparation constructor --------------------------------------------------
 
 
@@ -328,13 +433,176 @@ def test_no_receipt_is_no_push_evidence(ledger: RunLedger) -> None:
     )
 
 
-# --- the live decision ---------------------------------------------------------------------------
+# --- the live decision through the Round Handoff interface ------------------------------------
 
 
-def test_live_decision_offers_a_verified_hard_round(
+def test_live_decision_offers_a_verified_hard_round(ledger: RunLedger) -> None:
+    """The happy path carries the exact label and the pinned evidence."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+    _record_push_receipt(ledger)
+
+    decided = _decide_via_module(
+        ledger, _workflow(), _result(),
+    )
+
+    assert isinstance(decided, RoundHandoffOffer)
+    assert decided.pickup_label == PICKUP_LABEL
+    assert (decided.work_commit, decided.base_revision) == (WORK, BASE)
+    assert decided.selection_actor_id == 123
+
+
+def test_live_decision_stays_ordinary_off_the_path(ledger: RunLedger) -> None:
+    """Disabled, unannotated and non-unfinished rounds stay ordinary."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+    _record_push_receipt(ledger)
+
+    for workflow, result in [
+        (_workflow(enable_handoff=False), _result()),
+        (_workflow(kind=None), _result()),
+        (
+            _workflow(),
+            _result(outcome="completed", ending_step="work", step_result="done"),
+        ),
+    ]:
+        calls: dict[str, int] = {}
+        assert (
+            _decide_via_module(ledger, workflow, result, calls=calls) is None
+        )
+        assert calls == {}, calls
+
+
+def test_live_decision_off_path_invokes_no_evidence_accessors() -> None:
+    """An ending that cannot publish follows its ordinary path with no lookup."""
+
+    def _boom() -> Any:
+        raise AssertionError("evidence must not be read off the publishing path")
+
+    def _boom_remote(ref: str, base: str | None) -> Any:
+        raise AssertionError("remote must not be read off the publishing path")
+
+    workflow = _workflow(enable_handoff=False)
+    step = workflow.steps.get("publish")
+    assert step is not None
+    route = step.routes.get("pushed")
+    assert route is not None
+    decided = decide_live_handoff(
+        workflow_id=workflow.id,
+        issue=NUMBER,
+        attempt=ATTEMPT,
+        attempt_branch=REF,
+        outcome="unfinished",
+        ended=True,
+        ending_step="publish",
+        step_result="pushed",
+        route_end=route.end,
+        annotation_kind=(
+            route.round_handoff.kind if route.round_handoff is not None else None
+        ),
+        pickup_label=None,
+        deployed_limit=None,
+        read_claim=_boom,
+        resolve_note=_boom,
+        push_evidence=_boom,
+        read_remote=_boom_remote,
+    )
+    assert decided is None
+
+
+def test_live_decision_diagnoses_a_failed_push(ledger: RunLedger) -> None:
+    """No receipt and no remote commit is a failed push with no pickup."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+
+    decided = _decide_via_module(
+        ledger, _workflow(), _result(), work_sha=None,
+    )
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "failed-push"
+
+
+def test_live_decision_serving_remote_covers_a_missing_receipt(
+    ledger: RunLedger,
+) -> None:
+    """A no-changes round the remote already serves still publishes."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+
+    decided = _decide_via_module(
+        ledger, _workflow(), _result(step_result="pushed"),
+    )
+
+    assert isinstance(decided, RoundHandoffOffer)
+
+
+def test_live_decision_diagnoses_a_missing_note(ledger: RunLedger) -> None:
+    """An unresolvable note document is a missing-note diagnostic."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_push_receipt(ledger)
+
+    decided = _decide_via_module(
+        ledger,
+        _workflow(kind="ai-assisted", note="note.ready.document"),
+        _result(),
+    )
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "missing-note"
+
+
+def test_live_decision_diagnoses_an_unavailable_revision(ledger: RunLedger) -> None:
+    """A remote serving another sha leaves an unavailable-revision diagnostic."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+    _record_push_receipt(ledger)
+
+    decided = _decide_via_module(
+        ledger, _workflow(), _result(), work_sha="c" * 40,
+    )
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "unavailable-revision"
+
+
+def test_live_decision_without_a_pin_has_no_authorisation(ledger: RunLedger) -> None:
+    """No Claim pin is missing authorisation, with ordinary labels."""
+    _open(ledger)
+    _record_execution(ledger)
+    _record_push_receipt(ledger)
+
+    decided = _decide_via_module(ledger, _workflow(), _result())
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "missing-authorisation"
+
+
+def test_live_decision_refuses_a_rebased_base(ledger: RunLedger) -> None:
+    """A Base Revision outside the work history is unavailable."""
+    _open(ledger)
+    ledger.record_attempt_pin(_pin())
+    _record_execution(ledger)
+    _record_push_receipt(ledger)
+
+    decided = _decide_via_module(
+        ledger, _workflow(), _result(), ancestor=False,
+    )
+
+    assert isinstance(decided, HandoffDiagnostic)
+    assert decided.reason == "unavailable-revision"
+
+
+def test_worker_wiring_offers_a_verified_hard_round(
     ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The happy path carries the exact label and the pinned evidence."""
+    """The Worker's production wiring publishes the module's offer."""
     _open(ledger)
     ledger.record_attempt_pin(_pin())
     _record_execution(ledger)
@@ -353,19 +621,23 @@ def test_live_decision_offers_a_verified_hard_round(
 
     assert isinstance(decided, RoundHandoffOffer)
     assert decided.pickup_label == PICKUP_LABEL
-    assert (decided.work_commit, decided.base_revision) == (WORK, BASE)
-    assert decided.selection_actor_id == 123
 
 
-def test_live_decision_stays_ordinary_off_the_path(
+def test_worker_wiring_stays_ordinary_without_a_remote_lookup(
     ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Disabled, unannotated and non-unfinished rounds stay ordinary."""
+    """Off-path finalisation performs no remote ref lookup."""
+    from coding_agent.worker import attempt_run as worker_attempt_run
+
     _open(ledger)
     ledger.record_attempt_pin(_pin())
     _record_execution(ledger)
     _record_push_receipt(ledger)
-    _remote(monkeypatch)
+
+    def _boom(**kwargs: Any) -> tuple[str | None, str | None, bool]:
+        raise AssertionError("no remote lookup off the publishing path")
+
+    monkeypatch.setattr(worker_attempt_run, "_read_live_remote_evidence", _boom)
 
     assert (
         _decide_live_handoff(
@@ -379,169 +651,6 @@ def test_live_decision_stays_ordinary_off_the_path(
         )
         is None
     )
-    assert (
-        _decide_live_handoff(
-            ledger=ledger,
-            workflow=_workflow(kind=None),
-            result=_result(),
-            number=NUMBER,
-            workspace_path=Path("/nonexistent"),
-            attempt_branch=REF,
-            canonical_remote="https://example.com/o/r.git",
-        )
-        is None
-    )
-    assert (
-        _decide_live_handoff(
-            ledger=ledger,
-            workflow=_workflow(),
-            result=_result(outcome="completed", ending_step="work", step_result="done"),
-            number=NUMBER,
-            workspace_path=Path("/nonexistent"),
-            attempt_branch=REF,
-            canonical_remote="https://example.com/o/r.git",
-        )
-        is None
-    )
-
-
-def test_live_decision_diagnoses_a_failed_push(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No receipt and no remote commit is a failed push with no pickup."""
-    _open(ledger)
-    ledger.record_attempt_pin(_pin())
-    _record_execution(ledger)
-    _remote(monkeypatch, work_sha=None)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(),
-        result=_result(),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, HandoffDiagnostic)
-    assert decided.reason == "failed-push"
-
-
-def test_live_decision_serving_remote_covers_a_missing_receipt(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A no-changes round the remote already serves still publishes."""
-    _open(ledger)
-    ledger.record_attempt_pin(_pin())
-    _record_execution(ledger)
-    _remote(monkeypatch)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(),
-        result=_result(step_result="pushed"),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, RoundHandoffOffer)
-
-
-def test_live_decision_diagnoses_a_missing_note(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An unresolvable note document is a missing-note diagnostic."""
-    _open(ledger)
-    ledger.record_attempt_pin(_pin())
-    _record_push_receipt(ledger)
-    _remote(monkeypatch)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(kind="ai-assisted", note="note.ready.document"),
-        result=_result(),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, HandoffDiagnostic)
-    assert decided.reason == "missing-note"
-
-
-def test_live_decision_diagnoses_an_unavailable_revision(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A remote serving another sha leaves an unavailable-revision diagnostic."""
-    _open(ledger)
-    ledger.record_attempt_pin(_pin())
-    _record_execution(ledger)
-    _record_push_receipt(ledger)
-    _remote(monkeypatch, work_sha="c" * 40)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(),
-        result=_result(),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, HandoffDiagnostic)
-    assert decided.reason == "unavailable-revision"
-
-
-def test_live_decision_without_a_pin_has_no_authorisation(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No Claim pin is missing authorisation, with ordinary labels."""
-    _open(ledger)
-    _record_execution(ledger)
-    _record_push_receipt(ledger)
-    _remote(monkeypatch)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(),
-        result=_result(),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, HandoffDiagnostic)
-    assert decided.reason == "missing-authorisation"
-
-
-def test_live_decision_refuses_a_rebased_base(
-    ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Base Revision outside the work history is unavailable."""
-    _open(ledger)
-    ledger.record_attempt_pin(_pin())
-    _record_execution(ledger)
-    _record_push_receipt(ledger)
-    _remote(monkeypatch, ancestor=False)
-
-    decided = _decide_live_handoff(
-        ledger=ledger,
-        workflow=_workflow(),
-        result=_result(),
-        number=NUMBER,
-        workspace_path=Path("/nonexistent"),
-        attempt_branch=REF,
-        canonical_remote="https://example.com/o/r.git",
-    )
-
-    assert isinstance(decided, HandoffDiagnostic)
-    assert decided.reason == "unavailable-revision"
 
 
 # --- the git read-back -------------------------------------------------------------------------------
