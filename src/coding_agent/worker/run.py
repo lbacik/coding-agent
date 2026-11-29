@@ -26,6 +26,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -88,6 +89,7 @@ from coding_agent.worker.halt_policy import (
     HALT_RECOVERY_WRITE_FAILURE,
     MAX_CONSECUTIVE_FAILURES,
     HaltPolicy,
+    HaltVerdict,
 )
 from coding_agent.worker.volume import MIN_FREE_BYTES, volume_free_bytes
 from coding_agent.workflow.effective import (
@@ -584,6 +586,725 @@ def checkpoint_or_ignore(ledger: RunLedger) -> None:
         pass
 
 
+class _PollSweepDecision(Enum):
+    """How one poll-loop branch handler ends its sweep."""
+
+    NEXT = "next"
+    CONTINUE = "continue"
+
+
+@dataclass
+class _PollState:
+    """Mutable poll-loop state shared by the iteration handlers.
+
+    Inputs mirror :func:`_poll_loop` parameters; the rest is the
+    sweep bookkeeping the loop body used to hold as locals.
+    """
+
+    inputs: InputPort
+    code_host: CodeHostPort
+    ledger: RunLedger
+    loop_config: WorkerLoopConfig
+    run_one_attempt: Callable[[ConfirmedClaim], WorkflowResult]
+    sleep: Callable[[float], None]
+    max_sweeps: int | None
+    max_attempts: int | None
+    free_bytes: Callable[[Path], int]
+    minimum_free_bytes: int
+    halt_policy: HaltPolicy
+    attempts_finished: int
+    sweeps: int
+    poll_interval: float
+    commands_reconciled: bool
+    ready_signaled: bool
+    idle_announced: bool
+    live_view: LiveView | None
+    volume: Path = None  # type: ignore[assignment]
+    claimed: ConfirmedClaim | ReleasedClaim | None = None
+    halt: HaltVerdict | None = None
+    result: WorkflowResult = None  # type: ignore[assignment]
+    reason: str = None  # type: ignore[assignment]
+
+
+def _poll_try_reconcile(state: _PollState) -> bool:
+    """Resolve leftover ``accepted`` commands; False where it failed."""
+    try:
+        state.ledger.reconcile_accepted_commands()
+    except Exception as exc:
+        print(
+            f"run: command reconciliation failed ({exc}); retrying below",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _poll_sync_readiness(state: _PollState) -> None:
+    """Report ``recovering`` or mark readiness on the live view (§4.1).
+
+    Runs before any selection and again once a sweep settles unfinished
+    Attempts, so the first Claim of this process never precedes the
+    ``ready`` event. Readiness — a state other than ``starting`` — is
+    reached only after recovery: while an unfinished Attempt remains
+    the listener answers ``recovering``. After the one ``ready`` event
+    this is a no-op and normal Attempts never touch it again.
+    """
+    if state.live_view is None or state.ready_signaled:
+        return
+    if state.ledger.has_unfinished_attempt():
+        state.live_view.set_recovering(True)
+        return
+    state.live_view.set_ready()
+    try:
+        state.ledger.emit_contract_event(
+            process_started_at=state.live_view.process_started_at_iso(),
+            event_type=EVENT_READY,
+            text="ready",
+        )
+    except Exception as exc:
+        print(f"run: could not emit ready ({exc})", file=sys.stderr)
+    state.ready_signaled = True
+
+
+def _poll_check_shutdown(state: _PollState) -> _PollSweepDecision | int:
+    """Halt at once where a shutdown was requested."""
+    from coding_agent.runtime.shutdown import is_shutdown_requested
+    if is_shutdown_requested():
+        return 0
+    return _PollSweepDecision.NEXT
+
+
+def _poll_reconcile_commands(state: _PollState) -> _PollSweepDecision | int:
+    """Resolve leftover ``accepted`` commands before the first Claim boundary."""
+    if not state.commands_reconciled:
+        state.commands_reconciled = _poll_try_reconcile(state)
+    return _PollSweepDecision.NEXT
+
+
+def _poll_check_sweep_bound(state: _PollState) -> _PollSweepDecision | int:
+    """Stop the loop where the test sweep bound was reached."""
+    if state.max_sweeps is not None and state.sweeps >= state.max_sweeps:
+        return 0
+    return _PollSweepDecision.NEXT
+
+
+def _poll_begin_sweep(state: _PollState) -> _PollSweepDecision | int:
+    """Sync readiness, then resolve the volume this sweep measures."""
+    _poll_sync_readiness(state)
+    state.volume = state.ledger.path.parent
+    return _PollSweepDecision.NEXT
+
+
+def _poll_handle_low_volume(state: _PollState) -> _PollSweepDecision | int:
+    """Idle the sweep where free space is below threshold."""
+    if _volume_free_or_zero(state.volume, state.free_bytes) < state.minimum_free_bytes:
+        # Below the free-space threshold the Attempt does not start. No
+        # Claim is opened, so nothing is written to the ledger file; the
+        # sweep sleeps like an idle one and selects again, in case space
+        # is freed.
+        print(
+            f"run: volume {state.volume} is low on free space; "
+            "not starting an Attempt",
+            file=sys.stderr,
+        )
+        state.sweeps += 1
+        if state.max_sweeps is not None and state.sweeps >= state.max_sweeps:
+            return 0
+        if _sleep_or_shutdown(state.sleep, state.poll_interval):
+            return 0
+        return _PollSweepDecision.CONTINUE
+    return _PollSweepDecision.NEXT
+
+
+def _poll_handle_unfinished_attempts(state: _PollState) -> _PollSweepDecision | int:
+    """Settle unfinished Attempts before any selection."""
+    if state.ledger.has_unfinished_attempt():
+        # Startup recovery, retried every sweep until nothing is
+        # unfinished (§4.1, §16.1): settle unconfirmed Claims and
+        # unfinished Attempts before any selection. Selection below
+        # still selects nothing while one remains. A restart retries
+        # from the settled ledger state.
+        try:
+            summary = recover_unfinished_step_attempts(
+                inputs=state.inputs,
+                code_host=state.code_host,
+                ledger=state.ledger,
+                workflow=state.loop_config.workflow,
+            )
+        except LegacyAttemptRefused as exc:
+            print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_LEGACY_ATTEMPT,
+                detail=f"recovery refused ({exc}); halting",
+            )
+            return 1
+        except MalformedAttemptRefused as exc:
+            print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_MALFORMED_ATTEMPT,
+                detail=f"recovery refused ({exc}); halting",
+            )
+            return 1
+        except PinnedConfigurationRefused as exc:
+            print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_RECOVERY_REFUSED,
+                detail=f"recovery refused ({exc}); halting",
+            )
+            return 1
+        except ArchiveRecoveryRefused as exc:
+            print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_RECOVERY_REFUSED,
+                detail=f"recovery refused ({exc}); halting",
+            )
+            return 1
+        except CredentialFailure as exc:
+            print(
+                f"run: credential failure during recovery ({exc}); halting",
+                file=sys.stderr,
+            )
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_CREDENTIAL_FAILURE,
+                detail=f"credential failure during recovery ({exc}); halting",
+            )
+            return 1
+        except (
+            HostFailure,
+            RateLimitExhausted,
+            PermissionRefusal,
+            StepTrackerError,
+            GitFailure,
+            OSError,
+        ) as exc:
+            # A failed recovery write is retried on the next poll
+            # cycle; three consecutive counted failures halt the
+            # Worker with a non-zero exit, recovery writes sharing
+            # the counter with infrastructure-class failures (§4.4).
+            state.halt = state.halt_policy.record_recovery_write_failure()
+            if state.halt is not None:
+                print(
+                    "run: three consecutive recovery write failures; halting",
+                    file=sys.stderr,
+                )
+                _record_loop_halt(
+                    state.ledger,
+                    reason=state.halt.reason,
+                    detail=state.halt.detail,
+                )
+                return 1
+            print(
+                f"run: recovery write failed ({exc}); retrying on the "
+                "next poll cycle",
+                file=sys.stderr,
+            )
+            state.sweeps += 1
+            if state.max_sweeps is not None and state.sweeps >= state.max_sweeps:
+                return 0
+            if _sleep_or_shutdown(state.sleep, state.poll_interval):
+                return 0
+            return _PollSweepDecision.CONTINUE
+        state.halt_policy.record_recovery_settled()
+        for attempt_id in summary.settled:
+            print(f"run: recovery settled {attempt_id}", file=sys.stderr)
+        for attempt_id in summary.pending:
+            print(
+                f"run: {attempt_id} belongs to another Workflow; "
+                "intake stays closed",
+                file=sys.stderr,
+            )
+        # Recovery may have settled the last unfinished Attempt: sync
+        # readiness before any selection, so the first Claim never
+        # precedes the ``ready`` event.
+        _poll_sync_readiness(state)
+    return _PollSweepDecision.NEXT
+
+
+def _poll_select_and_claim(state: _PollState) -> _PollSweepDecision | int:
+    """Select the next input and open a Claim on it."""
+    # A pending ``next issue N`` priority is tried first at this Claim
+    # boundary, under the same guards as normal selection, and settles
+    # there (operator contract §8.3). Intake closed opens no Claim and
+    # leaves the priority ``accepted`` for the next boundary.
+    priority = state.ledger.pending_next_command()
+    try:
+        state.claimed = sweep_and_claim(
+            state.inputs,
+            state.code_host,
+            state.ledger,
+            state.loop_config.claim_config,
+            priority=priority,
+            merge_base_resolver=state.loop_config.merge_base_resolver,
+            pickup=state.loop_config.pickup_config,
+            relay=state.loop_config.relay_config,
+            relay_diagnose=_print_relay_diagnostic,
+        )
+    except CredentialFailure as exc:
+        print(
+            "run: credential failure during selection; halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_CREDENTIAL_FAILURE,
+            detail=f"credential failure during selection ({exc}); halting",
+        )
+        return 1
+    except (
+        HostFailure,
+        RateLimitExhausted,
+        PermissionRefusal,
+        StepTrackerError,
+        GitFailure,
+        OSError,
+    ) as exc:
+        if state.ledger.has_unfinished_attempt():
+            # The failure came mid-Claim, after the Attempt opened:
+            # intake is closed until it is settled, so retrying would
+            # idle forever with nothing said. Halt and leave it to
+            # restart recovery (§16.1).
+            print(
+                f"run: claim interrupted ({exc}); an open Attempt needs "
+                "recovery; halting",
+                file=sys.stderr,
+            )
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_CLAIM_INTERRUPTED,
+                detail=(
+                    f"claim interrupted ({exc}); an open Attempt needs "
+                    "recovery; halting"
+                ),
+            )
+            return 1
+        # Other adapter errors (a 404, a 5xx) are a failed sweep, not a
+        # crash: the Worker sleeps and selects again (§4.2).
+        print(f"run: selection failed ({exc}); retrying", file=sys.stderr)
+        state.sweeps += 1
+        if state.max_sweeps is not None and state.sweeps >= state.max_sweeps:
+            return 0
+        if _sleep_or_shutdown(state.sleep, state.poll_interval):
+            return 0
+        return _PollSweepDecision.CONTINUE
+    return _PollSweepDecision.NEXT
+
+
+def _poll_handle_idle(state: _PollState) -> _PollSweepDecision | int:
+    """Sleep through an idle sweep with nothing claimed."""
+    from coding_agent.operator.runlog import print_line
+    state.sweeps += 1
+    if state.claimed is None or isinstance(state.claimed, ReleasedClaim):
+        # Idle: nothing selectable, or a lost Claim race that released.
+        # The Worker sleeps for the poll interval. The container log
+        # notes the transition into idle once, not every poll.
+        if not state.idle_announced:
+            print_line("run: no ready issue")
+            state.idle_announced = True
+        if state.max_sweeps is not None and state.sweeps >= state.max_sweeps:
+            return 0
+        if _sleep_or_shutdown(state.sleep, state.poll_interval):
+            return 0
+        return _PollSweepDecision.CONTINUE
+    return _PollSweepDecision.NEXT
+
+
+def _poll_note_selection(state: _PollState) -> _PollSweepDecision | int:
+    """Record a fresh selection before the Attempt runs."""
+    from coding_agent.operator.runlog import print_line
+    assert isinstance(state.claimed, ConfirmedClaim)
+    print_line(f"run: selected issue {state.claimed.input_number}")
+    state.idle_announced = False
+    if state.live_view is not None:
+        # The Claim boundary confirmed this Attempt: publish the
+        # native id, input and title now, so ``status`` names the phase
+        # and a fresh activity time from here until finalization.
+        state.live_view.set_claim(
+            state.claimed.attempt_id, state.claimed.input_number, state.claimed.pin.title
+        )
+    return _PollSweepDecision.NEXT
+
+
+def _poll_attempt_credential_failure(state: _PollState, exc: CredentialFailure) -> int | None:
+    """End the claimed Attempt on a credential failure; always halts."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    print(
+        f"run: credential failure in {state.claimed.attempt_id} ({exc}); halting",
+        file=sys.stderr,
+    )
+    # The Attempt is recorded ``interrupted`` / ``credential-failure``
+    # without terminal writes and left unfinished — not finalized —
+    # so restart recovery finishes its terminal writes after the
+    # credential is fixed (REC-17).
+    finish_attempt(
+        inputs=state.inputs,
+        code_host=state.code_host,
+        ledger=state.ledger,
+        attempt_id=state.claimed.attempt_id,
+        target=FinalisationTarget(
+            number=state.claimed.input_number,
+            input_type=state.loop_config.claim_config.input_type,
+            selection_label=state.loop_config.claim_config.selection_label,
+        ),
+        decision=CredentialFailed(),
+        end_labels_for=dict(state.loop_config.workflow.outcomes),
+    )
+    _record_loop_halt(
+        state.ledger,
+        reason=HALT_CREDENTIAL_FAILURE,
+        detail=(
+            f"credential failure in {state.claimed.attempt_id} ({exc}); halting"
+        ),
+    )
+    return 1
+
+
+def _poll_attempt_transient_failure(state: _PollState, exc: Exception) -> int | None:
+    """End the claimed Attempt on a transient host failure."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    # An infrastructure-class failure that escaped the Attempt: git,
+    # the GitHub API (including a failed live terminal write, whose
+    # recorded outcome the next cycle's recovery finishes, §14.4),
+    # or setup — the Attempt's workspace or transcript could not be
+    # prepared (§4.4). It ends through the finalisation entry point
+    # as ``internal-failure`` (§15.2), so the terminal writes are
+    # performed best-effort; where finalisation itself fails the
+    # Attempt stays recorded and unfinished for the next cycle's
+    # recovery pass (§16.1).
+    print(
+        f"run: infrastructure failure in {state.claimed.attempt_id} ({exc})",
+        file=sys.stderr,
+    )
+    infra_reason = f"{INFRASTRUCTURE_PREFIX}: {_failure_class(exc)} {exc}"
+    try:
+        finish_attempt(
+            inputs=state.inputs,
+            code_host=state.code_host,
+            ledger=state.ledger,
+            attempt_id=state.claimed.attempt_id,
+            target=FinalisationTarget(
+                number=state.claimed.input_number,
+                input_type=state.loop_config.claim_config.input_type,
+                selection_label=state.loop_config.claim_config.selection_label,
+            ),
+            decision=InternalFailure(reason=infra_reason),
+            end_labels_for=dict(state.loop_config.workflow.outcomes),
+        )
+    except CredentialFailure as cred_exc:
+        print(
+            f"run: credential failure during finalisation of "
+            f"{state.claimed.attempt_id} ({cred_exc}); halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_CREDENTIAL_FAILURE,
+            detail=(
+                "credential failure during finalisation of "
+                f"{state.claimed.attempt_id} ({cred_exc}); halting"
+            ),
+        )
+        return 1
+    except (
+        HostFailure,
+        RateLimitExhausted,
+        PermissionRefusal,
+        StepTrackerError,
+        GitFailure,
+        OSError,
+        UnsettledEffectsError,
+    ) as fin_exc:
+        # Best-effort finalisation failed: the Attempt stays recorded
+        # and unfinished, and the next cycle's recovery pass finishes
+        # it from the recorded row.
+        print(
+            f"run: finalisation failed for {state.claimed.attempt_id} "
+            f"({fin_exc}); leaving it for recovery",
+            file=sys.stderr,
+        )
+    if state.live_view is not None:
+        state.live_view.clear_attempt()
+    state.reason = f"{INFRASTRUCTURE_PREFIX}: {_failure_class(exc)}"
+    return None
+
+
+def _poll_attempt_profile_unavailable(state: _PollState, exc: ProfileUnavailable) -> int | None:
+    """End the claimed Attempt where the contract cannot be pinned; always halts."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    # A validating Workflow whose contract cannot be pinned at the
+    # Attempt's start commit: the Attempt ends ``internal-failure``
+    # through the normal finalisation path, and the Worker halts —
+    # the cause belongs to the repository, so retrying would fail
+    # every Attempt the same way (§4.4, ADR 0037). No exception
+    # escapes: the Attempt is finished, never left open.
+    print(
+        f"run: profile unavailable in {state.claimed.attempt_id} "
+        f"({exc.reason}); halting",
+        file=sys.stderr,
+    )
+    try:
+        finish_attempt(
+            inputs=state.inputs,
+            code_host=state.code_host,
+            ledger=state.ledger,
+            attempt_id=state.claimed.attempt_id,
+            target=FinalisationTarget(
+                number=state.claimed.input_number,
+                input_type=state.loop_config.claim_config.input_type,
+                selection_label=state.loop_config.claim_config.selection_label,
+            ),
+            decision=InternalFailure(reason=exc.reason),
+            end_labels_for=dict(state.loop_config.workflow.outcomes),
+        )
+    except CredentialFailure as cred_exc:
+        print(
+            f"run: credential failure during finalisation of "
+            f"{state.claimed.attempt_id} ({cred_exc}); halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_CREDENTIAL_FAILURE,
+            detail=(
+                "credential failure during finalisation of "
+                f"{state.claimed.attempt_id} ({cred_exc}); halting"
+            ),
+        )
+        return 1
+    except (
+        HostFailure,
+        RateLimitExhausted,
+        PermissionRefusal,
+        StepTrackerError,
+        GitFailure,
+        OSError,
+        UnsettledEffectsError,
+    ) as fin_exc:
+        # Best-effort finalisation failed: the Attempt stays recorded
+        # and unfinished, and the next cycle's recovery pass finishes
+        # it from the recorded row — the halt below still stops the
+        # retry loop.
+        print(
+            f"run: finalisation failed for {state.claimed.attempt_id} "
+            f"({fin_exc}); leaving it for recovery",
+            file=sys.stderr,
+        )
+    if state.live_view is not None:
+        state.live_view.clear_attempt()
+    _record_loop_halt(
+        state.ledger,
+        reason=HALT_PROFILE_UNAVAILABLE,
+        detail=(
+            f"profile unavailable in {state.claimed.attempt_id} "
+            f"({exc.reason}); halting"
+        ),
+    )
+    return 1
+
+
+def _poll_attempt_unexpected_error(state: _PollState, exc: Exception) -> int | None:
+    """End the claimed Attempt on an unexpected error."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    # Any other escaped exception after the Claim: this Attempt ends
+    # ``internal-failure`` through finalisation and the Worker keeps
+    # polling. It counts toward the halt-after-three bound under the
+    # ``unexpected`` failure class (§4.4). BaseExceptions
+    # (KeyboardInterrupt, SystemExit) still propagate.
+    print(
+        f"run: unexpected failure in {state.claimed.attempt_id} "
+        f"({exc!r}); ending internal-failure",
+        file=sys.stderr,
+    )
+    try:
+        finish_attempt(
+            inputs=state.inputs,
+            code_host=state.code_host,
+            ledger=state.ledger,
+            attempt_id=state.claimed.attempt_id,
+            target=FinalisationTarget(
+                number=state.claimed.input_number,
+                input_type=state.loop_config.claim_config.input_type,
+                selection_label=state.loop_config.claim_config.selection_label,
+            ),
+            decision=InternalFailure(
+                reason=f"{INFRASTRUCTURE_PREFIX}: unexpected {exc}"
+            ),
+            end_labels_for=dict(state.loop_config.workflow.outcomes),
+        )
+    except CredentialFailure as cred_exc:
+        print(
+            f"run: credential failure during finalisation of "
+            f"{state.claimed.attempt_id} ({cred_exc}); halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_CREDENTIAL_FAILURE,
+            detail=(
+                "credential failure during finalisation of "
+                f"{state.claimed.attempt_id} ({cred_exc}); halting"
+            ),
+        )
+        return 1
+    except (
+        HostFailure,
+        RateLimitExhausted,
+        PermissionRefusal,
+        StepTrackerError,
+        GitFailure,
+        OSError,
+        UnsettledEffectsError,
+    ) as fin_exc:
+        # Best-effort finalisation failed: the Attempt stays recorded
+        # and unfinished, and the next cycle's recovery pass finishes
+        # it from the recorded row.
+        print(
+            f"run: finalisation failed for {state.claimed.attempt_id} "
+            f"({fin_exc}); leaving it for recovery",
+            file=sys.stderr,
+        )
+    if state.live_view is not None:
+        state.live_view.clear_attempt()
+    state.reason = f"{INFRASTRUCTURE_PREFIX}: unexpected"
+    return None
+
+
+def _poll_run_attempt(state: _PollState) -> _PollSweepDecision | int:
+    """Run the claimed Attempt to its recorded Terminal Outcome."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    try:
+        state.result = state.run_one_attempt(state.claimed)
+    except CredentialFailure as exc:
+        if (handled := _poll_attempt_credential_failure(state, exc)) is not None:
+            return handled
+    except (
+        HostFailure,
+        RateLimitExhausted,
+        PermissionRefusal,
+        StepTrackerError,
+        UnsettledEffectsError,
+        GitFailure,
+        OSError,
+    ) as exc:
+        if (handled := _poll_attempt_transient_failure(state, exc)) is not None:
+            return handled
+    except ProfileUnavailable as exc:
+        if (handled := _poll_attempt_profile_unavailable(state, exc)) is not None:
+            return handled
+    except Exception as exc:
+        if (handled := _poll_attempt_unexpected_error(state, exc)) is not None:
+            return handled
+    else:
+        _finalize(state.ledger, state.claimed.attempt_id)
+        if state.live_view is not None:
+            state.live_view.clear_attempt()
+        stored = state.ledger.get_outcome(state.claimed.attempt_id)
+        state.reason = stored.reason if stored is not None else state.result.reason
+    state.attempts_finished += 1
+    return _PollSweepDecision.NEXT
+
+
+def _poll_handle_attempt_outcome(state: _PollState) -> _PollSweepDecision | int:
+    """Apply halt policy to a finished Attempt's outcome."""
+    assert isinstance(state.claimed, ConfirmedClaim)
+    if is_credential_reason(state.reason):
+        # Halts at once with a non-zero exit — the outcome is already
+        # recorded and finalization above is what keeps a restart from
+        # looping.
+        print(
+            f"run: credential failure in {state.claimed.attempt_id}; halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_CREDENTIAL_FAILURE,
+            detail=(
+                f"credential failure in {state.claimed.attempt_id} "
+                f"({state.reason}); halting"
+            ),
+        )
+        return 1
+    if is_pin_violation_reason(state.reason):
+        # A pin violation halts at once with a non-zero exit, as a
+        # Credential Failure does (§16.3): the outcome is already
+        # recorded and finalised above, and recovery finishes the
+        # terminal writes after the operator re-pins. The Workflow
+        # never routes it — it would repeat in every Attempt.
+        print(
+            f"run: pin violation in {state.claimed.attempt_id} ({state.reason}); halting",
+            file=sys.stderr,
+        )
+        _record_loop_halt(
+            state.ledger,
+            reason=HALT_PIN_VIOLATION,
+            detail=(
+                f"pin violation in {state.claimed.attempt_id} "
+                f"({state.reason}); halting"
+            ),
+        )
+        return 1
+    # A routed provider-failure ``error`` counts as an
+    # infrastructure-class failure of class ``provider`` whatever End
+    # the Workflow routed to (§4.4): the Terminal Outcome stays the
+    # routed one, only the counter sees the provider class. The marker
+    # lives in the Attempt's recorded Step Execution facts, so this
+    # holds on the live path and after a restart.
+    halt_reason = state.reason
+    if not is_infrastructure_reason(
+        state.reason
+    ) and attempt_had_provider_failure(state.ledger, state.claimed.attempt_id):
+        halt_reason = f"{INFRASTRUCTURE_PREFIX}: provider"
+    if is_infrastructure_reason(halt_reason):
+        state.halt = state.halt_policy.record_infrastructure_failure(halt_reason)
+        if state.halt is not None:
+            # Only after the third Attempt is finalised — the Attempt
+            # above either finished through the finalisation entry
+            # point or was left recorded and unfinished for recovery.
+            print(
+                "run: three consecutive infrastructure-class failures; halting",
+                file=sys.stderr,
+            )
+            _record_loop_halt(
+                state.ledger,
+                reason=state.halt.reason,
+                detail=state.halt.detail,
+            )
+            return 1
+    else:
+        # Any other recorded reason resets the halt-after-three counter.
+        state.halt_policy.record_non_infrastructure_outcome()
+    # The test bound is checked only after the halt decision, so a
+    # bounded test can never mask a halt.
+    if state.max_attempts is not None and state.attempts_finished >= state.max_attempts:
+        return 0
+    return _PollSweepDecision.NEXT
+
+
+def _poll_iteration(state: _PollState) -> _PollSweepDecision | int:
+    """Run one poll sweep, dispatching each branch handler in order."""
+    for handler in (
+        _poll_check_shutdown,
+        _poll_reconcile_commands,
+        _poll_check_sweep_bound,
+        _poll_begin_sweep,
+        _poll_handle_low_volume,
+        _poll_handle_unfinished_attempts,
+        _poll_select_and_claim,
+        _poll_handle_idle,
+        _poll_note_selection,
+        _poll_run_attempt,
+        _poll_handle_attempt_outcome,
+    ):
+        outcome = handler(state)
+        if outcome is not _PollSweepDecision.NEXT:
+            return outcome
+    return _PollSweepDecision.CONTINUE
+
+
 def _poll_loop(
     *,
     inputs: InputPort,
@@ -620,589 +1341,34 @@ def _poll_loop(
     Returns the process exit code: ``0`` where a bound stopped the loop,
     ``1`` where a halt did.
     """
-    from coding_agent.operator.runlog import print_line
-    from coding_agent.runtime.shutdown import is_shutdown_requested
-
-    halt_policy = HaltPolicy()
-    attempts_finished = 0
-    sweeps = 0
-    poll_interval = loop_config.poll_interval_seconds
-    # Startup reconciliation: every ``accepted`` command an earlier process
-    # left is resolved against the ledger before the first Claim boundary,
-    # so nothing stays ``accepted`` forever across a restart.
-    def _try_reconcile() -> bool:
-        """Resolve leftover ``accepted`` commands; False where it failed."""
-        try:
-            ledger.reconcile_accepted_commands()
-        except Exception as exc:
-            print(
-                f"run: command reconciliation failed ({exc}); retrying below",
-                file=sys.stderr,
-            )
-            return False
-        return True
-
-    commands_reconciled = _try_reconcile()
-    live_view = loop_config.live
-    ready_signaled = live_view is None or live_view.is_ready()
-    idle_announced = False
-
-    def _sync_readiness() -> None:
-        """Report ``recovering`` or mark readiness on the live view (§4.1).
-
-        Runs before any selection and again once a sweep settles unfinished
-        Attempts, so the first Claim of this process never precedes the
-        ``ready`` event. Readiness — a state other than ``starting`` — is
-        reached only after recovery: while an unfinished Attempt remains
-        the listener answers ``recovering``. After the one ``ready`` event
-        this is a no-op and normal Attempts never touch it again.
-        """
-        nonlocal ready_signaled
-        if live_view is None or ready_signaled:
-            return
-        if ledger.has_unfinished_attempt():
-            live_view.set_recovering(True)
-            return
-        live_view.set_ready()
-        try:
-            ledger.emit_contract_event(
-                process_started_at=live_view.process_started_at_iso(),
-                event_type=EVENT_READY,
-                text="ready",
-            )
-        except Exception as exc:
-            print(f"run: could not emit ready ({exc})", file=sys.stderr)
-        ready_signaled = True
-
+    state = _PollState(
+        inputs=inputs,
+        code_host=code_host,
+        ledger=ledger,
+        loop_config=loop_config,
+        run_one_attempt=run_one_attempt,
+        sleep=sleep,
+        max_sweeps=max_sweeps,
+        max_attempts=max_attempts,
+        free_bytes=free_bytes,
+        minimum_free_bytes=minimum_free_bytes,
+        halt_policy=HaltPolicy(),
+        attempts_finished=0,
+        sweeps=0,
+        poll_interval=loop_config.poll_interval_seconds,
+        commands_reconciled=False,
+        ready_signaled=False,
+        idle_announced=False,
+        live_view=None,
+    )
+    state.commands_reconciled = _poll_try_reconcile(state)
+    state.live_view = loop_config.live
+    state.ready_signaled = state.live_view is None or state.live_view.is_ready()
     while True:
-        if is_shutdown_requested():
-            return 0
-        if not commands_reconciled:
-            commands_reconciled = _try_reconcile()
-        if max_sweeps is not None and sweeps >= max_sweeps:
-            return 0
-        _sync_readiness()
-        volume = ledger.path.parent
-        if _volume_free_or_zero(volume, free_bytes) < minimum_free_bytes:
-            # Below the free-space threshold the Attempt does not start. No
-            # Claim is opened, so nothing is written to the ledger file; the
-            # sweep sleeps like an idle one and selects again, in case space
-            # is freed.
-            print(
-                f"run: volume {volume} is low on free space; "
-                "not starting an Attempt",
-                file=sys.stderr,
-            )
-            sweeps += 1
-            if max_sweeps is not None and sweeps >= max_sweeps:
-                return 0
-            if _sleep_or_shutdown(sleep, poll_interval):
-                return 0
-            continue
-        if ledger.has_unfinished_attempt():
-            # Startup recovery, retried every sweep until nothing is
-            # unfinished (§4.1, §16.1): settle unconfirmed Claims and
-            # unfinished Attempts before any selection. Selection below
-            # still selects nothing while one remains. A restart retries
-            # from the settled ledger state.
-            try:
-                summary = recover_unfinished_step_attempts(
-                    inputs=inputs,
-                    code_host=code_host,
-                    ledger=ledger,
-                    workflow=loop_config.workflow,
-                )
-            except LegacyAttemptRefused as exc:
-                print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_LEGACY_ATTEMPT,
-                    detail=f"recovery refused ({exc}); halting",
-                )
-                return 1
-            except MalformedAttemptRefused as exc:
-                print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_MALFORMED_ATTEMPT,
-                    detail=f"recovery refused ({exc}); halting",
-                )
-                return 1
-            except PinnedConfigurationRefused as exc:
-                print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_RECOVERY_REFUSED,
-                    detail=f"recovery refused ({exc}); halting",
-                )
-                return 1
-            except ArchiveRecoveryRefused as exc:
-                print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_RECOVERY_REFUSED,
-                    detail=f"recovery refused ({exc}); halting",
-                )
-                return 1
-            except CredentialFailure as exc:
-                print(
-                    f"run: credential failure during recovery ({exc}); halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_CREDENTIAL_FAILURE,
-                    detail=f"credential failure during recovery ({exc}); halting",
-                )
-                return 1
-            except (
-                HostFailure,
-                RateLimitExhausted,
-                PermissionRefusal,
-                StepTrackerError,
-                GitFailure,
-                OSError,
-            ) as exc:
-                # A failed recovery write is retried on the next poll
-                # cycle; three consecutive counted failures halt the
-                # Worker with a non-zero exit, recovery writes sharing
-                # the counter with infrastructure-class failures (§4.4).
-                halt = halt_policy.record_recovery_write_failure()
-                if halt is not None:
-                    print(
-                        "run: three consecutive recovery write failures; halting",
-                        file=sys.stderr,
-                    )
-                    _record_loop_halt(
-                        ledger,
-                        reason=halt.reason,
-                        detail=halt.detail,
-                    )
-                    return 1
-                print(
-                    f"run: recovery write failed ({exc}); retrying on the "
-                    "next poll cycle",
-                    file=sys.stderr,
-                )
-                sweeps += 1
-                if max_sweeps is not None and sweeps >= max_sweeps:
-                    return 0
-                if _sleep_or_shutdown(sleep, poll_interval):
-                    return 0
-                continue
-            halt_policy.record_recovery_settled()
-            for attempt_id in summary.settled:
-                print(f"run: recovery settled {attempt_id}", file=sys.stderr)
-            for attempt_id in summary.pending:
-                print(
-                    f"run: {attempt_id} belongs to another Workflow; "
-                    "intake stays closed",
-                    file=sys.stderr,
-                )
-            # Recovery may have settled the last unfinished Attempt: sync
-            # readiness before any selection, so the first Claim never
-            # precedes the ``ready`` event.
-            _sync_readiness()
-        # A pending ``next issue N`` priority is tried first at this Claim
-        # boundary, under the same guards as normal selection, and settles
-        # there (operator contract §8.3). Intake closed opens no Claim and
-        # leaves the priority ``accepted`` for the next boundary.
-        priority = ledger.pending_next_command()
-        try:
-            claimed = sweep_and_claim(
-                inputs,
-                code_host,
-                ledger,
-                loop_config.claim_config,
-                priority=priority,
-                merge_base_resolver=loop_config.merge_base_resolver,
-                pickup=loop_config.pickup_config,
-                relay=loop_config.relay_config,
-                relay_diagnose=_print_relay_diagnostic,
-            )
-        except CredentialFailure as exc:
-            print(
-                "run: credential failure during selection; halting",
-                file=sys.stderr,
-            )
-            _record_loop_halt(
-                ledger,
-                reason=HALT_CREDENTIAL_FAILURE,
-                detail=f"credential failure during selection ({exc}); halting",
-            )
-            return 1
-        except (
-            HostFailure,
-            RateLimitExhausted,
-            PermissionRefusal,
-            StepTrackerError,
-            GitFailure,
-            OSError,
-        ) as exc:
-            if ledger.has_unfinished_attempt():
-                # The failure came mid-Claim, after the Attempt opened:
-                # intake is closed until it is settled, so retrying would
-                # idle forever with nothing said. Halt and leave it to
-                # restart recovery (§16.1).
-                print(
-                    f"run: claim interrupted ({exc}); an open Attempt needs "
-                    "recovery; halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_CLAIM_INTERRUPTED,
-                    detail=(
-                        f"claim interrupted ({exc}); an open Attempt needs "
-                        "recovery; halting"
-                    ),
-                )
-                return 1
-            # Other adapter errors (a 404, a 5xx) are a failed sweep, not a
-            # crash: the Worker sleeps and selects again (§4.2).
-            print(f"run: selection failed ({exc}); retrying", file=sys.stderr)
-            sweeps += 1
-            if max_sweeps is not None and sweeps >= max_sweeps:
-                return 0
-            if _sleep_or_shutdown(sleep, poll_interval):
-                return 0
-            continue
-        sweeps += 1
-        if claimed is None or isinstance(claimed, ReleasedClaim):
-            # Idle: nothing selectable, or a lost Claim race that released.
-            # The Worker sleeps for the poll interval. The container log
-            # notes the transition into idle once, not every poll.
-            if not idle_announced:
-                print_line("run: no ready issue")
-                idle_announced = True
-            if max_sweeps is not None and sweeps >= max_sweeps:
-                return 0
-            if _sleep_or_shutdown(sleep, poll_interval):
-                return 0
-            continue
-        assert isinstance(claimed, ConfirmedClaim)
-        print_line(f"run: selected issue {claimed.input_number}")
-        idle_announced = False
-        if live_view is not None:
-            # The Claim boundary confirmed this Attempt: publish the
-            # native id, input and title now, so ``status`` names the phase
-            # and a fresh activity time from here until finalization.
-            live_view.set_claim(
-                claimed.attempt_id, claimed.input_number, claimed.pin.title
-            )
-        try:
-            result = run_one_attempt(claimed)
-        except CredentialFailure as exc:
-            print(
-                f"run: credential failure in {claimed.attempt_id} ({exc}); halting",
-                file=sys.stderr,
-            )
-            # The Attempt is recorded ``interrupted`` / ``credential-failure``
-            # without terminal writes and left unfinished — not finalized —
-            # so restart recovery finishes its terminal writes after the
-            # credential is fixed (REC-17).
-            finish_attempt(
-                inputs=inputs,
-                code_host=code_host,
-                ledger=ledger,
-                attempt_id=claimed.attempt_id,
-                target=FinalisationTarget(
-                    number=claimed.input_number,
-                    input_type=loop_config.claim_config.input_type,
-                    selection_label=loop_config.claim_config.selection_label,
-                ),
-                decision=CredentialFailed(),
-                end_labels_for=dict(loop_config.workflow.outcomes),
-            )
-            _record_loop_halt(
-                ledger,
-                reason=HALT_CREDENTIAL_FAILURE,
-                detail=(
-                    f"credential failure in {claimed.attempt_id} ({exc}); halting"
-                ),
-            )
-            return 1
-        except (
-            HostFailure,
-            RateLimitExhausted,
-            PermissionRefusal,
-            StepTrackerError,
-            UnsettledEffectsError,
-            GitFailure,
-            OSError,
-        ) as exc:
-            # An infrastructure-class failure that escaped the Attempt: git,
-            # the GitHub API (including a failed live terminal write, whose
-            # recorded outcome the next cycle's recovery finishes, §14.4),
-            # or setup — the Attempt's workspace or transcript could not be
-            # prepared (§4.4). It ends through the finalisation entry point
-            # as ``internal-failure`` (§15.2), so the terminal writes are
-            # performed best-effort; where finalisation itself fails the
-            # Attempt stays recorded and unfinished for the next cycle's
-            # recovery pass (§16.1).
-            print(
-                f"run: infrastructure failure in {claimed.attempt_id} ({exc})",
-                file=sys.stderr,
-            )
-            infra_reason = f"{INFRASTRUCTURE_PREFIX}: {_failure_class(exc)} {exc}"
-            try:
-                finish_attempt(
-                    inputs=inputs,
-                    code_host=code_host,
-                    ledger=ledger,
-                    attempt_id=claimed.attempt_id,
-                    target=FinalisationTarget(
-                        number=claimed.input_number,
-                        input_type=loop_config.claim_config.input_type,
-                        selection_label=loop_config.claim_config.selection_label,
-                    ),
-                    decision=InternalFailure(reason=infra_reason),
-                    end_labels_for=dict(loop_config.workflow.outcomes),
-                )
-            except CredentialFailure as cred_exc:
-                print(
-                    f"run: credential failure during finalisation of "
-                    f"{claimed.attempt_id} ({cred_exc}); halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_CREDENTIAL_FAILURE,
-                    detail=(
-                        "credential failure during finalisation of "
-                        f"{claimed.attempt_id} ({cred_exc}); halting"
-                    ),
-                )
-                return 1
-            except (
-                HostFailure,
-                RateLimitExhausted,
-                PermissionRefusal,
-                StepTrackerError,
-                GitFailure,
-                OSError,
-                UnsettledEffectsError,
-            ) as fin_exc:
-                # Best-effort finalisation failed: the Attempt stays recorded
-                # and unfinished, and the next cycle's recovery pass finishes
-                # it from the recorded row.
-                print(
-                    f"run: finalisation failed for {claimed.attempt_id} "
-                    f"({fin_exc}); leaving it for recovery",
-                    file=sys.stderr,
-                )
-            if live_view is not None:
-                live_view.clear_attempt()
-            reason = f"{INFRASTRUCTURE_PREFIX}: {_failure_class(exc)}"
-        except ProfileUnavailable as exc:
-            # A validating Workflow whose contract cannot be pinned at the
-            # Attempt's start commit: the Attempt ends ``internal-failure``
-            # through the normal finalisation path, and the Worker halts —
-            # the cause belongs to the repository, so retrying would fail
-            # every Attempt the same way (§4.4, ADR 0037). No exception
-            # escapes: the Attempt is finished, never left open.
-            print(
-                f"run: profile unavailable in {claimed.attempt_id} "
-                f"({exc.reason}); halting",
-                file=sys.stderr,
-            )
-            try:
-                finish_attempt(
-                    inputs=inputs,
-                    code_host=code_host,
-                    ledger=ledger,
-                    attempt_id=claimed.attempt_id,
-                    target=FinalisationTarget(
-                        number=claimed.input_number,
-                        input_type=loop_config.claim_config.input_type,
-                        selection_label=loop_config.claim_config.selection_label,
-                    ),
-                    decision=InternalFailure(reason=exc.reason),
-                    end_labels_for=dict(loop_config.workflow.outcomes),
-                )
-            except CredentialFailure as cred_exc:
-                print(
-                    f"run: credential failure during finalisation of "
-                    f"{claimed.attempt_id} ({cred_exc}); halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_CREDENTIAL_FAILURE,
-                    detail=(
-                        "credential failure during finalisation of "
-                        f"{claimed.attempt_id} ({cred_exc}); halting"
-                    ),
-                )
-                return 1
-            except (
-                HostFailure,
-                RateLimitExhausted,
-                PermissionRefusal,
-                StepTrackerError,
-                GitFailure,
-                OSError,
-                UnsettledEffectsError,
-            ) as fin_exc:
-                # Best-effort finalisation failed: the Attempt stays recorded
-                # and unfinished, and the next cycle's recovery pass finishes
-                # it from the recorded row — the halt below still stops the
-                # retry loop.
-                print(
-                    f"run: finalisation failed for {claimed.attempt_id} "
-                    f"({fin_exc}); leaving it for recovery",
-                    file=sys.stderr,
-                )
-            if live_view is not None:
-                live_view.clear_attempt()
-            _record_loop_halt(
-                ledger,
-                reason=HALT_PROFILE_UNAVAILABLE,
-                detail=(
-                    f"profile unavailable in {claimed.attempt_id} "
-                    f"({exc.reason}); halting"
-                ),
-            )
-            return 1
-        except Exception as exc:
-            # Any other escaped exception after the Claim: this Attempt ends
-            # ``internal-failure`` through finalisation and the Worker keeps
-            # polling. It counts toward the halt-after-three bound under the
-            # ``unexpected`` failure class (§4.4). BaseExceptions
-            # (KeyboardInterrupt, SystemExit) still propagate.
-            print(
-                f"run: unexpected failure in {claimed.attempt_id} "
-                f"({exc!r}); ending internal-failure",
-                file=sys.stderr,
-            )
-            try:
-                finish_attempt(
-                    inputs=inputs,
-                    code_host=code_host,
-                    ledger=ledger,
-                    attempt_id=claimed.attempt_id,
-                    target=FinalisationTarget(
-                        number=claimed.input_number,
-                        input_type=loop_config.claim_config.input_type,
-                        selection_label=loop_config.claim_config.selection_label,
-                    ),
-                    decision=InternalFailure(
-                        reason=f"{INFRASTRUCTURE_PREFIX}: unexpected {exc}"
-                    ),
-                    end_labels_for=dict(loop_config.workflow.outcomes),
-                )
-            except CredentialFailure as cred_exc:
-                print(
-                    f"run: credential failure during finalisation of "
-                    f"{claimed.attempt_id} ({cred_exc}); halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=HALT_CREDENTIAL_FAILURE,
-                    detail=(
-                        "credential failure during finalisation of "
-                        f"{claimed.attempt_id} ({cred_exc}); halting"
-                    ),
-                )
-                return 1
-            except (
-                HostFailure,
-                RateLimitExhausted,
-                PermissionRefusal,
-                StepTrackerError,
-                GitFailure,
-                OSError,
-                UnsettledEffectsError,
-            ) as fin_exc:
-                # Best-effort finalisation failed: the Attempt stays recorded
-                # and unfinished, and the next cycle's recovery pass finishes
-                # it from the recorded row.
-                print(
-                    f"run: finalisation failed for {claimed.attempt_id} "
-                    f"({fin_exc}); leaving it for recovery",
-                    file=sys.stderr,
-                )
-            if live_view is not None:
-                live_view.clear_attempt()
-            reason = f"{INFRASTRUCTURE_PREFIX}: unexpected"
-        else:
-            _finalize(ledger, claimed.attempt_id)
-            if live_view is not None:
-                live_view.clear_attempt()
-            stored = ledger.get_outcome(claimed.attempt_id)
-            reason = stored.reason if stored is not None else result.reason
-        attempts_finished += 1
-        if is_credential_reason(reason):
-            # Halts at once with a non-zero exit — the outcome is already
-            # recorded and finalization above is what keeps a restart from
-            # looping.
-            print(
-                f"run: credential failure in {claimed.attempt_id}; halting",
-                file=sys.stderr,
-            )
-            _record_loop_halt(
-                ledger,
-                reason=HALT_CREDENTIAL_FAILURE,
-                detail=(
-                    f"credential failure in {claimed.attempt_id} "
-                    f"({reason}); halting"
-                ),
-            )
-            return 1
-        if is_pin_violation_reason(reason):
-            # A pin violation halts at once with a non-zero exit, as a
-            # Credential Failure does (§16.3): the outcome is already
-            # recorded and finalised above, and recovery finishes the
-            # terminal writes after the operator re-pins. The Workflow
-            # never routes it — it would repeat in every Attempt.
-            print(
-                f"run: pin violation in {claimed.attempt_id} ({reason}); halting",
-                file=sys.stderr,
-            )
-            _record_loop_halt(
-                ledger,
-                reason=HALT_PIN_VIOLATION,
-                detail=(
-                    f"pin violation in {claimed.attempt_id} "
-                    f"({reason}); halting"
-                ),
-            )
-            return 1
-        # A routed provider-failure ``error`` counts as an
-        # infrastructure-class failure of class ``provider`` whatever End
-        # the Workflow routed to (§4.4): the Terminal Outcome stays the
-        # routed one, only the counter sees the provider class. The marker
-        # lives in the Attempt's recorded Step Execution facts, so this
-        # holds on the live path and after a restart.
-        halt_reason = reason
-        if not is_infrastructure_reason(
-            reason
-        ) and attempt_had_provider_failure(ledger, claimed.attempt_id):
-            halt_reason = f"{INFRASTRUCTURE_PREFIX}: provider"
-        if is_infrastructure_reason(halt_reason):
-            halt = halt_policy.record_infrastructure_failure(halt_reason)
-            if halt is not None:
-                # Only after the third Attempt is finalised — the Attempt
-                # above either finished through the finalisation entry
-                # point or was left recorded and unfinished for recovery.
-                print(
-                    "run: three consecutive infrastructure-class failures; halting",
-                    file=sys.stderr,
-                )
-                _record_loop_halt(
-                    ledger,
-                    reason=halt.reason,
-                    detail=halt.detail,
-                )
-                return 1
-        else:
-            # Any other recorded reason resets the halt-after-three counter.
-            halt_policy.record_non_infrastructure_outcome()
-        # The test bound is checked only after the halt decision, so a
-        # bounded test can never mask a halt.
-        if max_attempts is not None and attempts_finished >= max_attempts:
-            return 0
+        outcome = _poll_iteration(state)
+        if isinstance(outcome, int):
+            return outcome
+
         # After an Attempt the Worker selects again immediately: no sleep
         # on this path.
 
