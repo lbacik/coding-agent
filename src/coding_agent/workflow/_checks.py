@@ -169,7 +169,7 @@ optional soft bound (§3)."""
 AGENT_FIELDS = frozenset({"instructions", "tools", "inputs", "results", "advisor"})
 ADVISOR_FIELDS = frozenset({"prompt", "model"})
 """Allowed `agent.advisor` keys: the Advisor's prompt file and its pin (§9)."""
-WITH_FIELDS = frozenset({"body", "draft", "requires", "report-inherited-work"})
+WITH_FIELDS = frozenset({"body", "draft", "method", "requires", "report-inherited-work"})
 
 UNSUPPORTED_STEP_KEYS = {
     "model": "a per-step `model` is reserved for a later release; "
@@ -1758,6 +1758,7 @@ def validate_step(
     operation: str | None = None
     with_body: str | None = None
     with_draft: bool | None = None
+    with_method: str | None = None
     with_requires: list[tuple[str, str]] = []
     with_report_inherited_work: bool = False
 
@@ -1886,6 +1887,25 @@ def validate_step(
             )
             if draft is not None:
                 with_draft = draft
+        if "method" in with_mapping:
+            if operation != "enable-auto-merge":
+                problems.add(
+                    f"{step_where}.with.method",
+                    "'method' applies only to `enable-auto-merge` steps",
+                )
+            else:
+                method_raw = with_mapping["method"]
+                if not isinstance(method_raw, str) or method_raw not in (
+                    "merge",
+                    "squash",
+                    "rebase",
+                ):
+                    problems.add(
+                        f"{step_where}.with.method",
+                        "'method' is `merge`, `squash` or `rebase`",
+                    )
+                else:
+                    with_method = method_raw
         if "report-inherited-work" in with_mapping:
             if operation != "commit-and-push":
                 problems.add(
@@ -2116,6 +2136,7 @@ def validate_step(
         operation=operation,
         with_body=with_body,
         with_draft=with_draft,
+        with_method=with_method,
         with_requires=tuple(with_requires),
         with_report_inherited_work=with_report_inherited_work,
         context_thresholds=policy,
@@ -3056,6 +3077,38 @@ def must_analysis(
     return entry
 
 
+def check_enable_auto_merge_placement(
+    problems: Problems, workflow_where: str, workflow: Workflow
+) -> None:
+    """Refuse `enable-auto-merge` without a ready pull request to act on (§10.9).
+
+    GitHub rejects auto-merge on drafts, so an `enable-auto-merge` step is
+    refused at `config validate` where the Workflow holds no non-draft
+    `open-pull-request` step: a draft-only (or PR-less) Workflow can never
+    enable auto-merge. The runtime re-checks draft state live before the
+    write and reports `unavailable` there instead.
+    """
+    enabling = sorted(
+        step_id
+        for step_id, step in workflow.steps.items()
+        if step.operation == "enable-auto-merge"
+    )
+    if not enabling:
+        return
+    ready = any(
+        step.operation == "open-pull-request" and step.with_draft is not True
+        for step in workflow.steps.values()
+    )
+    if ready:
+        return
+    for step_id in enabling:
+        problems.add(
+            f"{workflow_where}.steps.{step_id}.operation",
+            "`enable-auto-merge` needs a non-draft `open-pull-request` step "
+            "in the same Workflow (GitHub rejects auto-merge on drafts)",
+        )
+
+
 def _resolve_required_ref(
     workflow: Workflow, ref: str
 ) -> tuple[str, str, str | None] | None:
@@ -3589,6 +3642,7 @@ def validate_configuration_text(
         check_admission_floor(problems, workflow_where, workflow, models)
         check_reachability(problems, workflow_where, workflow)
         check_limit_exceeded_acyclic(problems, workflow_where, workflow)
+        check_enable_auto_merge_placement(problems, workflow_where, workflow)
         check_hard_handoff_routes(problems, workflow_where, workflow)
         check_soft_handoff_routes(problems, workflow_where, workflow)
         if len(problems) != before:

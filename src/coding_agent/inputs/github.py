@@ -45,6 +45,8 @@ from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.marker import format_attempt_marker as format_attempt_marker  # noqa: PLC0414 -- re-exported; tests import github.format_attempt_marker
 from coding_agent.inputs.port import (
     AgentFacts,
+    AutoMergeState,
+    AutoMergeUnavailable,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -817,6 +819,9 @@ class GitHubStepTracker:
             ),
             marker_present=present,
             draft=bool(payload.get("draft", False)),
+            head_sha=str(head.get("sha") or "") or None,
+            merged=bool(payload.get("merged", False)),
+            node_id=str(payload.get("node_id") or "") or None,
         )
 
     def _pull_request_author_matches(self, candidate: InputPullRequest) -> bool:
@@ -873,6 +878,9 @@ class GitHubStepTracker:
             ),
             marker_present=True,
             draft=draft,
+            head_sha=opened.head_sha,
+            merged=opened.merged,
+            node_id=opened.node_id,
         )
 
     def find_pull_request(
@@ -920,6 +928,211 @@ class GitHubStepTracker:
             if candidate.state == "open":
                 return candidate
         return matching[0] if matching else None
+
+    _AUTO_MERGE_METHODS = {"merge": "MERGE", "squash": "SQUASH", "rebase": "REBASE"}
+    """The `with.method` spelling to GitHub's GraphQL enum (§10.9)."""
+
+    _AUTO_MERGE_UNAVAILABLE_HINTS = (
+        "auto-merge is not allowed",
+        "auto merge is not allowed",
+        "not allowed to enable auto merge",
+        "pull request is in draft",
+        "draft pull request",
+        "pull request is closed",
+        "pull request is merged",
+        "not eligible",
+        "no linked branch",
+    )
+    """GraphQL error-message hints that mean `unavailable`, never `error` (§10.9)."""
+
+    def _graphql(self, query: str, variables: dict[str, object]) -> dict[str, Any]:
+        """Run one GraphQL operation; GraphQL `errors` raise (§10.9, §14.4)."""
+        response = self._request(
+            "POST",
+            "/graphql",
+            json={"query": query, "variables": variables},
+        )
+        if response.status_code != 200:
+            raise _write_error("POST", "/graphql", response)
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        errors = payload.get("errors")
+        if errors:
+            messages = "; ".join(
+                str(entry.get("message", entry))
+                if isinstance(entry, dict)
+                else str(entry)
+                for entry in errors
+            )
+            lowered = messages.lower()
+            if any(hint in lowered for hint in self._AUTO_MERGE_UNAVAILABLE_HINTS):
+                raise AutoMergeUnavailable(messages)
+            raise StepTrackerError(f"POST /graphql returned errors: {messages}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise StepTrackerError("POST /graphql returned no data")
+        return data
+
+    @staticmethod
+    def _auto_merge_method_from_graphql(value: object) -> str | None:
+        """Map GitHub's merge-method enum back to the `with.method` spelling."""
+        if value == "MERGE":
+            return "merge"
+        if value == "SQUASH":
+            return "squash"
+        if value == "REBASE":
+            return "rebase"
+        return None
+
+    def fetch_pull_request(self, number: int) -> InputPullRequest | None:
+        """Fetch one pull request by number, or ``None`` where absent (§10.9)."""
+        response = self._request(
+            "GET",
+            f"/repos/{self.owner}/{self.repo}/pulls/{number}",
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise _write_error(
+                "GET",
+                f"/repos/{self.owner}/{self.repo}/pulls/{number}",
+                response,
+            )
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise StepTrackerError(
+                f"GET /repos/{self.owner}/{self.repo}/pulls/{number} "
+                "returned an unexpected body"
+            )
+        return self._pull_request_from_payload(payload)
+
+    def find_delivery_pull_request(
+        self, head_branch: str
+    ) -> InputPullRequest | None:
+        """Find our open delivery pull request for ``head_branch`` (§10.9).
+
+        The Attempt branch names exactly one pull request; the lookup
+        filters by the Agent Identity like every other receipt lookup, but
+        needs no Attempt Marker — the auto-merge write carries none.
+        """
+        response = self._request(
+            "GET",
+            f"/repos/{self.owner}/{self.repo}/pulls",
+            params={
+                "head": f"{self.owner}:{head_branch}",
+                "state": "open",
+                "per_page": _PAGE_SIZE,
+                "page": 1,
+            },
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET /repos/{self.owner}/{self.repo}/pulls returned "
+                f"{response.status_code}: {response.text}"
+            )
+        batch = response.json()
+        items = batch if isinstance(batch, list) else []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            candidate = self._pull_request_from_payload(entry)
+            if candidate.head_branch != head_branch:
+                continue
+            if not self._pull_request_author_matches(candidate):
+                continue
+            if candidate.state == "open":
+                return candidate
+        return None
+
+    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
+        """Read the pull request's native auto-merge state (§10.9, §14.2).
+
+        ``None`` where the pull request has no auto-merge request and is
+        not merged; a merged pull request reports ``merged=True``.
+        """
+        data = self._graphql(
+            "query($owner:String!,$repo:String!,$number:Int!){"
+            "repository(owner:$owner,name:$repo){"
+            "pullRequest(number:$number){"
+            "number state merged isDraft headRefOid "
+            "autoMergeRequest{mergeMethod}}}}",
+            {"owner": self.owner, "repo": self.repo, "number": number},
+        )
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            return None
+        pull = repository.get("pullRequest")
+        if pull is None:
+            return None
+        if not isinstance(pull, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        merged = bool(pull.get("merged", False))
+        request = pull.get("autoMergeRequest")
+        if not isinstance(request, dict):
+            if merged:
+                return AutoMergeState(enabled=False, merge_method=None, merged=True)
+            return None
+        return AutoMergeState(
+            enabled=True,
+            merge_method=self._auto_merge_method_from_graphql(
+                request.get("mergeMethod")
+            ),
+            merged=merged,
+        )
+
+    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+        """Turn on GitHub native auto-merge for the pull request (§10.9).
+
+        ``merge_method`` is `merge` / `squash` / `rebase`. Raises
+        :class:`AutoMergeUnavailable` where the repository has
+        "Allow auto-merge" off or the pull request is not eligible;
+        any other failure is an operational error.
+        """
+        graphql_method = self._AUTO_MERGE_METHODS.get(merge_method)
+        if graphql_method is None:
+            raise AutoMergeUnavailable(
+                f"unknown merge method {merge_method!r} "
+                "(supported: merge, squash, rebase)"
+            )
+        current = self.fetch_pull_request(number)
+        if current is None:
+            raise AutoMergeUnavailable(
+                f"pull request #{number} no longer exists"
+            )
+        if current.merged or current.state == "closed":
+            raise AutoMergeUnavailable(
+                f"pull request #{number} is already {'merged' if current.merged else 'closed'}"
+            )
+        if current.draft:
+            raise AutoMergeUnavailable(
+                f"pull request #{number} is a draft"
+            )
+        if current.node_id is None:
+            raise AutoMergeUnavailable(
+                f"pull request #{number} has no node id for auto-merge"
+            )
+        data = self._graphql(
+            "mutation($pullRequestId:ID!,$mergeMethod:PullRequestMergeMethod){"
+            "enablePullRequestAutoMerge(input:{pullRequestId:$pullRequestId,"
+            "mergeMethod:$mergeMethod}){"
+            "pullRequest{number autoMergeRequest{mergeMethod}}}}",
+            {"pullRequestId": current.node_id, "mergeMethod": graphql_method},
+        )
+        mutation = data.get("enablePullRequestAutoMerge")
+        if not isinstance(mutation, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        pull = mutation.get("pullRequest")
+        if not isinstance(pull, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        request = pull.get("autoMergeRequest")
+        method: str | None = merge_method
+        if isinstance(request, dict):
+            method = (
+                self._auto_merge_method_from_graphql(request.get("mergeMethod"))
+                or merge_method
+            )
+        return AutoMergeState(enabled=True, merge_method=method, merged=False)
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label from the input (§15.3).

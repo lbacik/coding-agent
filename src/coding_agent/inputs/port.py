@@ -156,11 +156,13 @@ class InputReview:
 
 @dataclass(frozen=True)
 class InputPullRequest:
-    """One pull request as the step-workflow tracker reports it (§10.5, §14).
+    """One pull request as the step-workflow tracker reports it (§10.5, §10.9, §14).
 
     ``marker_present`` records whether the body carries the Attempt Marker
     the caller looked for; the lookup rule reads in one direction only and
     filters by the Agent Identity, the same as comments and reviews.
+    ``head_sha`` is the pull request head commit where the adapter reports
+    it; ``merged`` records whether the pull request is merged.
     """
 
     number: int
@@ -174,6 +176,34 @@ class InputPullRequest:
     author_id: int | None = None
     marker_present: bool = False
     draft: bool = False
+    head_sha: str | None = None
+    merged: bool = False
+    node_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AutoMergeState:
+    """Whether GitHub native auto-merge is enabled on one pull request (§10.9).
+
+    ``enabled`` is true where the pull request carries an auto-merge
+    request; ``merge_method`` is the pending method (`merge` / `squash` /
+    `rebase`) where enabled; ``merged`` records whether the pull request
+    is already merged (auto-merge fulfilled).
+    """
+
+    enabled: bool
+    merge_method: str | None = None
+    merged: bool = False
+
+
+class AutoMergeUnavailable(Exception):
+    """Enabling auto-merge is refused without an operational failure (§10.9).
+
+    The repository has "Allow auto-merge" off, or the pull request is not
+    eligible (a draft, closed, or merged pull request): the step ends
+    `unavailable`, never `error`. Anything else (a refused permission, a
+    timeout, a transport failure) stays an operational `error`.
+    """
 
 
 class AgentIdentityPort(Protocol):
@@ -432,10 +462,45 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         account carrying our marker is not our receipt.
         """
         ...
+
+    def fetch_pull_request(self, number: int) -> InputPullRequest | None:
+        """Fetch one pull request by number, or ``None`` where absent (§10.9)."""
+        ...
+
+    def find_delivery_pull_request(
+        self, head_branch: str
+    ) -> InputPullRequest | None:
+        """Find our open delivery pull request for ``head_branch`` (§10.9).
+
+        The Attempt branch names exactly one pull request; the lookup
+        filters by the Agent Identity like every other receipt lookup, but
+        needs no Attempt Marker — the auto-merge write carries none.
+        """
+        ...
+
+    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
+        """Read the pull request's native auto-merge state (§10.9, §14.2).
+
+        ``None`` where the pull request has no auto-merge request and is
+        not merged; a merged pull request reports ``merged=True``.
+        """
+        ...
+
+    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+        """Turn on GitHub native auto-merge for the pull request (§10.9).
+
+        ``merge_method`` is `merge` / `squash` / `rebase`. Raises
+        :class:`AutoMergeUnavailable` where the repository has
+        "Allow auto-merge" off or the pull request is not eligible;
+        any other failure is an operational error.
+        """
+        ...
 __all__ = [
     "AgentFacts",
     "AgentIdentityPort",
     "AttemptMarker",
+    "AutoMergeState",
+    "AutoMergeUnavailable",
     "CodeHostPort",
     "InputComment",
     "InputPort",

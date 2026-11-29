@@ -111,6 +111,12 @@ EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 INPUT_TYPES: tuple[str, ...] = ("issue", "pull-request")
 """Allowed `workflows.<id>.input.type` values (§2.2, §5)."""
 
+AUTO_MERGE_METHODS: tuple[str, ...] = ("merge", "squash", "rebase")
+"""Allowed `enable-auto-merge` `with.method` values (§10.9)."""
+
+DEFAULT_AUTO_MERGE_METHOD = "squash"
+"""The `with.method` an `enable-auto-merge` step uses when it names none (§10.9)."""
+
 INPUT_DRAFTS: tuple[str, ...] = ("include", "exclude")
 """Allowed `workflows.<id>.input.drafts` values (pull-request inputs only)."""
 
@@ -184,6 +190,12 @@ OPERATIONS: dict[str, OperationSpec] = {
         input_type="issue",
         needs_body=True,
     ),
+    "enable-auto-merge": OperationSpec(
+        business=("enabled", "already-enabled", "unavailable"),
+        with_keys=frozenset({"method", "requires"}),
+        input_type="issue",
+        needs_body=False,
+    ),
     "publish-review": OperationSpec(
         business=("published", "stale-head"),
         with_keys=frozenset({"body", "requires"}),
@@ -200,7 +212,9 @@ OPERATIONS: dict[str, OperationSpec] = {
 """The operation catalog (§10.1).
 
 Closed in the first release; extended by one operation for ``pull-request``
-Workflows only by ADR 0034 (``update-from-base``)."""
+Workflows only by ADR 0034 (``update-from-base``) and by the native
+auto-merge operation for ``issue`` Workflows by ADR 0039
+(``enable-auto-merge``)."""
 
 REQUIRABLE: frozenset[tuple[str, str]] = frozenset({("run-validation", "passed")})
 """The only requirable evidence in the first release (§10.1)."""
@@ -782,6 +796,7 @@ class WorkflowStep:
     )
     with_body: str | None = None
     with_draft: bool | None = None
+    with_method: str | None = None
     with_requires: tuple[tuple[str, str], ...] = ()
     with_report_inherited_work: bool = False
     max_executions: int = described(

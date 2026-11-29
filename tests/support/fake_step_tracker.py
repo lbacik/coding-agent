@@ -27,6 +27,8 @@ from coding_agent.inputs.github import format_attempt_marker
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,
+    AutoMergeState,
+    AutoMergeUnavailable,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -62,6 +64,8 @@ class FakeStepTracker:
     reviews: list[InputReview] = field(default_factory=list)
     opened_pull_requests: list[InputPullRequest] = field(default_factory=list)
     _next_pull_number: int = field(default=101, repr=False)
+    auto_merge: dict[int, AutoMergeState] = field(default_factory=dict)
+    auto_merge_allowed: bool = True
     open_pull_requests: list[TrackedInput] = field(default_factory=list)
     _next_comment_id: int = field(default=1, repr=False)
     _next_review_id: int = field(default=101, repr=False)
@@ -383,6 +387,70 @@ class FakeStepTracker:
             if candidate.state == "open":
                 return candidate
         return matching[0] if matching else None
+
+    def _find_pull_request_by_number(self, number: int) -> InputPullRequest | None:
+        """One opened pull request by number, regardless of state."""
+        for candidate in self.opened_pull_requests:
+            if candidate.number == number:
+                return candidate
+        return None
+
+    def fetch_pull_request(self, number: int) -> InputPullRequest | None:
+        """Fetch one pull request by number, or ``None`` where absent."""
+        self._record("fetch_pull_request", number)
+        return self._find_pull_request_by_number(number)
+
+    def find_delivery_pull_request(
+        self, head_branch: str
+    ) -> InputPullRequest | None:
+        """Find our open delivery pull request for ``head_branch``."""
+        self._record("find_delivery_pull_request", head_branch)
+        for candidate in self.opened_pull_requests:
+            if candidate.head_branch != head_branch:
+                continue
+            if not self._author_matches(
+                candidate.author_login, candidate.author_id
+            ):
+                continue
+            if candidate.state == "open":
+                return candidate
+        return None
+
+    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
+        """Read the fake pull request's auto-merge state."""
+        self._record("fetch_auto_merge", number)
+        stored = self.auto_merge.get(number)
+        if stored is not None and (stored.enabled or stored.merged):
+            return stored
+        candidate = self._find_pull_request_by_number(number)
+        if candidate is not None and candidate.merged:
+            return AutoMergeState(enabled=False, merge_method=None, merged=True)
+        return None
+
+    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+        """Turn on fake auto-merge for the pull request."""
+        self._record("enable_auto_merge", number, merge_method)
+        if merge_method not in ("merge", "squash", "rebase"):
+            raise AutoMergeUnavailable(
+                f"unknown merge method {merge_method!r} "
+                "(supported: merge, squash, rebase)"
+            )
+        candidate = self._find_pull_request_by_number(number)
+        if candidate is None:
+            raise AutoMergeUnavailable(f"pull request #{number} no longer exists")
+        if candidate.merged or candidate.state == "closed":
+            raise AutoMergeUnavailable(f"pull request #{number} is already closed")
+        if candidate.draft:
+            raise AutoMergeUnavailable(f"pull request #{number} is a draft")
+        if not self.auto_merge_allowed:
+            raise AutoMergeUnavailable(
+                "auto-merge is not allowed for this repository"
+            )
+        state = AutoMergeState(
+            enabled=True, merge_method=merge_method, merged=False
+        )
+        self.auto_merge[number] = state
+        return state
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label; absent is success (§15.3)."""
