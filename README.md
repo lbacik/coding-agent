@@ -377,30 +377,42 @@ A **deployment image**, built `FROM` the base, adds the Target Project's toolcha
 Supported Toolchain Matrix generated from an explicit runtime selection, the installed
 Skill Bundle, and verification reports. Only a deployment image (plus an operator-supplied
 Workflow Configuration) can run a Workflow: `agent run` against the bare base refuses at
-startup, naming the missing Matrix.
+startup, naming the missing Matrix. The base image also ships the Matrix generator at
+`/opt/coding-agent/generate-toolchain-matrix.py`, so a derived image generates its Matrix
+without copying the script out of this repository; the base itself carries no Matrix. The
+base image is the only supported starting point for derived images — the test-only
+reference deployment (`docker/deployment/Dockerfile`) proves the sequence and is
+unsupported as a production base.
 
-> **Agent Forge integration.** An external builder assembles a derived deployment image,
-> prepares the Skill Bundle and verifies the final roots exactly as the reference deployment
+> **Agent Forge integration.** An external builder assembles a derived deployment image
+> `FROM` the base image — the only supported starting point — prepares the Skill Bundle
+> and verifies the final roots exactly as the test-only reference deployment
 > does, then renders the `run` invocation with explicit `--config`, `--policy`, `--bundle-dir`
 > and `--skill-home` paths — see [the documented sequence](./docs/ops/workflow-configuration.md#external-builders-the-agent-forge-sequence).
+> Building `FROM` the reference deployment image is unsupported for production.
 > Forge support is not advertised as verified until that adapter is exercised.
 
 ### Build the images
 
 ```sh
-docker build -t coding-agent:dev .                       # the reusable base image
-docker build --target deployment -t coding-agent:deployment .   # the reference deployment image
+docker build -t coding-agent:dev .                       # the reusable base image (the only `docker build .` output)
+docker build -f docker/deployment/Dockerfile \
+  --build-arg BASE_IMAGE=coding-agent:dev -t coding-agent:deployment .   # the test-only reference deployment image
 ```
 
-The reference deployment build pins every toolchain to one version (Python 3.13/uv, PHP 8.4/Composer,
+The test-only reference deployment build (`docker/deployment/Dockerfile`, `FROM` the locally
+built base) pins every toolchain of its test set to one version (Python 3.13/uv, PHP 8.4/Composer,
 Node 22/pnpm and npm), generates the Supported Toolchain Matrix it actually produced at
-`/opt/coding-agent/toolchain-matrix.json` from an explicit `--runtime` selection, bakes the
-`version: 3` instruction package (`docker/deployment/`: workflow, prompts, skill-policy.json),
-and — as the runtime `agent` user, with no Worker GitHub/model secrets set — runs
-`agent config validate`, `agent prepare-skill-bundle --mode install`, and `agent
+`/opt/coding-agent/toolchain-matrix.json` with the base image's shipped generator
+(`/opt/coding-agent/generate-toolchain-matrix.py`) from an explicit `--runtime` selection,
+bakes the `version: 3` instruction package (`docker/deployment/`: workflow, prompts,
+skill-policy.json), and — as the runtime `agent` user, with no Worker GitHub/model secrets
+set — runs `agent config validate`, `agent prepare-skill-bundle --mode install`, and `agent
 verify-skill-bundle` against the final roots after the last relevant copy. So a bundle that
 silently shrank, drifted off its pin, lost a companion file, or declares a member the install
-cannot provide **fails the build**, naming what was wrong.
+cannot provide **fails the build**, naming what was wrong. It is a test fixture proving the
+builder sequence, never a production base: production deployments build their own derived
+image `FROM` the base image with only their Target Project's toolchains.
 
 The base build fetches no Skill Bundle and installs no PHP, Composer or pnpm; its default command
 prints CLI help (`agent --help`) and needs no Workflow Configuration. The reference
@@ -442,8 +454,9 @@ The `worker` carries the operator-contract discovery labels, so a Forge-deployed
 container is discoverable as a Managed Instance. `AGENT_INSTANCE_NAME` names it,
 defaulting to `coding-agent`, so it resolves with nothing set.
 
-The `agent` service runs the base image; `worker` and `validate` build the `deployment` target,
-the reference/example deployment image (test-only, not a production image).
+The `agent` service runs the base image; `worker` and `validate` build the test-only
+reference deployment image from `docker/deployment/Dockerfile` (a derived image `FROM` the
+locally built base — build `agent` first on a fresh checkout — never a production base).
 
 Compose builds the images on first use and reuses them afterwards; `docker compose build` rebuilds
 them when the Dockerfile or the sources they copy have moved.
@@ -530,10 +543,12 @@ Both build the images themselves and clean up the volumes they create:
 ```
 
 `verify-image.sh` checks the base image (uid/HOME, `agent`/`agentctl`/`agent-installer` under a
-read-only rootfs, `uv` refusing interpreter downloads, no curl/gpg/unzip, no
-PHP/Composer/pnpm/baked package/prepared records/store/Matrix — each absent binary probed
-individually — CLI help as the default command, and `agent run` refusing at startup naming
-the missing Matrix) and the reference deployment image (Matrix contents, real pnpm/Composer/uv
+read-only rootfs, `uv` refusing interpreter downloads, no curl/gpg/unzip, the shipped Matrix
+generator at `/opt/coding-agent/generate-toolchain-matrix.py` — including a Python-only derived
+Matrix generated with `--runtime python` — no PHP/Composer/pnpm/baked package/prepared
+records/store/Matrix — each absent binary probed individually — CLI help as the default
+command, and `agent run` refusing at startup naming the missing Matrix) and the test-only
+reference deployment image (Matrix contents, real pnpm/Composer/uv
 bootstraps, secret-free `config validate`, the baked roots plus all three prepared records, and
 `verify-skill-bundle` re-run against the final roots — never a builder-stage log — with exactly
 the four installed skills). It also checks copy semantics on purpose: a relocated identical tree

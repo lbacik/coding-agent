@@ -116,9 +116,10 @@ class ToolchainMismatch:
 
 
 def _version_satisfies(declared: str, available: str) -> bool:
-    """Prefix match on dotted segments: declared "3.13" is satisfied by
-    available "3.13.9", but declared "3.1" is not — a naive string
-    `.startswith` would wrongly accept "3.1" against "3.13.9"."""
+    """Prefix match on dotted segments: a declared "MAJOR.MINOR" is satisfied
+    by an available "MAJOR.MINOR.PATCH", but a declared "MAJOR.X" prefix is
+    not satisfied by "MAJOR.XY.Z" — a naive string `.startswith` would
+    wrongly accept the latter against the former."""
     declared_parts = declared.split(".")
     available_parts = available.split(".")
     return available_parts[: len(declared_parts)] == declared_parts

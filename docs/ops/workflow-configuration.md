@@ -1367,15 +1367,23 @@ An external builder — Agent Forge, or an operator assembling a derived
 image by hand — supplies the same complete instruction package the
 reference deployment bakes, and never interprets skill membership itself:
 it passes explicit paths and lets the Worker's own phases decide. The
-sequence, as performed by the `deployment` build target (contract
-[§4.1](../contract/step-workflow-runtime-contract.md#41-startup) and the
-Dockerfile's reference section), is:
+base image is the only supported starting point for derived deployment
+images. The sequence, as performed by the test-only reference deployment
+(`docker/deployment/Dockerfile`, built `FROM` the locally built base;
+contract [§4.1](../contract/step-workflow-runtime-contract.md#41-startup)),
+is:
 
-1. **Assembly.** Build `FROM` the reusable base image without changing it:
-   add the Target Project's toolchains, generate the Supported Toolchain
-   Matrix from an explicit runtime selection, and bake one complete `version:
-   4` instruction package — the Workflow Configuration, its prompt files
-   and the reviewed `skill-policy.json`.
+1. **Assembly.** Build `FROM` the base image without changing it: add only
+   the Target Project's toolchains, then generate the Supported Toolchain
+   Matrix with the generator the base image ships at
+   `/opt/coding-agent/generate-toolchain-matrix.py` from an explicit
+   runtime selection (`--runtime <name>`, repeatable — e.g. `--runtime
+   python` for a Python-only deployment, whose Matrix then contains only
+   Python), and bake one complete `version: 4` instruction package — the
+   Workflow Configuration, its prompt files and the reviewed
+   `skill-policy.json`. Building `FROM` the reference deployment image is
+   unsupported for production: it is a test fixture carrying the test
+   toolchain set, not a production base.
 2. **Preparation.** As the runtime user, with no Worker GitHub or model
    secrets set: `agent config validate` (secret-free), then
    `agent prepare-skill-bundle --mode install` to resolve and install the
@@ -1400,8 +1408,9 @@ Dockerfile's reference section), is:
    prepared against.
 
 Forge support is not advertised as verified until the Forge adapter is
-exercised against this sequence; the reference deployment image above is
-the proven path today.
+exercised against this sequence; the reference deployment is a test fixture
+proving the sequence, never a production base. (The downstream
+image-builder adapter change itself is tracked in Agent Forge.)
 
 ## Effective Configuration and digest
 

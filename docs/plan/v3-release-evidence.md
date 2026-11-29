@@ -125,9 +125,10 @@ validate secret-free and declare exactly the pinned four-member bundle).
 ## 6. Real derived-image proof
 
 `scripts/verify-image.sh` proves the image half. It builds the reusable
-base (`coding-agent:base`) and the reference derived deployment
-(`--target deployment`), then checks, against the finished images rather
-than builder logs:
+base (`coding-agent:base`) and the test-only reference derived deployment
+(`docker/deployment/Dockerfile` built `FROM` the locally built base, with
+the base passed as a build dependency), then checks, against the finished
+images rather than builder logs:
 
 - Baked package: base carries no toolchain/Matrix/bundle; the deployment
   publishes the pinned Matrix, the baked `workflow.yml`/prompts/policy and

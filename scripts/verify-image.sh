@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Verifies the base image (the default `docker build .` output) and the
-# test-only reference deployment image (`--target deployment`): the base
-# carries only coding-agent, agent-installer and their own dependencies,
-# while the deployment adds the pinned Target Project toolchains, the
-# Supported Toolchain Matrix, and the baked v3 instruction package
+# test-only reference deployment image (`docker/deployment/Dockerfile`,
+# built FROM the locally built base): the base carries only coding-agent,
+# agent-installer and their own dependencies plus the shipped Matrix
+# generator, while the deployment adds the pinned Target Project toolchains,
+# the Supported Toolchain Matrix, and the baked v3 instruction package
 # (`docker/deployment/`) with its prepared Skill Bundle records. Exercises
 # the images the way a real bootstrap would rather than reading the
-# Dockerfile, and never treats a builder-stage log as acceptance proof:
+# Dockerfiles, and never treats a builder-stage log as acceptance proof:
 # every deployment check below re-runs the command against the finished
 # image, including one induced build failure.
 #
@@ -46,7 +47,8 @@ echo "Building base image ${BASE_IMAGE_TAG}..."
 docker build -t "$BASE_IMAGE_TAG" .
 if [ "$BASE_ONLY" -eq 0 ]; then
   echo "Building reference deployment image ${IMAGE_TAG}..."
-  docker build --target deployment -t "$IMAGE_TAG" .
+  docker build -f docker/deployment/Dockerfile \
+    --build-arg "BASE_IMAGE=${BASE_IMAGE_TAG}" -t "$IMAGE_TAG" .
 fi
 
 echo "--- base image: uid and HOME ---"
@@ -116,6 +118,37 @@ done
 if [ "$FAILED" -eq "$ABSENT_BEFORE" ]; then
   pass "base carries no curl/gpg/unzip and no PHP/Composer/pnpm"
 fi
+
+echo "--- base image: ships the Matrix generator, no Matrix ---"
+if docker run --rm "$BASE_IMAGE_TAG" bash -c '
+    set -e
+    test -f /opt/coding-agent/generate-toolchain-matrix.py
+    test -x /opt/coding-agent/generate-toolchain-matrix.py
+    /opt/coding-agent/generate-toolchain-matrix.py --help >/dev/null
+  ' >/tmp/verify-base-generator.log 2>&1; then
+  pass "base ships the Matrix generator executable at /opt/coding-agent/generate-toolchain-matrix.py"
+else
+  fail "base image misses the Matrix generator: $(cat /tmp/verify-base-generator.log)"
+fi
+rm -f /tmp/verify-base-generator.log
+
+# A derived image provisions its toolchain and generates its Matrix with an
+# explicit `--runtime` selection, without copying the script out of this
+# repository. Python+uv are already in the base for the Worker's own use, so
+# a Python-only derived Matrix is generatable straight from the base image.
+if docker run --rm "$BASE_IMAGE_TAG" bash -c "
+    set -e
+    python3 /opt/coding-agent/generate-toolchain-matrix.py \
+      --runtime python --output /tmp/derived-matrix.json
+    python3 -c 'import json; m = json.load(open(\"/tmp/derived-matrix.json\")); assert m[\"schema\"] == 2, m; assert set(m[\"toolchains\"]) == {\"python\"}, m'
+  " >/tmp/verify-derived-matrix.log 2>&1; then
+  pass "base generator produces a Python-only Matrix with --runtime python"
+else
+  fail "derived Python-only Matrix generation failed: $(cat /tmp/verify-derived-matrix.log)"
+fi
+rm -f /tmp/verify-derived-matrix.log
+
+echo "--- base image: no deployment artifacts ---"
 if docker run --rm "$BASE_IMAGE_TAG" bash -c '
     set -e
     test ! -e /opt/coding-agent/toolchain-matrix.json
@@ -424,7 +457,7 @@ COPY prompts /etc/coding-agent/prompts
 COPY skill-policy.json /etc/coding-agent/skill-policy.json
 RUN install -d -o agent -g agent /opt/coding-agent/skill-bundle
 USER agent
-# The induced build mirrors the deployment stage's own validate/prepare/verify
+# The induced build mirrors the reference deployment's own validate/prepare/verify
 # sequence (minus the Target Project toolchains, which a missing member never
 # reaches): it must fail at preparation, naming the ghost member.
 RUN agent config validate --config /etc/coding-agent/workflow.yml \\
