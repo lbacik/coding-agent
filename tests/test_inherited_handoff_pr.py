@@ -24,7 +24,6 @@ import pytest
 from support.fake_step_tracker import FakeStepTracker
 from support.workflow_config import load_config
 
-from coding_agent.inputs.gates import GateResult
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.effects.modules import PullRequestTarget
 from coding_agent.runtime.step_operations import (
@@ -355,7 +354,7 @@ def test_push_unverifiable_base_is_unavailable_revision(
 ) -> None:
     """A Base Revision naming no object is unverifiable, never empty."""
     repo, bare = tmp_path / "repo", tmp_path / "remote.git"
-    base, work = _handed_off_tree(repo, bare)
+    _base, work = _handed_off_tree(repo, bare)
     git = _workspace_git(repo, bare)
 
     outcome = _push(
@@ -582,7 +581,7 @@ def test_pr_empty_diff_is_unavailable_revision(
 ) -> None:
     """An empty base-to-HEAD diff has nothing to deliver and opens no PR."""
     repo, bare = tmp_path / "repo", tmp_path / "remote.git"
-    base, work = _handed_off_tree(repo, bare, serve=False)
+    base, _work = _handed_off_tree(repo, bare, serve=False)
     _git("rm", "-q", "work.txt", cwd=repo)
     _git("commit", "-qm", "revert", cwd=repo)
     revert = _git("rev-parse", "HEAD", cwd=repo)
