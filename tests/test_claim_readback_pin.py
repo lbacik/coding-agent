@@ -333,8 +333,6 @@ def _relay_record() -> RelayRecord:
 def _trusted_relay_comment(
     tracker: FakeStepTracker, record: RelayRecord
 ) -> InputComment:
-    from coding_agent.runtime.relay import render_relay_section
-
     body = render_terminal_comment(
         attempt_id=record.source_attempt,
         outcome="completed",
