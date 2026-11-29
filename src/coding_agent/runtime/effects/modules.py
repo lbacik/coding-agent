@@ -120,18 +120,20 @@ class PullRequestTarget:
 
     def to_dict(self) -> dict[str, object]:
         """Serialise to today's ``expected_target`` dict (§14.1)."""
-        return {
+        base: dict[str, object] = {
             "operation": "open-pull-request",
             "base_branch": self.base_branch,
             "head_branch": self.head_branch,
             "revision": self.revision,
             "draft": self.draft,
             "title": self.title,
-            "claimed_ref": self.claimed_ref,
-            "claimed_work_commit": self.claimed_work_commit,
-            "claimed_base_revision": self.claimed_base_revision,
-            "inherited": self.inherited,
         }
+        if self.inherited:
+            base["claimed_ref"] = self.claimed_ref
+            base["claimed_work_commit"] = self.claimed_work_commit
+            base["claimed_base_revision"] = self.claimed_base_revision
+            base["inherited"] = True
+        return base
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> PullRequestTarget:

@@ -913,8 +913,8 @@ catalog; the YAML only routes them (contract
 | --- | --- | --- | --- | --- |
 | `check-readiness` | both | Parses the Project Profile, checks toolchain and services, runs `bootstrap`. | `ready` / `not-ready` (a failed bootstrap is `error`) | — |
 | `run-validation` | both | Runs the pinned Validation Contract commands on the current tree. | `passed` / `failed` | — |
-| `commit-and-push` | both | Commits the workspace and pushes: to the Attempt branch for an issue, as a compare-and-swap to the pull request's head for a pull request. | `pushed` / `no-changes`, plus `stale-head` in `pull-request` Workflows | `requires` |
-| `open-pull-request` | `issue` only | Opens a pull request from the pushed revision. Its title is a fixed runtime template over the issue title. | `opened` / `already-open` | `body` (required), `draft`, `requires` |
+| `commit-and-push` | both | Commits the workspace and pushes: to the Attempt branch for an issue, as a compare-and-swap to the pull request's head for a pull request. | `pushed` / `no-changes`, plus `stale-head` in `pull-request` Workflows; with `report-inherited-work: true`, also `no-changes-with-handoff` / `unavailable-revision` on a claimed Continuation with a clean tree | `requires`, `report-inherited-work` (`commit-and-push` only) |
+| `open-pull-request` | `issue` only | Opens a pull request from the pushed revision. Its title is a fixed runtime template over the issue title. | `opened` / `already-open` / `unavailable-revision` | `body` (required), `draft`, `requires` |
 | `publish-review` | `pull-request` only | Publishes a COMMENT review against the current Input Head. | `published` / `stale-head` | `body` (required), `requires` |
 | `post-comment` | both | Posts a comment on the input. | `posted` | `body` (required), `requires` |
 
@@ -930,6 +930,22 @@ given `with.requires` can also end `requirement-unmet`.
   published, so policy cannot be bypassed by graph ordering; evidence from
   the base tree never satisfies it.
 - **`with.draft`** opens the pull request as a draft.
+- **`with.report-inherited-work`** (`commit-and-push` only, default
+  `false`) opts a step into the inherited-work path: where the Attempt is
+  a claimed Continuation with a clean tree and no new commit, the runtime
+  verifies the Claim-pinned handoff coordinates (workspace HEAD is the
+  claimed work commit, the claimed named ref still resolves remotely to
+  exactly that commit, the recorded Base Revision is an ancestor of HEAD,
+  the base-to-HEAD tree diff is nonempty) instead of reporting plain
+  `no-changes`. Every coordinate holds: `no-changes-with-handoff`
+  carrying the inherited revision and ref. Any miss:
+  `unavailable-revision` with the actionable diagnostic (claimed ref,
+  expected vs resolved SHAs, base revision, diff-empty vs unverifiable
+  distinction) — never plain `no-changes`, so a missing ref cannot mask
+  as emptiness. Ordinary Attempts (fresh attempts, relays, dirty trees,
+  genuinely empty trees at the unchanged base) keep plain `no-changes`
+  with the flag on or off. See [Delivering inherited work from a clean
+  Continuation](#delivering-inherited-work-from-a-clean-continuation).
 - **`stale-head`** covers only the race between the last check and the
   write; a head moved earlier is Drift.
 - A pull-request title cannot be set: `with.title` is rejected.
@@ -953,6 +969,71 @@ given `with.requires` can also end `requirement-unmet`.
 what the model wrote. A closing keyword the model puts in a pull-request
 `document` (`Fixes #12`, `Closes #7`), even in a draft's, takes effect when
 the pull request merges; whoever reviews the pull request owns catching it.
+
+### Delivering inherited work from a clean Continuation
+
+A Round Handoff can leave all implementation work on a remote branch for
+the next Attempt. Where the Continuation validates that work and has
+nothing to add, its tree is clean and `commit-and-push` would end
+`no-changes` — before any pull request is opened. Enable the
+inherited-work path where that deployment wants the verified work
+delivered anyway:
+
+```yaml
+steps:
+  push:
+    operation: commit-and-push
+    with:
+      report-inherited-work: true
+    routes:
+      pushed: open-pr
+      no-changes-with-handoff: open-pr
+      no-changes: {end: blocked}
+      unavailable-revision: {end: blocked}
+  open-pr:
+    operation: open-pull-request
+    with:
+      body: process.done.summary
+      draft: false
+      requires: [run-validation: passed]
+    routes:
+      opened: {end: completed}
+      already-open: {end: completed}
+      requirement-unmet: hard-handoff
+      unavailable-revision: {end: blocked}
+```
+
+- **When to enable it.** Issue Workflows whose Continuations may finish
+  verification-only: the flag distinguishes "clean tree with verifiable
+  inherited handoff work" (`no-changes-with-handoff`, routed on to the PR
+  step) from "clean tree with nothing to deliver" (`no-changes`, which
+  keeps the configured empty-work route — still `{end: blocked}` in the
+  example). Routing every `no-changes` to the PR step is not a substitute:
+  it would also deliver genuinely empty Attempts, and from the wrong
+  (never-pushed Continuation) head.
+- **What the runtime verifies.** Before publication, on the exact tree
+  being published: the workspace is clean, HEAD equals the claimed work
+  commit, the claimed named ref still resolves remotely to exactly that
+  commit, the recorded Base Revision is an ancestor of HEAD, the
+  base-to-HEAD tree diff is nonempty, and the configured `requires` holds
+  bound to that same tree. The PR head is the verified claimed ref at the
+  validated commit — the Attempt branch where that branch remotely serves
+  HEAD — so the PR includes the inherited diff without a manufactured
+  commit. The check re-runs immediately before the write and on every
+  in-place retry and recovery replay before settlement; post-intent
+  movement settles the intent `not-performed` rather than opening from a
+  moved ref.
+- **Route coverage is mandatory.** `open-pull-request` always produces
+  `unavailable-revision` now (a moved, missing or unverifiable claimed
+  ref, base or diff on the inherited path), so every `open-pull-request`
+  step needs an explicit route for it: existing route tables without that
+  route fail `agent config validate` until the route is added. The same
+  holds for the two `commit-and-push` results, but only on steps that opt
+  in with `report-inherited-work: true` — steps without the flag keep
+  today's closed result set and validate unchanged.
+- **Race note.** The host API offers no atomic head precondition: the
+  read-back narrows but does not eliminate the check-to-create race
+  between the final re-verification and the write.
 
 ## Limits
 
@@ -1109,12 +1190,18 @@ Workflows. Its prompt files live in
   `process.done.summary`; `approved` → `push`; `changes-needed` → back to
   `process`. Its third entry is refused and reaches `hard-handoff` through
   `defaults`.
-- **`push`** (`commit-and-push`): `pushed` → `open-pr`; `no-changes` →
-  `{end: blocked}`.
+- **`push`** (`commit-and-push`, with `report-inherited-work: true`):
+  `pushed` and the verified-inherited `no-changes-with-handoff` →
+  `open-pr`; genuinely-empty `no-changes` → `{end: blocked}`; a claimed
+  ref that moved, went missing or cannot be verified
+  (`unavailable-revision`) → `{end: blocked}` with the diagnostic.
 - **`open-pr`** (`open-pull-request`): body from `process.done.summary`,
-  ready for review, and only if validation passed on the pushed revision.
-  `opened` and `already-open` → `{end: completed}`; `requirement-unmet` →
-  `hard-handoff`.
+  ready for review, and only if validation passed on the published
+  revision — the pushed revision, or the verified inherited head on the
+  `no-changes-with-handoff` path. `opened` and `already-open` →
+  `{end: completed}`; `requirement-unmet` → `hard-handoff`;
+  `unavailable-revision` (the inherited head moved before the write) →
+  `{end: blocked}`.
 - **AI-assisted Handoff:** `ai-handoff` is a Reserved Step reading
   `process.facts` (required: every path into it has run `process`) and
   writing a note with the handoff prompt; `handoff-push` pushes whatever
@@ -1160,7 +1247,7 @@ The errors operators meet most, grouped:
 | --- | --- |
 | YAML | Duplicate keys; anchors, aliases and merge keys (`<<`); custom tags; unknown or misspelt fields at any level. |
 | Structure | A missing or unknown `start`; a step with both or neither executor; a Route to an unknown step; a `max-parallel-subagents` that is not an integer of at least 1. |
-| Route coverage | A Route key the step can never produce; an unrouted business result; a business result in `defaults.routes`; `requirement-unmet` without `with.requires`; `stale-head` on an operation or input type that cannot produce it. |
+| Route coverage | A Route key the step can never produce; an unrouted business result; a business result in `defaults.routes`; `requirement-unmet` without `with.requires`; `stale-head` on an operation or input type that cannot produce it; `no-changes-with-handoff` / `unavailable-revision` on a `commit-and-push` step without `report-inherited-work: true`. |
 | Unsupported constructs | A list of Route targets (fan-out); a per-step `model`; conditions or expressions (`when`, `if`, ...); a wildcard Route; `retry` or limit-handler keys (use Routes). |
 | Graph | A step unreachable from `start`; a cycle of `limit-exceeded` Routes; a required input not proven present on every path (declare it `{optional: ...}`). |
 | Ends | `error` or `limit-exceeded` routed directly to `completed` or `blocked`; an unknown end category; a runtime-only outcome used as `{end: ...}`; end labels for an unknown Terminal Outcome, `canceled` included; an end label equal to any Workflow's Selection Label, Pickup Label or Relay Label in the file. |
