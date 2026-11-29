@@ -57,6 +57,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
     InputPort,
+    LabeledEvent,
     TrackedInput,
 )
 from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
@@ -283,14 +284,19 @@ def _relay_guard_reason(
     ledger: RunLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     record: RelayRecord | None,
     *,
     agent_id: int | None,
     exclude_comment_id: int | None = None,
 ) -> str | None:
-    """The Relay-lane guard reason for ``candidate``, read fresh (§22)."""
-    comments = inputs.list_comments(candidate.number, candidate.input_type)
+    """The Relay-lane guard reason for ``readback``, read fresh (§22).
+
+    The intake sweep passes the listed candidate; the Claim read-back
+    passes the accepted read-back, so the receiving Workflow's filters
+    never describe a different observation from the pin.
+    """
+    comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
         comment
         for comment in in_force_claim_comments(
@@ -303,19 +309,25 @@ def _relay_guard_reason(
         agent_pr_open = (
             open_agent_pr_for_issue(
                 code_host.list_open_pull_requests(),
-                candidate.number,
+                readback.number,
                 workflow_id=claim_config.workflow_id,
                 agent_login=claim_config.agent_login,
                 agent_id=claim_config.agent_id,
             )
             is not None
         )
+    effective = replace(
+        readback,
+        assignees=tuple(
+            login for login in readback.assignees if login != relay.agent_login
+        ),
+    )
     return relay_exclusion_reason(
-        candidate,
+        effective,
         record=record,
         declared=_declared(relay, record),
         relay_label=relay.relay_label,
-        blocker_open=inputs.has_open_blocker(candidate.number, candidate.input_type),
+        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
         claim_in_force=bool(in_force),
         agent_pr_open=agent_pr_open,
         require_all=claim_config.require_all,
@@ -330,19 +342,19 @@ def _relay_readback_failure(
     ledger: RunLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     *,
     record: RelayRecord,
     source_comment_id: int,
     own_comment_id: int,
     agent_id: int | None,
-) -> str | None:
-    """The reason the Relay Claim read-back fails, or ``None`` (§22, §6.2).
+) -> tuple[str | None, None]:
+    """The Relay Claim read-back verdict (§22, §6.2).
 
-    Re-runs the lane's guards and revalidates the same source: the newest
-    trusted terminal comment of any Workflow must still be the relayed
-    source comment. A superseded source, a removed Relay Label or a lost race
-    releases the Claim — never model work on a stale signal.
+    Checks the accepted read-back and revalidates the same source: the
+    newest trusted terminal comment of any Workflow must still be the
+    relayed source comment. A superseded source, a removed Relay Label or
+    a lost race releases the Claim — never model work on a stale signal.
     """
 
     def validate_source(
@@ -353,7 +365,7 @@ def _relay_readback_failure(
             agent_id=source_agent_id,
             workflow_id=relay.workflow_id,
             relay_label=relay.relay_label,
-            issue_number=candidate.number,
+            issue_number=readback.number,
             format_marker=inputs.format_marker,
         )
         if (
@@ -371,16 +383,16 @@ def _relay_readback_failure(
             ledger,
             claim_config,
             relay,
-            candidate,
+            readback,
             record,
             agent_id=agent_id,
             exclude_comment_id=exclude_comment_id,
         )
 
-    return lane_readback_failure(
+    failure = lane_readback_failure(
         inputs,
         ledger,
-        candidate,
+        readback,
         lane_label=relay.relay_label,
         lane_reason="relay-label",
         agent_login=relay.agent_login,
@@ -397,6 +409,7 @@ def _relay_readback_failure(
             "exclude",
         ),
     )
+    return (failure, None)
 
 
 def attempt_relay_claim(
@@ -426,21 +439,25 @@ def attempt_relay_claim(
         relay.agent_id if relay.agent_id is not None else inputs.agent_id
     )
 
-    def revalidate(attempt: str, own_comment_id: int) -> str | None:
+    def revalidate(
+        readback: TrackedInput, attempt: str, own_comment_id: int
+    ) -> tuple[str | None, None]:
         return _relay_readback_failure(
             inputs,
             code_host,
             ledger,
             claim_config,
             relay,
-            candidate,
+            readback,
             record=record,
             source_comment_id=source_comment.comment_id,
             own_comment_id=own_comment_id,
             agent_id=claim_agent_id,
         )
 
-    def finish_pin(readback: TrackedInput, base_tip: str) -> PinnedInput:
+    def finish_pin(
+        readback: TrackedInput, _event: LabeledEvent | None, base_tip: str
+    ) -> PinnedInput:
         pin = pin_from_readback(
             readback,
             workflow_id=relay.workflow_id,
