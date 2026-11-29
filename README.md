@@ -368,11 +368,16 @@ Validation needs no secrets, so never use dummy credentials to make a build pass
 
 The container story has two layers. The **base image** — the default output of `docker build .` —
 packages coding-agent, agent-installer and only the dependencies those applications need
-(Python/uv for the Worker, Node for agent-installer). A **deployment image**, built `FROM` the
-base, adds the Target Project's toolchains, the Supported Toolchain Matrix generated from an
-explicit runtime selection, the installed Skill Bundle, and verification reports. Only a
-deployment image (plus an operator-supplied Workflow Configuration) can run a Workflow:
-`agent run` against the bare base refuses at startup, naming the missing Matrix.
+(Python/uv for the Worker, Node for agent-installer, plus Git and CA certificates). It
+carries no fetch utilities (`curl`, `gpg`, `unzip`) and no Target Project toolchain:
+a plain default build produces a base without those executables, while package-source
+verification (the NodeSource key is fingerprint-verified in a transient build stage and
+the apt source stays `signed-by`-scoped) and the lockfile installs are retained.
+A **deployment image**, built `FROM` the base, adds the Target Project's toolchains, the
+Supported Toolchain Matrix generated from an explicit runtime selection, the installed
+Skill Bundle, and verification reports. Only a deployment image (plus an operator-supplied
+Workflow Configuration) can run a Workflow: `agent run` against the bare base refuses at
+startup, naming the missing Matrix.
 
 > **Agent Forge integration.** An external builder assembles a derived deployment image,
 > prepares the Skill Bundle and verifies the final roots exactly as the reference deployment
@@ -398,7 +403,11 @@ silently shrank, drifted off its pin, lost a companion file, or declares a membe
 cannot provide **fails the build**, naming what was wrong.
 
 The base build fetches no Skill Bundle and installs no PHP, Composer or pnpm; its default command
-prints CLI help (`agent --help`) and needs no Workflow Configuration.
+prints CLI help (`agent --help`) and needs no Workflow Configuration. The reference
+deployment installs the utilities it needs (`curl`, `unzip`) in its own build, ahead of
+the Sury/Composer steps. A downstream Dockerfile that uses `curl`, `unzip` or `gpg`
+must install it explicitly the same way (`curl`, `unzip`, or `gnupg`) — the reusable
+base layers deliberately carry none of them.
 
 ### The short way: compose
 
@@ -515,22 +524,29 @@ Two scripts exercise the images the way a real bootstrap would, rather than read
 Both build the images themselves and clean up the volumes they create:
 
 ```sh
-./scripts/verify-image.sh          # base CLIs and refusals, deployment matrix, read-only rootfs, Skill Bundle layers
-./scripts/verify-l2-fixtures.sh    # bootstraps and validates the Python, PHP and TypeScript fixtures
+./scripts/verify-image.sh              # base CLIs and refusals, deployment matrix, read-only rootfs, Skill Bundle layers
+./scripts/verify-image.sh --base-only  # base image only: no deployment build, no Composer download
+./scripts/verify-l2-fixtures.sh        # bootstraps and validates the Python, PHP and TypeScript fixtures
 ```
 
 `verify-image.sh` checks the base image (uid/HOME, `agent`/`agentctl`/`agent-installer` under a
-read-only rootfs, `uv` refusing interpreter downloads, no PHP/Composer/pnpm/baked package/prepared
-records/store/Matrix, CLI help as the default command, and `agent run` refusing at startup naming
+read-only rootfs, `uv` refusing interpreter downloads, no curl/gpg/unzip, no
+PHP/Composer/pnpm/baked package/prepared records/store/Matrix — each absent binary probed
+individually — CLI help as the default command, and `agent run` refusing at startup naming
 the missing Matrix) and the reference deployment image (Matrix contents, real pnpm/Composer/uv
 bootstraps, secret-free `config validate`, the baked roots plus all three prepared records, and
 `verify-skill-bundle` re-run against the final roots — never a builder-stage log — with exactly
 the four installed skills). It also checks copy semantics on purpose: a relocated identical tree
 verifies, a byte-edited copy refuses until re-prepared, and declaring an uninstallable member
 fails the build naming what was wrong.
+`verify-image.sh --base-only` builds only the base image and additionally exercises it as the
+runtime agent user (uid 1000) with networking disabled: the Worker CLI plus a real installer
+install of a skill from a local Git fixture at a pinned commit (the fixture HEAD carries
+different content, so the check proves the pin). It never builds the deployment target and never
+fetches Composer, so it stays green during a Composer outage.
 `verify-l2-fixtures.sh` runs the fixtures against the reference deployment image. Both honour
 `IMAGE_TAG` for the deployment image (default `coding-agent:verify`); `verify-image.sh` honours
-`BASE_IMAGE_TAG` for the base image (default `coding-agent:base`).
+`BASE_IMAGE_TAG` for the base image (default `coding-agent:base`) in both modes.
 
 ## What a Target Project must declare
 

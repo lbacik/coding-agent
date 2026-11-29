@@ -2,6 +2,15 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Trimmed the reusable base image: a plain default build no longer ships
+  the `curl`, `gpg` or `unzip` executables. The NodeSource repository key
+  is fingerprint-verified in a transient build-only stage that exposes
+  only the keyring to the base, the apt source stays `signed-by`-scoped,
+  and the reference deployment installs its own `curl`/`unzip` ahead of
+  the Sury/Composer steps. `verify-image.sh --base-only` checks just the
+  base image — per-binary absence probes plus a real pinned-commit skill
+  install as the agent user with networking disabled — without building
+  the deployment target or fetching Composer.
 - Fixed a Continuation's Round Handoff losing its published ref: a
   Continuation ending on a publishing `no-changes` Route reuses the
   incoming trusted offer's named ref where the remote still serves it at

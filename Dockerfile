@@ -4,10 +4,18 @@
 #
 # This image packages coding-agent and agent-installer plus only the
 # dependencies those applications need (Python/uv for the Worker, Node for
-# agent-installer). It is NOT a runnable Worker deployment: it carries no
-# Target Project toolchain (PHP/Composer/pnpm), no Skill Bundle, no
-# Workflow Configuration or prompts, and no Supported Toolchain Matrix.
-# `agent run` against it refuses at startup, naming the missing artifact.
+# agent-installer, Git and CA certificates). It is NOT a runnable Worker
+# deployment: it carries no Target Project toolchain (PHP/Composer/pnpm),
+# no Skill Bundle, no Workflow Configuration or prompts, and no Supported
+# Toolchain Matrix. `agent run` against it refuses at startup, naming the
+# missing artifact.
+#
+# The base also carries no fetch utilities (curl, gpg, unzip): the
+# NodeSource key arrives through the transient `nodesource-key` stage, which
+# verifies it by fingerprint and exposes only the keyring, and the
+# `deployment` stage installs its own curl/unzip. A downstream Dockerfile
+# that uses curl, unzip or gpg must install it explicitly (curl, unzip, or
+# gnupg).
 #
 # A runnable deployment image is assembled FROM this base by provisioning
 # the Target Project's toolchains, generating the Supported Toolchain
@@ -30,6 +38,36 @@ ARG PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:ed86c82274b3c69b52fb5820f358f0
 ARG NODE_MAJOR=22
 ARG NODE_VERSION=22.23.2-1nodesource1
 ARG UV_VERSION=0.5.29
+# NodeSource repository key identity, verified by fingerprint in the transient
+# `nodesource-key` stage below before the key is trusted. The key file is
+# shared across Node majors, so this pin is independent of NODE_MAJOR.
+ARG NODESOURCE_KEY_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
+
+# --- Transient NodeSource key-fetch stage (build-only) ---
+#
+# Build utilities (curl, gnupg) live and die in this stage: its layers never
+# land in the reusable base. It downloads the NodeSource repository key,
+# verifies the download against the pinned fingerprint above, and exposes
+# only the dearmored keyring for the base stage to copy. No other output of
+# this stage may reach the base.
+FROM ${PYTHON_IMAGE} AS nodesource-key
+
+ARG NODESOURCE_KEY_FINGERPRINT
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /out \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource.key \
+    && gpg --show-keys --with-colons /tmp/nodesource.key | grep -q "^fpr:.*:${NODESOURCE_KEY_FINGERPRINT}:$" \
+    && gpg --dearmor -o /out/nodesource.gpg /tmp/nodesource.key \
+    && chmod 644 /out/nodesource.gpg \
+    && rm -f /tmp/nodesource.key
 
 FROM ${PYTHON_IMAGE} AS base
 
@@ -43,19 +81,37 @@ ENV UV_PYTHON_DOWNLOADS=never \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive
 
+# The base carries no fetch utilities: curl, gnupg and unzip are build-only
+# (the NodeSource key arrives via the transient `nodesource-key` stage) or
+# deployment-only (the `deployment` stage installs its own). A downstream
+# Dockerfile that uses curl, unzip or gpg must install it explicitly (curl,
+# unzip, or gnupg). Git and CA certificates stay: the installer clones real
+# HTTPS repositories at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
-      curl \
-      gnupg \
       git \
-      unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Node, from NodeSource, pinned to one package version: agent-installer
 # runs on Node, so a compatible runtime is a base-image dependency. It is
 # not a Target Project toolchain: pnpm (and any Node project toolchain)
 # is provisioned by derived images only.
-RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
+#
+# The repository key is copied from the transient `nodesource-key` stage,
+# which verified it against the pinned fingerprint before dearmoring: only
+# the keyring file reaches this stage, so the base needs neither curl nor
+# gnupg. The apt source is scoped with `signed-by`, and apt still verifies
+# every package signature through its own gpgv — removing the gpg CLI does
+# not remove apt's signature verification.
+COPY --from=nodesource-key /out/nodesource.gpg /usr/share/keyrings/nodesource.gpg
+RUN printf 'Types: deb\nURIs: https://deb.nodesource.com/node_%s.x\nSuites: nodistro\nComponents: main\nArchitectures: %s\nSigned-By: /usr/share/keyrings/nodesource.gpg\n' \
+      "${NODE_MAJOR}" "$(dpkg --print-architecture)" \
+      > /etc/apt/sources.list.d/nodesource.sources \
+    && printf 'Package: nsolid\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' \
+      > /etc/apt/preferences.d/nsolid \
+    && printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' \
+      > /etc/apt/preferences.d/nodejs \
+    && apt-get update \
     && apt-get install -y --no-install-recommends nodejs=${NODE_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
@@ -165,6 +221,17 @@ ARG COMPOSER_SHA256=8e8829ec2b97fcb05158236984bc252bef902e7b8ff65555a1eeda4ec13f
 # build runs with no Worker GitHub/model secrets set (SKV3-20, image).
 
 USER root
+
+# Deployment-only fetch utilities, installed here in the deployment's own
+# build — never in the reusable base. curl provisions the Sury key/source
+# and the Composer phar below; unzip unpacks the zip distributions Composer
+# installs at runtime. gnupg is deliberately absent: the Sury key ships as a
+# ready keyring file and the Composer phar is verified by its pinned SHA256,
+# so no keyring operation needs the gpg CLI here either.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl \
+      unzip \
+    && rm -rf /var/lib/apt/lists/*
 
 # PHP, from Sury (Debian bookworm has no 8.4 in its own repos), pinned to one
 # minor version via the package names (php<minor>-*), with the extension set
