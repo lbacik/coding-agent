@@ -57,6 +57,7 @@ from coding_agent.inputs.port import (
     InputComment,
     InputPort,
     InputType,
+    LabeledEvent,
     TrackedInput,
 )
 from coding_agent.inputs.selection import (
@@ -363,7 +364,7 @@ Receives the own-Claim-comment exclusion; returns the guard reason or ``None``.
 def lane_readback_failure(
     inputs: InputPort,
     ledger: RunLedger,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     *,
     lane_label: str,
     lane_reason: str,
@@ -376,15 +377,17 @@ def lane_readback_failure(
 ) -> str | None:
     """The shared Pickup/Relay Claim read-back skeleton (§6.2, §8, §22).
 
-    Runs the checks both intake lanes share in fixed order: the input is
-    open; the lane label is still present; no other assignee holds the
-    input and our own assignment is present; our own Claim Comment still
-    wins; the lane's trusted source is still current; then the lane's
-    guards, of which only ``allowed_guard_reasons`` can still refuse here.
-    The numeric identity resolves with the explicit ``is not None``
-    fallback, so a ``0`` id is never mistaken for unknown.
+    Runs the checks both intake lanes share in fixed order against the
+    accepted Claim read-back: the input is open; the lane label is still
+    present; no other assignee holds the input and our own assignment is
+    present; our own Claim Comment still wins; the lane's trusted source
+    is still current; then the lane's guards, of which only
+    ``allowed_guard_reasons`` can still refuse here. The caller fetches
+    the read-back once and reuses it for validation and pinning, so the
+    Fingerprint never describes a different observation. The numeric
+    identity resolves with the explicit ``is not None`` fallback, so a
+    ``0`` id is never mistaken for unknown.
     """
-    readback = inputs.fetch_input(candidate.number, candidate.input_type)
     if not readback.is_open:
         return "closed"
     if lane_label not in readback.labels:
@@ -395,7 +398,7 @@ def lane_readback_failure(
     if agent_login not in readback.assignees:
         return "assignment-missing"
     effective_agent_id = agent_id if agent_id is not None else inputs.agent_id
-    comments = inputs.list_comments(candidate.number, candidate.input_type)
+    comments = inputs.list_comments(readback.number, readback.input_type)
     winner = winning_claim(comments, ledger, effective_agent_id, inputs.format_marker)
     if winner is None or winner.comment_id != own_comment_id:
         return "claim-lost"
@@ -720,8 +723,10 @@ def execute_claim(
     known_branches: Iterable[str] = (),
     known_markers: Iterable[str] = (),
     priority_request_id: str | None = None,
-    revalidate: Callable[[str, int], str | None],
-    finish_pin: Callable[[TrackedInput, str], PinnedInput],
+    revalidate: Callable[
+        [TrackedInput, str, int], tuple[str | None, LabeledEvent | None]
+    ],
+    finish_pin: Callable[[TrackedInput, LabeledEvent | None, str], PinnedInput],
     pickup_offer: RoundHandoffOffer | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run the ordered Claim sequence both lanes share (§6.2).
@@ -730,17 +735,19 @@ def execute_claim(
     Archive holds the startup blobs → the Attempt row opens in the
     transaction of the Intake check (ADR 0026: the check stays atomic with
     the open, inside this module) → the two writes via the shared helper →
-    the lane-injected read-back revalidation → the read-back plus base-tip
-    fetch → the lane-injected pin finish → comment pinning where declared →
-    the single pin recording → priority/settle.
+    the Claim read-back → the lane-injected validation of that read-back →
+    the base-tip fetch → the lane-injected pin finish from the accepted
+    evidence → comment pinning where declared → the single pin recording →
+    priority/settle.
 
-    Only the lane callbacks vary: ``revalidate`` re-checks the lane's
-    authorisation at the read-back (``(attempt, own_comment_id)`` to the
-    failure reason, ``None`` where the Claim holds), and ``finish_pin``
-    builds the lane's pin from ``(readback, base_tip)`` (raising
-    ``_ClaimPinFailure`` where the pin cannot be built). Everything else —
-    numbering, the Intake-atomic open, both writes, both receipts, comment
-    pinning, pin recording and settling — is the one shared sequence.
+    Only the lane callbacks vary: ``revalidate`` checks the lane's rules
+    against the accepted read-back (``(readback, attempt, own_comment_id)``
+    to ``(failure, checked_event)``, ``None`` failure where the Claim
+    holds), and ``finish_pin`` builds the lane's pin from
+    ``(readback, checked_event, base_tip)`` (raising ``_ClaimPinFailure``
+    where the pin cannot be built). Everything else — numbering, the
+    Intake-atomic open, both writes, both receipts, comment pinning, pin
+    recording and settling — is the one shared sequence.
     """
     ledger_n = ledger.next_workflow_attempt_number(workflow_id, candidate.number)
     claim_agent_id = agent_id if agent_id is not None else inputs.agent_id
@@ -779,7 +786,8 @@ def execute_claim(
         inputs, ledger, attempt=attempt, candidate=candidate, agent_login=agent_login
     )
 
-    failure = revalidate(attempt, posted.comment_id)
+    readback = inputs.fetch_input(candidate.number, candidate.input_type)
+    failure, checked_event = revalidate(readback, attempt, posted.comment_id)
     if failure is not None:
         return _settle_failed_claim(
             inputs,
@@ -791,10 +799,9 @@ def execute_claim(
             priority_request_id=priority_request_id,
         )
 
-    readback = inputs.fetch_input(candidate.number, candidate.input_type)
     base_tip = code_host.fetch_base_tip(base_branch)
     try:
-        pin = finish_pin(readback, base_tip)
+        pin = finish_pin(readback, checked_event, base_tip)
     except _ClaimPinFailure as pin_failure:
         return _settle_failed_claim(
             inputs,
@@ -986,19 +993,23 @@ def attempt_claim(
     ledger-plus-tracker sequence.
     """
 
-    def revalidate(attempt: str, own_comment_id: int) -> str | None:
+    def revalidate(
+        readback: TrackedInput, attempt: str, own_comment_id: int
+    ) -> tuple[str | None, LabeledEvent | None]:
         return _readback_failure(
             inputs,
             code_host,
             ledger,
             config,
-            candidate,
+            readback,
             attempt=attempt,
             own_comment_id=own_comment_id,
             identity_mode=identity_mode,
         )
 
-    def finish_pin(readback: TrackedInput, base_tip: str) -> PinnedInput:
+    def finish_pin(
+        readback: TrackedInput, event: LabeledEvent | None, base_tip: str
+    ) -> PinnedInput:
         merge_base: str | None = None
         if candidate.input_type == "pull-request":
             if readback.head_sha is None:
@@ -1006,9 +1017,6 @@ def attempt_claim(
             if merge_base_resolver is None:
                 raise ValueError("a pull-request Claim needs a merge-base resolver")
             merge_base = merge_base_resolver(readback.head_sha, base_tip)
-        event = inputs.read_labeled_event(
-            candidate.number, candidate.input_type, config.selection_label
-        )
         return pin_from_readback(
             readback,
             workflow_id=config.workflow_id,
@@ -1045,27 +1053,29 @@ def _readback_failure(
     code_host: CodeHostPort,
     ledger: RunLedger,
     config: ClaimConfig,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     *,
     attempt: str,
     own_comment_id: int,
     identity_mode: IdentityMode,
-) -> str | None:
-    """The reason the Claim read-back fails, or ``None`` where it holds (§6.2).
+) -> tuple[str | None, LabeledEvent | None]:
+    """The Claim read-back verdict and the checked label event (§6.2).
 
-    The read-back re-checks: the input is open; the Selection Label is
-    present and authorised; no other assignee; the Worker's own Claim
-    Comment is winning; every guard and filter of §5.
+    Checks the accepted read-back: the input is open; the Selection Label
+    is present and authorised; no other assignee; the Worker's own Claim
+    Comment is winning; every guard and filter of §5. Returns the failure
+    reason (``None`` where the Claim holds) together with the label event
+    the authorisation test checked, so the pin records the same evidence
+    the validation accepted.
     """
-    readback = inputs.fetch_input(candidate.number, candidate.input_type)
     if not readback.is_open:
-        return "closed"
+        return ("closed", None)
     if readback.input_type == "pull-request" and readback.merged:
-        return "merged"
+        return ("merged", None)
     if config.selection_label not in readback.labels:
-        return "selection-label"
+        return ("selection-label", None)
     event = inputs.read_labeled_event(
-        candidate.number, candidate.input_type, config.selection_label
+        readback.number, readback.input_type, config.selection_label
     )
     if not label_authorised(
         event,
@@ -1073,31 +1083,31 @@ def _readback_failure(
         agent_id=config.agent_id,
         identity_mode=identity_mode,
     ):
-        return "label-authorisation"
+        return ("label-authorisation", event)
     others = tuple(
         login for login in readback.assignees if login != config.agent_login
     )
     if others:
-        return "assigned"
+        return ("assigned", event)
     if config.agent_login not in readback.assignees:
-        return "assignment-missing"
+        return ("assignment-missing", event)
     readback_agent_id = (
         config.agent_id if config.agent_id is not None else inputs.agent_id
     )
     winner = winning_claim(
-        inputs.list_comments(candidate.number, candidate.input_type),
+        inputs.list_comments(readback.number, readback.input_type),
         ledger,
         readback_agent_id,
         inputs.format_marker,
     )
     if winner is None or winner.comment_id != own_comment_id:
-        return "claim-lost"
+        return ("claim-lost", event)
     agent_pr_open = False
     if config.input_type == "issue" and config.skip_open_agent_pr:
         agent_pr_open = (
             open_agent_pr_for_issue(
                 code_host.list_open_pull_requests(),
-                candidate.number,
+                readback.number,
                 workflow_id=config.workflow_id,
                 agent_login=config.agent_login,
                 agent_id=config.agent_id,
@@ -1113,7 +1123,7 @@ def _readback_failure(
         ),
         selection_label=config.selection_label,
         label_authorised=True,
-        blocker_open=inputs.has_open_blocker(candidate.number, candidate.input_type),
+        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
         claim_in_force=False,
         target_repo=inputs.target_repo,
         agent_pr_open=agent_pr_open,
@@ -1123,9 +1133,9 @@ def _readback_failure(
         drafts=config.drafts,
     )
     if guard is not None:
-        return guard
+        return (guard, event)
     _ = attempt
-    return None
+    return (None, event)
 
 
 def priority_issue_and_request(

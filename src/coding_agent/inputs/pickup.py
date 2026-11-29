@@ -56,6 +56,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
     InputPort,
+    LabeledEvent,
     TrackedInput,
 )
 from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
@@ -305,19 +306,21 @@ def _pickup_guard_reason(
     ledger: RunLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     offer: RoundHandoffOffer | None,
     *,
     agent_id: int | None,
     exclude_comment_id: int | None = None,
 ) -> str | None:
-    """The pickup-lane guard reason for ``candidate``, read fresh (§8).
+    """The pickup-lane guard reason for ``readback``, read fresh (§8).
 
-    The ``skip-open-agent-pr`` scan is explicit orchestration across both
-    ports: ``code_host`` lists the open pull requests while ``inputs``
-    checks the per-input blocker.
+    The intake sweep passes the listed candidate; the Claim read-back
+    passes the accepted read-back, so the guards never describe a
+    different observation from the pin. The ``skip-open-agent-pr`` scan
+    is explicit orchestration across both ports: ``code_host`` lists the
+    open pull requests while ``inputs`` checks the per-input blocker.
     """
-    comments = inputs.list_comments(candidate.number, candidate.input_type)
+    comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
         comment
         for comment in in_force_claim_comments(
@@ -330,18 +333,24 @@ def _pickup_guard_reason(
         agent_pr_open = (
             open_agent_pr_for_issue(
                 code_host.list_open_pull_requests(),
-                candidate.number,
+                readback.number,
                 workflow_id=claim_config.workflow_id,
                 agent_login=claim_config.agent_login,
                 agent_id=claim_config.agent_id,
             )
             is not None
         )
+    effective = replace(
+        readback,
+        assignees=tuple(
+            login for login in readback.assignees if login != pickup.agent_login
+        ),
+    )
     return pickup_exclusion_reason(
-        candidate,
+        effective,
         offer=offer,
         pickup_label=pickup.pickup_label,
-        blocker_open=inputs.has_open_blocker(candidate.number, candidate.input_type),
+        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
         claim_in_force=bool(in_force),
         agent_pr_open=agent_pr_open,
     )
@@ -374,16 +383,16 @@ def _pickup_readback_failure(
     ledger: RunLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
-    candidate: TrackedInput,
+    readback: TrackedInput,
     *,
     offer: RoundHandoffOffer,
     source_comment_id: int,
     own_comment_id: int,
     agent_id: int | None,
-) -> str | None:
-    """The reason the pickup Claim read-back fails, or ``None`` (§8, §6.2).
+) -> tuple[str | None, None]:
+    """The pickup Claim read-back verdict (§8, §6.2).
 
-    Re-runs the lane's guards and revalidates the same source: the
+    Checks the accepted read-back and revalidates the same source: the
     newest trusted terminal record for the Workflow and Target Issue must
     still be the offered source comment. A replaced source (a newer
     terminal record landed first), a consumed Pickup Label or a lost race
@@ -396,7 +405,7 @@ def _pickup_readback_failure(
             comments,
             agent_id=source_agent_id,
             workflow_id=pickup.workflow_id,
-            issue_number=candidate.number,
+            issue_number=readback.number,
             format_marker=inputs.format_marker,
         )
         if (
@@ -419,7 +428,7 @@ def _pickup_readback_failure(
             ledger,
             claim_config,
             pickup,
-            candidate,
+            readback,
             offer,
             agent_id=agent_id,
             exclude_comment_id=exclude_comment_id,
@@ -427,10 +436,10 @@ def _pickup_readback_failure(
 
     # The read-back already proved openness, the signal, the assignment
     # and the race above; only the shared guards can still refuse here.
-    return lane_readback_failure(
+    failure = lane_readback_failure(
         inputs,
         ledger,
-        candidate,
+        readback,
         lane_label=pickup.pickup_label,
         lane_reason="pickup-label",
         agent_login=pickup.agent_login,
@@ -440,6 +449,7 @@ def _pickup_readback_failure(
         guard_reason=guard_reason,
         allowed_guard_reasons=("blocker", "claim", "agent-pr"),
     )
+    return (failure, None)
 
 
 def attempt_pickup_claim(
@@ -483,21 +493,25 @@ def attempt_pickup_claim(
         pickup.agent_id if pickup.agent_id is not None else inputs.agent_id
     )
 
-    def revalidate(attempt: str, own_comment_id: int) -> str | None:
+    def revalidate(
+        readback: TrackedInput, attempt: str, own_comment_id: int
+    ) -> tuple[str | None, None]:
         return _pickup_readback_failure(
             inputs,
             code_host,
             ledger,
             claim_config,
             pickup,
-            candidate,
+            readback,
             offer=offer,
             source_comment_id=source_comment.comment_id,
             own_comment_id=own_comment_id,
             agent_id=claim_agent_id,
         )
 
-    def finish_pin(readback: TrackedInput, base_tip: str) -> PinnedInput:
+    def finish_pin(
+        readback: TrackedInput, _event: LabeledEvent | None, base_tip: str
+    ) -> PinnedInput:
         pin = pin_from_readback(
             readback,
             workflow_id=pickup.workflow_id,
