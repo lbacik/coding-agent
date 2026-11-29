@@ -438,6 +438,10 @@ def test_direct_openai_adapter_surfaces_the_reported_reasoning_effort() -> None:
         recording_response,
     )
 
+    from coding_agent.provider.pinned_model import _install_responses_effort_hook
+
+    _install_responses_effort_hook()
+
     transport = FakeGatewayTransport(
         queue_responder([recording_response("litellm_probe_ok_reported_high_200.json")])
     )
