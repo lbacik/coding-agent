@@ -80,10 +80,7 @@ from coding_agent.ledger.records import (
     StepTransitionRecord,
     attempt_from_row,
     outcome_from_row,
-    step_effect_from_row,
-    step_execution_from_row,
 )
-
 from coding_agent.operator import archive as attempt_archives
 from coding_agent.operator.commands import (
     complete_pending_stop,
@@ -115,7 +112,7 @@ from coding_agent.operator.store import (
     read_instance_repository,
     read_process_started_at,
 )
-from coding_agent.runtime.ceilings import LoopCeilings, OriginCell, UsageTotals
+from coding_agent.runtime.ceilings import LoopCeilings, UsageTotals
 from coding_agent.runtime.redaction import Redactable, registry_from
 
 __all__ = [
