@@ -84,8 +84,6 @@ _PINNED_MODEL_ATTRS = {
     "GATEWAY_ENDPOINTS",
     "GATEWAY_KINDS",
     "PROVIDER_ENDPOINTS",
-    "REQUEST_OVERHEAD_TOKENS",
-    "SAFETY_MARGIN_TOKENS",
     "GatewayKind",
     "InvokableToolModel",
     "PinnedModel",
@@ -94,12 +92,19 @@ _PINNED_MODEL_ATTRS = {
     "gateway_base_url",
     "resolve_gateway_url",
 }
+# The code-owned margin constants live in the import-free leaf
+# :mod:`coding_agent.provider.model_margins` (re-exported by
+# ``pinned_model`` for existing importers): resolving them from the leaf
+# keeps `from coding_agent.provider import SAFETY_MARGIN_TOKENS` off the
+# ``langchain`` stack the operator read path must avoid (issue #730).
+_MARGIN_ATTRS = {"REQUEST_OVERHEAD_TOKENS", "SAFETY_MARGIN_TOKENS"}
 _PRICE_TABLE_ATTRS = {"PriceTable", "TokenPrices", "price_for"}
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     **{n: ("coding_agent.provider.capability", n) for n in _CAPABILITY_ATTRS},
     **{n: ("coding_agent.provider.config", n) for n in _CONFIG_ATTRS},
     **{n: ("coding_agent.provider.pinned_model", n) for n in _PINNED_MODEL_ATTRS},
+    **{n: ("coding_agent.provider.model_margins", n) for n in _MARGIN_ATTRS},
     **{n: ("coding_agent.provider.price_table", n) for n in _PRICE_TABLE_ATTRS},
     "invoke_with_retry": ("coding_agent.provider.retry", "invoke_with_retry"),
 }
