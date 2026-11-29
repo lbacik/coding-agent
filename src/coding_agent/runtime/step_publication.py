@@ -47,7 +47,7 @@ from coding_agent.inputs.port import (
     InputType,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.protocols import PublicationLedger, PublishingOperationLedger
 from coding_agent.runtime.effects.driver import (
     Failed,
     Landed,
@@ -112,7 +112,7 @@ class DocumentResolutionError(Exception):
 
 
 def resolve_document(
-    ledger: RunLedger, attempt_id: str, with_body: str | None
+    ledger: PublicationLedger, attempt_id: str, with_body: str | None
 ) -> tuple[str, str]:
     """Resolve a ``with.body`` reference to its ``document`` text (§10.1).
 
@@ -429,7 +429,7 @@ def run_open_pull_request(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "open-pull-request",
     seq: int = 1,
     claimed_work_commit: str | None = None,
@@ -775,7 +775,7 @@ def run_publish_review(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "publish-review",
     seq: int = 1,
 ) -> PublishReviewOutcome:
@@ -983,7 +983,7 @@ def run_post_comment(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "post-comment",
     seq: int = 1,
 ) -> PostCommentOutcome:
@@ -1132,7 +1132,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublishingOperationLedger,
     ) -> OperationExecution:
         """Run one ``operation`` step (§10.1–§10.7)."""
         assert step.operation is not None, "PublishingOperationRunner needs an operation step"
@@ -1155,7 +1155,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1178,7 +1178,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1226,7 +1226,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1265,7 +1265,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:

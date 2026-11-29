@@ -30,6 +30,7 @@ from coding_agent.runtime.graph.agent_step import (
     run_agent_step,
 )
 from coding_agent.runtime.step_operations import OperationRunner
+from coding_agent.runtime.step_publication import PublishingOperationRunner
 from coding_agent.workflow.schema import WorkflowStep
 
 
@@ -97,7 +98,7 @@ class ProductionStepExecutor:
     """
 
     agent_deps: AgentStepDeps | None = None
-    operation_runner: OperationRunner | None = None
+    operation_runner: OperationRunner | PublishingOperationRunner | None = None
 
     def execute(
         self,

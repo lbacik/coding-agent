@@ -48,6 +48,7 @@ from coding_agent.inputs.profile import (
 from coding_agent.inputs.profile import (
     WORKFLOWS_PATH_ROOT as WORKFLOWS_PATH_ROOT,  # noqa: PLC0414 -- re-exported; tests assert step_operations.WORKFLOWS_PATH_ROOT
 )
+from coding_agent.ledger.protocols import LocalOperationLedger
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.parser import (
     InvalidProfile,
@@ -801,7 +802,7 @@ def run_commit_and_push(
     validation_registry: ValidationRegistry | None = None,
     tree_id: str | None = None,
     gate: GateChecker | None = None,
-    ledger: RunLedger | None = None,
+    ledger: LocalOperationLedger | None = None,
     step_id: str = "commit-and-push",
     seq: int = 1,
     commit_summary: str | None = None,
@@ -1366,7 +1367,7 @@ def run_update_from_base(
     attempt_id: str,
     input_type: str,
     base_tip: str | None,
-    ledger: RunLedger | None = None,
+    ledger: LocalOperationLedger | None = None,
     step_id: str = "update-from-base",
     seq: int = 1,
 ) -> UpdateFromBaseOutcome:
@@ -1553,7 +1554,11 @@ class OperationExecution:
 
 
 class OperationRunner(Protocol):
-    """Run one ``operation`` step's local executor (S7a seam for the graph)."""
+    """Run one ``operation`` step's local executor (S7a seam for the graph).
+
+    The seam carries the full ledger handle; implementations forward the
+    narrow surface they need (local operations, publishing executors).
+    """
 
     def run(
         self,
@@ -1675,9 +1680,14 @@ class LocalOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: RunLedger | LocalOperationLedger,
     ) -> OperationExecution:
-        """Run one local ``operation`` step (§10.1–§10.4)."""
+        """Run one local ``operation`` step (§10.1–§10.4).
+
+        The seam accepts the full handle or the narrow local view: the
+        graph passes its ledger, while the publishing runner forwards the
+        combined publishing view it already holds.
+        """
         assert step.operation in LOCAL_OPERATIONS, (
             f"LocalOperationRunner cannot run {step.operation!r}"
         )

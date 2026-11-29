@@ -43,6 +43,7 @@ from coding_agent.operator.paths import (
     OPERATOR_SOCKET_ENV_VAR,
     clear_current_socket,
     client_socket_path,
+    get_current_socket,
 )
 from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
@@ -236,9 +237,26 @@ def _call_agentctl(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple
     return code, json.loads(lines[-1])
 
 
-def _wait_for_socket(timeout_seconds: float = 10.0) -> Path:
+def _default_socket_for(base_dir: Path) -> Path:
+    """The default-layout socket a background Worker on ``base_dir`` binds."""
+    return base_dir / "state" / "operator" / "agent.sock"
+
+
+def _wait_for_socket(
+    timeout_seconds: float = 10.0, *, expected: Path | None = None
+) -> Path:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        if expected is not None:
+            current = get_current_socket()
+            if expected.exists() and current == expected:
+                return expected
+            # Fall back to the expected path once bound even if the
+            # in-process pointer lags one poll behind the bind.
+            if expected.exists():
+                return expected
+            time.sleep(0.05)
+            continue
         path = client_socket_path()
         if path.exists():
             return path
@@ -268,12 +286,16 @@ def test_identity_from_running_worker(
     monkeypatch.delenv(OPERATOR_SOCKET_ENV_VAR, raising=False)
     # Default layout: no env override, so ``state_dir`` lives under the
     # short directory (``tmp_path`` exceeds the ``sun_path`` limit).
+    # Drop any in-process socket from an earlier Worker (or the outer
+    # Worker when running under one) so ``agentctl`` cannot dial a stale
+    # socket before this Worker's listener binds.
+    clear_current_socket()
     tracker = FakeStepTracker(agent_login=IDENTITY.login, agent_id=IDENTITY.account_id)
     thread, _ = _run_in_background(
         short_work_dir, monkeypatch, tracker, ScriptedModel([])
     )
     try:
-        _wait_for_socket()
+        _wait_for_socket(expected=_default_socket_for(short_work_dir))
         calls_before = _calls_besides_intake_polling(tracker)
         code, envelope = _call_agentctl(["--contract", "1", "identity"], capsys)
         assert code == 0
@@ -311,13 +333,14 @@ def test_status_idle_with_no_attempt(
     _ = skills_dir
     monkeypatch.delenv(OPERATOR_SOCKET_ENV_VAR, raising=False)
     # Default layout (see ``test_identity_from_running_worker``).
+    clear_current_socket()
     tracker = FakeStepTracker(agent_login=IDENTITY.login, agent_id=IDENTITY.account_id)
     tracker.inputs.clear()
     thread, _ = _run_in_background(
         short_work_dir, monkeypatch, tracker, ScriptedModel([])
     )
     try:
-        _wait_for_socket()
+        _wait_for_socket(expected=_default_socket_for(short_work_dir))
         # The socket binds before the Worker marks readiness: poll until
         # the instance leaves ``starting``/``recovering`` so the assertion
         # does not race startup.
@@ -498,12 +521,13 @@ def test_socket_permissions_and_no_network_listener(
     monkeypatch.delenv(OPERATOR_SOCKET_ENV_VAR, raising=False)
     # Default layout (see ``test_identity_from_running_worker``), so this
     # still asserts 0700/0600 on a really bound default-layout socket.
+    clear_current_socket()
     tracker = FakeStepTracker(agent_login=IDENTITY.login, agent_id=IDENTITY.account_id)
     thread, _ = _run_in_background(
         short_work_dir, monkeypatch, tracker, ScriptedModel([])
     )
     try:
-        sock = _wait_for_socket()
+        sock = _wait_for_socket(expected=_default_socket_for(short_work_dir))
         directory = sock.parent
         assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600

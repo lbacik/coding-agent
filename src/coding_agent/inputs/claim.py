@@ -65,8 +65,8 @@ from coding_agent.inputs.selection import (
     open_agent_pr_for_issue,
     sort_inputs,
 )
+from coding_agent.ledger.protocols import AttemptLookup, ClaimLedger
 from coding_agent.ledger.store import (
-    RunLedger,
     step_effect_key,
 )
 from coding_agent.operator.commands import (
@@ -278,7 +278,7 @@ def claim_marker_for(attempt: str) -> AttemptMarker:
     )
 
 
-def attempt_finished_in_ledger(ledger: RunLedger, raw_attempt_id: str) -> bool:
+def attempt_finished_in_ledger(ledger: AttemptLookup, raw_attempt_id: str) -> bool:
     """Whether an Attempt id parsed from a marker is over in the ledger (§6.1).
 
     A Claim Comment stops being in force when its Attempt ends: the state
@@ -297,7 +297,7 @@ def attempt_finished_in_ledger(ledger: RunLedger, raw_attempt_id: str) -> bool:
 
 def in_force_claim_comments(
     comments: Sequence[InputComment],
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     agent_id: int | None = None,
     format_marker: Callable[[AttemptMarker], str] | None = None,
 ) -> list[InputComment]:
@@ -334,7 +334,7 @@ def in_force_claim_comments(
 
 def winning_claim(
     comments: Sequence[InputComment],
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     agent_id: int | None = None,
     format_marker: Callable[[AttemptMarker], str] | None = None,
 ) -> InputComment | None:
@@ -363,7 +363,7 @@ Receives the own-Claim-comment exclusion; returns the guard reason or ``None``.
 
 def lane_readback_failure(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     readback: TrackedInput,
     *,
     lane_label: str,
@@ -414,7 +414,7 @@ def lane_readback_failure(
 def _guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     config: ClaimConfig,
     candidate: TrackedInput,
     *,
@@ -478,7 +478,7 @@ def _guard_reason(
 def check_eligibility(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     config: ClaimConfig,
     number: int,
     *,
@@ -501,7 +501,7 @@ def check_eligibility(
 
 def _release_tracker_state(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     number: int,
     input_type: InputType,
     own_comment_id: int | None,
@@ -536,7 +536,7 @@ def _release_tracker_state(
 
 def release_claim(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     attempt: str,
     number: int,
     input_type: InputType,
@@ -555,7 +555,7 @@ def release_claim(
 
 def release_priority_claim(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     attempt: str,
     number: int,
     input_type: InputType,
@@ -581,7 +581,7 @@ def release_priority_claim(
 
 def _settle_failed_claim(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     candidate: TrackedInput,
     attempt: str,
     own_comment_id: int | None,
@@ -619,7 +619,7 @@ def _settle_failed_claim(
 
 
 def _record_claim_receipts(
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     attempt: str,
     *,
     comment_id: int | None,
@@ -654,7 +654,7 @@ class _ClaimPinFailure(Exception):
 
 def _write_claim_writes(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     *,
     attempt: str,
     candidate: TrackedInput,
@@ -711,7 +711,7 @@ def _write_claim_writes(
 def execute_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     *,
     candidate: TrackedInput,
     content: ClaimConfig,
@@ -856,7 +856,7 @@ def execute_claim(
     )
 
 
-def store_claim_content(ledger: RunLedger, attempt: str, config: ClaimConfig) -> list[str]:
+def store_claim_content(ledger: ClaimLedger, attempt: str, config: ClaimConfig) -> list[str]:
     """Archive the Claim's content blobs before its ledger transaction.
 
     Digest-addressed blobs for every prompt the Workflow needs and every
@@ -898,7 +898,7 @@ def store_claim_content(ledger: RunLedger, attempt: str, config: ClaimConfig) ->
 
 def pin_claim_comments(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     *,
     attempt: str,
     number: int,
@@ -957,7 +957,7 @@ def pin_claim_comments(
 def attempt_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     config: ClaimConfig,
     candidate: TrackedInput,
     *,
@@ -1051,7 +1051,7 @@ def attempt_claim(
 def _readback_failure(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     config: ClaimConfig,
     readback: TrackedInput,
     *,
@@ -1164,7 +1164,7 @@ def priority_issue_and_request(
 def sweep_and_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     config: ClaimConfig,
     *,
     priority: CommandRecord | int | None = None,
@@ -1340,7 +1340,7 @@ def sweep_and_claim(
 
 def recover_unconfirmed_claim(
     inputs: InputPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     attempt: str,
     number: int,
     input_type: InputType,
