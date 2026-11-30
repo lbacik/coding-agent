@@ -330,6 +330,21 @@ _Avoid_: handoff, Workflow Handoff, chain, chaining
 The GitHub label a receiving Workflow names for Relays into it, distinct from its Selection Label. The Worker applies it only together with a matching Relay record, and the two together authorise an Attempt in the receiving Workflow.
 _Avoid_: handoff label, chain label
 
+**CI Resume**:
+A new Attempt on the same Target Pull Request, authorised by a Resume Offer, that comes back once the CI Status of the Input Head the offering Attempt published has settled to red or green. It carries the human authorisation that started the series, never creates one, and starts by reading the CI Status.
+_Avoid_: retry, recheck, Continuation, pickup
+
+**Resume Offer**:
+The record in an Attempt's terminal comment that makes a CI Resume possible: the pull request, the Input Head the Attempt published, the originating human authorisation and the series counter. The Attempt makes it only when it pushed and then ended `unfinished` on a CI Status read that was pending or none.
+_Avoid_: pickup offer, Round Handoff
+
+**Resume Label**:
+The GitHub label an opted-in pull-request Workflow names for its Resume Offers, distinct from every other label in the Workflow Configuration. The Worker applies it only together with a Resume Offer, and the two together authorise a CI Resume.
+_Avoid_: pickup label, round-finished
+
+**Automatic CI Resume Limit**:
+The maximum number of CI Resumes an opted-in pull-request Workflow can claim on a Target Pull Request under one human authorisation. The first human-authorised Attempt fixes the limit and starts the count at zero.
+
 **Attempt Marker**:
 The stamp the Worker puts on every artifact it writes, carried in whatever idiom the artifact allows: a machine-readable line in a comment or a pull request body, a trailer on a commit, a prefix on a branch name. It is what tells the Worker's own writing apart from a human's, and it reads in one direction only — an artifact without one was not written by the Worker. The converse is not guaranteed, because whoever holds the Agent Identity's credential can write one by hand.
 _Avoid_: tag, stamp, signature, identity marker, attempt id
