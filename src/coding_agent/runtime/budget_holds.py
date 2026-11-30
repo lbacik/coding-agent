@@ -7,32 +7,48 @@ response; a crash charges every still-open hold its worst case).
 
 This is the admission-and-holds concern of ``AttemptBudgets``: the scoped
 :class:`AdmissionHold` (spend, Run Ledger mirror and Attempt usage flush as
-one operation) plus the :class:`HoldRegistry` owning the live holds. No
-workflow arithmetic and no charging totals live here: the hold settles
-through the owning budgets object, which keeps its public interface
-unchanged.
+one operation), the :class:`HoldRegistry` opening and retaining the live
+holds, and the best-effort sink call the ledger mirror and the usage flush
+share. A hold books through the :class:`SpendLedger` under the meter lock
+it is given and reports each closing through one callback, so it is
+testable without the ``AttemptBudgets`` facade. No ceiling arithmetic lives
+here.
 """
 
 from __future__ import annotations
 
+import threading
+import uuid
+from collections.abc import Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import Self
 
-from coding_agent.runtime.ceilings import OriginCell, UsageOrigin, UsageTotals
+from coding_agent.runtime.budget_charges import SpendLedger, normalize_origin
+from coding_agent.runtime.ceilings import UsageOrigin, UsageTotals
 
-if TYPE_CHECKING:
-    from coding_agent.runtime.step_limits import AttemptBudgets
-
-__all__ = ["AdmissionHold", "HoldRegistry", "normalize_hold_origin"]
+__all__ = ["AdmissionHold", "HoldClosed", "HoldRegistry", "call_sink_quietly"]
 
 
-def normalize_hold_origin(origin: object) -> UsageOrigin:
-    """One origin, or ``main`` where the caller passed an unknown value."""
-    from coding_agent.runtime.ceilings import ORIGINS
+HoldClosed = Callable[[str, bool], None]
+"""Called once a hold closes, outside the lock: ``(hold_id, charged)``.
 
-    if origin in ORIGINS:
-        return str(origin)
-    return "main"
+The owner mirrors the settlement to the Run Ledger and flushes Attempt
+usage here; both are best-effort and never raise into the hold.
+"""
+
+
+def call_sink_quietly(sink: Callable[..., None] | None, *args: object) -> None:
+    """Call one optional Run Ledger sink, never failing (§13.2).
+
+    A missing sink mirrors nothing; a failing sink never fails admission,
+    settlement, charging, or the Step Execution.
+    """
+    if sink is None:
+        return
+    try:
+        sink(*args)
+    except Exception:
+        pass
 
 
 class AdmissionHold:
@@ -55,8 +71,10 @@ class AdmissionHold:
 
     def __init__(
         self,
-        budgets: AttemptBudgets,
         *,
+        spend: SpendLedger,
+        lock: threading.RLock,
+        on_closed: HoldClosed,
         hold_id: str,
         step_id: str,
         seq: int | None,
@@ -65,7 +83,9 @@ class AdmissionHold:
         origin: UsageOrigin,
         closed: bool = False,
     ) -> None:
-        self._budgets = budgets
+        self._spend = spend
+        self._lock = lock
+        self._on_closed = on_closed
         self._hold_id = hold_id
         self._step_id = step_id
         self.seq = seq
@@ -117,41 +137,20 @@ class AdmissionHold:
 
         A safe no-op returning current totals where already closed.
         """
-        budgets = self._budgets
-        with budgets._lock:
+        with self._lock:
             if self._closed:
-                return budgets._attempt
+                return self._spend.attempt
             self._closed = True
             resolved = step_id or self._step_id
-            resolved_origin: UsageOrigin = normalize_hold_origin(
-                origin if origin is not None else self._origin
+            totals = self._spend.book_settled(
+                resolved,
+                actual,
+                origin=origin if origin is not None else self._origin,
+                responses=responses,
+                responses_without_usage=responses_without_usage,
+                per_step=bool(resolved),
             )
-            budgets._attempt = budgets._attempt + actual
-            if resolved:
-                budgets._per_step[resolved] = (
-                    budgets._per_step.get(resolved, UsageTotals()) + actual
-                )
-            if responses or responses_without_usage or (
-                actual.input_tokens
-                or actual.output_tokens
-                or actual.cache_read_tokens
-                or actual.cache_write_tokens
-                or actual.effective_tokens
-                or actual.cost_usd
-                or actual.tool_calls
-            ):
-                budgets._add_origin_cell(
-                    resolved,
-                    resolved_origin,
-                    budgets._cell_from_totals(
-                        actual,
-                        responses=responses,
-                        responses_without_usage=responses_without_usage,
-                    ),
-                )
-            totals = budgets._attempt
-        budgets._mirror_settle(self._hold_id, charged=False)
-        budgets._mirror_flush()
+        self._on_closed(self._hold_id, False)
         return totals
 
     def charge(
@@ -165,41 +164,18 @@ class AdmissionHold:
         A safe no-op returning current totals where already closed. See
         :meth:`AttemptBudgets.charge_hold` for the accounting.
         """
-        budgets = self._budgets
-        with budgets._lock:
+        with self._lock:
             if self._closed:
-                return budgets._attempt
+                return self._spend.attempt
             self._closed = True
-            resolved_origin: UsageOrigin = normalize_hold_origin(
-                origin if origin is not None else self._origin
-            )
-            worst = UsageTotals(
-                tokens=self._bound_tokens,
-                effective_tokens=self._bound_tokens,
-                cost_usd=self._bound_cost_usd,
-                input_tokens=self._bound_tokens,
-                output_tokens=0,
-                cost_input_usd=self._bound_cost_usd,
-            )
-            budgets._attempt = budgets._attempt + worst
-            budgets._per_step[self._step_id] = (
-                budgets._per_step.get(self._step_id, UsageTotals()) + worst
-            )
-            budgets._add_origin_cell(
+            totals = self._spend.book_worst_case(
                 self._step_id,
-                resolved_origin,
-                OriginCell(
-                    input_tokens=self._bound_tokens,
-                    cost_input_usd=self._bound_cost_usd,
-                    effective_tokens=self._bound_tokens,
-                    responses=1,
-                    responses_without_usage=1,
-                    requests_without_response=0 if response_arrived else 1,
-                ),
+                origin=origin if origin is not None else self._origin,
+                bound_tokens=self._bound_tokens,
+                bound_cost_usd=self._bound_cost_usd,
+                response_arrived=response_arrived,
             )
-            totals = budgets._attempt
-        budgets._mirror_settle(self._hold_id, charged=True)
-        budgets._mirror_flush()
+        self._on_closed(self._hold_id, True)
         return totals
 
     def close(self) -> UsageTotals:
@@ -230,19 +206,83 @@ class AdmissionHold:
     # repeated settle/charge stays a no-op (criterion 4).
 
 
-
-
 class HoldRegistry:
-    """The live admission holds, owned by one ``AttemptBudgets`` (§11.4)."""
+    """The Attempt's admission holds, open and closed (§11.4, LIM-8).
 
-    def __init__(self) -> None:
+    Opens every hold against one :class:`SpendLedger` and meter lock, and
+    retains each one after it closes, so a repeated settle or charge stays
+    a no-op and a crash can charge every hold still open. No locks of its
+    own: the owning ``AttemptBudgets`` holds the meter lock around every
+    call.
+    """
+
+    def __init__(
+        self, *, spend: SpendLedger, lock: threading.RLock, on_closed: HoldClosed
+    ) -> None:
+        self._spend = spend
+        self._lock = lock
+        self._on_closed = on_closed
         self._holds: dict[str, AdmissionHold] = {}
 
-    def register(self, hold_id: str, hold: AdmissionHold) -> None:
-        """Retain ``hold`` under ``hold_id`` (repeats stay a safe no-op)."""
+    def _retain(
+        self,
+        hold_id: str,
+        step_id: str,
+        *,
+        bound_tokens: int,
+        bound_cost_usd: float,
+        origin: object,
+        closed: bool,
+    ) -> AdmissionHold:
+        hold = AdmissionHold(
+            spend=self._spend,
+            lock=self._lock,
+            on_closed=self._on_closed,
+            hold_id=hold_id,
+            step_id=step_id,
+            seq=None,
+            bound_tokens=bound_tokens,
+            bound_cost_usd=bound_cost_usd,
+            origin=normalize_origin(origin),
+            closed=closed,
+        )
         self._holds[hold_id] = hold
+        return hold
 
-    def get(self, hold_id: str) -> AdmissionHold | None:
+    def open(
+        self,
+        step_id: str,
+        *,
+        bound_tokens: int,
+        bound_cost_usd: float,
+        origin: object,
+    ) -> AdmissionHold:
+        """Hold one admitted worst-case bound under a fresh hold id."""
+        return self._retain(
+            f"hold-{uuid.uuid4().hex[:12]}",
+            step_id,
+            bound_tokens=bound_tokens,
+            bound_cost_usd=bound_cost_usd,
+            origin=origin,
+            closed=False,
+        )
+
+    def close_unknown(self, hold_id: str, step_id: str, *, origin: object) -> None:
+        """Retain a closed tombstone for a hold never admitted here.
+
+        A repeated settle or charge of ``hold_id`` then finds it closed and
+        books nothing.
+        """
+        self._retain(
+            hold_id,
+            step_id,
+            bound_tokens=0,
+            bound_cost_usd=0.0,
+            origin=origin,
+            closed=True,
+        )
+
+    def find(self, hold_id: str) -> AdmissionHold | None:
         """The hold for ``hold_id``, even where already closed."""
         return self._holds.get(hold_id)
 
@@ -261,26 +301,15 @@ class HoldRegistry:
 
     def hold_bound(self, hold_id: str) -> tuple[int, float] | None:
         """The worst-case bound one open hold carries, if still held."""
-        hold = self._holds.get(hold_id)
-        if hold is None or hold.closed:
+        hold = self.open_hold(hold_id)
+        if hold is None:
             return None
         return hold.bound_tokens, hold.bound_cost_usd
 
     def held_totals(self) -> tuple[int, float]:
         """The in-flight worst case currently held (tokens, dollars)."""
-        tokens = sum(
-            hold.bound_tokens for hold in self._holds.values() if not hold.closed
+        open_holds = [hold for hold in self._holds.values() if not hold.closed]
+        return (
+            sum(hold.bound_tokens for hold in open_holds),
+            sum(hold.bound_cost_usd for hold in open_holds),
         )
-        cost = sum(
-            hold.bound_cost_usd for hold in self._holds.values() if not hold.closed
-        )
-        return tokens, cost
-
-    def __len__(self) -> int:
-        return len(self._holds)
-
-    def __setitem__(self, hold_id: str, hold: AdmissionHold) -> None:
-        """Retain ``hold`` under ``hold_id`` (dict-compatible for the facade)."""
-        self._holds[hold_id] = hold
-
-

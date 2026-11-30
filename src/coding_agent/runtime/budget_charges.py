@@ -6,33 +6,276 @@ main-conversation context ride the Attempt usage flush) and §13.2 (the Run
 Ledger mirrors holds and per-execution usage durably).
 
 This is the charging-and-snapshots concern of ``AttemptBudgets``: the
+:class:`SpendLedger` booking settled spend, worst-case charges and tool
+calls into the Attempt, per-step and per-origin totals; the
 main-conversation context ledger (:class:`MainContext`, the estimate / used
 / peak / cache counters behind the context-threshold check and the usage
-flush), the per-response charging cell builder, and the readable-payload
-restore helpers. No admission checks and no ceiling arithmetic live here:
-``AttemptBudgets`` in :mod:`coding_agent.runtime.step_limits` owns the live
-spend totals and delegates here for context state and snapshot shapes,
-keeping its public interface unchanged.
+flush); and the readable-payload restore helpers. No admission checks, no
+ceiling arithmetic and no locks live here: ``AttemptBudgets`` in
+:mod:`coding_agent.runtime.step_limits` holds its lock around every call and
+keeps its public interface unchanged.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
-from coding_agent.runtime.ceilings import OriginCell, UsageTotals
+from coding_agent.runtime.ceilings import (
+    ORIGINS,
+    OriginCell,
+    UsageOrigin,
+    UsageTotals,
+    origin_cell_from_readable,
+)
+from coding_agent.workflow.schema import Workflow
 
 __all__ = [
+    "EstimateBasis",
     "MainContext",
+    "SpendLedger",
     "as_count",
     "as_dollars",
     "by_origin_from_readable",
     "cell_from_totals",
+    "normalize_origin",
     "restore_counter",
     "should_record_origin_cell",
     "usage_totals_from_readable",
 ]
+
+
+EstimateBasis = Literal["anchored", "estimated"]
+"""How the main conversation's context estimate was derived (§11)."""
+
+
+def normalize_origin(origin: object) -> UsageOrigin:
+    """One origin, or ``main`` where the caller passed an unknown value."""
+    if origin in ORIGINS:
+        return str(origin)
+    return "main"
+
+
+def _estimate_basis(value: object) -> EstimateBasis:
+    """A known estimate basis, or ``estimated`` where unknown."""
+    if value == "anchored":
+        return "anchored"
+    return "estimated"
+
+
+def _plain_int(value: object) -> int | None:
+    """``value`` where it is a real integer (never a bool), else ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def should_record_origin_cell(
+    actual: UsageTotals, *, responses: int = 0, responses_without_usage: int = 0
+) -> bool:
+    """Whether settling ``actual`` records a per-origin cell (§11, C-LIM-1).
+
+    A settlement with no response counted and every bucket zero leaves the
+    per-origin cells untouched.
+    """
+    return bool(
+        responses
+        or responses_without_usage
+        or (
+            actual.input_tokens
+            or actual.output_tokens
+            or actual.cache_read_tokens
+            or actual.cache_write_tokens
+            or actual.effective_tokens
+            or actual.cost_usd
+            or actual.tool_calls
+        )
+    )
+
+
+def cell_from_totals(
+    actual: UsageTotals,
+    *,
+    responses: int = 0,
+    responses_without_usage: int = 0,
+    requests_without_response: int = 0,
+) -> OriginCell:
+    """Build the per-origin cell charging one settled response (§11)."""
+    return OriginCell(
+        input_tokens=actual.input_tokens,
+        cache_read_tokens=actual.cache_read_tokens,
+        cache_write_tokens=actual.cache_write_tokens,
+        output_tokens=actual.output_tokens,
+        cost_input_usd=actual.cost_input_usd,
+        cost_output_usd=actual.cost_output_usd,
+        cost_cache_read_usd=actual.cost_cache_read_usd,
+        cost_cache_write_usd=actual.cost_cache_write_usd,
+        effective_tokens=actual.effective_tokens,
+        tool_calls=actual.tool_calls,
+        responses=responses,
+        responses_without_usage=responses_without_usage,
+        requests_without_response=requests_without_response,
+    )
+
+
+@dataclass
+class SpendLedger:
+    """The Attempt's settled spend: Attempt, per step and per origin (§11.2).
+
+    Spend is authoritative here; in-flight holds are not (they live with
+    the admission concern). Per-origin cells are keyed ``(step_id, origin)``
+    and stay disabled after a restore from a flush without ``by_origin`` —
+    they are never restarted from zero against a restored total.
+    """
+
+    attempt: UsageTotals = field(default_factory=UsageTotals)
+    per_step: dict[str, UsageTotals] = field(default_factory=dict)
+    origin_cells: dict[tuple[str, str], OriginCell] = field(default_factory=dict)
+    origins_enabled: bool = True
+
+    def _add_step(self, step_id: str, delta: UsageTotals) -> None:
+        self.per_step[step_id] = self.per_step.get(step_id, UsageTotals()) + delta
+
+    def _add_origin_cell(
+        self, step_id: str, origin: object, delta: OriginCell
+    ) -> None:
+        """Fold one origin delta into the step × origin cells, if enabled."""
+        if not self.origins_enabled:
+            return
+        key = (step_id, normalize_origin(origin))
+        self.origin_cells[key] = self.origin_cells.get(key, OriginCell()) + delta
+
+    def book_settled(
+        self,
+        step_id: str,
+        actual: UsageTotals,
+        *,
+        origin: object,
+        responses: int = 0,
+        responses_without_usage: int = 0,
+        per_step: bool = True,
+    ) -> UsageTotals:
+        """Book one settled response (or Sub-agent spend); the new Attempt total.
+
+        ``per_step=False`` books no step row (a settlement without a step);
+        the per-origin cell is still keyed under ``step_id``.
+        """
+        self.attempt = self.attempt + actual
+        if per_step:
+            self._add_step(step_id, actual)
+        if should_record_origin_cell(
+            actual, responses=responses, responses_without_usage=responses_without_usage
+        ):
+            self._add_origin_cell(
+                step_id,
+                origin,
+                cell_from_totals(
+                    actual,
+                    responses=responses,
+                    responses_without_usage=responses_without_usage,
+                ),
+            )
+        return self.attempt
+
+    def book_worst_case(
+        self,
+        step_id: str,
+        *,
+        origin: object,
+        bound_tokens: int,
+        bound_cost_usd: float,
+        response_arrived: bool,
+    ) -> UsageTotals:
+        """Charge one admitted worst case (LIM-8); the new Attempt total.
+
+        Booked in the input bucket (tokens and ``cost_input``) and counted
+        in the origin's responses without usage; a request that never
+        responded also counts as a request without response.
+        """
+        worst = UsageTotals(
+            tokens=bound_tokens,
+            effective_tokens=bound_tokens,
+            cost_usd=bound_cost_usd,
+            input_tokens=bound_tokens,
+            output_tokens=0,
+            cost_input_usd=bound_cost_usd,
+        )
+        self.attempt = self.attempt + worst
+        self._add_step(step_id, worst)
+        self._add_origin_cell(
+            step_id,
+            origin,
+            OriginCell(
+                input_tokens=bound_tokens,
+                cost_input_usd=bound_cost_usd,
+                effective_tokens=bound_tokens,
+                responses=1,
+                responses_without_usage=1,
+                requests_without_response=0 if response_arrived else 1,
+            ),
+        )
+        return self.attempt
+
+    def book_tool_calls(self, step_id: str, count: int, *, origin: object) -> None:
+        """Count requested tool calls under ``step_id`` and ``origin`` (§11.5)."""
+        delta = UsageTotals(tool_calls=count)
+        self.attempt = self.attempt + delta
+        self._add_step(step_id, delta)
+        self._add_origin_cell(step_id, origin, OriginCell(tool_calls=count))
+
+    def step_totals(self, step_id: str) -> UsageTotals:
+        """Cumulative spend of every Step Execution of ``step_id``."""
+        return self.per_step.get(step_id, UsageTotals())
+
+    def pool_spent(self, workflow: Workflow) -> UsageTotals:
+        """Spend counting against the Work Pool: non-reserved steps only."""
+        total = UsageTotals()
+        for step_id, totals in self.per_step.items():
+            step = workflow.steps.get(step_id)
+            if not (step is not None and step.reserved):
+                total = total + totals
+        return total
+
+    def step_by_origin(self, step_id: str) -> dict[str, OriginCell]:
+        """One step's spend per origin, zeros where nothing spent."""
+        return {
+            origin: self.origin_cells.get((step_id, origin), OriginCell())
+            for origin in ORIGINS
+        }
+
+    def attempt_by_origin(self) -> dict[str, OriginCell] | None:
+        """The Attempt spend per origin, or ``None`` where not recorded."""
+        if not self.origins_enabled:
+            return None
+        summed: dict[str, OriginCell] = {origin: OriginCell() for origin in ORIGINS}
+        for (_step_id, origin), cell in self.origin_cells.items():
+            if origin in summed:
+                summed[origin] = summed[origin] + cell
+        return summed
+
+    def restore(
+        self, totals: UsageTotals, by_origin: Mapping[str, OriginCell] | None
+    ) -> None:
+        """Resume from the last ledger flush (§11, C-LIM-1).
+
+        The flush has no per-step data: only the Attempt sum restores, kept
+        under the empty step key so step deltas still sum to it. Where the
+        flush has no ``by_origin``, per-origin tracking disables.
+        """
+        self.attempt = totals
+        self.per_step = {}
+        if by_origin is None:
+            self.origins_enabled = False
+            self.origin_cells = {}
+            return
+        self.origins_enabled = True
+        restored: dict[tuple[str, str], OriginCell] = {}
+        for origin in ORIGINS:
+            cell = by_origin.get(origin)
+            if isinstance(cell, OriginCell):
+                restored[("", origin)] = cell
+        self.origin_cells = restored
 
 
 @dataclass
@@ -50,7 +293,7 @@ class MainContext:
     used: int | None = None
     peak: int | None = None
     estimate: int | None = None
-    estimate_basis: str = "estimated"
+    estimate_basis: EstimateBasis = "estimated"
     conversation: str | None = None
     cache_read: int = 0
     cache_input: int = 0
@@ -61,7 +304,7 @@ class MainContext:
     ) -> None:
         """Record the step loop's latest Conversation Context estimate."""
         self.estimate = estimate
-        self.estimate_basis = basis if basis in ("anchored", "estimated") else "estimated"
+        self.estimate_basis = _estimate_basis(basis)
         self.conversation = conversation
 
     def note_used(self, used: int | None, conversation: str) -> None:
@@ -110,17 +353,11 @@ class MainContext:
         """Resume the context from the last flush (peak and counters keep)."""
         if not isinstance(context, Mapping):
             return
-        used = context.get("used")
-        peak = context.get("peak")
-        estimate = context.get("estimate")
         conversation = context.get("conversation")
-        self.used = used if isinstance(used, int) and not isinstance(used, bool) else None
-        self.peak = peak if isinstance(peak, int) and not isinstance(peak, bool) else None
-        self.estimate = (
-            estimate if isinstance(estimate, int) and not isinstance(estimate, bool) else None
-        )
-        basis = context.get("estimate_basis")
-        self.estimate_basis = basis if basis in ("anchored", "estimated") else "estimated"
+        self.used = _plain_int(context.get("used"))
+        self.peak = _plain_int(context.get("peak"))
+        self.estimate = _plain_int(context.get("estimate"))
+        self.estimate_basis = _estimate_basis(context.get("estimate_basis"))
         self.conversation = conversation if isinstance(conversation, str) else None
         self.cache_read = restore_counter(context.get("cache_read"))
         self.cache_input = restore_counter(context.get("cache_input"))
@@ -129,56 +366,11 @@ class MainContext:
         )
 
 
-def should_record_origin_cell(
-    actual: UsageTotals, *, responses: int = 0, responses_without_usage: int = 0
-) -> bool:
-    """Whether settling ``actual`` records a per-origin cell (§11, C-LIM-1)."""
-    return bool(
-        responses
-        or responses_without_usage
-        or (
-            actual.input_tokens
-            or actual.output_tokens
-            or actual.cache_read_tokens
-            or actual.cache_write_tokens
-            or actual.effective_tokens
-            or actual.cost_usd
-            or actual.tool_calls
-        )
-    )
-
-
-def cell_from_totals(
-    actual: UsageTotals,
-    *,
-    responses: int = 0,
-    responses_without_usage: int = 0,
-    requests_without_response: int = 0,
-) -> OriginCell:
-    """Build the per-origin cell charging one settled response (§11)."""
-    return OriginCell(
-        input_tokens=actual.input_tokens,
-        cache_read_tokens=actual.cache_read_tokens,
-        cache_write_tokens=actual.cache_write_tokens,
-        output_tokens=actual.output_tokens,
-        cost_input_usd=actual.cost_input_usd,
-        cost_output_usd=actual.cost_output_usd,
-        cost_cache_read_usd=actual.cost_cache_read_usd,
-        cost_cache_write_usd=actual.cost_cache_write_usd,
-        effective_tokens=actual.effective_tokens,
-        tool_calls=actual.tool_calls,
-        responses=responses,
-        responses_without_usage=responses_without_usage,
-        requests_without_response=requests_without_response,
-    )
-
-
 def restore_counter(value: Any) -> int:
     """A restored cache counter, or zero where the payload lacks it."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int) and value >= 0:
-        return value
+    count = _plain_int(value)
+    if count is not None and count >= 0:
+        return count
     return 0
 
 
@@ -224,8 +416,6 @@ def by_origin_from_readable(
     payload: Mapping[str, Any] | None,
 ) -> dict[str, OriginCell] | None:
     """Rebuild per-origin cells from a readable flush payload, if present."""
-    from coding_agent.runtime.ceilings import ORIGINS, origin_cell_from_readable
-
     if not isinstance(payload, Mapping):
         return None
     raw = payload.get("by_origin")
@@ -238,4 +428,3 @@ def by_origin_from_readable(
             return None
         cells[origin] = origin_cell_from_readable(value)
     return cells
-

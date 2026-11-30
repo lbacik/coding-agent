@@ -1,130 +1,334 @@
-"""Shared tracker helpers: one copy of the duplicated port rules.
+"""Shared tracker rules: once in ``tracker_common``, used by both adapters.
 
-Seam: ``coding_agent.inputs.tracker_common`` next to the ports, exercised
-directly and through each tracker's port (GitHub and Jira).
+Seam: ``coding_agent.inputs.tracker_common`` — the paginated sweep, the
+receipt lookup, the Agent Identity rule over port records and the
+idempotent-absent status — exercised directly, then through each adapter's
+port over mocked HTTP: GitHub (numbered pages, body-substring markers,
+numeric id with login fallback) and Jira (``startAt`` offsets with a
+reported total, the comment-property marker read only for the Agent's own
+comments, read-before-write labels). Neither adapter gains a port method;
+Jira implements no code-host port.
 """
 
 from __future__ import annotations
 
-from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
-from coding_agent.inputs.port import InputComment
+from dataclasses import dataclass
+from typing import Any
+
+from coding_agent.github.client import GitHubClient
+from coding_agent.inputs.claim import claim_marker_for
+from coding_agent.inputs.github import GitHubStepTracker
+from coding_agent.inputs.jira import JiraTracker, marker_property_value
 from coding_agent.inputs.tracker_common import (
-    body_carries_any_marker,
-    comment_author_is_agent,
-    copy_posted_comment,
-    find_owned_marker_comment,
+    OFFSETS,
+    PAGE_NUMBERS,
+    Page,
+    authored_by_agent,
+    collect_pages,
+    first_match,
     is_idempotent_missing,
-    marker_present_in_body,
-    opaque_author_is_agent,
-    should_skip_label_write,
 )
+from coding_agent.jira.client import JiraClient
+
+GITHUB_BASE_URL = "https://api.github.test"
+JIRA_BASE_URL = "https://jira.test"
+AGENT_LOGIN = "coding-agent"
+AGENT_ID = 1001
+AGENT_ACCOUNT = "agent-acct-1"
 
 
-def _comment(
-    comment_id: int = 7,
-    body: str = "hello",
-    author_login: str = "agent",
-    author_id: int | None = 42,
-    marker_present: bool = False,
-) -> InputComment:
-    return InputComment(
-        comment_id=comment_id,
-        body=body,
-        author_login=author_login,
-        author_id=author_id,
-        marker_present=marker_present,
-        created_at="2026-10-01T00:00:00Z",
-        updated_at=None,
+# -- the shared rules -------------------------------------------------------
+
+
+def test_numbered_pages_stop_at_the_first_short_page() -> None:
+    """A skipped non-object entry still counts toward its page's length."""
+    requested: list[int] = []
+    pages: dict[int, list[Any]] = {
+        1: [{"n": 1}, {"n": 2}],
+        2: [{"n": 3}, "not-an-object"],
+        3: [{"n": 4}],
+    }
+
+    def _read(page: int) -> Page:
+        requested.append(page)
+        return Page(entries=pages[page])
+
+    found = collect_pages(_read, lambda entry: entry["n"], paging=PAGE_NUMBERS, page_size=2)
+
+    assert found == [1, 2, 3, 4]
+    assert requested == [1, 2, 3]
+
+
+def test_offset_pages_stop_at_the_reported_total() -> None:
+    requested: list[int] = []
+
+    def _read(start_at: int) -> Page:
+        requested.append(start_at)
+        return Page(entries=[{"at": start_at}, {"at": start_at + 1}], total=4)
+
+    found = collect_pages(_read, lambda entry: entry["at"], paging=OFFSETS, page_size=2)
+
+    assert found == [0, 1, 2, 3]
+    assert requested == [0, 2]
+
+
+def test_each_page_converts_before_the_next_is_read() -> None:
+    events: list[str] = []
+
+    def _read(page: int) -> Page:
+        events.append(f"read {page}")
+        return Page(entries=[{"page": page}] if page == 1 else [])
+
+    def _convert(entry: dict[str, Any]) -> int:
+        events.append(f"convert {entry['page']}")
+        return int(entry["page"])
+
+    collect_pages(_read, _convert, paging=PAGE_NUMBERS, page_size=1)
+
+    assert events == ["read 1", "convert 1", "read 2"]
+
+
+def test_first_match_runs_checks_in_order_and_stops_early() -> None:
+    calls: list[tuple[str, int]] = []
+
+    def _cheap(item: int) -> bool:
+        calls.append(("cheap", item))
+        return item % 2 == 0
+
+    def _costly(item: int) -> bool:
+        calls.append(("costly", item))
+        return item > 2
+
+    assert first_match([1, 2, 3, 4], _cheap, _costly) == 4
+    assert calls == [
+        ("cheap", 1),
+        ("cheap", 2),
+        ("costly", 2),
+        ("cheap", 3),
+        ("cheap", 4),
+        ("costly", 4),
+    ]
+    assert first_match([1, 3], _cheap) is None
+
+
+@dataclass(frozen=True)
+class _Record:
+    author_id: int | None
+    author_login: str
+
+
+def test_numeric_id_decides_where_bound_else_login() -> None:
+    same_login_other_id = _Record(author_id=7, author_login=AGENT_LOGIN)
+    assert not authored_by_agent(
+        same_login_other_id, agent_id=AGENT_ID, agent_login=AGENT_LOGIN
+    )
+    assert authored_by_agent(
+        _Record(author_id=AGENT_ID, author_login="renamed"),
+        agent_id=AGENT_ID,
+        agent_login=AGENT_LOGIN,
+    )
+    assert authored_by_agent(
+        same_login_other_id, agent_id=None, agent_login=AGENT_LOGIN
     )
 
 
-def _marker_text() -> str:
-    marker = AttemptMarker(
-        attempt="wf#7/1", kind="claim", step="", execution_number=0, ordinal=1
-    )
-    return format_attempt_marker(marker)
+def test_only_404_is_the_idempotent_absent_case() -> None:
+    assert is_idempotent_missing(404)
+    assert not is_idempotent_missing(410)
+    assert not is_idempotent_missing(204)
 
 
-def test_numeric_id_decides_where_bound() -> None:
-    assert comment_author_is_agent(
-        agent_id=42, agent_login="agent", author_id=42, author_login="someone-else"
-    )
-    assert not comment_author_is_agent(
-        agent_id=42, agent_login="agent", author_id=43, author_login="agent"
-    )
+# -- through the GitHub port ------------------------------------------------
 
 
-def test_login_decides_without_numeric_id() -> None:
-    assert comment_author_is_agent(
-        agent_id=None, agent_login="agent", author_id=99, author_login="agent"
-    )
-    assert not comment_author_is_agent(
-        agent_id=None, agent_login="agent", author_id=42, author_login="other"
+def _github(agent_id: int | None = AGENT_ID) -> GitHubStepTracker:
+    return GitHubStepTracker(
+        owner="octocat",
+        repo="sandbox",
+        client=GitHubClient("github_pat_testtoken", base_url=GITHUB_BASE_URL),
+        agent_login=AGENT_LOGIN,
+        agent_id=agent_id,
     )
 
 
-def test_opaque_account_equality_decides() -> None:
-    assert opaque_author_is_agent(account_id="abc", author_account_id="abc")
-    assert not opaque_author_is_agent(account_id="abc", author_account_id="def")
+def _github_comment(comment_id: int, body: str, login: str, user_id: int) -> dict[str, Any]:
+    return {
+        "id": comment_id,
+        "body": body,
+        "user": {"login": login, "id": user_id},
+        "created_at": "2026-11-01T00:00:00Z",
+        "updated_at": "2026-11-01T00:00:00Z",
+    }
 
 
-def test_marker_presence_checks_the_rendered_line() -> None:
-    rendered = _marker_text()
-    assert marker_present_in_body(f"prefix {rendered} suffix", rendered)
-    assert not marker_present_in_body("no marker here", rendered)
-
-
-def test_any_marker_needs_both_fields() -> None:
-    assert body_carries_any_marker("attempt=wf#7/1 kind=claim")
-    assert not body_carries_any_marker("attempt=wf#7/1 without kind")
-    assert not body_carries_any_marker("unrelated body")
-
-
-def test_owned_marker_lookup_skips_foreign_and_unmarked() -> None:
-    rendered = _marker_text()
-    owned = _comment(comment_id=3, body=f"claim {rendered}", author_login="agent")
-    foreign = _comment(
-        comment_id=1, body=f"claim {rendered}", author_login="intruder", author_id=43
+def test_github_comments_read_every_numbered_page(requests_mock: Any) -> None:
+    path = f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/30/comments"
+    first = [_github_comment(n, "note", "human", 7) for n in range(1, 101)]
+    second = [_github_comment(101, "last", "human", 7)]
+    requests_mock.get(
+        path,
+        [{"json": first}, {"json": second}],
     )
-    unmarked = _comment(comment_id=2, body="plain comment", author_login="agent")
-    found = find_owned_marker_comment(
-        [foreign, unmarked, owned],
-        rendered,
-        lambda candidate: comment_author_is_agent(
-            agent_id=42,
-            agent_login="agent",
-            author_id=candidate.author_id,
-            author_login=candidate.author_login,
-        ),
+
+    comments = _github().list_comments(30, "issue")
+
+    assert [comment.comment_id for comment in comments] == list(range(1, 102))
+    pages = [entry.qs["page"] for entry in requests_mock.request_history]
+    assert pages == [["1"], ["2"]]
+
+
+def test_github_marker_lookup_matches_body_text_then_author(requests_mock: Any) -> None:
+    marker = claim_marker_for("implement#30/1")
+    tracker = _github(agent_id=None)
+    rendered = tracker.format_marker(marker)
+    requests_mock.get(
+        f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/30/comments",
+        json=[
+            _github_comment(1, f"copied {rendered}", "someone-else", 7),
+            _github_comment(2, "no marker", AGENT_LOGIN, 8),
+            _github_comment(3, f"ours {rendered}", AGENT_LOGIN, 9),
+        ],
     )
+
+    found = tracker.find_comment_by_marker(30, "issue", marker)
+
     assert found is not None
     assert found.comment_id == 3
 
 
-def test_owned_marker_lookup_returns_none_where_absent() -> None:
-    rendered = _marker_text()
-    assert (
-        find_owned_marker_comment(
-            [_comment(body="plain")], rendered, lambda _candidate: True
-        )
-        is None
+def test_github_absent_label_and_comment_are_idempotent(requests_mock: Any) -> None:
+    requests_mock.delete(
+        f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/30/labels/stale",
+        status_code=404,
+        json={"message": "Label does not exist"},
+    )
+    requests_mock.delete(
+        f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/comments/5",
+        status_code=404,
+        json={"message": "Not Found"},
+    )
+    tracker = _github()
+
+    tracker.remove_label(30, "issue", "stale")
+    tracker.delete_comment(5)
+    tracker.add_labels(30, "issue", ())
+
+    assert [entry.method for entry in requests_mock.request_history] == [
+        "DELETE",
+        "DELETE",
+    ]
+
+
+def test_github_post_comment_returns_the_receipt_without_timestamps(
+    requests_mock: Any,
+) -> None:
+    requests_mock.post(
+        f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/30/comments",
+        status_code=201,
+        json=_github_comment(11, "a document", AGENT_LOGIN, AGENT_ID),
+    )
+
+    posted = _github().post_comment(
+        30, "issue", "a document", claim_marker_for("implement#30/1")
+    )
+
+    assert posted.comment_id == 11
+    assert posted.created_at == ""
+    assert posted.updated_at is None
+
+
+# -- through the Jira port --------------------------------------------------
+
+
+def _jira() -> JiraTracker:
+    return JiraTracker(
+        project="PROJ",
+        client=JiraClient("jira-token-secret", base_url=JIRA_BASE_URL, email="a@b.test"),
+        agent_login="Agent Display",
+        account_id=AGENT_ACCOUNT,
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
     )
 
 
-def test_empty_label_batch_writes_nothing() -> None:
-    assert should_skip_label_write(())
-    assert should_skip_label_write([])
-    assert not should_skip_label_write(("done",))
+def _jira_comment(comment_id: int, body: str, account: str) -> dict[str, Any]:
+    return {
+        "id": str(comment_id),
+        "body": body,
+        "author": {"accountId": account, "displayName": f"user {account}"},
+        "created": f"2026-10-01T00:00:{comment_id % 60:02d}.000+0000",
+        "updated": "2026-10-01T00:00:00.000+0000",
+    }
 
 
-def test_missing_is_the_idempotent_noop() -> None:
-    assert is_idempotent_missing(404)
-    assert not is_idempotent_missing(200)
-    assert not is_idempotent_missing(500)
+def test_jira_comments_page_by_offset_until_the_total(requests_mock: Any) -> None:
+    path = f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment"
+    first = [_jira_comment(n, "note", "human-1") for n in range(1, 51)]
+    second = [_jira_comment(n, "note", "human-1") for n in range(51, 101)]
+    requests_mock.get(
+        path,
+        [
+            {"json": {"startAt": 0, "total": 100, "comments": first}},
+            {"json": {"startAt": 50, "total": 100, "comments": second}},
+        ],
+    )
+
+    comments = _jira().list_comments(42, "issue")
+
+    assert len(comments) == 100
+    offsets = [entry.qs["startat"] for entry in requests_mock.request_history]
+    assert offsets == [["0"], ["50"]]
 
 
-def test_posted_comment_copy_keeps_the_receipt() -> None:
-    posted = _comment(comment_id=11, body="note", marker_present=True)
-    copied = copy_posted_comment(posted)
-    assert copied == posted
-    assert copied is not posted
+def test_jira_marker_lookup_reads_the_property_only_for_own_comments(
+    requests_mock: Any,
+) -> None:
+    marker = claim_marker_for("implement#42/1")
+    requests_mock.get(
+        f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment",
+        json={
+            "startAt": 0,
+            "total": 3,
+            "comments": [
+                _jira_comment(1, "copied marker text", "human-1"),
+                _jira_comment(2, "ours, unmarked", AGENT_ACCOUNT),
+                _jira_comment(3, "ours", AGENT_ACCOUNT),
+            ],
+        },
+    )
+    requests_mock.get(
+        f"{JIRA_BASE_URL}/rest/api/3/comment/2/properties/attempt-marker",
+        status_code=404,
+        json={},
+    )
+    requests_mock.get(
+        f"{JIRA_BASE_URL}/rest/api/3/comment/3/properties/attempt-marker",
+        json={"key": "attempt-marker", "value": marker_property_value(marker)},
+    )
+
+    found = _jira().find_comment_by_marker(42, "issue", marker)
+
+    assert found is not None
+    assert found.comment_id == 3
+    property_reads = [
+        entry.path for entry in requests_mock.request_history if "/properties/" in entry.path
+    ]
+    assert property_reads == [
+        "/rest/api/3/comment/2/properties/attempt-marker",
+        "/rest/api/3/comment/3/properties/attempt-marker",
+    ]
+
+
+def test_jira_label_removal_reads_before_it_writes(requests_mock: Any) -> None:
+    issue = f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42"
+    requests_mock.get(issue, json={"key": "PROJ-42", "fields": {"labels": ["stale"]}})
+    requests_mock.put(issue, status_code=404, json={})
+
+    _jira().remove_label(42, "issue", "stale")
+    _jira().remove_label(42, "issue", "never-there")
+
+    assert [entry.method for entry in requests_mock.request_history] == [
+        "GET",
+        "PUT",
+        "GET",
+    ]

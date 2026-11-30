@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.port import InputComment
+from coding_agent.inputs.tracker_common import authored_by_agent
 from coding_agent.workflow.schema import INPUT_COMMENTS_REF
 
 if TYPE_CHECKING:
@@ -79,19 +80,6 @@ def _marker_kind(body: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
-def _authored_by_agent(
-    comment: InputComment, *, agent_id: int | None, agent_login: str
-) -> bool:
-    """Whether ``comment`` is the Agent Identity's own writing (§14).
-
-    The numeric id decides where it is known; otherwise the login does —
-    the same rule as every other marker lookup.
-    """
-    if agent_id is not None:
-        return comment.author_id == agent_id
-    return comment.author_login == agent_login
-
-
 def strip_publication_body(body: str) -> str:
     """Reduce a Worker publication comment to its ``document`` (§10.7, §14.4).
 
@@ -139,7 +127,7 @@ def select_trusted_comments(
     for comment in comments:
         kind = _marker_kind(comment.body)
         parsed = parse_attempt_marker(comment.body) if kind is not None else None
-        if kind is not None and _authored_by_agent(
+        if kind is not None and authored_by_agent(
             comment, agent_id=agent_id, agent_login=agent_login
         ):
             if kind in (_CLAIM_KIND, _TERMINAL_KIND):
