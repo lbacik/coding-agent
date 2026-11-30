@@ -770,6 +770,48 @@
                   "if": {
                     "properties": {
                       "operation": {
+                        "const": "enable-auto-merge"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `enable-auto-merge` (allowed: method, requires, no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "method": {
+                            "description": "How GitHub merges once the gate is satisfied (`enable-auto-merge` only, default `squash`).",
+                            "enum": [
+                              "merge",
+                              "squash",
+                              "rebase"
+                            ],
+                            "type": "string"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
                         "const": "open-pull-request"
                       }
                     },
@@ -1199,10 +1241,11 @@
                   "type": "integer"
                 },
                 "operation": {
-                  "description": "A catalog Runtime Operation (check-readiness, commit-and-push, open-pull-request, post-comment, publish-review, run-validation, update-from-base). See docs/ops/workflow-configuration.md.",
+                  "description": "A catalog Runtime Operation (check-readiness, commit-and-push, enable-auto-merge, open-pull-request, post-comment, publish-review, run-validation, update-from-base). See docs/ops/workflow-configuration.md.",
                   "enum": [
                     "check-readiness",
                     "commit-and-push",
+                    "enable-auto-merge",
                     "open-pull-request",
                     "post-comment",
                     "publish-review",
@@ -1337,6 +1380,15 @@
                     "draft": {
                       "description": "Open the pull request as a draft.",
                       "type": "boolean"
+                    },
+                    "method": {
+                      "description": "How GitHub merges once the gate is satisfied (`enable-auto-merge` only, default `squash`).",
+                      "enum": [
+                        "merge",
+                        "squash",
+                        "rebase"
+                      ],
+                      "type": "string"
                     },
                     "report-inherited-work": {
                       "description": "Report verified inherited Round Handoff work on `commit-and-push`: a clean verification-only Continuation ends `no-changes-with-handoff` instead of `no-changes`, or `unavailable-revision` where the claimed work is gone. See docs/ops/workflow-configuration.md.",

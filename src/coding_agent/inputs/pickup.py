@@ -60,7 +60,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.protocols import ClaimLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
 
@@ -303,7 +303,7 @@ def pickup_exclusion_reason(
 def _pickup_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     readback: TrackedInput,
@@ -380,7 +380,7 @@ def _remote_available(
 def _pickup_readback_failure(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     readback: TrackedInput,
@@ -455,7 +455,7 @@ def _pickup_readback_failure(
 def attempt_pickup_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     candidate: TrackedInput,
@@ -556,7 +556,7 @@ def attempt_pickup_claim(
 def sweep_pickup(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     *,

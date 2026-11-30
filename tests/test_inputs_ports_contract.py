@@ -110,6 +110,10 @@ CODE_HOST_PORT_OPS = frozenset(
         "find_review_by_marker",
         "open_pull_request",
         "find_pull_request",
+        "fetch_pull_request",
+        "find_delivery_pull_request",
+        "fetch_auto_merge",
+        "enable_auto_merge",
     }
 )
 """``IssueTrackerPort`` plus the repository-host delivery operations (INP-15 … INP-18, OP-14, REC-22)."""

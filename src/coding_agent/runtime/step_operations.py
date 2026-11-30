@@ -48,6 +48,8 @@ from coding_agent.inputs.profile import (
 from coding_agent.inputs.profile import (
     WORKFLOWS_PATH_ROOT as WORKFLOWS_PATH_ROOT,  # noqa: PLC0414 -- re-exported; tests assert step_operations.WORKFLOWS_PATH_ROOT
 )
+from coding_agent.ledger.protocols import LocalOperationLedger
+from coding_agent.ledger.records import MergePending
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.parser import (
     InvalidProfile,
@@ -790,6 +792,589 @@ def commit_message_for_attempt(attempt_id: str, summary: str | None = None) -> s
     return f"{first_line}\n\nAttempt: {attempt_id}"
 
 
+@dataclass
+class _CommitPushState:
+    """Mutable cross-stage state for the commit-and-push pipeline.
+
+    Inputs mirror :func:`run_commit_and_push` parameters; the rest is
+    the snapshot/commit/push bookkeeping the body held as locals.
+    """
+
+    git: AttemptWorkspaceGit
+    attempt_id: str
+    input_type: str
+    branch: str
+    expected_head: str | None
+    start_commit: str
+    with_requires: tuple[tuple[str, str], ...]
+    validation_registry: ValidationRegistry | None
+    tree_id: str | None
+    gate: GateChecker | None
+    ledger: LocalOperationLedger | None
+    step_id: str
+    seq: int
+    commit_summary: str | None
+    report_inherited_work: bool
+    claimed_work_commit: str | None
+    claimed_ref: str | None
+    claimed_base_revision: str | None
+    tree: str = None  # type: ignore[assignment]
+    registry: ValidationRegistry = None  # type: ignore[assignment]
+    clean: bool = False
+    pending: MergePending | None = None
+    current: str = None  # type: ignore[assignment]
+    remote: str | None = None
+    wanted: str | None = None
+    head_before: str = None  # type: ignore[assignment]
+    remote_before: str | None = None
+    parents: list[str] = None  # type: ignore[assignment]
+    revision: str = None  # type: ignore[assignment]
+
+
+def _commit_push_intent(state: _CommitPushState, payload: str, target: Mapping[str, object]) -> None:
+    """Record the effect intent on the operation ledger, where present."""
+    if state.ledger is not None:
+        state.ledger.record_step_effect_intent(
+            state.attempt_id,
+            state.step_id,
+            state.seq,
+            0,
+            rendered_payload=payload,
+            expected_target=target,
+        )
+
+
+def _commit_push_receipt(state: _CommitPushState, remote_id: str | None) -> None:
+    """Record the effect receipt on the operation ledger, where present."""
+    if state.ledger is not None:
+        state.ledger.record_step_effect_receipt(
+            state.attempt_id, state.step_id, state.seq, 0, remote_id=remote_id
+        )
+
+
+def _commit_push_not_performed(state: _CommitPushState, reason: str) -> None:
+    """Record the effect as not performed on the operation ledger, where present."""
+    if state.ledger is not None:
+        state.ledger.record_step_effect_not_performed(
+            state.attempt_id, state.step_id, state.seq, 0, reason=reason
+        )
+
+
+def _commit_push_clean_no_changes(state: _CommitPushState, current: str, plain_detail: str) -> CommitPushOutcome:
+    """The clean-tree outcome: plain or inherited-work (§10.4).
+
+    Byte-for-byte today's ``no-changes`` unless the step opted in with
+    ``report-inherited-work`` and the Attempt carries Claim-pinned
+    handoff coordinates: then the inherited work is verified on this
+    exact tree, yielding ``no-changes-with-handoff`` where every
+    coordinate holds and ``unavailable-revision`` — never plain
+    ``no-changes`` — where any fails, so a missing ref cannot mask as
+    emptiness.
+    """
+    if (
+        state.report_inherited_work
+        and state.claimed_work_commit is not None
+        and state.claimed_ref is not None
+        and state.claimed_base_revision is not None
+    ):
+        verification = verify_claimed_handoff(
+            state.git,
+            claimed_work_commit=state.claimed_work_commit,
+            claimed_ref=state.claimed_ref,
+            claimed_base_revision=state.claimed_base_revision,
+            tree_id=state.tree,
+        )
+        head = verification.head if verification.head is not None else current
+        if verification.ok:
+            return CommitPushOutcome(
+                result="no-changes-with-handoff",
+                revision=head,
+                facts={
+                    "tree_id": state.tree,
+                    "branch": state.branch,
+                    "revision": head,
+                    "claimed_ref": state.claimed_ref,
+                    "claimed_work_commit": state.claimed_work_commit,
+                    "base_revision": state.claimed_base_revision,
+                    "inherited": True,
+                },
+                detail=(
+                    "no-changes-with-handoff: the workspace is clean and "
+                    f"serves verified inherited work from {state.claimed_ref!r} "
+                    f"at {head}"
+                ),
+            )
+        return CommitPushOutcome(
+            result="unavailable-revision",
+            revision=head,
+            facts={
+                **verification.facts,
+                "branch": state.branch,
+                "revision": head,
+            },
+            detail=verification.reason,
+        )
+    return CommitPushOutcome(
+        result="no-changes",
+        revision=current,
+        facts={"tree_id": state.tree, "branch": state.branch, "revision": current},
+        detail=plain_detail,
+    )
+
+
+def _commit_push_snapshot(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Resolve the tree and registry; refuse unmet requirements."""
+    state.tree = state.tree_id if state.tree_id is not None else tree_identity(state.git.workspace)
+    state.registry = state.validation_registry if state.validation_registry is not None else ValidationRegistry()
+    if state.with_requires and not state.registry.holds(state.with_requires, state.tree):
+        return CommitPushOutcome(
+            result="requirement-unmet",
+            revision=None,
+            facts={"tree_id": state.tree, "requires": [list(pair) for pair in state.with_requires]},
+            detail="requirement-unmet: no passed run-validation is bound to this tree",
+        )
+    if state.gate is not None:
+        verdict = state.gate()
+        if verdict.status != "ok":
+            raise GateFailed(verdict.status, verdict.reason or verdict.status)
+    return None
+
+
+def _commit_push_prepare(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Clear merge state, read the pending parent and the worktree state."""
+    if state.input_type not in ("issue", "pull-request"):
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "input_type": state.input_type},
+            detail=f"error: unknown input type {state.input_type!r}",
+        )
+
+    # Merge state left by `shell` is ignored and cleared before anything
+    # else: it never becomes a commit parent (§10.4).
+    try:
+        state.git.clear_merge_state()
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree},
+            detail=f"error: could not clear git merge state: {exc!r}",
+        )
+
+    state.pending = None
+    if state.ledger is not None and state.input_type == "pull-request":
+        try:
+            state.pending = state.ledger.get_merge_pending(state.attempt_id)
+        except Exception as exc:
+            return CommitPushOutcome(
+                result="error",
+                revision=None,
+                facts={"tree_id": state.tree},
+                detail=f"error: could not read the pending merge parent: {exc!r}",
+            )
+
+    try:
+        state.clean = state.git.is_clean()
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree},
+            detail=f"error: could not read the working tree: {exc!r}",
+        )
+    return None
+
+
+def _commit_push_handle_clean(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Serve a clean tree directly, without creating a commit."""
+    if not state.clean:
+        return None
+    try:
+        state.current = state.git.head_sha()
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree},
+            detail=f"error: could not read HEAD: {exc!r}",
+        )
+    try:
+        state.remote = state.git.remote_sha(state.branch)
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.current},
+            detail=f"error: could not read the remote head: {exc!r}",
+        )
+    if state.input_type == "issue":
+        return _commit_push_clean_issue(state)
+    return _commit_push_clean_pull_request(state)
+
+
+def _commit_push_clean_issue(state: _CommitPushState) -> CommitPushOutcome:
+    """Serve a clean issue tree: fast-forward the branch or report no changes."""
+    if state.remote == state.current:
+        return _commit_push_clean_no_changes(state, 
+            state.current,
+            "no-changes: the workspace is clean and the branch is up to date",
+        )
+    if state.remote is not None:
+        return CommitPushOutcome(
+            result="error",
+            revision=state.current,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.current},
+            detail="error: the remote branch moved; the push is not performed",
+        )
+    if state.current == state.start_commit:
+        return _commit_push_clean_no_changes(state, 
+            state.current,
+            "no-changes: the workspace is clean and the Attempt made no commit",
+        )
+    _commit_push_intent(state, 
+        f"commit-and-push {state.attempt_id}: push {state.current} to {state.branch}",
+        {"operation": "commit-and-push", "branch": state.branch, "revision": state.current},
+    )
+    try:
+        state.git.push_issue_branch(state.branch)
+    except Exception as exc:
+        _commit_push_not_performed(state, f"error: {exc}")
+        return CommitPushOutcome(
+            result="error",
+            revision=state.current,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.current},
+            detail=f"error: push failed: {exc}",
+        )
+    _commit_push_receipt(state, state.current)
+    return CommitPushOutcome(
+        result="pushed",
+        revision=state.current,
+        facts={"tree_id": state.tree, "branch": state.branch, "revision": state.current},
+        detail=f"pushed: {state.current} to {state.branch}",
+    )
+
+
+def _commit_push_clean_pull_request(state: _CommitPushState) -> CommitPushOutcome:
+    """Serve a clean pull-request tree: advance the Input Head or report no changes."""
+    state.wanted = state.expected_head
+    if state.wanted is not None and state.remote != state.wanted:
+        _commit_push_not_performed(state, "stale-head: the remote head moved")
+        return CommitPushOutcome(
+            result="stale-head",
+            revision=state.current,
+            facts={"tree_id": state.tree, "branch": state.branch, "expected_head": state.wanted},
+            detail="stale-head: the remote head differs from the Input Head",
+        )
+    if state.remote == state.current:
+        return _commit_push_clean_no_changes(state, 
+            state.current,
+            "no-changes: the workspace is clean and the head is up to date",
+        )
+    _commit_push_intent(state, 
+        f"commit-and-push {state.attempt_id}: push {state.current} to {state.branch}",
+        {
+            "operation": "commit-and-push",
+            "branch": state.branch,
+            "revision": state.current,
+            "expected_head": state.wanted or "",
+        },
+    )
+    try:
+        state.git.push_ref(state.current, state.branch)
+    except Exception as exc:
+        try:
+            moved = state.git.remote_sha(state.branch)
+        except Exception:
+            moved = None
+        if state.wanted is not None and moved != state.wanted:
+            _commit_push_not_performed(state, "stale-head: the remote head moved")
+            return CommitPushOutcome(
+                result="stale-head",
+                revision=state.current,
+                facts={"tree_id": state.tree, "branch": state.branch, "expected_head": state.wanted},
+                detail="stale-head: the remote head differs from the Input Head",
+            )
+        _commit_push_not_performed(state, f"error: {exc}")
+        return CommitPushOutcome(
+            result="error",
+            revision=state.current,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.current},
+            detail=f"error: push failed: {exc}",
+        )
+    _commit_push_receipt(state, state.current)
+    return CommitPushOutcome(
+        result="pushed",
+        revision=state.current,
+        facts={
+            "tree_id": state.tree,
+            "branch": state.branch,
+            "revision": state.current,
+            "input_head": state.current,
+        },
+        detail=f"pushed: {state.current} to {state.branch}; the Input Head advances",
+    )
+
+
+def _commit_push_pre_commit_checks(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Refuse moved remotes and stage the pre-commit tree."""
+
+    # Without a pending second parent the pre-commit working-tree check
+    # stands as before. With one, the base merge legitimately brings base
+    # content into the tree, so only the post-commit authorship check
+    # governs (§10.4).
+    if state.pending is None:
+        try:
+            if state.git.touches_workflows():
+                return CommitPushOutcome(
+                    result="error",
+                    revision=None,
+                    facts={"tree_id": state.tree, "branch": state.branch},
+                    detail=(
+                        "error: the workspace touches "
+                        f"{WORKFLOWS_PATH_ROOT}/; the push is refused"
+                    ),
+                )
+        except Exception as exc:
+            return CommitPushOutcome(
+                result="error",
+                revision=None,
+                facts={"tree_id": state.tree, "branch": state.branch},
+                detail=f"error: could not inspect the working tree: {exc!r}",
+            )
+    try:
+        state.head_before = state.git.head_sha()
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "branch": state.branch},
+            detail=f"error: could not read HEAD: {exc!r}",
+        )
+    try:
+        state.remote_before = state.git.remote_sha(state.branch)
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "branch": state.branch},
+            detail=f"error: could not read the remote head: {exc!r}",
+        )
+    if state.input_type == "issue":
+        if state.remote_before is not None and state.remote_before != state.head_before:
+            return CommitPushOutcome(
+                result="error",
+                revision=state.head_before,
+                facts={"tree_id": state.tree, "branch": state.branch, "revision": state.head_before},
+                detail="error: the remote branch moved; the push is not performed",
+            )
+    else:
+        state.wanted = state.expected_head
+        if state.wanted is not None and state.remote_before != state.wanted:
+            return CommitPushOutcome(
+                result="stale-head",
+                revision=state.head_before,
+                facts={"tree_id": state.tree, "branch": state.branch, "expected_head": state.wanted},
+                detail="stale-head: the remote head differs from the Input Head",
+            )
+    return None
+
+
+def _commit_push_create_commit(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Create the Attempt commit and consume the pending parent."""
+    try:
+        state.git.stage_all()
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "branch": state.branch},
+            detail=f"error: commit failed: {exc}",
+        )
+    if state.pending is not None:
+        try:
+            marked = _unresolved_conflict_paths(state.git, state.pending.conflicted_paths)
+        except Exception as exc:
+            return CommitPushOutcome(
+                result="error",
+                revision=None,
+                facts={"tree_id": state.tree, "branch": state.branch},
+                detail=f"error: could not inspect the staged merge: {exc!r}",
+            )
+        if marked:
+            return CommitPushOutcome(
+                result="error",
+                revision=None,
+                facts={"tree_id": state.tree, "branch": state.branch, "conflicted_paths": marked},
+                detail=(
+                    "error: the merge still carries conflict markers in "
+                    f"{', '.join(marked)}; resolve them before committing"
+                ),
+            )
+    state.parents = [state.head_before] if state.pending is None else [state.head_before, state.pending.base_tip]
+    try:
+        staged_tree = state.git.write_tree()
+        state.revision = state.git.create_commit(
+            staged_tree,
+            state.parents,
+            commit_message_for_attempt(state.attempt_id, state.commit_summary),
+        )
+        state.git.move_branch(state.branch, state.revision)
+        state.git.advance_head(state.revision)
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=None,
+            facts={"tree_id": state.tree, "branch": state.branch},
+            detail=f"error: commit failed: {exc}",
+        )
+    if state.pending is not None and state.ledger is not None:
+        # The first commit created consumes the pending second parent,
+        # whether or not the push then lands (§10.8).
+        try:
+            state.ledger.clear_merge_pending(state.attempt_id)
+        except Exception:
+            pass
+    return None
+
+
+def _commit_push_verify_commit(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Verify the commit carries only expected content."""
+    # The commit carries exactly the pre-commit tree's content, so it inherits
+    # that tree's validation result (§10.4). A fact about content, recorded
+    # once the commit exists whether or not the push then lands.
+    state.registry.inherit_result(state.tree, state.revision)
+    if state.pending is not None:
+        try:
+            new_tree = state.git.commit_tree(state.revision)
+            changed = state.git.diff_names(state.pending.auto_tree, new_tree)
+        except Exception as exc:
+            return CommitPushOutcome(
+                result="error",
+                revision=state.revision,
+                facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+                detail=f"error: could not inspect the commit: {exc!r}",
+            )
+        allowed = set(state.pending.conflicted_paths)
+        extra = [path for path in changed if path not in allowed]
+        if extra:
+            return CommitPushOutcome(
+                result="error",
+                revision=state.revision,
+                facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision, "paths": extra},
+                detail=(
+                    "error: the merge commit differs from the automatic merge "
+                    f"outside the conflicted paths: {', '.join(extra)}"
+                ),
+            )
+    try:
+        violating = _workflows_violation_paths(state.git, state.revision, state.parents)
+    except Exception as exc:
+        return CommitPushOutcome(
+            result="error",
+            revision=state.revision,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+            detail=f"error: could not inspect the commit: {exc!r}",
+        )
+    if violating:
+        return CommitPushOutcome(
+            result="error",
+            revision=state.revision,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision, "paths": violating},
+            detail=(
+                f"error: the commit touches {WORKFLOWS_PATH_ROOT}/ with content "
+                f"not taken from a parent: {', '.join(violating)}; the push is refused"
+            ),
+        )
+    return None
+
+
+def _commit_push_push(state: _CommitPushState) -> CommitPushOutcome | None:
+    """Push the new revision to the branch."""
+    if state.input_type == "issue":
+        _commit_push_intent(state, 
+            f"commit-and-push {state.attempt_id}: push {state.revision} to {state.branch}",
+            {"operation": "commit-and-push", "branch": state.branch, "revision": state.revision},
+        )
+        try:
+            state.git.push_issue_branch(state.branch)
+        except Exception as exc:
+            try:
+                moved = state.git.remote_sha(state.branch)
+            except Exception:
+                moved = None
+            if moved is not None and moved != state.head_before:
+                return CommitPushOutcome(
+                    result="error",
+                    revision=state.revision,
+                    facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+                    detail="error: the remote branch moved; the push is not performed",
+                )
+            _commit_push_not_performed(state, f"error: {exc}")
+            return CommitPushOutcome(
+                result="error",
+                revision=state.revision,
+                facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+                detail=f"error: push failed: {exc}",
+            )
+        _commit_push_receipt(state, state.revision)
+        return CommitPushOutcome(
+            result="pushed",
+            revision=state.revision,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+            detail=f"pushed: {state.revision} to {state.branch}",
+        )
+    state.wanted = state.expected_head
+    _commit_push_intent(state, 
+        f"commit-and-push {state.attempt_id}: push {state.revision} to {state.branch}",
+        {
+            "operation": "commit-and-push",
+            "branch": state.branch,
+            "revision": state.revision,
+            "expected_head": state.wanted or "",
+        },
+    )
+    try:
+        state.git.push_ref(state.revision, state.branch)
+    except Exception as exc:
+        try:
+            moved = state.git.remote_sha(state.branch)
+        except Exception:
+            moved = None
+        if state.wanted is not None and moved != state.wanted:
+            _commit_push_not_performed(state, "stale-head: the remote head moved")
+            return CommitPushOutcome(
+                result="stale-head",
+                revision=state.revision,
+                facts={"tree_id": state.tree, "branch": state.branch, "expected_head": state.wanted},
+                detail="stale-head: the remote head differs from the Input Head",
+            )
+        _commit_push_not_performed(state, f"error: {exc}")
+        return CommitPushOutcome(
+            result="error",
+            revision=state.revision,
+            facts={"tree_id": state.tree, "branch": state.branch, "revision": state.revision},
+            detail=f"error: push failed: {exc}",
+        )
+    return None
+
+
+def _commit_push_finish(state: _CommitPushState) -> CommitPushOutcome:
+    """Record the push receipt and report the pushed outcome."""
+    _commit_push_receipt(state, state.revision)
+    return CommitPushOutcome(
+        result="pushed",
+        revision=state.revision,
+        facts={
+            "tree_id": state.tree,
+            "branch": state.branch,
+            "revision": state.revision,
+            "input_head": state.revision,
+        },
+        detail=f"pushed: {state.revision} to {state.branch}; the Input Head advances",
+    )
+
+
 def run_commit_and_push(
     *,
     git: AttemptWorkspaceGit,
@@ -802,7 +1387,7 @@ def run_commit_and_push(
     validation_registry: ValidationRegistry | None = None,
     tree_id: str | None = None,
     gate: GateChecker | None = None,
-    ledger: RunLedger | None = None,
+    ledger: LocalOperationLedger | None = None,
     step_id: str = "commit-and-push",
     seq: int = 1,
     commit_summary: str | None = None,
@@ -856,496 +1441,41 @@ def run_commit_and_push(
     with the actionable diagnostic. With the flag off — or without a
     claim — the clean tree keeps today's ``no-changes`` exactly.
     """
-    tree = tree_id if tree_id is not None else tree_identity(git.workspace)
-    registry = validation_registry if validation_registry is not None else ValidationRegistry()
-    if with_requires and not registry.holds(with_requires, tree):
-        return CommitPushOutcome(
-            result="requirement-unmet",
-            revision=None,
-            facts={"tree_id": tree, "requires": [list(pair) for pair in with_requires]},
-            detail="requirement-unmet: no passed run-validation is bound to this tree",
-        )
-    if gate is not None:
-        verdict = gate()
-        if verdict.status != "ok":
-            raise GateFailed(verdict.status, verdict.reason or verdict.status)
-
-    def _intent(payload: str, target: Mapping[str, object]) -> None:
-        if ledger is not None:
-            ledger.record_step_effect_intent(
-                attempt_id,
-                step_id,
-                seq,
-                0,
-                rendered_payload=payload,
-                expected_target=target,
-            )
-
-    def _receipt(remote_id: str | None) -> None:
-        if ledger is not None:
-            ledger.record_step_effect_receipt(
-                attempt_id, step_id, seq, 0, remote_id=remote_id
-            )
-
-    def _not_performed(reason: str) -> None:
-        if ledger is not None:
-            ledger.record_step_effect_not_performed(
-                attempt_id, step_id, seq, 0, reason=reason
-            )
-
-    def _clean_no_changes(current: str, plain_detail: str) -> CommitPushOutcome:
-        """The clean-tree outcome: plain or inherited-work (§10.4).
-
-        Byte-for-byte today's ``no-changes`` unless the step opted in with
-        ``report-inherited-work`` and the Attempt carries Claim-pinned
-        handoff coordinates: then the inherited work is verified on this
-        exact tree, yielding ``no-changes-with-handoff`` where every
-        coordinate holds and ``unavailable-revision`` — never plain
-        ``no-changes`` — where any fails, so a missing ref cannot mask as
-        emptiness.
-        """
-        if (
-            report_inherited_work
-            and claimed_work_commit is not None
-            and claimed_ref is not None
-            and claimed_base_revision is not None
-        ):
-            verification = verify_claimed_handoff(
-                git,
-                claimed_work_commit=claimed_work_commit,
-                claimed_ref=claimed_ref,
-                claimed_base_revision=claimed_base_revision,
-                tree_id=tree,
-            )
-            head = verification.head if verification.head is not None else current
-            if verification.ok:
-                return CommitPushOutcome(
-                    result="no-changes-with-handoff",
-                    revision=head,
-                    facts={
-                        "tree_id": tree,
-                        "branch": branch,
-                        "revision": head,
-                        "claimed_ref": claimed_ref,
-                        "claimed_work_commit": claimed_work_commit,
-                        "base_revision": claimed_base_revision,
-                        "inherited": True,
-                    },
-                    detail=(
-                        "no-changes-with-handoff: the workspace is clean and "
-                        f"serves verified inherited work from {claimed_ref!r} "
-                        f"at {head}"
-                    ),
-                )
-            return CommitPushOutcome(
-                result="unavailable-revision",
-                revision=head,
-                facts={
-                    **verification.facts,
-                    "branch": branch,
-                    "revision": head,
-                },
-                detail=verification.reason,
-            )
-        return CommitPushOutcome(
-            result="no-changes",
-            revision=current,
-            facts={"tree_id": tree, "branch": branch, "revision": current},
-            detail=plain_detail,
-        )
-
-    if input_type not in ("issue", "pull-request"):
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree, "input_type": input_type},
-            detail=f"error: unknown input type {input_type!r}",
-        )
-
-    # Merge state left by `shell` is ignored and cleared before anything
-    # else: it never becomes a commit parent (§10.4).
-    try:
-        git.clear_merge_state()
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree},
-            detail=f"error: could not clear git merge state: {exc!r}",
-        )
-
-    pending = None
-    if ledger is not None and input_type == "pull-request":
-        try:
-            pending = ledger.get_merge_pending(attempt_id)
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree},
-                detail=f"error: could not read the pending merge parent: {exc!r}",
-            )
-
-    try:
-        clean = git.is_clean()
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree},
-            detail=f"error: could not read the working tree: {exc!r}",
-        )
-
-    if clean:
-        try:
-            current = git.head_sha()
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree},
-                detail=f"error: could not read HEAD: {exc!r}",
-            )
-        try:
-            remote = git.remote_sha(branch)
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree, "branch": branch, "revision": current},
-                detail=f"error: could not read the remote head: {exc!r}",
-            )
-        if input_type == "issue":
-            if remote == current:
-                return _clean_no_changes(
-                    current,
-                    "no-changes: the workspace is clean and the branch is up to date",
-                )
-            if remote is not None:
-                return CommitPushOutcome(
-                    result="error",
-                    revision=current,
-                    facts={"tree_id": tree, "branch": branch, "revision": current},
-                    detail="error: the remote branch moved; the push is not performed",
-                )
-            if current == start_commit:
-                return _clean_no_changes(
-                    current,
-                    "no-changes: the workspace is clean and the Attempt made no commit",
-                )
-            _intent(
-                f"commit-and-push {attempt_id}: push {current} to {branch}",
-                {"operation": "commit-and-push", "branch": branch, "revision": current},
-            )
-            try:
-                git.push_issue_branch(branch)
-            except Exception as exc:
-                _not_performed(f"error: {exc}")
-                return CommitPushOutcome(
-                    result="error",
-                    revision=current,
-                    facts={"tree_id": tree, "branch": branch, "revision": current},
-                    detail=f"error: push failed: {exc}",
-                )
-            _receipt(current)
-            return CommitPushOutcome(
-                result="pushed",
-                revision=current,
-                facts={"tree_id": tree, "branch": branch, "revision": current},
-                detail=f"pushed: {current} to {branch}",
-            )
-        wanted = expected_head
-        if wanted is not None and remote != wanted:
-            _not_performed("stale-head: the remote head moved")
-            return CommitPushOutcome(
-                result="stale-head",
-                revision=current,
-                facts={"tree_id": tree, "branch": branch, "expected_head": wanted},
-                detail="stale-head: the remote head differs from the Input Head",
-            )
-        if remote == current:
-            return _clean_no_changes(
-                current,
-                "no-changes: the workspace is clean and the head is up to date",
-            )
-        _intent(
-            f"commit-and-push {attempt_id}: push {current} to {branch}",
-            {
-                "operation": "commit-and-push",
-                "branch": branch,
-                "revision": current,
-                "expected_head": wanted or "",
-            },
-        )
-        try:
-            git.push_ref(current, branch)
-        except Exception as exc:
-            try:
-                moved = git.remote_sha(branch)
-            except Exception:
-                moved = None
-            if wanted is not None and moved != wanted:
-                _not_performed("stale-head: the remote head moved")
-                return CommitPushOutcome(
-                    result="stale-head",
-                    revision=current,
-                    facts={"tree_id": tree, "branch": branch, "expected_head": wanted},
-                    detail="stale-head: the remote head differs from the Input Head",
-                )
-            _not_performed(f"error: {exc}")
-            return CommitPushOutcome(
-                result="error",
-                revision=current,
-                facts={"tree_id": tree, "branch": branch, "revision": current},
-                detail=f"error: push failed: {exc}",
-            )
-        _receipt(current)
-        return CommitPushOutcome(
-            result="pushed",
-            revision=current,
-            facts={
-                "tree_id": tree,
-                "branch": branch,
-                "revision": current,
-                "input_head": current,
-            },
-            detail=f"pushed: {current} to {branch}; the Input Head advances",
-        )
-
-    # Without a pending second parent the pre-commit working-tree check
-    # stands as before. With one, the base merge legitimately brings base
-    # content into the tree, so only the post-commit authorship check
-    # governs (§10.4).
-    if pending is None:
-        try:
-            if git.touches_workflows():
-                return CommitPushOutcome(
-                    result="error",
-                    revision=None,
-                    facts={"tree_id": tree, "branch": branch},
-                    detail=(
-                        "error: the workspace touches "
-                        f"{WORKFLOWS_PATH_ROOT}/; the push is refused"
-                    ),
-                )
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree, "branch": branch},
-                detail=f"error: could not inspect the working tree: {exc!r}",
-            )
-    try:
-        head_before = git.head_sha()
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree, "branch": branch},
-            detail=f"error: could not read HEAD: {exc!r}",
-        )
-    try:
-        remote_before = git.remote_sha(branch)
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree, "branch": branch},
-            detail=f"error: could not read the remote head: {exc!r}",
-        )
-    if input_type == "issue":
-        if remote_before is not None and remote_before != head_before:
-            return CommitPushOutcome(
-                result="error",
-                revision=head_before,
-                facts={"tree_id": tree, "branch": branch, "revision": head_before},
-                detail="error: the remote branch moved; the push is not performed",
-            )
-    else:
-        wanted = expected_head
-        if wanted is not None and remote_before != wanted:
-            return CommitPushOutcome(
-                result="stale-head",
-                revision=head_before,
-                facts={"tree_id": tree, "branch": branch, "expected_head": wanted},
-                detail="stale-head: the remote head differs from the Input Head",
-            )
-    try:
-        git.stage_all()
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree, "branch": branch},
-            detail=f"error: commit failed: {exc}",
-        )
-    if pending is not None:
-        try:
-            marked = _unresolved_conflict_paths(git, pending.conflicted_paths)
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree, "branch": branch},
-                detail=f"error: could not inspect the staged merge: {exc!r}",
-            )
-        if marked:
-            return CommitPushOutcome(
-                result="error",
-                revision=None,
-                facts={"tree_id": tree, "branch": branch, "conflicted_paths": marked},
-                detail=(
-                    "error: the merge still carries conflict markers in "
-                    f"{', '.join(marked)}; resolve them before committing"
-                ),
-            )
-    parents = [head_before] if pending is None else [head_before, pending.base_tip]
-    try:
-        staged_tree = git.write_tree()
-        revision = git.create_commit(
-            staged_tree,
-            parents,
-            commit_message_for_attempt(attempt_id, commit_summary),
-        )
-        git.move_branch(branch, revision)
-        git.advance_head(revision)
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=None,
-            facts={"tree_id": tree, "branch": branch},
-            detail=f"error: commit failed: {exc}",
-        )
-    if pending is not None and ledger is not None:
-        # The first commit created consumes the pending second parent,
-        # whether or not the push then lands (§10.8).
-        try:
-            ledger.clear_merge_pending(attempt_id)
-        except Exception:
-            pass
-    # The commit carries exactly the pre-commit tree's content, so it inherits
-    # that tree's validation result (§10.4). A fact about content, recorded
-    # once the commit exists whether or not the push then lands.
-    registry.inherit_result(tree, revision)
-    if pending is not None:
-        try:
-            new_tree = git.commit_tree(revision)
-            changed = git.diff_names(pending.auto_tree, new_tree)
-        except Exception as exc:
-            return CommitPushOutcome(
-                result="error",
-                revision=revision,
-                facts={"tree_id": tree, "branch": branch, "revision": revision},
-                detail=f"error: could not inspect the commit: {exc!r}",
-            )
-        allowed = set(pending.conflicted_paths)
-        extra = [path for path in changed if path not in allowed]
-        if extra:
-            return CommitPushOutcome(
-                result="error",
-                revision=revision,
-                facts={"tree_id": tree, "branch": branch, "revision": revision, "paths": extra},
-                detail=(
-                    "error: the merge commit differs from the automatic merge "
-                    f"outside the conflicted paths: {', '.join(extra)}"
-                ),
-            )
-    try:
-        violating = _workflows_violation_paths(git, revision, parents)
-    except Exception as exc:
-        return CommitPushOutcome(
-            result="error",
-            revision=revision,
-            facts={"tree_id": tree, "branch": branch, "revision": revision},
-            detail=f"error: could not inspect the commit: {exc!r}",
-        )
-    if violating:
-        return CommitPushOutcome(
-            result="error",
-            revision=revision,
-            facts={"tree_id": tree, "branch": branch, "revision": revision, "paths": violating},
-            detail=(
-                f"error: the commit touches {WORKFLOWS_PATH_ROOT}/ with content "
-                f"not taken from a parent: {', '.join(violating)}; the push is refused"
-            ),
-        )
-    if input_type == "issue":
-        _intent(
-            f"commit-and-push {attempt_id}: push {revision} to {branch}",
-            {"operation": "commit-and-push", "branch": branch, "revision": revision},
-        )
-        try:
-            git.push_issue_branch(branch)
-        except Exception as exc:
-            try:
-                moved = git.remote_sha(branch)
-            except Exception:
-                moved = None
-            if moved is not None and moved != head_before:
-                return CommitPushOutcome(
-                    result="error",
-                    revision=revision,
-                    facts={"tree_id": tree, "branch": branch, "revision": revision},
-                    detail="error: the remote branch moved; the push is not performed",
-                )
-            _not_performed(f"error: {exc}")
-            return CommitPushOutcome(
-                result="error",
-                revision=revision,
-                facts={"tree_id": tree, "branch": branch, "revision": revision},
-                detail=f"error: push failed: {exc}",
-            )
-        _receipt(revision)
-        return CommitPushOutcome(
-            result="pushed",
-            revision=revision,
-            facts={"tree_id": tree, "branch": branch, "revision": revision},
-            detail=f"pushed: {revision} to {branch}",
-        )
-    wanted = expected_head
-    _intent(
-        f"commit-and-push {attempt_id}: push {revision} to {branch}",
-        {
-            "operation": "commit-and-push",
-            "branch": branch,
-            "revision": revision,
-            "expected_head": wanted or "",
-        },
+    state = _CommitPushState(
+        git=git,
+        attempt_id=attempt_id,
+        input_type=input_type,
+        branch=branch,
+        expected_head=expected_head,
+        start_commit=start_commit,
+        with_requires=with_requires,
+        validation_registry=validation_registry,
+        tree_id=tree_id,
+        gate=gate,
+        ledger=ledger,
+        step_id=step_id,
+        seq=seq,
+        commit_summary=commit_summary,
+        report_inherited_work=report_inherited_work,
+        claimed_work_commit=claimed_work_commit,
+        claimed_ref=claimed_ref,
+        claimed_base_revision=claimed_base_revision,
     )
-    try:
-        git.push_ref(revision, branch)
-    except Exception as exc:
-        try:
-            moved = git.remote_sha(branch)
-        except Exception:
-            moved = None
-        if wanted is not None and moved != wanted:
-            _not_performed("stale-head: the remote head moved")
-            return CommitPushOutcome(
-                result="stale-head",
-                revision=revision,
-                facts={"tree_id": tree, "branch": branch, "expected_head": wanted},
-                detail="stale-head: the remote head differs from the Input Head",
-            )
-        _not_performed(f"error: {exc}")
-        return CommitPushOutcome(
-            result="error",
-            revision=revision,
-            facts={"tree_id": tree, "branch": branch, "revision": revision},
-            detail=f"error: push failed: {exc}",
-        )
-    _receipt(revision)
-    return CommitPushOutcome(
-        result="pushed",
-        revision=revision,
-        facts={
-            "tree_id": tree,
-            "branch": branch,
-            "revision": revision,
-            "input_head": revision,
-        },
-        detail=f"pushed: {revision} to {branch}; the Input Head advances",
-    )
+    for stage in (
+        _commit_push_snapshot,
+        _commit_push_prepare,
+        _commit_push_handle_clean,
+        _commit_push_pre_commit_checks,
+        _commit_push_create_commit,
+        _commit_push_verify_commit,
+        _commit_push_push,
+        _commit_push_finish,
+    ):
+        outcome = stage(state)
+        if outcome is not None:
+            return outcome
+    raise AssertionError("commit-and-push pipeline fell through")
+
 
 
 # --- update-from-base (§10.8) ----------------------------------------------------
@@ -1367,7 +1497,7 @@ def run_update_from_base(
     attempt_id: str,
     input_type: str,
     base_tip: str | None,
-    ledger: RunLedger | None = None,
+    ledger: LocalOperationLedger | None = None,
     step_id: str = "update-from-base",
     seq: int = 1,
 ) -> UpdateFromBaseOutcome:
@@ -1554,7 +1684,11 @@ class OperationExecution:
 
 
 class OperationRunner(Protocol):
-    """Run one ``operation`` step's local executor (S7a seam for the graph)."""
+    """Run one ``operation`` step's local executor (S7a seam for the graph).
+
+    The seam carries the full ledger handle; implementations forward the
+    narrow surface they need (local operations, publishing executors).
+    """
 
     def run(
         self,
@@ -1701,9 +1835,14 @@ class LocalOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: RunLedger | LocalOperationLedger,
     ) -> OperationExecution:
-        """Run one local ``operation`` step (§10.1–§10.4)."""
+        """Run one local ``operation`` step (§10.1–§10.4).
+
+        The seam accepts the full handle or the narrow local view: the
+        graph passes its ledger, while the publishing runner forwards the
+        combined publishing view it already holds.
+        """
         assert step.operation in LOCAL_OPERATIONS, (
             f"LocalOperationRunner cannot run {step.operation!r}"
         )

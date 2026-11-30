@@ -2,8 +2,9 @@
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §10.5
 (``open-pull-request``), §10.6 (``publish-review``), §10.7
-(``post-comment``), §14.1 (the Effect Intent key travels in the write's
-Attempt Marker; expected target state) and §15.3 (the terminal comment).
+(``post-comment``), §10.9 (``enable-auto-merge``), §14.1 (the Effect Intent
+key travels in the write's Attempt Marker; expected target state) and §15.3
+(the terminal comment).
 
 Each module owns its typed intent target — which serialises to and from
 today's ``expected_target`` dict, so the stored format never changes — the
@@ -18,6 +19,10 @@ write itself and the remote-id extraction:
 - The pull-request lookup finds an open or human-closed own pull request by
   marker, so a human-closed own pull request is a receipt and is never
   re-created.
+- The auto-merge lookup reads the pull request's native auto-merge state
+  (or its merged state), so an enabled or merged pull request is a receipt;
+  a human-disabled auto-merge is a reversal and is never re-created
+  (ADR 0028 / §14.3).
 """
 
 from __future__ import annotations
@@ -503,6 +508,163 @@ class PullRequestEffect:
             draft=target.draft,
             marker=marker,
         )
+
+    def remote_id(self, result: Any) -> str | None:
+        """The pull-request number the receipt carries (§14.1)."""
+        number = getattr(result, "number", None)
+        return str(number) if isinstance(number, int) else None
+
+
+@dataclass(frozen=True)
+class AutoMergeTarget:
+    """The ``enable-auto-merge`` expected target (§10.9, §14.1)."""
+
+    pull_number: int
+    merge_method: str = "squash"
+    revision: str = ""
+    head_branch: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialise to today's ``expected_target`` dict (§14.1)."""
+        return {
+            "operation": "enable-auto-merge",
+            "pull_number": self.pull_number,
+            "merge_method": self.merge_method,
+            "revision": self.revision,
+            "head_branch": self.head_branch,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> AutoMergeTarget:
+        """Parse today's ``expected_target`` dict; never raises on old rows."""
+        number = data.get("pull_number")
+        method = data.get("merge_method")
+        revision = data.get("revision")
+        head_branch = data.get("head_branch")
+        return cls(
+            pull_number=number if isinstance(number, int) else 0,
+            merge_method=method if method in ("merge", "squash", "rebase") else "squash",
+            revision=revision if isinstance(revision, str) else "",
+            head_branch=head_branch if isinstance(head_branch, str) else "",
+        )
+
+
+class AutoMergeEffect:
+    """The ``enable-auto-merge`` write kind (§10.9, §14).
+
+    The lookup reads the pull request's native auto-merge state: an
+    enabled request or an already-merged pull request is a receipt. The
+    precondition replays the persisted pin from the intent: the pull
+    request must still be open and ready, and its head must still equal
+    the recorded revision. A human-disabled auto-merge is a reversal and
+    is never re-created: the forward path reports it `already-enabled`
+    without a new write.
+    """
+
+    operation = "enable-auto-merge"
+    marker_kind = "enable-auto-merge"
+
+    def target_to_dict(self, target: AutoMergeTarget) -> dict[str, object]:
+        """Serialise to today's ``expected_target`` dict (§14.1)."""
+        return target.to_dict()
+
+    def target_from_dict(self, data: Mapping[str, object]) -> AutoMergeTarget:
+        """Parse today's ``expected_target`` dict."""
+        return AutoMergeTarget.from_dict(data)
+
+    def find(
+        self,
+        inputs: InputPort,
+        code_host: CodeHostPort,
+        ctx: EffectContext,
+        target: AutoMergeTarget,
+        marker: AttemptMarker,
+    ) -> Any | None:
+        """Find the enabled auto-merge request, or the merged PR (§14.2).
+
+        Either is a receipt and is never written twice: the returned pull
+        request carries the receipt's remote id. ``None`` covers both the
+        never-enabled pull request and the human-disabled reversal — the
+        forward path tells them apart through the ledger.
+        """
+        _ = (inputs, ctx, marker)
+        state = code_host.fetch_auto_merge(target.pull_number)
+        if state is None:
+            return None
+        if not (state.enabled or state.merged):
+            return None
+        return code_host.fetch_pull_request(target.pull_number)
+
+    def check(
+        self,
+        inputs: InputPort,
+        code_host: CodeHostPort,
+        ctx: EffectContext,
+        target: AutoMergeTarget,
+    ) -> str | None:
+        """Replay the persisted pin before enabling (§10.9, §14.2).
+
+        The pull request must still exist, stay open and ready, and its
+        head must still equal the recorded revision — the compare-and-swap
+        the forward path enforces live. A miss refuses with
+        ``unavailable`` and no write is attempted.
+        """
+        _ = (inputs, ctx)
+        if target.pull_number <= 0:
+            return "unavailable: the persisted intent names no pull request"
+        pull = code_host.fetch_pull_request(target.pull_number)
+        if pull is None:
+            return (
+                "unavailable: pull request "
+                f"#{target.pull_number} no longer exists"
+            )
+        if pull.merged:
+            return None
+        if pull.state == "closed":
+            return (
+                "unavailable: pull request "
+                f"#{target.pull_number} is closed"
+            )
+        if pull.draft:
+            return (
+                "unavailable: pull request "
+                f"#{target.pull_number} is a draft"
+            )
+        if target.revision and pull.head_sha is not None and pull.head_sha != target.revision:
+            return (
+                "unavailable: pull request "
+                f"#{target.pull_number} head {pull.head_sha!r} "
+                f"is not the pushed revision {target.revision!r}"
+            )
+        return None
+
+    def perform(
+        self,
+        inputs: InputPort,
+        code_host: CodeHostPort,
+        ctx: EffectContext,
+        target: AutoMergeTarget,
+        body: str,
+        marker: AttemptMarker,
+    ) -> Any:
+        """Turn on native auto-merge for the recorded pull request (§10.9).
+
+        The returned pull request carries the receipt's remote id. The
+        write is idempotent: an already-enabled (or merged) pull request
+        found at write time is returned without a second write.
+        """
+        _ = (inputs, body, marker)
+        state = code_host.fetch_auto_merge(target.pull_number)
+        if state is not None and (state.enabled or state.merged):
+            pull = code_host.fetch_pull_request(target.pull_number)
+            if pull is not None:
+                return pull
+            return state
+        code_host.enable_auto_merge(target.pull_number, target.merge_method)
+        pull = code_host.fetch_pull_request(target.pull_number)
+        if pull is not None:
+            return pull
+        return state
 
     def remote_id(self, result: Any) -> str | None:
         """The pull-request number the receipt carries (§14.1)."""

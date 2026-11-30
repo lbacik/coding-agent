@@ -158,12 +158,25 @@ workflows:
           draft: false
           requires: [run-validation: passed]
         routes:
-          opened: {end: completed}
-          already-open: {end: completed}
+          opened: auto-merge
+          already-open: auto-merge
           requirement-unmet: hard-handoff
           # The inherited head the Continuation claimed is gone (moved,
           # missing or unverifiable): nothing to publish, no retry.
           unavailable-revision: {end: blocked}
+
+      auto-merge:                                 # GitHub merges once the repository's own gate is satisfied;
+        operation: enable-auto-merge              # the Worker itself never merges
+        with:
+          method: squash
+          requires: [run-validation: passed]
+        routes:
+          # Where auto-merge cannot be enabled (repository setting off,
+          # ineligible pull request) the pull request stays open for a human.
+          enabled: {end: completed}
+          already-enabled: {end: completed}
+          unavailable: {end: completed}
+          requirement-unmet: hard-handoff
 
       explain-blocked:
         operation: post-comment

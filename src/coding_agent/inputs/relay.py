@@ -61,7 +61,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.protocols import ClaimLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.relay import RELAY_REASONS, RelayRecord, parse_relay_block
 from coding_agent.workflow.effective import effective_relay_declared
@@ -281,7 +281,7 @@ def _declared(relay: RelayConfig, record: RelayRecord | None) -> bool:
 def _relay_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
     readback: TrackedInput,
@@ -339,7 +339,7 @@ def _relay_guard_reason(
 def _relay_readback_failure(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
     readback: TrackedInput,
@@ -415,7 +415,7 @@ def _relay_readback_failure(
 def attempt_relay_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
     candidate: TrackedInput,
@@ -493,7 +493,7 @@ def attempt_relay_claim(
 def sweep_relay(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger,
+    ledger: ClaimLedger,
     claim_config: ClaimConfig,
     relay: RelayConfig,
     *,

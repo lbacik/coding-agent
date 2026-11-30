@@ -1224,13 +1224,16 @@ _OLD_V4_NO_THRESHOLDS_BYTES = (
     '"steps":{"work":{"agent":{"inputs":[],"instructions":[],"results":{"done":{}},'
     '"tools":["workspace-read"]},"id":"work","limits":{},"max_executions":1,"operation":null,'
     '"reserved":false,"routes":{"done":{"end":"completed"}},"with_body":null,"with_draft":null,'
-    '"with_requires":[]}}}}'
+    '"with_method":null,"with_requires":[]}}}}'
 )
 """Historical golden bytes: the canonical v4 record with no step declaring
-`context-thresholds`, recorded before #606 (worker entry extended by #759)
-so later changes prove they keep old bytes stable."""
+`context-thresholds`, recorded before #606 (worker entry extended with
+`command-timeout-seconds` by #759; `with_method` joined with `enable-auto-merge`
+by #761) so later changes prove they keep old bytes stable. Like the earlier
+`with_*` keys `with_method` is always present, null where the step names no
+method."""
 
-_OLD_V4_NO_THRESHOLDS_DIGEST = "8d46121f832875a563b1782238b29e0df8afa8ff4968b8a05a20e628e030d9cd"
+_OLD_V4_NO_THRESHOLDS_DIGEST = "98bc6426e7b93fc5925af510a8c2116e84b538757c9c1a7e513792ffacfb63de"
 """The SHA-256 of the golden bytes above."""
 
 

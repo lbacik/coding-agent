@@ -923,6 +923,7 @@ catalog; the YAML only routes them (contract
 | `run-validation` | both | Runs the pinned Validation Contract commands on the current tree. | `passed` / `failed` | — |
 | `commit-and-push` | both | Commits the workspace and pushes: to the Attempt branch for an issue, as a compare-and-swap to the pull request's head for a pull request. | `pushed` / `no-changes`, plus `stale-head` in `pull-request` Workflows; with `report-inherited-work: true`, also `no-changes-with-handoff` / `unavailable-revision` on a claimed Continuation with a clean tree | `requires`, `report-inherited-work` (`commit-and-push` only) |
 | `open-pull-request` | `issue` only | Opens a pull request from the pushed revision. Its title is a fixed runtime template over the issue title. | `opened` / `already-open` / `unavailable-revision` | `body` (required), `draft`, `requires` |
+| `enable-auto-merge` | `issue` only | Turns on GitHub native auto-merge for the delivery pull request ([§10.9](../contract/step-workflow-runtime-contract.md#109-enable-auto-merge)). The Worker never merges: GitHub merges once the repository's own gate is satisfied. | `enabled` / `already-enabled` / `unavailable` | `method` (default `squash`), `requires` |
 | `publish-review` | `pull-request` only | Publishes a COMMENT review against the current Input Head. | `published` / `stale-head` | `body` (required), `requires` |
 | `post-comment` | both | Posts a comment on the input. | `posted` | `body` (required), `requires` |
 
@@ -938,6 +939,7 @@ given `with.requires` can also end `requirement-unmet`.
   published, so policy cannot be bypassed by graph ordering; evidence from
   the base tree never satisfies it.
 - **`with.draft`** opens the pull request as a draft.
+- **`with.method`** (`enable-auto-merge` only, default `squash`) is how GitHub merges once the gate is satisfied: `merge`, `squash` or `rebase`. Static validation refuses it on any other operation, and refuses an `enable-auto-merge` step in a Workflow with no non-draft `open-pull-request` step (GitHub rejects auto-merge on drafts); the runtime re-checks draft state live and ends `unavailable` there instead. A repository with "Allow auto-merge" off, or an ineligible pull request, likewise ends `unavailable` — the pull request stays open for a human — while operational failures end `error`.
 - **`with.report-inherited-work`** (`commit-and-push` only, default
   `false`) opts a step into the inherited-work path: where the Attempt is
   a claimed Continuation with a clean tree and no new commit, the runtime
@@ -1264,7 +1266,7 @@ The errors operators meet most, grouped:
 | Ends | `error` or `limit-exceeded` routed directly to `completed` or `blocked`; an unknown end category; a runtime-only outcome used as `{end: ...}`; end labels for an unknown Terminal Outcome, `canceled` included; an end label equal to any Workflow's Selection Label, Pickup Label or Relay Label in the file. |
 | Relay | `relay` on a runtime-only outcome or on `unfinished` under Round Handoff; a target that is unknown, the sender itself or without `input.relay-label`; a `pull-request` Workflow at either end; a Relay cycle; a Relay Label equal to any other label in the file or to the receiver's own filters. |
 | Limits | `limits` on an operation step; a Reserved Step missing a meter; reserves not below the Attempt Ceiling; a Step Allowance larger than the Work Pool; the Attempt Ceiling, the Work Pool, or a Step Allowance below one maximal Admission hold in a meter it declares. |
-| Input type | `publish-review` in an `issue` Workflow; `open-pull-request` in a `pull-request` Workflow. |
+| Input type | `publish-review` in an `issue` Workflow; `open-pull-request` or `enable-auto-merge` in a `pull-request` Workflow. |
 | Tools and data | A tool group outside the six (GitHub tools especially); declaring an always-present tool; declaring a reserved result name; a publication `body` that is not a `document` field or is a `<step>.facts`; an expression where a reference is expected; a facts-mode comment; a pull-request title in `with`; `input.comments` in a pull-request Workflow or as an operation `with.body` reference; a step id of `input`; the `advisor` group without an `agent.advisor` mapping (or the mapping without the group); an `agent.advisor` with an unknown `model` id, a missing or untrusted prompt file, an unknown key or an instructions list; a per-step `model`. |
 
 Each error is a targeted message naming the offending path (for example

@@ -1,5 +1,6 @@
 """Publishing Runtime Operations for the step-workflow runtime: ``open-pull-request``,
-``publish-review`` and ``post-comment`` (plus the publication-body template).
+``publish-review``, ``post-comment`` and ``enable-auto-merge`` (plus the
+publication-body template).
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §10.1 (the
 closed catalog and its preconditions: ``requires`` for the revision being
@@ -8,7 +9,9 @@ runtime title template over the Target Issue title, the ``document`` body,
 ``draft`` per ``with.draft``, the ready/draft closing keyword,
 ``already-open``), §10.6 (``publish-review`` through the GitHub review API
 as a COMMENT event against the current Input Head, ``stale-head`` on a moved
-head), §10.7 (``post-comment``: one comment on the input), §14.1 (every
+head), §10.7 (``post-comment``: one comment on the input), §10.9
+(``enable-auto-merge``: GitHub native auto-merge on the delivery pull
+request, ``enabled`` / ``already-enabled`` / ``unavailable``), §14.1 (every
 write has an Effect Intent keyed ``(Attempt, step, n, ordinal)`` with the
 rendered payload and expected target state, written after the Gate
 immediately before the write, and an Effect Receipt) and §14.4 (the
@@ -39,6 +42,7 @@ from typing import Literal, cast
 from coding_agent.inputs.errors import CredentialFailure
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
+    AutoMergeUnavailable,
     CodeHostPort,
     InputComment,
     InputPort,
@@ -47,7 +51,7 @@ from coding_agent.inputs.port import (
     InputType,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.protocols import PublicationLedger, PublishingOperationLedger
 from coding_agent.runtime.effects.driver import (
     Failed,
     Landed,
@@ -56,11 +60,13 @@ from coding_agent.runtime.effects.driver import (
     drive_effect,
 )
 from coding_agent.runtime.effects.modules import (
+    AutoMergeTarget,
     CommentTarget,
     PullRequestTarget,
     ReviewTarget,
 )
 from coding_agent.runtime.effects.registry import (
+    ENABLE_AUTO_MERGE,
     OPEN_PULL_REQUEST,
     POST_COMMENT,
     PUBLISH_REVIEW,
@@ -76,10 +82,10 @@ from coding_agent.runtime.step_operations import (
     verify_claimed_handoff,
 )
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
-from coding_agent.workflow.schema import WorkflowStep
+from coding_agent.workflow.schema import DEFAULT_AUTO_MERGE_METHOD, WorkflowStep
 
 PUBLISHING_OPERATIONS = STEP_EFFECT_OPERATIONS
-"""The S7b publishing operations this slice executes for real (§10.5–§10.7)."""
+"""The S7b publishing operations this slice executes for real (§10.5–§10.9)."""
 
 GITHUB_BODY_CHAR_LIMIT = GITHUB_PROFILE.max_body_chars
 """The host body limit for pull requests, reviews and comments (§14.4, OP-19).
@@ -95,12 +101,16 @@ Executors read the live limit from the tracker's own
 OPEN_PULL_REQUEST_KIND = "open-pull-request"
 PUBLISH_REVIEW_KIND = "publish-review"
 POST_COMMENT_KIND = "post-comment"
+ENABLE_AUTO_MERGE_KIND = "enable-auto-merge"
 
 OpenPullRequestResultName = Literal[
     "opened", "already-open", "unavailable-revision", "requirement-unmet", "error"
 ]
 PublishReviewResultName = Literal["published", "stale-head", "requirement-unmet", "error"]
 PostCommentResultName = Literal["posted", "requirement-unmet", "error"]
+EnableAutoMergeResultName = Literal[
+    "enabled", "already-enabled", "unavailable", "requirement-unmet", "error"
+]
 
 
 class DocumentResolutionError(Exception):
@@ -112,7 +122,7 @@ class DocumentResolutionError(Exception):
 
 
 def resolve_document(
-    ledger: RunLedger, attempt_id: str, with_body: str | None
+    ledger: PublicationLedger, attempt_id: str, with_body: str | None
 ) -> tuple[str, str]:
     """Resolve a ``with.body`` reference to its ``document`` text (§10.1).
 
@@ -391,6 +401,338 @@ class PostCommentOutcome:
     detail: str
 
 
+@dataclass(frozen=True)
+class EnableAutoMergeOutcome:
+    """One ``enable-auto-merge`` Step Execution's end (§10.9)."""
+
+    result: EnableAutoMergeResultName
+    pull_number: int | None
+    merge_method: str | None
+    facts: dict[str, object]
+    detail: str
+
+
+def _prior_effect_receipt(
+    ledger: PublicationLedger, attempt_id: str, operation: str
+) -> tuple[int, str | None] | None:
+    """The latest receipt for ``operation`` on this Attempt, if any (§14.3).
+
+    The publication ledger surface is narrow on purpose, so the scan goes
+    through the run ledger's ``list_step_effects`` where available: the
+    production and test ledgers both carry it. ``None`` where the surface
+    has no history to read — the caller then proceeds without the guard.
+    Returns the latest ``(execution_number, remote_id)`` with a receipt.
+    """
+    list_effects = getattr(ledger, "list_step_effects", None)
+    if not callable(list_effects):
+        return None
+    latest: tuple[int, str | None] | None = None
+    for effect in list_effects(attempt_id):
+        target = getattr(effect, "expected_target", None)
+        if not isinstance(target, dict) or target.get("operation") != operation:
+            continue
+        if getattr(effect, "status", None) != "receipt":
+            continue
+        seq = getattr(effect, "execution_number", 0)
+        seq_number = seq if isinstance(seq, int) else 0
+        if latest is None or seq_number >= latest[0]:
+            latest = (seq_number, getattr(effect, "remote_id", None))
+    return latest
+
+
+def _delivery_pull_number(
+    ledger: PublicationLedger, attempt_id: str
+) -> int | None:
+    """The delivery pull-request number the Attempt opened, if any (§10.9).
+
+    Read from the latest ``open-pull-request`` receipt: the number the
+    receipt carries. ``None`` where no pull request was ever opened (or the
+    ledger surface has no history to read).
+    """
+    receipt = _prior_effect_receipt(ledger, attempt_id, "open-pull-request")
+    if receipt is None:
+        return None
+    try:
+        return int(receipt[1]) if receipt[1] is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def run_enable_auto_merge(
+    *,
+    git: AttemptWorkspaceGit,
+    attempt_id: str,
+    workflow_id: str,
+    input_number: int,
+    attempt_branch: str,
+    config_digest: str,
+    with_method: str | None = None,
+    with_requires: tuple[tuple[str, str], ...] = (),
+    validation_registry: ValidationRegistry | None = None,
+    tree_id: str | None = None,
+    gate: GateChecker | None = None,
+    claim_active: bool = True,
+    inputs: InputPort,
+    code_host: CodeHostPort,
+    ledger: PublicationLedger | None = None,
+    step_id: str = "enable-auto-merge",
+    seq: int = 1,
+) -> EnableAutoMergeOutcome:
+    """Turn on GitHub native auto-merge for the delivery pull request (§10.9).
+
+    The Worker never merges anything itself: GitHub merges once branch
+    protection or rulesets (required checks, reviews) are satisfied. The
+    operation targets the Attempt's own delivery pull request — the open
+    pull request from ``attempt_branch`` — and ends ``unavailable`` where
+    there is none, where it is a draft or closed, where the repository has
+    "Allow auto-merge" off, or where the pull request head no longer equals
+    the pushed revision. An already-enabled (or already-merged) pull
+    request ends ``already-enabled``. A human-disabled auto-merge is a
+    reversal and is never re-created: a prior receipt ends
+    ``already-enabled`` without a new write. ``requires`` is checked for
+    the revision being published before any write; the Gate runs before the
+    write and Drift or withdrawal raises :class:`GateFailed`. Every
+    attempted write records its Effect Intent before the write and its
+    Receipt — or its ``not-performed`` settlement — after it (§14.1).
+    """
+    _ = (workflow_id, input_number, config_digest)
+    tree = tree_id if tree_id is not None else tree_identity(git.workspace)
+    registry = validation_registry if validation_registry is not None else ValidationRegistry()
+    if with_requires and not registry.holds(with_requires, tree):
+        return EnableAutoMergeOutcome(
+            result="requirement-unmet",
+            pull_number=None,
+            merge_method=None,
+            facts={"tree_id": tree, "requires": [list(pair) for pair in with_requires]},
+            detail="requirement-unmet: no passed run-validation is bound to this tree",
+        )
+    _check_gate(gate, claim_active)
+
+    if ledger is None:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=None,
+            merge_method=None,
+            facts={"tree_id": tree},
+            detail="error: no Run Ledger records the Effect Intent",
+        )
+    method = with_method or DEFAULT_AUTO_MERGE_METHOD
+    if method not in ("merge", "squash", "rebase"):
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=None,
+            merge_method=None,
+            facts={"tree_id": tree, "with_method": with_method},
+            detail=f"error: unknown merge method {with_method!r} (supported: merge, squash, rebase)",
+        )
+    try:
+        revision = git.head_sha()
+    except Exception as exc:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=None,
+            merge_method=method,
+            facts={"tree_id": tree},
+            detail=f"error: could not read HEAD: {exc!r}",
+        )
+
+    if _prior_effect_receipt(ledger, attempt_id, "enable-auto-merge") is not None:
+        return EnableAutoMergeOutcome(
+            result="already-enabled",
+            pull_number=_delivery_pull_number(ledger, attempt_id),
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision, "reversal": True},
+            detail="already-enabled: auto-merge was already enabled for this Attempt; "
+            "a human-disabled auto-merge is a reversal and is never re-created",
+        )
+
+    try:
+        delivery = code_host.find_delivery_pull_request(attempt_branch)
+        if delivery is None:
+            resolved_number = _delivery_pull_number(ledger, attempt_id)
+            if resolved_number is None:
+                return EnableAutoMergeOutcome(
+                    result="unavailable",
+                    pull_number=None,
+                    merge_method=method,
+                    facts={
+                        "tree_id": tree,
+                        "branch": attempt_branch,
+                        "revision": revision,
+                    },
+                    detail="unavailable: no open delivery pull request for this Attempt",
+                )
+            delivery = code_host.fetch_pull_request(resolved_number)
+            if delivery is None:
+                return EnableAutoMergeOutcome(
+                    result="unavailable",
+                    pull_number=resolved_number,
+                    merge_method=method,
+                    facts={
+                        "tree_id": tree,
+                        "branch": attempt_branch,
+                        "revision": revision,
+                    },
+                    detail=f"unavailable: pull request #{resolved_number} no longer exists",
+                )
+    except CredentialFailure:
+        raise
+    except Exception as exc:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=None,
+            merge_method=method,
+            facts={"tree_id": tree, "branch": attempt_branch, "revision": revision},
+            detail=f"error: could not read the delivery pull request: {exc!r}",
+        )
+    pull_number = delivery.number
+    if delivery.state == "closed" and not delivery.merged:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=f"unavailable: pull request #{pull_number} is closed",
+        )
+    if delivery.draft:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=f"unavailable: pull request #{pull_number} is a draft",
+        )
+    if delivery.head_sha is not None and delivery.head_sha != revision:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision, "pull_head": delivery.head_sha},
+            detail=f"unavailable: pull request #{pull_number} head "
+            f"{delivery.head_sha!r} is not the pushed revision {revision!r}",
+        )
+    def _recheck() -> str | None:
+        """Re-verify the delivery pull request immediately before each write (§10.9)."""
+        if with_requires and not registry.holds(with_requires, tree):
+            return "requirement-unmet: no passed run-validation is bound to this tree"
+        live = code_host.fetch_pull_request(pull_number)
+        if live is None:
+            return f"unavailable: pull request #{pull_number} no longer exists"
+        if live.merged:
+            return None
+        if live.state == "closed":
+            return f"unavailable: pull request #{pull_number} is closed"
+        if live.draft:
+            return f"unavailable: pull request #{pull_number} is a draft"
+        if live.head_sha is not None and live.head_sha != revision:
+            return (
+                f"unavailable: pull request #{pull_number} head "
+                f"{live.head_sha!r} is not the pushed revision {revision!r}"
+            )
+        return None
+
+    outcome = drive_effect(
+        inputs=inputs,
+        code_host=code_host,
+        ledger=ledger,
+        attempt_id=attempt_id,
+        step_id=step_id,
+        seq=seq,
+        ordinal=0,
+        number=input_number,
+        input_type="issue",
+        module=ENABLE_AUTO_MERGE,
+        target=AutoMergeTarget(
+            pull_number=pull_number,
+            merge_method=method,
+            revision=revision,
+            head_branch=attempt_branch,
+        ),
+        body=f"enable-auto-merge {attempt_id}: {method} on pull request #{pull_number}",
+        intent_payload=(
+            f"enable-auto-merge {attempt_id}: {method} "
+            f"on pull request #{pull_number} at {revision}"
+        ),
+        record_intent=True,
+        recheck=_recheck,
+    )
+    if isinstance(outcome, (Landed, Performed)):
+        pull: InputPullRequest | None = outcome.effect
+        number = pull.number if isinstance(pull, InputPullRequest) else pull_number
+        url = pull.url if isinstance(pull, InputPullRequest) else None
+        facts: dict[str, object] = {
+            "tree_id": tree,
+            "revision": revision,
+            "pull_number": number,
+            "merge_method": method,
+        }
+        if url:
+            facts["pull_url"] = url
+        if isinstance(outcome, Landed):
+            return EnableAutoMergeOutcome(
+                result="already-enabled",
+                pull_number=number,
+                merge_method=method,
+                facts=facts,
+                detail=f"already-enabled: pull request #{number} already has auto-merge enabled",
+            )
+        return EnableAutoMergeOutcome(
+            result="enabled",
+            pull_number=number,
+            merge_method=method,
+            facts=facts,
+            detail=f"enabled: auto-merge ({method}) on pull request #{number}",
+        )
+    if isinstance(outcome, Failed):
+        if isinstance(outcome.error, AutoMergeUnavailable):
+            reason = f"unavailable: {outcome.error}"
+            ledger.record_step_effect_not_performed(
+                attempt_id, step_id, seq, 0, reason=reason
+            )
+            return EnableAutoMergeOutcome(
+                result="unavailable",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision},
+                detail=reason,
+            )
+        reason = f"error: {outcome.error}"
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=reason,
+        )
+    assert isinstance(outcome, NotPerformed)
+    if outcome.reason.startswith("unavailable"):
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=outcome.reason,
+        )
+    if outcome.reason.startswith("requirement-unmet"):
+        return EnableAutoMergeOutcome(
+            result="requirement-unmet",
+            pull_number=None,
+            merge_method=method,
+            facts={"tree_id": tree, "requires": [list(pair) for pair in with_requires]},
+            detail=outcome.reason,
+        )
+    return EnableAutoMergeOutcome(
+        result="error",
+        pull_number=pull_number,
+        merge_method=method,
+        facts={"tree_id": tree, "revision": revision},
+        detail=f"error: {outcome.reason}",
+    )
+
+
 def _check_gate(
     gate: GateChecker | None, claim_active: bool
 ) -> None:
@@ -429,7 +771,7 @@ def run_open_pull_request(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "open-pull-request",
     seq: int = 1,
     claimed_work_commit: str | None = None,
@@ -775,7 +1117,7 @@ def run_publish_review(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "publish-review",
     seq: int = 1,
 ) -> PublishReviewOutcome:
@@ -983,7 +1325,7 @@ def run_post_comment(
     claim_active: bool = True,
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: RunLedger | None = None,
+    ledger: PublicationLedger | None = None,
     step_id: str = "post-comment",
     seq: int = 1,
 ) -> PostCommentOutcome:
@@ -1105,7 +1447,7 @@ def run_post_comment(
 
 @dataclass
 class PublishingOperationRunner:
-    """The production S7b :class:`OperationRunner` (§10.1, §10.5–§10.7, §14).
+    """The production S7b :class:`OperationRunner` (§10.1, §10.5–§10.9, §14).
 
     Delegates the S7a local operations to a :class:`LocalOperationRunner`
     (sharing its Validation Registry, Gate, workspace and pull-request
@@ -1132,9 +1474,9 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublishingOperationLedger,
     ) -> OperationExecution:
-        """Run one ``operation`` step (§10.1–§10.7)."""
+        """Run one ``operation`` step (§10.1–§10.9)."""
         assert step.operation is not None, "PublishingOperationRunner needs an operation step"
         if step.operation in (
             "check-readiness",
@@ -1155,7 +1497,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1165,6 +1507,7 @@ class PublishingOperationRunner:
             "open-pull-request": self._run_open_pull_request,
             "publish-review": self._run_publish_review,
             "post-comment": self._run_post_comment,
+            "enable-auto-merge": self._run_enable_auto_merge,
         }
         assert step.operation in runners, (
             f"PublishingOperationRunner cannot run {step.operation!r}"
@@ -1178,7 +1521,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1226,7 +1569,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1265,7 +1608,7 @@ class PublishingOperationRunner:
         step: WorkflowStep,
         seq: int,
         attempt_id: str,
-        ledger: RunLedger,
+        ledger: PublicationLedger,
         *,
         with_body: str | None,
     ) -> OperationExecution:
@@ -1297,7 +1640,47 @@ class PublishingOperationRunner:
             facts={**comment_outcome.facts, "detail": comment_outcome.detail},
         )
 
+    def _run_enable_auto_merge(
+        self,
+        step: WorkflowStep,
+        seq: int,
+        attempt_id: str,
+        ledger: PublicationLedger,
+        *,
+        with_body: str | None,
+    ) -> OperationExecution:
+        """Run one ``enable-auto-merge`` step through its S7b executor."""
+        _ = with_body
+        auto_merge_outcome = run_enable_auto_merge(
+            git=self.local.git,
+            attempt_id=attempt_id,
+            workflow_id=self.workflow_id,
+            input_number=self.local.input_number,
+            attempt_branch=self.local.attempt_branch,
+            config_digest=self.config_digest,
+            with_method=step.with_method,
+            with_requires=step.with_requires,
+            validation_registry=self.local.validation_registry,
+            gate=self.local.gate,
+            claim_active=self.claim_active,
+            inputs=self.tracker,
+            code_host=self.tracker,
+            ledger=ledger,
+            step_id=step.id,
+            seq=seq,
+        )
+        auto_merge_payload: dict[str, object] = {"result": auto_merge_outcome.result}
+        if auto_merge_outcome.pull_number is not None:
+            auto_merge_payload["pull_number"] = auto_merge_outcome.pull_number
+        if auto_merge_outcome.merge_method is not None:
+            auto_merge_payload["merge_method"] = auto_merge_outcome.merge_method
+        return OperationExecution(
+            result=auto_merge_outcome.result,
+            payload=auto_merge_payload,
+            facts={**auto_merge_outcome.facts, "detail": auto_merge_outcome.detail},
+        )
+
 
 def publishing_operations() -> frozenset[str]:
-    """The S7b publishing operations, for the graph's runner consult (§10.5–§10.7)."""
+    """The S7b publishing operations, for the graph's runner consult (§10.9)."""
     return PUBLISHING_OPERATIONS

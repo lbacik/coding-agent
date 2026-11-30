@@ -570,7 +570,7 @@ def test_recursion_backstop_ends_internal_failure(ledger: RunLedger) -> None:
 def test_implement_happy_path(
     ledger: RunLedger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ROUTE-6: ready, done, passed, approved, pushed, opened; completed."""
+    """ROUTE-6: ready, done, passed, approved, pushed, opened, enabled; completed."""
     workflow = _example_workflow(monkeypatch, "implement")
     result = run_workflow(
         workflow=workflow,
@@ -583,6 +583,7 @@ def test_implement_happy_path(
             "self-review": ["approved"],
             "push": ["pushed"],
             "open-pr": ["opened"],
+            "auto-merge": ["enabled"],
         }),
     )
     assert result.outcome == "completed"
@@ -593,6 +594,7 @@ def test_implement_happy_path(
         ("self-review", 1, "approved"),
         ("push", 1, "pushed"),
         ("open-pr", 1, "opened"),
+        ("auto-merge", 1, "enabled"),
     ]
     effects = list(ledger.list_step_effects("implement#7/1"))
     assert effects == []

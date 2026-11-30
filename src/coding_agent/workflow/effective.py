@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -239,6 +239,7 @@ def _step_record(step: WorkflowStep) -> dict[str, object]:
         "operation": step.operation,
         "with_body": step.with_body,
         "with_draft": step.with_draft,
+        "with_method": step.with_method,
         "with_requires": [list(pair) for pair in step.with_requires],
         "max_executions": step.max_executions,
         "limits": dict(sorted(step.limits.items())),
@@ -877,6 +878,193 @@ def _is_hex_digest(value: object, length: int) -> bool:
     )
 
 
+def _is_non_empty_string(value: object) -> bool:
+    """Whether ``value`` is a non-empty string."""
+    return isinstance(value, str) and bool(value)
+
+
+def _is_non_negative_int(value: object) -> bool:
+    """Whether ``value`` is an int (not bool) ``>= 0``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_valid_workflow_section(value: object) -> bool:
+    """Whether the ``workflow`` section keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    if not isinstance(value.get("id"), str):
+        return False
+    workflow_input = value.get("input")
+    if not isinstance(workflow_input, Mapping):
+        return False
+    if not isinstance(workflow_input.get("label"), str):
+        return False
+    if not isinstance(value.get("outcomes"), Mapping):
+        return False
+    if not _is_valid_round_handoff_section(value.get("round_handoff")):
+        return False
+    return _is_valid_steps_section(value.get("steps"))
+
+
+def _is_valid_file_section(value: object) -> bool:
+    """Whether the ``file`` section keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    target = value.get("target")
+    if not isinstance(target, Mapping):
+        return False
+    return isinstance(target.get("base_branch"), str)
+
+
+def _is_valid_prompt_entry(entry: object) -> bool:
+    """Whether one ``prompts`` entry is ``{sha256: hex64, size_bytes: uint}``."""
+    if not isinstance(entry, Mapping):
+        return False
+    if not _is_hex_digest(entry.get("sha256"), 64):
+        return False
+    return _is_non_negative_int(entry.get("size_bytes"))
+
+
+def _is_valid_prompts_section(value: object) -> bool:
+    """Whether the ``prompts`` section keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    for locator, entry in value.items():
+        if not _is_non_empty_string(locator):
+            return False
+        if not _is_valid_prompt_entry(entry):
+            return False
+    return True
+
+
+def _is_valid_member_files(value: object) -> bool:
+    """Whether a member ``files`` inventory keeps its shape."""
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if not isinstance(item, Mapping):
+            return False
+        if not isinstance(item.get("path"), str):
+            return False
+        if not _is_hex_digest(item.get("sha256"), 64):
+            return False
+        if type(item.get("executable")) is not bool:
+            return False
+    return True
+
+
+def _is_valid_member_review(value: object) -> bool:
+    """Whether a member ``review`` keeps its shape."""
+    if not isinstance(value, Mapping):
+        return False
+    if not isinstance(value.get("sourceIdentity"), str):
+        return False
+    if not isinstance(value.get("name"), str):
+        return False
+    if not _is_hex_digest(value.get("skillSha256"), 64):
+        return False
+    if not isinstance(value.get("requires"), list):
+        return False
+    if not isinstance(value.get("files"), list):
+        return False
+    return isinstance(value.get("references"), list)
+
+
+def _is_valid_member_entry(value: object) -> bool:
+    """Whether one skill-bundle member keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    if not isinstance(value.get("sourceIdentity"), str):
+        return False
+    if not _is_hex_digest(value.get("resolvedCommit"), 40):
+        return False
+    declared_ref = value.get("declaredRef")
+    if declared_ref is not None and not isinstance(declared_ref, str):
+        return False
+    if not _is_valid_member_files(value.get("files")):
+        return False
+    if not isinstance(value.get("overlays"), list):
+        return False
+    return _is_valid_member_review(value.get("review"))
+
+
+def _is_valid_skill_bundle_section(value: object) -> bool:
+    """Whether the ``skill_bundle`` section keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    members = value.get("members")
+    if not isinstance(members, Mapping):
+        return False
+    for name, member in members.items():
+        if not _is_non_empty_string(name):
+            return False
+        if not _is_valid_member_entry(member):
+            return False
+    return True
+
+
+def _is_valid_activation_entry(entry: object) -> bool:
+    """Whether one ``activations`` entry keeps its full shape."""
+    if not isinstance(entry, Mapping):
+        return False
+    if type(entry.get("framing_version")) is not int:
+        return False
+    if not _is_hex_digest(entry.get("sha256"), 64):
+        return False
+    return _is_non_negative_int(entry.get("size_bytes"))
+
+
+def _is_valid_activations_section(value: object) -> bool:
+    """Whether the ``activations`` section keeps its full shape."""
+    if not isinstance(value, Mapping):
+        return False
+    for name, entry in value.items():
+        if not _is_non_empty_string(name):
+            return False
+        if not _is_valid_activation_entry(entry):
+            return False
+    return True
+
+
+def _activations_cover_members(record: Mapping[str, object]) -> bool:
+    """Name the ``activations cover every member`` cross-field rule."""
+    members = record.get("skill_bundle")
+    activations = record.get("activations")
+    if not isinstance(members, Mapping) or not isinstance(activations, Mapping):
+        return False
+    inner = members.get("members")
+    if not isinstance(inner, Mapping):
+        return False
+    return set(activations.keys()) == set(inner.keys())
+
+
+def _is_valid_advisor_pins_section(value: object) -> bool:
+    """Whether the optional ``advisor_pins`` section keeps its shape."""
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    for _pin_id, section in value.items():
+        if not isinstance(_pin_id, str) or not _pin_id:
+            return False
+        if not _is_valid_pin_section(section):
+            return False
+    return True
+
+
+def _is_valid_project_profile_section(value: object) -> bool:
+    """Whether the optional ``project_profile`` section keeps its shape."""
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    if not _is_non_empty_string(value.get("locator")):
+        return False
+    if not _is_hex_digest(value.get("sha256"), 64):
+        return False
+    return _is_non_negative_int(value.get("size_bytes"))
+
+
 def is_full_effective_configuration(record: object) -> bool:
     """Whether ``record`` has the full CFG-41 shape (CFG-42).
 
@@ -893,6 +1081,10 @@ def is_full_effective_configuration(record: object) -> bool:
     Anything else — a missing record, JSON that decoded to another shape,
     or an Attempt opened by a build with the minimal or ``version: 1``
     record — reads ``False`` and recovery refuses it.
+
+    Structural checks run from ``_EFFECTIVE_REQUIRED_CHECKS`` and
+    ``_EFFECTIVE_OPTIONAL_CHECKS``; only ``activations_cover_members``
+    spans several fields and keeps its name.
     """
     if not isinstance(record, Mapping):
         return False
@@ -901,141 +1093,14 @@ def is_full_effective_configuration(record: object) -> bool:
     for key in TOP_LEVEL_KEYS:
         if key not in record:
             return False
-    workflow = record.get("workflow")
-    if not isinstance(workflow, Mapping):
-        return False
-    if not isinstance(workflow.get("id"), str):
-        return False
-    workflow_input = workflow.get("input")
-    if not isinstance(workflow_input, Mapping):
-        return False
-    if not isinstance(workflow_input.get("label"), str):
-        return False
-    if not isinstance(workflow.get("outcomes"), Mapping):
-        return False
-    if not _is_valid_round_handoff_section(workflow.get("round_handoff")):
-        return False
-    if not _is_valid_steps_section(workflow.get("steps")):
-        return False
-    file_section = record.get("file")
-    if not isinstance(file_section, Mapping):
-        return False
-    target = file_section.get("target")
-    if not isinstance(target, Mapping):
-        return False
-    if not isinstance(target.get("base_branch"), str):
-        return False
-    prompts = record.get("prompts")
-    if not isinstance(prompts, Mapping):
-        return False
-    for locator, entry in prompts.items():
-        if not isinstance(locator, str) or not locator:
+    typed: Mapping[str, object] = record
+    for key, check in _EFFECTIVE_REQUIRED_CHECKS:
+        if not check(typed.get(key)):
             return False
-        if not isinstance(entry, Mapping):
+    for key, check in _EFFECTIVE_OPTIONAL_CHECKS:
+        if not check(typed.get(key)):
             return False
-        if not _is_hex_digest(entry.get("sha256"), 64):
-            return False
-        size = entry.get("size_bytes")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            return False
-    bundle = record.get("skill_bundle")
-    if not isinstance(bundle, Mapping):
-        return False
-    members = bundle.get("members")
-    if not isinstance(members, Mapping):
-        return False
-    for name, member in members.items():
-        if not isinstance(name, str) or not name:
-            return False
-        if not isinstance(member, Mapping):
-            return False
-        if not isinstance(member.get("sourceIdentity"), str):
-            return False
-        if not _is_hex_digest(member.get("resolvedCommit"), 40):
-            return False
-        declared_ref = member.get("declaredRef")
-        if declared_ref is not None and not isinstance(declared_ref, str):
-            return False
-        files = member.get("files")
-        if not isinstance(files, list):
-            return False
-        for item in files:
-            if not isinstance(item, Mapping):
-                return False
-            if not isinstance(item.get("path"), str):
-                return False
-            if not _is_hex_digest(item.get("sha256"), 64):
-                return False
-            if type(item.get("executable")) is not bool:
-                return False
-        overlays = member.get("overlays")
-        if not isinstance(overlays, list):
-            return False
-        review = member.get("review")
-        if not isinstance(review, Mapping):
-            return False
-        if not isinstance(review.get("sourceIdentity"), str):
-            return False
-        if not isinstance(review.get("name"), str):
-            return False
-        if not _is_hex_digest(review.get("skillSha256"), 64):
-            return False
-        if not isinstance(review.get("requires"), list):
-            return False
-        if not isinstance(review.get("files"), list):
-            return False
-        if not isinstance(review.get("references"), list):
-            return False
-    activations = record.get("activations")
-    if not isinstance(activations, Mapping):
-        return False
-    for name, entry in activations.items():
-        if not isinstance(name, str) or not name:
-            return False
-        if not isinstance(entry, Mapping):
-            return False
-        if type(entry.get("framing_version")) is not int:
-            return False
-        if not _is_hex_digest(entry.get("sha256"), 64):
-            return False
-        size = entry.get("size_bytes")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            return False
-    if set(activations.keys()) != set(members.keys()):
-        return False
-    pinned = record.get("pinned_model")
-    if not _is_valid_pin_section(pinned):
-        return False
-    # The Advisor pins section is optional: records pinned before the
-    # Advisor slice carry none and still recover (the effective record stays
-    # ``version: 4``). Where present every entry is a full pin section keyed
-    # by pin id, exactly as the Pinned Model is recorded.
-    advisor_pins = record.get("advisor_pins")
-    if advisor_pins is not None:
-        if not isinstance(advisor_pins, Mapping):
-            return False
-        for pin_id, section in advisor_pins.items():
-            if not isinstance(pin_id, str) or not pin_id:
-                return False
-            if not _is_valid_pin_section(section):
-                return False
-    # The instance-supplied profile section is optional: records pinned
-    # before ADR 0030 carry none and still read as "profile from the Target
-    # Repository" (the effective record stays ``version: 4``). Where present
-    # it is ``{"locator": str, "sha256": hex64, "size_bytes": int>=0}``.
-    project_profile = record.get("project_profile")
-    if project_profile is not None:
-        if not isinstance(project_profile, Mapping):
-            return False
-        locator = project_profile.get("locator")
-        if not isinstance(locator, str) or not locator:
-            return False
-        if not _is_hex_digest(project_profile.get("sha256"), 64):
-            return False
-        size = project_profile.get("size_bytes")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            return False
-    return True
+    return _activations_cover_members(typed)
 
 
 def _is_valid_pin_section(value: object) -> bool:
@@ -1080,6 +1145,24 @@ def _is_valid_pin_section(value: object) -> bool:
         return True
     max_rounds = value.get("max_rounds")
     return type(max_rounds) is int and 1 <= max_rounds <= MAX_ROUNDS_CAP
+
+
+_EFFECTIVE_REQUIRED_CHECKS: tuple[tuple[str, Callable[[object], bool]], ...] = (
+    ("workflow", _is_valid_workflow_section),
+    ("file", _is_valid_file_section),
+    ("prompts", _is_valid_prompts_section),
+    ("skill_bundle", _is_valid_skill_bundle_section),
+    ("activations", _is_valid_activations_section),
+    ("pinned_model", _is_valid_pin_section),
+)
+"""One declarative row per required Effective Configuration section."""
+
+
+_EFFECTIVE_OPTIONAL_CHECKS: tuple[tuple[str, Callable[[object], bool]], ...] = (
+    ("advisor_pins", _is_valid_advisor_pins_section),
+    ("project_profile", _is_valid_project_profile_section),
+)
+"""One declarative row per optional Effective Configuration section."""
 
 
 def require_full_effective_configuration(
@@ -1241,6 +1324,112 @@ def effective_base_branch(record: Mapping[str, Any]) -> str:
     return base_branch
 
 
+def _prompt_index_for_record(prompts: object) -> dict[str, object]:
+    """Index prompt blobs; tolerant over partial records."""
+    index: dict[str, object] = {}
+    if not isinstance(prompts, Mapping):
+        return index
+    for locator, entry in prompts.items():
+        if not isinstance(locator, str) or not isinstance(entry, Mapping):
+            continue
+        digest = entry.get("sha256")
+        size = entry.get("size_bytes")
+        if not isinstance(digest, str) or not digest:
+            continue
+        descriptor: dict[str, object] = {"sha256": digest, "archived": True}
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            descriptor["size_bytes"] = size
+        index[locator] = descriptor
+    return index
+
+
+def _not_delivered_paths_for_review(review: object) -> set[str]:
+    """Paths whose review disposition is ``not-delivered``."""
+    paths: set[str] = set()
+    if not isinstance(review, Mapping):
+        return paths
+    files = review.get("files")
+    if not isinstance(files, list):
+        return paths
+    for item in files:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("disposition") != "not-delivered":
+            continue
+        path = item.get("path")
+        if isinstance(path, str) and path:
+            paths.add(path)
+    return paths
+
+
+def _component_index_for_bundle(bundle: object) -> dict[str, object]:
+    """Index member component blobs with their archived flags."""
+    index: dict[str, object] = {}
+    if not isinstance(bundle, Mapping):
+        return index
+    members = bundle.get("members")
+    if not isinstance(members, Mapping):
+        return index
+    for name, member in members.items():
+        if not isinstance(name, str) or not isinstance(member, Mapping):
+            continue
+        files = member.get("files")
+        if not isinstance(files, list):
+            continue
+        per_member = _member_components(member, files)
+        index[name] = per_member
+    return index
+
+
+def _member_components(member: Mapping[str, object], files: list[object]) -> dict[str, object]:
+    """Component entries for one member with ``not-delivered`` flags."""
+    review = member.get("review")
+    not_delivered = _not_delivered_paths_for_review(review)
+    skill_digest: str | None = None
+    if isinstance(review, Mapping):
+        candidate = review.get("skillSha256")
+        if isinstance(candidate, str) and candidate:
+            skill_digest = candidate
+    per_member: dict[str, object] = {}
+    if skill_digest is not None:
+        per_member["SKILL.md"] = {"sha256": skill_digest, "archived": True}
+    for item in files:
+        if not isinstance(item, Mapping):
+            continue
+        path = item.get("path")
+        digest = item.get("sha256")
+        if not isinstance(path, str) or not path:
+            continue
+        if not isinstance(digest, str) or not digest:
+            continue
+        if path == "SKILL.md" and skill_digest == digest:
+            continue
+        per_member[path] = {"sha256": digest, "archived": path not in not_delivered}
+    return per_member
+
+
+def _activation_index_for_record(activations: object) -> dict[str, object]:
+    """Index activation delivery blobs; tolerant over partial records."""
+    index: dict[str, object] = {}
+    if not isinstance(activations, Mapping):
+        return index
+    for name, entry in activations.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            continue
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or not digest:
+            continue
+        descriptor: dict[str, object] = {"sha256": digest, "archived": True}
+        size = entry.get("size_bytes")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            descriptor["size_bytes"] = size
+        framing = entry.get("framing_version")
+        if isinstance(framing, int) and not isinstance(framing, bool):
+            descriptor["framing_version"] = framing
+        index[name] = descriptor
+    return index
+
+
 def content_index_for_record(record: Mapping[str, object]) -> dict[str, object]:
     """The content-reference index for one pinned Effective Configuration.
 
@@ -1257,106 +1446,10 @@ def content_index_for_record(record: Mapping[str, object]) -> dict[str, object]:
     Best-effort over partial records: unknown sections read as empty, so a
     legacy or minimal record indexes nothing instead of refusing.
     """
-
-    def _prompt_index(prompts: object) -> dict[str, object]:
-        index: dict[str, object] = {}
-        if not isinstance(prompts, Mapping):
-            return index
-        for locator, entry in prompts.items():
-            if not isinstance(locator, str) or not isinstance(entry, Mapping):
-                continue
-            digest = entry.get("sha256")
-            size = entry.get("size_bytes")
-            if not isinstance(digest, str) or not digest:
-                continue
-            descriptor: dict[str, object] = {"sha256": digest, "archived": True}
-            if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-                descriptor["size_bytes"] = size
-            index[locator] = descriptor
-        return index
-
-    def _not_delivered_paths(review: object) -> set[str]:
-        paths: set[str] = set()
-        if not isinstance(review, Mapping):
-            return paths
-        files = review.get("files")
-        if not isinstance(files, list):
-            return paths
-        for item in files:
-            if not isinstance(item, Mapping):
-                continue
-            if item.get("disposition") != "not-delivered":
-                continue
-            path = item.get("path")
-            if isinstance(path, str) and path:
-                paths.add(path)
-        return paths
-
-    def _component_index(bundle: object) -> dict[str, object]:
-        index: dict[str, object] = {}
-        if not isinstance(bundle, Mapping):
-            return index
-        members = bundle.get("members")
-        if not isinstance(members, Mapping):
-            return index
-        for name, member in members.items():
-            if not isinstance(name, str) or not isinstance(member, Mapping):
-                continue
-            files = member.get("files")
-            if not isinstance(files, list):
-                continue
-            review = member.get("review")
-            not_delivered = _not_delivered_paths(review)
-            skill_digest = None
-            if isinstance(review, Mapping):
-                candidate = review.get("skillSha256")
-                if isinstance(candidate, str) and candidate:
-                    skill_digest = candidate
-            per_member: dict[str, object] = {}
-            if skill_digest is not None:
-                per_member["SKILL.md"] = {"sha256": skill_digest, "archived": True}
-            for item in files:
-                if not isinstance(item, Mapping):
-                    continue
-                path = item.get("path")
-                digest = item.get("sha256")
-                if not isinstance(path, str) or not path:
-                    continue
-                if not isinstance(digest, str) or not digest:
-                    continue
-                if path == "SKILL.md" and skill_digest == digest:
-                    continue
-                per_member[path] = {
-                    "sha256": digest,
-                    "archived": path not in not_delivered,
-                }
-            index[name] = per_member
-        return index
-
-    def _activation_index(activations: object) -> dict[str, object]:
-        index: dict[str, object] = {}
-        if not isinstance(activations, Mapping):
-            return index
-        for name, entry in activations.items():
-            if not isinstance(name, str) or not isinstance(entry, Mapping):
-                continue
-            digest = entry.get("sha256")
-            if not isinstance(digest, str) or not digest:
-                continue
-            descriptor: dict[str, object] = {"sha256": digest, "archived": True}
-            size = entry.get("size_bytes")
-            if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-                descriptor["size_bytes"] = size
-            framing = entry.get("framing_version")
-            if isinstance(framing, int) and not isinstance(framing, bool):
-                descriptor["framing_version"] = framing
-            index[name] = descriptor
-        return index
-
     return {
-        "prompts": _prompt_index(record.get("prompts")),
-        "activations": _activation_index(record.get("activations")),
-        "components": _component_index(record.get("skill_bundle")),
+        "prompts": _prompt_index_for_record(record.get("prompts")),
+        "activations": _activation_index_for_record(record.get("activations")),
+        "components": _component_index_for_bundle(record.get("skill_bundle")),
     }
 
 
