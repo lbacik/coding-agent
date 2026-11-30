@@ -368,6 +368,33 @@
             "required": [],
             "type": "object"
           },
+          "ci-resume": {
+            "additionalProperties": false,
+            "description": "CI Resume enablement for a pull-request Workflow: resume once CI settles on its own push. Omitted disables it. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "entry": {
+                "description": "The id of the `read-ci-status` step a CI Resume starts at. See docs/ops/workflow-configuration.md.",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "label": {
+                "description": "The Resume Label for CI Resume offers (no default). See docs/ops/workflow-configuration.md.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "max-resumes": {
+                "description": "The positive limit on CI Resumes per human-authorised series. See docs/ops/workflow-configuration.md.",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "max-resumes",
+              "label",
+              "entry"
+            ],
+            "type": "object"
+          },
           "defaults": {
             "additionalProperties": false,
             "description": "`max-executions` and `routes` for the reserved results only. No `defaults.limits`. See docs/ops/workflow-configuration.md.",

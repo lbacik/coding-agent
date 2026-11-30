@@ -305,6 +305,10 @@ class AttemptPin:
     """The CI Status result the ``ci-status`` filter judged (ADR 0040, §5.3)."""
     ci_status_sha: str | None = None
     """The Input Head SHA the ``ci-status`` filter judged (ADR 0040, §5.3)."""
+    resume_source_attempt: str | None = None
+    resume_head_sha: str | None = None
+    resume_used: int | None = None
+    resume_limit: int | None = None
 
 
 @dataclass(frozen=True)

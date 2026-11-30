@@ -28,6 +28,12 @@ from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
 from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.runtime.ceilings import UsageTotals
+from coding_agent.runtime.ci_resume import (
+    CiResumeRecord,
+    LiveResumeClaim,
+    ResumeDiagnostic,
+    decide_live_ci_resume,
+)
 from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.git import (
     GitFailure,
@@ -572,6 +578,18 @@ def run_attempt(
             agent_deps=deps,
             operation_runner=operation_runner,
         )
+        # A CI Resume enters the graph at its ``ci-resume.entry``
+        # ``read-ci-status`` step, never at ``start`` (§23): entering at
+        # ``start`` would run the Workflow's work again. The entry comes
+        # from the running Workflow's own ``ci-resume`` enablement; an
+        # unknown step or a non-``read-ci-status`` entry starts at
+        # ``start`` rather than failing the Attempt before any model work.
+        start_step: str | None = None
+        if claimed.resume_offer is not None and ready.workflow.ci_resume is not None:
+            entry = ready.workflow.ci_resume.entry
+            entry_step = ready.workflow.steps.get(entry)
+            if entry_step is not None and entry_step.operation == "read-ci-status":
+                start_step = entry
         result = workflow_runner(
             workflow=ready.workflow,
             attempt_id=claimed.attempt_id,
@@ -579,6 +597,7 @@ def run_attempt(
             step_executor=step_executor,
             budgets=attempt_budgets,
             phase_hook=phase_hook,
+            start_step=start_step,
         )
         _finalise_live_attempt(
             inputs=ready.tracker,
@@ -881,6 +900,74 @@ def _decide_live_handoff(
     )
 
 
+def _decide_live_ci_resume(
+    *,
+    ledger: RunLedger,
+    workflow: Workflow,
+    result: WorkflowResult,
+    number: int,
+    attempt_branch: str,
+) -> CiResumeRecord | ResumeDiagnostic | None:
+    """Decide the live Resume Offer through the CI Resume module (§23).
+
+    Production wiring only: extracts the taken Route, the ending step's
+    operation and the enablement facts, builds the lazy Run Ledger
+    accessors — keeping all network handling outside the module — and
+    calls :func:`ci_resume.decide_live_ci_resume` unconditionally. The
+    module owns eligibility, the counter and diagnostic interpretation;
+    this wrapper performs none of its own. ``None`` where the Workflow
+    declares no ``ci-resume`` or the input is not a pull request.
+    """
+    if workflow.input.type != "pull-request":
+        return None
+    enablement = workflow.ci_resume
+    if enablement is None:
+        return None
+    step = workflow.steps.get(result.ending_step)
+    route = step.routes.get(result.step_result) if step is not None else None
+    route_end = route.end if route is not None else None
+    step_operation = step.operation if step is not None else None
+
+    def read_claim() -> LiveResumeClaim | None:
+        try:
+            pin = ledger.get_attempt_pin(result.attempt_id)
+        except Exception:
+            return None
+        if pin is None:
+            return None
+        return LiveResumeClaim(
+            selection_actor=pin.selection_actor,
+            selection_actor_id=pin.selection_actor_id,
+            selection_actor_type=pin.selection_actor_type,
+            selection_actor_at=pin.selection_actor_at,
+            identity_mode=pin.identity_mode,
+            resume_head_sha=pin.resume_head_sha,
+            resume_used=pin.resume_used,
+            resume_limit=pin.resume_limit,
+        )
+
+    def push_evidence() -> tuple[bool, str | None]:
+        return _live_push_evidence(
+            ledger=ledger, attempt_id=result.attempt_id, ref=attempt_branch
+        )
+
+    return decide_live_ci_resume(
+        workflow_id=workflow.id,
+        pull_request=number,
+        attempt=result.attempt_id,
+        outcome=result.outcome,
+        ended=result.ended,
+        ending_step=result.ending_step,
+        step_result=result.step_result,
+        route_end=route_end,
+        step_operation=step_operation,
+        resume_label=enablement.label,
+        deployed_limit=enablement.max_resumes,
+        read_claim=read_claim,
+        push_evidence=push_evidence,
+    )
+
+
 def _finalise_live_attempt(
     *,
     inputs: InputPort,
@@ -905,9 +992,9 @@ def _finalise_live_attempt(
     The graph never records a Terminal Outcome: this builds the outcome
     decision from the run result — a reached Workflow End, a Gate stop, a
     pin violation, an observed SIGTERM, or an internal failure — decides
-    the Round Handoff round from the live evidence, and ends the Attempt
-    through the finalisation entry point, which records once before
-    publishing (§15.2, §15.3, §8). A SIGTERM observed at a step boundary
+    the Round Handoff round and the CI Resume offer from the live
+    evidence, and ends the Attempt through the finalisation entry point,
+    which records once before publishing (§15.2, §15.3, §8, §23). A SIGTERM observed at a step boundary
     (``interrupted`` / ``shutdown``, never ended) finalises through the
     shutdown path instead: the in-flight write settles under the shutdown
     grace bound and the Attempt ends ``interrupted`` / ``shutdown``, or
@@ -976,6 +1063,17 @@ def _finalise_live_attempt(
         )
     except Exception:
         handoff = None
+    resume: CiResumeRecord | ResumeDiagnostic | None = None
+    try:
+        resume = _decide_live_ci_resume(
+            ledger=ledger,
+            workflow=workflow,
+            result=result,
+            number=number,
+            attempt_branch=attempt_branch,
+        )
+    except Exception:
+        resume = None
     try:
         uncommitted = count_uncommitted_files(workspace_path)
     except Exception:
@@ -994,6 +1092,7 @@ def _finalise_live_attempt(
         end_labels_for=end_labels_for,
         uncommitted_count=uncommitted,
         handoff=handoff,
+        resume=resume,
     )
 
 

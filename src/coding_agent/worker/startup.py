@@ -47,6 +47,7 @@ from coding_agent.inputs.claim import ClaimConfig
 from coding_agent.inputs.pickup import PickupConfig
 from coding_agent.inputs.port import CodeHostPort, InputType
 from coding_agent.inputs.relay import RelayConfig
+from coding_agent.inputs.resume import ResumeConfig
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator.listener import OperatorListener
 from coding_agent.operator.live import LiveView
@@ -397,6 +398,8 @@ class Ready:
 
     ``None`` where the selected Workflow declares no ``input.relay-label``.
     """
+    resume_config: ResumeConfig | None = None
+    """The CI Resume intake parameters, tried ahead of selection (§23)."""
     pickup_config: PickupConfig | None = None
     """The Round Handoff pickup parameters, tried ahead of selection (§8).
 
@@ -677,6 +680,7 @@ class _StartupState:
     referenced_decls: Any = None
     registry: SecretRegistry = None  # type: ignore[assignment]
     relay_config: RelayConfig | None = None
+    resume_config: ResumeConfig | None = None
     repair_summary: Any = None
     repo: str = None  # type: ignore[assignment]
     resolved_matrix_path: Path = None  # type: ignore[assignment]
@@ -1472,6 +1476,24 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
             activation_components=state.run_inputs.contents,
             profile_text=state.loaded.profile_text,
         )
+    # The CI Resume lane runs ahead of selection only for pull-request
+    # Workflows that declare ``ci-resume`` (§23).
+    state.resume_config = None
+    if state.selected.ci_resume is not None and state.selected.input.type == "pull-request":
+        state.resume_config = ResumeConfig(
+            workflow_id=state.selected.id,
+            resume_label=state.selected.ci_resume.label,
+            entry=state.selected.ci_resume.entry,
+            limit=state.selected.ci_resume.max_resumes,
+            agent_login=state.identity.login,
+            agent_id=state.identity.account_id,
+            base_branch=state.cfg.target.base_branch,
+            effective_configuration=state.pinned_configuration,
+            prompt_texts=state.prompt_texts,
+            activation_deliveries=state.run_inputs.registry.bodies,
+            activation_components=state.run_inputs.contents,
+            profile_text=state.loaded.profile_text,
+        )
     # The ``next issue N`` eligibility read gets its own tracker
     # instance — never the Worker thread's. A fresh client per
     # commit keeps even the transport separate.
@@ -1541,6 +1563,7 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         pinned_configuration=state.pinned_configuration,
         pickup_config=state.pickup_config,
         relay_config=state.relay_config,
+        resume_config=state.resume_config,
         _stack=stack,
     )
 

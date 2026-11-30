@@ -14,6 +14,10 @@ the same diagnostics in the same order.
 
 from __future__ import annotations
 
+from coding_agent.workflow.checks.ci_resume import (
+    check_ci_resume_enablement,
+    validate_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.config import (
     ROOT_FIELDS_V4,
     ROOT_REQUIRED_V4,
@@ -29,6 +33,7 @@ from coding_agent.workflow.checks.core import (
     AGENT_FIELDS,
     CEILING_FIELDS,
     CEILING_REQUIRED,
+    CI_RESUME_FIELDS,
     DEFAULTS_FIELDS,
     ENV_NAME_RE,
     GATEWAY_FIELDS,
@@ -149,6 +154,7 @@ __all__ = [
     "AGENT_FIELDS",
     "CEILING_FIELDS",
     "CEILING_REQUIRED",
+    "CI_RESUME_FIELDS",
     "DEFAULTS_FIELDS",
     "ENV_NAME_RE",
     "FLOOR_METERS",
@@ -194,6 +200,7 @@ __all__ = [
     "agent_field_type",
     "bool_at",
     "check_admission_floor",
+    "check_ci_resume_enablement",
     "check_enable_auto_merge_placement",
     "check_env_name",
     "check_graph_compilation",
@@ -238,6 +245,7 @@ __all__ = [
     "validate_agent_inputs",
     "validate_agent_tools",
     "validate_ceiling",
+    "validate_ci_resume_enablement",
     "validate_configuration_text",
     "validate_context_thresholds",
     "validate_defaults",

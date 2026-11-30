@@ -33,6 +33,9 @@ from coding_agent.workflow.schema import (
 ROUND_HANDOFF_FIELDS = frozenset({"pickup-label", "max-automatic-pickups"})
 """Allowed `round-handoff` enablement keys (issue Workflows only, §8)."""
 
+CI_RESUME_FIELDS = frozenset({"max-resumes", "label", "entry"})
+"""Allowed `ci-resume` enablement keys (pull-request Workflows only, §23)."""
+
 ID_RE = re.compile(ID_BODY)
 """What a model, Workflow, step, result or field id looks like (§2.7)."""
 

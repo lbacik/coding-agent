@@ -262,6 +262,11 @@ def test_containers_are_pinned() -> None:
         # mapping stays hand-written (`exclude` list shape plus input-type
         # applicability are proven by `agent config validate`, ADR 0040).
         ("Workflow", "ci"),
+        # `workflows.<id>.ci-resume`: the pull-request-only CI Resume
+        # enablement mapping stays hand-written (label disjointness and
+        # offer-Route reachability are proven by `agent config validate`,
+        # ADR 0041).
+        ("Workflow", "ci-resume"),
     }
 
 
@@ -388,6 +393,7 @@ def test_derived_vocabulary_matches_literals() -> None:
         "defaults",
         "round-handoff",
         "ci",
+        "ci-resume",
         "steps",
     }
     assert WORKFLOW_FIELDS == section_keys(Workflow)
@@ -489,6 +495,7 @@ def test_described_map_preserves_declaration_order() -> None:
         "defaults.max-executions",
         "round-handoff",
         "ci",
+        "ci-resume",
         "steps",
     ]
     assert list(described_map(RoundHandoffConfig)) == [

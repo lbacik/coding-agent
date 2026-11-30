@@ -1,0 +1,22 @@
+# CI Resume (#770): ci-resume without max-resumes
+# expect: max-resumes
+version: 4
+target: {kind: github, repository: OWNER/REPO, base-branch: main, token-env: GITHUB_TOKEN}
+models:
+  sonnet: {provider: anthropic, model: claude-sonnet-5, endpoint: messages, effort: medium, api-key-env: ANTHROPIC_API_KEY,
+           prices-usd-per-mtok: {input: 2.0, output: 10.0, cache-read: 0.2, cache-write: 2.5}, context-window-tokens: 1000000, context-threshold-tokens: 80000, output-cap-tokens: 32000}
+workflows:
+  review:
+    model: sonnet
+    input: {type: pull-request, label: agent:review}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    outcomes: {unfinished: {labels: [ready-for-human]}, completed: {labels: []}, failed: {labels: [ready-for-human]}}
+    ci-resume: {label: resume:review, entry: ci}
+    start: ci
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: failed}}
+    steps:
+      ci:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}

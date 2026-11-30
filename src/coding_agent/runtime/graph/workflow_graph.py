@@ -598,22 +598,29 @@ def _make_router() -> Any:
     return router
 
 
-def build_workflow_graph(workflow: Workflow) -> CompiledStateGraph[Any, Any, Any, Any]:
+def build_workflow_graph(
+    workflow: Workflow, *, start_step: str | None = None
+) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Compile a validated Workflow into its ``StateGraph`` (§8.5).
 
     One node per Workflow Step with exactly one conditional edge whose keys
     are the step's results after defaults; one end node per used category;
-    the only plain edge is ``START -> start``; ``checkpointer=None``.
+    the only plain edge is ``START -> start`` (or ``START -> start_step``
+    where a CI Resume enters at its ``ci-resume.entry`` step, §23);
+    ``checkpointer=None``.
     Static validation (§3) guarantees coverage, so every router key the
     nodes can yield is present in its path map.
     """
     spec = describe_workflow_graph(workflow)
+    start = start_step if start_step is not None else spec.start
+    if start not in workflow.steps:
+        raise ValueError(f"unknown start step {start!r}")
     builder: StateGraph[Any] = StateGraph(WorkflowState)
     for step_id, step in workflow.steps.items():
         builder.add_node(step_id, _make_step_node(workflow, step))
     for category in used_end_categories(workflow):
         builder.add_node(end_node_name(category), _make_end_node(category))
-    builder.add_edge(START, spec.start)
+    builder.add_edge(START, start)
     router = _make_router()
     for step_id, path_map in spec.conditional_edges.items():
         # `dict` is invariant: `dict[str, str]` is not a
@@ -637,6 +644,7 @@ def run_workflow(
     budgets: AttemptBudgets | None = None,
     phase_hook: Callable[[str], None] | None = None,
     is_stopped: Callable[[], bool] | None = None,
+    start_step: str | None = None,
 ) -> WorkflowResult:
     """Run one Attempt of a validated Workflow in-process.
 
@@ -655,7 +663,10 @@ def run_workflow(
     never routed, open Step Executions close as interrupted, and the result
     carries ``ended=False`` for the runtime-only finalisation (§12).
     ``is_stopped`` is the stop-signal source the step node observes;
-    ``None`` resolves to the process-wide SIGTERM flag.
+    ``None`` resolves to the process-wide SIGTERM flag. ``start_step``
+    overrides the graph's ``START`` edge: a CI Resume enters at its
+    ``ci-resume.entry`` ``read-ci-status`` step, never at ``start`` (§23);
+    ``None`` starts at the Workflow's ``start`` step.
     """
     if not ledger.has_attempt(attempt_id):
         ledger.open_attempt(
@@ -668,7 +679,7 @@ def run_workflow(
             restore_budgets_from_usage(budgets, ledger.get_latest_usage(attempt_id))
         except Exception:
             pass
-    graph = build_workflow_graph(workflow)
+    graph = build_workflow_graph(workflow, start_step=start_step)
     context = WorkflowRunContext(
         ledger=ledger,
         workflow=workflow,

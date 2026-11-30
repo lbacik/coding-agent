@@ -10,6 +10,9 @@ from typing import Any
 from coding_agent.workflow._fields import (
     described_map,
 )
+from coding_agent.workflow.checks.ci_resume import (
+    validate_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.core import (
     DEFAULTS_FIELDS,
     ID_RE,
@@ -40,6 +43,7 @@ from coding_agent.workflow.schema import (
     RESERVED_RESULTS,
     RUNTIME_ONLY_OUTCOMES,
     YAML_ENDS,
+    CiResumeConfig,
     ModelDecl,
     RoundHandoffConfig,
     RouteTarget,
@@ -206,6 +210,23 @@ def validate_workflow(
                             f"the Pickup Label {pickup_label!r} cannot also be a filter",
                         )
 
+    resume: tuple[str, int, str] | None = None
+    if "ci-resume" in mapping:
+        resume = validate_ci_resume_enablement(
+            problems, workflow_where, mapping.get("ci-resume"), input_type
+        )
+        if resume is not None and input_decl is not None:
+            resume_label, _, _ = resume
+            raw_input = mapping.get("input")
+            if isinstance(raw_input, dict):
+                for field_name in ("require-all", "require-any", "exclude"):
+                    entries = raw_input.get(field_name) or []
+                    if isinstance(entries, list) and resume_label in entries:
+                        problems.add(
+                            f"{workflow_where}.input.{field_name}",
+                            f"the Resume Label {resume_label!r} cannot also be a filter",
+                        )
+
     steps_raw = mapping.get("steps")
     if not isinstance(steps_raw, dict) or not steps_raw:
         problems.add(f"{workflow_where}.steps", "a mapping of step id -> step is required")
@@ -290,6 +311,14 @@ def validate_workflow(
 
     if input_decl is None or ceiling is None:
         return None
+    ci_resume: CiResumeConfig | None = None
+    if resume is not None:
+        resume_label, resume_limit, resume_entry = resume
+        ci_resume = CiResumeConfig(
+            max_resumes=resume_limit,
+            label=resume_label,
+            entry=resume_entry,
+        )
     round_handoff: RoundHandoffConfig | None = None
     if enabled is not None:
         pickup_label, limit = enabled
@@ -314,6 +343,7 @@ def validate_workflow(
         defaults_routes=defaults_routes,
         round_handoff=round_handoff,
         ci_exclude=ci_exclude,
+        ci_resume=ci_resume,
         steps=typed_steps,
     )
 

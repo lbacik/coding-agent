@@ -67,6 +67,7 @@ from coding_agent.workflow.schema import (
     TOOL_GROUPS,
     YAML_ENDS,
     AttemptCeiling,
+    CiResumeConfig,
     InputDecl,
     ModelDecl,
     ModelPrices,
@@ -646,6 +647,27 @@ def _round_handoff_schema() -> dict[str, Any]:
     }
 
 
+def _ci_resume_schema() -> dict[str, Any]:
+    """The optional pull-request-only ``ci-resume`` enablement mapping (§23).
+
+    ``max-resumes`` is the required positive Automatic CI Resume Limit;
+    ``label`` is the required Resume Label (no default); ``entry`` names
+    the ``read-ci-status`` step a CI Resume starts at. Cross-label
+    disjointness and offer-Route reachability stay with
+    ``agent config validate``.
+    """
+    return {
+        "type": "object",
+        "description": (
+            "CI Resume enablement for a pull-request Workflow: resume once "
+            f"CI settles on its own push. Omitted disables it. See {GUIDE}."
+        ),
+        "properties": schema_properties(CiResumeConfig, "ci-resume."),
+        "required": schema_required(CiResumeConfig, "ci-resume."),
+        "additionalProperties": False,
+    }
+
+
 def build_workflow_json_schema() -> dict[str, Any]:
     """Build the draft 2020-12 JSON Schema for a `version: 4` file.
 
@@ -824,6 +846,7 @@ def build_workflow_json_schema() -> dict[str, Any]:
             "start": workflow_props["start"],
             "round-handoff": _round_handoff_schema(),
             "ci": _ci_schema(),
+            "ci-resume": _ci_resume_schema(),
             "defaults": {
                 "type": "object",
                 "description": (

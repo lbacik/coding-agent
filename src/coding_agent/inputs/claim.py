@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.relay import RelayConfig, RelayDiagnostic
+    from coding_agent.inputs.resume import ResumeConfig, ResumeDiagnostic
 
 from coding_agent.inputs.authorisation import (
     IdentityMode,
@@ -243,6 +244,8 @@ class ConfirmedClaim:
     live offer so the Continuation opens at the exact published work
     commit with the pinned note as input data.
     """
+    resume_offer: object | None = None
+    """The CI Resume offer this resume Claim consumed, if any (§23)."""
     pinned_comments: tuple[PinnedComment, ...] = ()
     """The Trusted Comments pinned at Claim, oldest first (§7.4, ADR 0035).
 
@@ -1244,6 +1247,8 @@ def sweep_and_claim(
     pickup: PickupConfig | None = None,
     relay: RelayConfig | None = None,
     relay_diagnose: RelayDiagnostic | None = None,
+    resume: ResumeConfig | None = None,
+    resume_diagnose: ResumeDiagnostic | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run one Selection-and-Claim sweep: the first confirmed Claim wins (§5–§6).
 
@@ -1268,6 +1273,12 @@ def sweep_and_claim(
     valid Relay wins over a Selection Label on the same issue; an invalid
     signal is reported through ``relay_diagnose`` with no Claim and no write,
     and intake falls through to the Selection lane.
+
+    Where ``resume`` carries the Workflow's CI Resume parameters, the
+    Resume Label is tried ahead of the Selection Label (§23): the first
+    resume-eligible offer is claimed and confirmed before any selection
+    candidate is considered. The resume import stays lazy so this module
+    never cycles with the resume lane.
     """
     try:
         owner_id = inputs.fetch_repository_owner_id()
@@ -1308,6 +1319,24 @@ def sweep_and_claim(
         )
         if relayed is not None:
             return relayed
+    if resume is not None:
+        from coding_agent.inputs.resume import sweep_resume
+
+        resumed = sweep_resume(
+            inputs,
+            code_host,
+            ledger,
+            config,
+            resume,
+            identity_mode=identity_mode,
+            priority=priority,
+            known_branches=known_branches,
+            known_markers=known_markers,
+            merge_base_resolver=merge_base_resolver,
+            diagnose=resume_diagnose,
+        )
+        if resumed is not None:
+            return resumed
     if config.input_type == "issue":
         listed = inputs.list_issue_candidates(config.selection_label)
     else:
