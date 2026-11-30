@@ -12,6 +12,7 @@ digests, unknown versions and inconsistent cross-references are refused).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,584 @@ def _is_rel_path(value: object) -> bool:
     return "\x00" not in value
 
 
+# ---------------------------------------------------------------------------
+# Declarative record shapes (issue #743).
+#
+# The tables below are the single source of truth for the structural shape of
+# ``requirements.json``, ``manifest.json`` and ``validation.json``: allowed
+# keys, required keys and one per-field scalar rule.  All structural checks
+# run from these tables through ``_report_unknown_fields``,
+# ``_report_missing_fields`` and ``_run_field_checks``.  Rules that span
+# several fields or several entries keep a name: ``duplicate_*``,
+# ``artifact_id_binds_name``, ``file_order_*``, ``tree_digest_matches_files``
+# and ``prompt_order_*``.
+# ---------------------------------------------------------------------------
+
+RecordCheck = Callable[[Any], "str | None"]
+
+
+def _report_unknown_fields(
+    obj: dict[str, Any],
+    allowed: frozenset[str],
+    prefix: str,
+    errors: list[RecordError],
+) -> None:
+    """Record one fault per unexpected key under ``prefix``."""
+    for key in sorted(obj.keys()):
+        if key not in allowed:
+            path = f"{prefix}.{key}" if prefix else key
+            errors.append(RecordError(path=path, detail=f"unknown field {key!r}"))
+
+
+def _report_missing_fields(
+    obj: dict[str, Any],
+    required: tuple[str, ...],
+    prefix: str,
+    errors: list[RecordError],
+) -> None:
+    """Record one fault per absent required key under ``prefix``."""
+    for key in required:
+        if key not in obj:
+            path = f"{prefix}.{key}" if prefix else key
+            errors.append(RecordError(path=path, detail=f"missing required field {key!r}"))
+
+
+def _run_field_checks(
+    obj: dict[str, Any],
+    checks: dict[str, RecordCheck],
+    prefix: str,
+    errors: list[RecordError],
+) -> None:
+    """Run the declarative per-field scalar rules for ``obj``.
+
+    Required fields run unconditionally (``obj.get``) so a missing key still
+    records its shape fault exactly as the hand-written validators did;
+    optional fields stay out of ``checks`` and are handled by the caller.
+    """
+    for field, check in checks.items():
+        detail = check(obj.get(field))
+        if detail is not None:
+            path = f"{prefix}.{field}" if prefix else field
+            errors.append(RecordError(path=path, detail=detail))
+
+
+def _check_schema_version_1(value: object) -> str | None:
+    if type(value) is not int or value != 1:
+        return f"unsupported version {value!r}: must be 1"
+    return None
+
+
+def _make_kind_check(expected: str) -> RecordCheck:
+    def _check(value: object) -> str | None:
+        if value != expected:
+            return f"unsupported kind {value!r}"
+        return None
+
+    return _check
+
+
+def _check_workflow_config_version(value: object) -> str | None:
+    if type(value) is not int or value != 3:
+        return f"unsupported version {value!r}: must be 3"
+    return None
+
+
+def _check_installer_report_schema_version(value: object) -> str | None:
+    if type(value) is not int or value not in (1, 3):
+        return "unsupported version: must be 1 or 3"
+    return None
+
+
+def _check_requirements_sha256(value: object) -> str | None:
+    if not is_hex64(value):
+        return "'requirementsSha256' must be a lowercase 64-hex SHA-256"
+    return None
+
+
+def _check_resolved_commit(value: object) -> str | None:
+    if not is_hex40(value):
+        return "'resolvedCommit' must be a lowercase 40-hex SHA"
+    return None
+
+
+def _check_requirements_source_identity(value: object) -> str | None:
+    if not isinstance(value, str) or not _is_source_identity(value):
+        return "'sourceIdentity' must be a normalized 'git+https://' identity"
+    return None
+
+
+def _check_manifest_source_identity(value: object) -> str | None:
+    if not isinstance(value, str) or not _is_source_identity(value):
+        return "must be a normalized 'git+https://' identity"
+    return None
+
+
+def _check_non_empty_string(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty string"
+    return None
+
+
+def _check_artifact_name(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "'name' must be a non-empty string"
+    return None
+
+
+def _check_installer_hash(value: object) -> str | None:
+    if not is_hex64(value):
+        return "must be a lowercase 64-hex SHA-256"
+    return None
+
+
+def _check_quoted_sha256(value: object) -> str | None:
+    if not is_hex64(value):
+        return "'sha256' must be a lowercase 64-hex SHA-256"
+    return None
+
+
+def _check_tree_sha256(value: object) -> str | None:
+    if not is_hex64(value):
+        return "'treeSha256' must be a lowercase 64-hex SHA-256"
+    return None
+
+
+def _check_requirements_ref(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "'ref' must be a non-empty string when present"
+    return None
+
+
+def _check_manifest_ref(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "'ref' must be a non-empty string"
+    return None
+
+
+def _check_skill_name(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "skill name must be a non-empty string"
+    return None
+
+
+def _check_verification(value: object) -> str | None:
+    if value not in _VALID_VERIFICATIONS:
+        return "'verification' must be 'source' or 'recorded-installation'"
+    return None
+
+
+def _check_reference_shape(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return "'reference' must be a non-empty string"
+    return None
+
+
+def _check_executable(value: object) -> str | None:
+    if type(value) is not bool:
+        return "'executable' must be a boolean"
+    return None
+
+
+def _check_rel_path_field(field: str) -> RecordCheck:
+    def _check(value: object) -> str | None:
+        if not _is_rel_path(value):
+            return f"'{field}' must be a relative path without '..'"
+        return None
+
+    return _check
+
+
+def _check_validation_digest(field: str) -> RecordCheck:
+    def _check(value: object) -> str | None:
+        if not is_hex64(value):
+            return f"'{field}' must be a lowercase 64-hex SHA-256"
+        return None
+
+    return _check
+
+
+def _duplicate_source_identity(
+    source: object, seen: set[str], where: str, errors: list[RecordError]
+) -> None:
+    """Name the ``duplicate source identity`` cross-entry rule."""
+    if isinstance(source, str) and source in seen:
+        errors.append(RecordError(path=f"{where}.sourceIdentity", detail=f"duplicate source identity {source!r}"))
+
+
+def _remember_source_identity(source: object, seen: set[str]) -> None:
+    if isinstance(source, str) and _is_source_identity(source) and source not in seen:
+        seen.add(source)
+
+
+class _FileOrderTracker:
+    """Name the ``file records are sorted and unique`` cross-entry rule."""
+
+    def __init__(self, sorted_detail: str) -> None:
+        self._seen: set[bytes] = set()
+        self._prev: bytes | None = None
+        self._sorted_detail = sorted_detail
+
+    def note_file_path(self, path: str, where: str, errors: list[RecordError]) -> None:
+        key = path.encode("utf-8")
+        if key in self._seen:
+            errors.append(RecordError(path=where, detail=f"duplicate file path {path!r}"))
+        else:
+            self._seen.add(key)
+        if self._prev is not None and key < self._prev:
+            errors.append(RecordError(path=where, detail=self._sorted_detail))
+        if self._prev is None or key > self._prev:
+            self._prev = key
+
+
+class _PromptOrderTracker:
+    """Name the ``prompt records are sorted and unique`` cross-entry rule."""
+
+    def __init__(self) -> None:
+        self._seen: set[bytes] = set()
+        self._prev: bytes | None = None
+
+    def note_reference(self, ref: str, where: str, errors: list[RecordError]) -> None:
+        key = ref.encode("utf-8")
+        if key in self._seen:
+            errors.append(RecordError(path=where, detail=f"duplicate prompt reference {ref!r}"))
+        else:
+            self._seen.add(key)
+        if self._prev is not None and key < self._prev:
+            errors.append(RecordError(path=where, detail="prompt records must be sorted by UTF-8 reference bytes"))
+        if self._prev is None or key > self._prev:
+            self._prev = key
+
+
+def _duplicate_skill_include(
+    name: object, first_seen: dict[str, str], where: str, errors: list[RecordError]
+) -> bool:
+    """Name the ``duplicate skill include`` cross-entry rule; True when handled."""
+    if isinstance(name, str) and name and name in first_seen:
+        errors.append(RecordError(path=where, detail=f"skill {name!r} is already included at {first_seen[name]}"))
+        return True
+    return False
+
+
+def _duplicate_resolution(
+    source: object, ref: object, seen: set[str], where: str, errors: list[RecordError]
+) -> None:
+    """Name the ``duplicate resolution`` cross-entry rule."""
+    if isinstance(source, str) and isinstance(ref, str):
+        pair = source + "\x00" + ref
+        if pair in seen:
+            errors.append(RecordError(path=where, detail="duplicate resolution for source and ref"))
+        else:
+            seen.add(pair)
+
+
+def _duplicate_artifact_name(
+    name: object, seen: set[str], where: str, errors: list[RecordError]
+) -> None:
+    """Name the ``duplicate artifact name`` cross-entry rule."""
+    if isinstance(name, str) and name:
+        if name in seen:
+            errors.append(RecordError(path=where, detail=f"duplicate artifact name {name!r}"))
+        else:
+            seen.add(name)
+
+
+def _artifact_id_binds_name(
+    name: object, ident: object, where: str, errors: list[RecordError]
+) -> None:
+    """Name the ``artifact id binds name`` cross-field rule."""
+    if isinstance(name, str) and name and ident != "skill:" + name:
+        errors.append(RecordError(path=f"{where}.id", detail="'id' must be 'skill:<name>'"))
+
+
+def _tree_digest_matches_files(
+    entry: dict[str, Any], where: str, errors: list[RecordError]
+) -> None:
+    """Name the ``tree digest matches files`` cross-field rule."""
+    tree = entry.get("treeSha256")
+    if not is_hex64(tree):
+        return
+    files_val = entry.get("files")
+    if not isinstance(files_val, list):
+        return
+    if not all(isinstance(item, dict) for item in files_val):
+        return
+    try:
+        expected = sha256_bytes(dumps_canonical(files_val))
+    except ValueError:
+        return
+    if expected and tree != expected:
+        errors.append(RecordError(path=f"{where}.treeSha256", detail="does not match the canonical 'files' digest"))
+
+
+_REQUIREMENTS_TOP_CHECKS: dict[str, RecordCheck] = {
+    "schemaVersion": _check_schema_version_1,
+    "kind": _make_kind_check(REQUIREMENTS_KIND),
+    "workflowConfigVersion": _check_workflow_config_version,
+}
+_REQUIREMENTS_SOURCE_CHECKS: dict[str, RecordCheck] = {
+    "sourceIdentity": _check_requirements_source_identity,
+}
+_MANIFEST_TOP_CHECKS: dict[str, RecordCheck] = {
+    "schemaVersion": _check_schema_version_1,
+    "kind": _make_kind_check(MANIFEST_KIND),
+    "requirementsSha256": _check_requirements_sha256,
+}
+_PRODUCER_CHECKS: dict[str, RecordCheck] = {
+    "codingAgentVersion": _check_non_empty_string,
+    "installerVersion": _check_non_empty_string,
+    "installerReportSchemaVersion": _check_installer_report_schema_version,
+}
+_RESOLUTION_CHECKS: dict[str, RecordCheck] = {
+    "sourceIdentity": _check_manifest_source_identity,
+    "ref": _check_manifest_ref,
+    "resolvedCommit": _check_resolved_commit,
+}
+_INSTALLER_CONTENT_CHECKS: dict[str, RecordCheck] = {
+    "algorithm": _check_non_empty_string,
+    "sourceHash": _check_installer_hash,
+    "installedHash": _check_installer_hash,
+}
+_OVERLAY_CHECKS: dict[str, RecordCheck] = {
+    "id": _check_non_empty_string,
+    "version": _check_non_empty_string,
+}
+_FILE_CHECKS: dict[str, RecordCheck] = {
+    "sha256": _check_quoted_sha256,
+    "executable": _check_executable,
+}
+_VALIDATION_DIGEST_FIELDS: tuple[str, ...] = (
+    "workflowSha256",
+    "requirementsSha256",
+    "manifestSha256",
+    "policySha256",
+)
+_PROMPT_CHECKS: dict[str, RecordCheck] = {
+    "sha256": _check_quoted_sha256,
+}
+_VALIDATION_TOP_CHECKS: dict[str, RecordCheck] = {
+    "schemaVersion": _check_schema_version_1,
+    "kind": _make_kind_check(VALIDATION_KIND),
+}
+
+
+def _validate_source_include(
+    value: object, where: str, seen: dict[str, str], errors: list[RecordError]
+) -> None:
+    """Validate one requirements ``include`` list and its skill-name entries."""
+    if not isinstance(value, list) or not value:
+        errors.append(
+            RecordError(path=f"{where}.include", detail="'include' must be a non-empty array of skill names")
+        )
+        return
+    for pos, name in enumerate(value):
+        item_where = f"{where}.include[{pos}]"
+        detail = _check_skill_name(name)
+        if detail is not None:
+            errors.append(RecordError(path=item_where, detail=detail))
+            continue
+        assert isinstance(name, str)
+        if _duplicate_skill_include(name, seen, item_where, errors):
+            continue
+        seen[name] = item_where
+
+
+def _validate_source_entry(
+    entry: object,
+    where: str,
+    errors: list[RecordError],
+    seen_identities: set[str],
+    seen_names: dict[str, str],
+) -> None:
+    """Validate one requirements ``sources`` entry from the source table."""
+    if not isinstance(entry, dict):
+        errors.append(RecordError(path=where, detail="must be an object"))
+        return
+    typed = dict(entry)
+    _report_unknown_fields(typed, SOURCE_FIELDS, where, errors)
+    _report_missing_fields(typed, ("sourceIdentity", "include"), where, errors)
+    _run_field_checks(typed, _REQUIREMENTS_SOURCE_CHECKS, where, errors)
+    source = typed.get("sourceIdentity")
+    _duplicate_source_identity(source, seen_identities, where, errors)
+    _remember_source_identity(source, seen_identities)
+    _validate_source_include(typed.get("include"), where, seen_names, errors)
+    if "ref" in typed:
+        detail = _check_requirements_ref(typed.get("ref"))
+        if detail is not None:
+            errors.append(RecordError(path=f"{where}.ref", detail=detail))
+
+
+def _validate_producer(value: object, errors: list[RecordError]) -> None:
+    """Validate the manifest ``producer`` object from its table."""
+    if not isinstance(value, dict):
+        errors.append(RecordError(path="producer", detail="'producer' must be an object"))
+        return
+    typed = dict(value)
+    _report_unknown_fields(typed, PRODUCER_FIELDS, "producer", errors)
+    _report_missing_fields(
+        typed, ("codingAgentVersion", "installerVersion", "installerReportSchemaVersion"), "producer", errors
+    )
+    _run_field_checks(typed, _PRODUCER_CHECKS, "producer", errors)
+
+
+def _validate_resolution_entry(
+    entry: object, where: str, errors: list[RecordError], seen: set[str]
+) -> None:
+    """Validate one manifest ``resolutions`` entry from its table."""
+    if not isinstance(entry, dict):
+        errors.append(RecordError(path=where, detail="must be an object"))
+        return
+    typed = dict(entry)
+    _report_unknown_fields(typed, RESOLUTION_FIELDS, where, errors)
+    _report_missing_fields(typed, ("sourceIdentity", "ref", "resolvedCommit"), where, errors)
+    _run_field_checks(typed, _RESOLUTION_CHECKS, where, errors)
+    _duplicate_resolution(typed.get("sourceIdentity"), typed.get("ref"), seen, where, errors)
+
+
+def _validate_installer_content(value: object, where: str, errors: list[RecordError]) -> None:
+    """Validate one artifact ``installerContent`` object from its table."""
+    if not isinstance(value, dict):
+        errors.append(RecordError(path=f"{where}.installerContent", detail="'installerContent' must be an object"))
+        return
+    typed = dict(value)
+    prefix = f"{where}.installerContent"
+    _report_unknown_fields(typed, INSTALLER_CONTENT_FIELDS, prefix, errors)
+    _report_missing_fields(typed, ("algorithm", "sourceHash", "installedHash"), prefix, errors)
+    _run_field_checks(typed, _INSTALLER_CONTENT_CHECKS, prefix, errors)
+
+
+def _validate_overlay_paths(value: object, owhere: str, errors: list[RecordError]) -> None:
+    """Validate one overlay ``paths`` array of relative paths."""
+    if not isinstance(value, list):
+        errors.append(RecordError(path=f"{owhere}.paths", detail="must be an array"))
+        return
+    for ppos, pval in enumerate(value):
+        if not _is_rel_path(pval):
+            errors.append(
+                RecordError(path=f"{owhere}.paths[{ppos}]", detail="must be a relative path without '..'")
+            )
+
+
+def _validate_overlay_entry(oentry: object, owhere: str, errors: list[RecordError]) -> None:
+    """Validate one artifact overlay entry from its table."""
+    if not isinstance(oentry, dict):
+        errors.append(RecordError(path=owhere, detail="must be an object"))
+        return
+    typed = dict(oentry)
+    _report_unknown_fields(typed, OVERLAY_FIELDS, owhere, errors)
+    _report_missing_fields(typed, ("id", "version", "paths"), owhere, errors)
+    _run_field_checks(typed, _OVERLAY_CHECKS, owhere, errors)
+    _validate_overlay_paths(typed.get("paths"), owhere, errors)
+
+
+def _validate_overlays(value: object, where: str, errors: list[RecordError]) -> None:
+    """Validate one artifact ``overlays`` array."""
+    if not isinstance(value, list):
+        errors.append(RecordError(path=f"{where}.overlays", detail="'overlays' must be an array"))
+        return
+    for opos, oentry in enumerate(value):
+        _validate_overlay_entry(oentry, f"{where}.overlays[{opos}]", errors)
+
+
+def _validate_file_entry(
+    fentry: object, fwhere: str, errors: list[RecordError], tracker: _FileOrderTracker
+) -> None:
+    """Validate one artifact file entry from its table plus order rules."""
+    if not isinstance(fentry, dict):
+        errors.append(RecordError(path=fwhere, detail="must be an object"))
+        return
+    typed = dict(fentry)
+    _report_unknown_fields(typed, FILE_FIELDS, fwhere, errors)
+    _report_missing_fields(typed, ("path", "sha256", "executable"), fwhere, errors)
+    fpath = typed.get("path")
+    if not _is_rel_path(fpath):
+        errors.append(RecordError(path=f"{fwhere}.path", detail="'path' must be a relative path without '..'"))
+    _run_field_checks(typed, _FILE_CHECKS, fwhere, errors)
+    if isinstance(fpath, str):
+        tracker.note_file_path(fpath, fwhere, errors)
+
+
+def _validate_files(value: object, where: str, errors: list[RecordError]) -> None:
+    """Validate one artifact ``files`` array with sorted-and-unique paths."""
+    if not isinstance(value, list):
+        errors.append(RecordError(path=f"{where}.files", detail="'files' must be an array"))
+        return
+    tracker = _FileOrderTracker("file records must be sorted by UTF-8 path bytes")
+    for fpos, fentry in enumerate(value):
+        _validate_file_entry(fentry, f"{where}.files[{fpos}]", errors, tracker)
+
+
+def _validate_artifact_rel_paths(entry: dict[str, Any], where: str, errors: list[RecordError]) -> None:
+    """Validate an artifact's two stored relative paths from their table."""
+    for pkey in ("relativeSourcePath", "storeRelativePath"):
+        detail = _check_rel_path_field(pkey)(entry.get(pkey))
+        if detail is not None:
+            errors.append(RecordError(path=f"{where}.{pkey}", detail=detail))
+
+
+def _validate_artifact_entry(
+    entry: object, where: str, errors: list[RecordError], seen_names: set[str]
+) -> None:
+    """Validate one manifest artifact entry; delegates nested tables."""
+    if not isinstance(entry, dict):
+        errors.append(RecordError(path=where, detail="must be an object"))
+        return
+    typed = dict(entry)
+    _report_unknown_fields(typed, ARTIFACT_FIELDS, where, errors)
+    for key in sorted(ARTIFACT_FIELDS):
+        if key not in typed:
+            errors.append(RecordError(path=f"{where}.{key}", detail=f"missing required field {key!r}"))
+    name = typed.get("name")
+    ident = typed.get("id")
+    detail = _check_artifact_name(name)
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.name", detail=detail))
+    else:
+        assert isinstance(name, str)
+        _duplicate_artifact_name(name, seen_names, f"{where}.name", errors)
+        _artifact_id_binds_name(name, ident, where, errors)
+    detail = _check_manifest_source_identity(typed.get("sourceIdentity"))
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.sourceIdentity", detail=detail))
+    detail = _check_resolved_commit(typed.get("resolvedCommit"))
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.resolvedCommit", detail=detail))
+    _validate_artifact_rel_paths(typed, where, errors)
+    detail = _check_verification(typed.get("verification"))
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.verification", detail=detail))
+    _validate_installer_content(typed.get("installerContent"), where, errors)
+    _validate_overlays(typed.get("overlays"), where, errors)
+    _validate_files(typed.get("files"), where, errors)
+    detail = _check_tree_sha256(typed.get("treeSha256"))
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.treeSha256", detail=detail))
+    else:
+        _tree_digest_matches_files(typed, where, errors)
+
+
+def _validate_prompt_entry(
+    entry: object, where: str, errors: list[RecordError], tracker: _PromptOrderTracker
+) -> None:
+    """Validate one validation prompt entry plus its order rules."""
+    if not isinstance(entry, dict):
+        errors.append(RecordError(path=where, detail="must be an object"))
+        return
+    typed = dict(entry)
+    _report_unknown_fields(typed, PROMPT_FIELDS, where, errors)
+    _report_missing_fields(typed, ("reference", "sha256"), where, errors)
+    ref = typed.get("reference")
+    detail = _check_reference_shape(ref)
+    if detail is not None:
+        errors.append(RecordError(path=f"{where}.reference", detail=detail))
+    elif isinstance(ref, str) and (ref.startswith("/") or ".." in ref.split("/")):
+        errors.append(
+            RecordError(path=f"{where}.reference", detail="'reference' must be a relative locator without '..'")
+        )
+    _run_field_checks(typed, _PROMPT_CHECKS, where, errors)
+    if isinstance(ref, str) and ref:
+        tracker.note_reference(ref, where, errors)
+
+
 def build_requirements(sources: list[dict[str, object]]) -> dict[str, object]:
     """Build the ``requirements.json`` document for the given sources.
 
@@ -147,24 +726,15 @@ def validate_requirements_object(obj: object) -> tuple[dict[str, Any] | None, li
         return None, errors
     if contains_null(obj):
         err("(root)", "null values are not allowed")
-        return None, errors
-    for key in sorted(obj.keys()):
-        if key not in REQUIREMENTS_FIELDS:
-            err(key, f"unknown field {key!r}")
-    for key in ("schemaVersion", "kind", "workflowConfigVersion", "sources"):
-        if key not in obj:
-            err(key, f"missing required field {key!r}")
+    typed_root: dict[str, Any] = dict(obj)
+    _report_unknown_fields(typed_root, REQUIREMENTS_FIELDS, "", errors)
+    _report_missing_fields(
+        typed_root, ("schemaVersion", "kind", "workflowConfigVersion", "sources"), "", errors
+    )
     if errors:
         return None, errors
     assert isinstance(obj, dict)
-    version = obj["schemaVersion"]
-    if type(version) is not int or version != 1:
-        err("schemaVersion", f"unsupported version {version!r}: must be 1")
-    if obj["kind"] != REQUIREMENTS_KIND:
-        err("kind", f"unsupported kind {obj['kind']!r}")
-    wcv = obj["workflowConfigVersion"]
-    if type(wcv) is not int or wcv != 3:
-        err("workflowConfigVersion", f"unsupported version {wcv!r}: must be 3")
+    _run_field_checks(typed_root, _REQUIREMENTS_TOP_CHECKS, "", errors)
     raw_sources = obj["sources"]
     if not isinstance(raw_sources, list):
         err("sources", "'sources' must be an array")
@@ -172,41 +742,7 @@ def validate_requirements_object(obj: object) -> tuple[dict[str, Any] | None, li
     seen_identities: set[str] = set()
     seen_names: dict[str, str] = {}
     for index, entry in enumerate(raw_sources):
-        where = f"sources[{index}]"
-        if not isinstance(entry, dict):
-            err(where, "must be an object")
-            continue
-        for key in sorted(entry.keys()):
-            if key not in SOURCE_FIELDS:
-                err(f"{where}.{key}", f"unknown field {key!r}")
-        for key in ("sourceIdentity", "include"):
-            if key not in entry:
-                err(f"{where}.{key}", f"missing required field {key!r}")
-        source = entry.get("sourceIdentity") if isinstance(entry, dict) else None
-        if not isinstance(source, str) or not _is_source_identity(source):
-            err(f"{where}.sourceIdentity", "'sourceIdentity' must be a normalized 'git+https://' identity")
-        elif source in seen_identities:
-            err(f"{where}.sourceIdentity", f"duplicate source identity {source!r}")
-        elif isinstance(source, str):
-            seen_identities.add(source)
-        include = entry.get("include") if isinstance(entry, dict) else None
-        if not isinstance(include, list) or not include:
-            err(f"{where}.include", "'include' must be a non-empty array of skill names")
-        else:
-            for pos, name in enumerate(include):
-                item_where = f"{where}.include[{pos}]"
-                if not isinstance(name, str) or not name:
-                    err(item_where, "skill name must be a non-empty string")
-                    continue
-                first = seen_names.get(name)
-                if first is not None:
-                    err(item_where, f"skill {name!r} is already included at {first}")
-                    continue
-                seen_names[name] = item_where
-        if isinstance(entry, dict) and "ref" in entry:
-            ref = entry["ref"]
-            if not isinstance(ref, str) or not ref:
-                err(f"{where}.ref", "'ref' must be a non-empty string when present")
+        _validate_source_entry(entry, f"sources[{index}]", errors, seen_identities, seen_names)
     if errors:
         return None, errors
     return dict(obj), []
@@ -279,206 +815,33 @@ def validate_manifest_object(obj: object) -> tuple[dict[str, Any] | None, list[R
         return None, errors
     if contains_null(obj):
         err("(root)", "null values are not allowed")
-        return None, errors
-    for key in sorted(obj.keys()):
-        if key not in MANIFEST_FIELDS:
-            err(key, f"unknown field {key!r}")
-    for key in ("schemaVersion", "kind", "requirementsSha256", "producer", "resolutions", "artifacts"):
-        if key not in obj:
-            err(key, f"missing required field {key!r}")
+    typed_root: dict[str, Any] = dict(obj)
+    _report_unknown_fields(typed_root, MANIFEST_FIELDS, "", errors)
+    _report_missing_fields(
+        typed_root,
+        ("schemaVersion", "kind", "requirementsSha256", "producer", "resolutions", "artifacts"),
+        "",
+        errors,
+    )
     if errors:
         return None, errors
     assert isinstance(obj, dict)
-    version = obj["schemaVersion"]
-    if type(version) is not int or version != 1:
-        err("schemaVersion", f"unsupported version {version!r}: must be 1")
-    if obj["kind"] != MANIFEST_KIND:
-        err("kind", f"unsupported kind {obj['kind']!r}")
-    req_digest = obj["requirementsSha256"]
-    if not is_hex64(req_digest):
-        err("requirementsSha256", "'requirementsSha256' must be a lowercase 64-hex SHA-256")
-    producer = obj["producer"]
-    if not isinstance(producer, dict):
-        err("producer", "'producer' must be an object")
-    else:
-        for key in sorted(producer.keys()):
-            if key not in PRODUCER_FIELDS:
-                err(f"producer.{key}", f"unknown field {key!r}")
-        for key in ("codingAgentVersion", "installerVersion", "installerReportSchemaVersion"):
-            if key not in producer:
-                err(f"producer.{key}", f"missing required field {key!r}")
-        cav = producer.get("codingAgentVersion")
-        if not isinstance(cav, str) or not cav:
-            err("producer.codingAgentVersion", "must be a non-empty string")
-        iv = producer.get("installerVersion")
-        if not isinstance(iv, str) or not iv:
-            err("producer.installerVersion", "must be a non-empty string")
-        irsv = producer.get("installerReportSchemaVersion")
-        if type(irsv) is not int or irsv not in (1, 3):
-            err("producer.installerReportSchemaVersion", "unsupported version: must be 1 or 3")
+    _run_field_checks(typed_root, _MANIFEST_TOP_CHECKS, "", errors)
+    _validate_producer(obj["producer"], errors)
     resolutions = obj["resolutions"]
     if not isinstance(resolutions, list):
         err("resolutions", "'resolutions' must be an array")
     else:
         seen_res: set[str] = set()
         for index, entry in enumerate(resolutions):
-            where = f"resolutions[{index}]"
-            if not isinstance(entry, dict):
-                err(where, "must be an object")
-                continue
-            for key in sorted(entry.keys()):
-                if key not in RESOLUTION_FIELDS:
-                    err(f"{where}.{key}", f"unknown field {key!r}")
-            for key in ("sourceIdentity", "ref", "resolvedCommit"):
-                if key not in entry:
-                    err(f"{where}.{key}", f"missing required field {key!r}")
-            source = entry.get("sourceIdentity")
-            if not isinstance(source, str) or not _is_source_identity(source):
-                err(f"{where}.sourceIdentity", "must be a normalized 'git+https://' identity")
-            ref = entry.get("ref")
-            if not isinstance(ref, str) or not ref:
-                err(f"{where}.ref", "'ref' must be a non-empty string")
-            commit = entry.get("resolvedCommit")
-            if not is_hex40(commit):
-                err(f"{where}.resolvedCommit", "'resolvedCommit' must be a lowercase 40-hex SHA")
-            if isinstance(source, str) and isinstance(ref, str):
-                key_pair = f"{source}\x00{ref}"
-                if key_pair in seen_res:
-                    err(where, "duplicate resolution for source and ref")
-                else:
-                    seen_res.add(key_pair)
+            _validate_resolution_entry(entry, f"resolutions[{index}]", errors, seen_res)
     artifacts = obj["artifacts"]
     if not isinstance(artifacts, list):
         err("artifacts", "'artifacts' must be an array")
     else:
         seen_names: set[str] = set()
         for index, entry in enumerate(artifacts):
-            where = f"artifacts[{index}]"
-            if not isinstance(entry, dict):
-                err(where, "must be an object")
-                continue
-            for key in sorted(entry.keys()):
-                if key not in ARTIFACT_FIELDS:
-                    err(f"{where}.{key}", f"unknown field {key!r}")
-            for key in sorted(ARTIFACT_FIELDS):
-                if key not in entry:
-                    err(f"{where}.{key}", f"missing required field {key!r}")
-            name = entry.get("name")
-            ident = entry.get("id")
-            if not isinstance(name, str) or not name:
-                err(f"{where}.name", "'name' must be a non-empty string")
-            else:
-                if name in seen_names:
-                    err(f"{where}.name", f"duplicate artifact name {name!r}")
-                else:
-                    seen_names.add(name)
-                if ident != f"skill:{name}":
-                    err(f"{where}.id", "'id' must be 'skill:<name>'")
-            source = entry.get("sourceIdentity")
-            if not isinstance(source, str) or not _is_source_identity(source):
-                err(f"{where}.sourceIdentity", "must be a normalized 'git+https://' identity")
-            commit = entry.get("resolvedCommit")
-            if not is_hex40(commit):
-                err(f"{where}.resolvedCommit", "'resolvedCommit' must be a lowercase 40-hex SHA")
-            for pkey in ("relativeSourcePath", "storeRelativePath"):
-                pval = entry.get(pkey)
-                if not _is_rel_path(pval):
-                    err(f"{where}.{pkey}", f"'{pkey}' must be a relative path without '..'")
-            verification = entry.get("verification")
-            if verification not in _VALID_VERIFICATIONS:
-                err(f"{where}.verification", "'verification' must be 'source' or 'recorded-installation'")
-            content = entry.get("installerContent")
-            if not isinstance(content, dict):
-                err(f"{where}.installerContent", "'installerContent' must be an object")
-            else:
-                for key in sorted(content.keys()):
-                    if key not in INSTALLER_CONTENT_FIELDS:
-                        err(f"{where}.installerContent.{key}", f"unknown field {key!r}")
-                for key in ("algorithm", "sourceHash", "installedHash"):
-                    if key not in content:
-                        err(f"{where}.installerContent.{key}", f"missing required field {key!r}")
-                algo = content.get("algorithm")
-                if not isinstance(algo, str) or not algo:
-                    err(f"{where}.installerContent.algorithm", "must be a non-empty string")
-                for hkey in ("sourceHash", "installedHash"):
-                    hval = content.get(hkey)
-                    if not is_hex64(hval):
-                        err(f"{where}.installerContent.{hkey}", "must be a lowercase 64-hex SHA-256")
-            overlays = entry.get("overlays")
-            if not isinstance(overlays, list):
-                err(f"{where}.overlays", "'overlays' must be an array")
-            else:
-                for opos, oentry in enumerate(overlays):
-                    owhere = f"{where}.overlays[{opos}]"
-                    if not isinstance(oentry, dict):
-                        err(owhere, "must be an object")
-                        continue
-                    for key in sorted(oentry.keys()):
-                        if key not in OVERLAY_FIELDS:
-                            err(f"{owhere}.{key}", f"unknown field {key!r}")
-                    for key in ("id", "version", "paths"):
-                        if key not in oentry:
-                            err(f"{owhere}.{key}", f"missing required field {key!r}")
-                    oid = oentry.get("id")
-                    if not isinstance(oid, str) or not oid:
-                        err(f"{owhere}.id", "must be a non-empty string")
-                    over = oentry.get("version")
-                    if not isinstance(over, str) or not over:
-                        err(f"{owhere}.version", "must be a non-empty string")
-                    opaths = oentry.get("paths")
-                    if not isinstance(opaths, list):
-                        err(f"{owhere}.paths", "must be an array")
-                    else:
-                        for ppos, pval in enumerate(opaths):
-                            if not _is_rel_path(pval):
-                                err(f"{owhere}.paths[{ppos}]", "must be a relative path without '..'")
-            files = entry.get("files")
-            if not isinstance(files, list):
-                err(f"{where}.files", "'files' must be an array")
-            else:
-                seen_paths: set[bytes] = set()
-                prev_key: bytes | None = None
-                for fpos, fentry in enumerate(files):
-                    fwhere = f"{where}.files[{fpos}]"
-                    if not isinstance(fentry, dict):
-                        err(fwhere, "must be an object")
-                        continue
-                    for key in sorted(fentry.keys()):
-                        if key not in FILE_FIELDS:
-                            err(f"{fwhere}.{key}", f"unknown field {key!r}")
-                    for key in ("path", "sha256", "executable"):
-                        if key not in fentry:
-                            err(f"{fwhere}.{key}", f"missing required field {key!r}")
-                    fpath = fentry.get("path")
-                    if not _is_rel_path(fpath):
-                        err(f"{fwhere}.path", "'path' must be a relative path without '..'")
-                    fhash = fentry.get("sha256")
-                    if not is_hex64(fhash):
-                        err(f"{fwhere}.sha256", "'sha256' must be a lowercase 64-hex SHA-256")
-                    fexec = fentry.get("executable")
-                    if type(fexec) is not bool:
-                        err(f"{fwhere}.executable", "'executable' must be a boolean")
-                    if isinstance(fpath, str):
-                        key_bytes = fpath.encode("utf-8")
-                        if key_bytes in seen_paths:
-                            err(fwhere, f"duplicate file path {fpath!r}")
-                        else:
-                            seen_paths.add(key_bytes)
-                        if prev_key is not None and key_bytes < prev_key:
-                            err(fwhere, "file records must be sorted by UTF-8 path bytes")
-                        prev_key = key_bytes if prev_key is None or key_bytes > prev_key else prev_key
-            tree = entry.get("treeSha256")
-            if not is_hex64(tree):
-                err(f"{where}.treeSha256", "'treeSha256' must be a lowercase 64-hex SHA-256")
-            else:
-                files_val = entry.get("files")
-                if isinstance(files_val, list) and all(isinstance(f, dict) for f in files_val):
-                    try:
-                        expected = sha256_bytes(dumps_canonical(files_val))
-                    except ValueError:
-                        expected = ""
-                    if expected and tree != expected:
-                        err(f"{where}.treeSha256", "does not match the canonical 'files' digest")
+            _validate_artifact_entry(entry, f"artifacts[{index}]", errors, seen_names)
     if errors:
         return None, errors
     return dict(obj), []
@@ -515,59 +878,37 @@ def validate_validation_object(obj: object) -> tuple[dict[str, Any] | None, list
         return None, errors
     if contains_null(obj):
         err("(root)", "null values are not allowed")
-        return None, errors
-    for key in sorted(obj.keys()):
-        if key not in VALIDATION_FIELDS:
-            err(key, f"unknown field {key!r}")
-    for key in ("schemaVersion", "kind", "workflowSha256", "requirementsSha256", "manifestSha256", "policySha256", "prompts"):
-        if key not in obj:
-            err(key, f"missing required field {key!r}")
+    typed_root: dict[str, Any] = dict(obj)
+    _report_unknown_fields(typed_root, VALIDATION_FIELDS, "", errors)
+    _report_missing_fields(
+        typed_root,
+        (
+            "schemaVersion",
+            "kind",
+            "workflowSha256",
+            "requirementsSha256",
+            "manifestSha256",
+            "policySha256",
+            "prompts",
+        ),
+        "",
+        errors,
+    )
     if errors:
         return None, errors
     assert isinstance(obj, dict)
-    version = obj["schemaVersion"]
-    if type(version) is not int or version != 1:
-        err("schemaVersion", f"unsupported version {version!r}: must be 1")
-    if obj["kind"] != VALIDATION_KIND:
-        err("kind", f"unsupported kind {obj['kind']!r}")
-    for key in ("workflowSha256", "requirementsSha256", "manifestSha256", "policySha256"):
-        if not is_hex64(obj[key]):
-            err(key, f"'{key}' must be a lowercase 64-hex SHA-256")
+    _run_field_checks(typed_root, _VALIDATION_TOP_CHECKS, "", errors)
+    for key in _VALIDATION_DIGEST_FIELDS:
+        detail = _check_validation_digest(key)(obj[key])
+        if detail is not None:
+            err(key, detail)
     prompts = obj["prompts"]
     if not isinstance(prompts, list):
         err("prompts", "'prompts' must be an array")
         return None, errors
-    seen: set[bytes] = set()
-    prev_key: bytes | None = None
+    tracker = _PromptOrderTracker()
     for index, entry in enumerate(prompts):
-        where = f"prompts[{index}]"
-        if not isinstance(entry, dict):
-            err(where, "must be an object")
-            continue
-        for key in sorted(entry.keys()):
-            if key not in PROMPT_FIELDS:
-                err(f"{where}.{key}", f"unknown field {key!r}")
-        for key in ("reference", "sha256"):
-            if key not in entry:
-                err(f"{where}.{key}", f"missing required field {key!r}")
-        ref = entry.get("reference")
-        if not isinstance(ref, str) or not ref:
-            err(f"{where}.reference", "'reference' must be a non-empty string")
-        elif ref.startswith("/") or ".." in ref.split("/"):
-            err(f"{where}.reference", "'reference' must be a relative locator without '..'")
-        digest = entry.get("sha256")
-        if not is_hex64(digest):
-            err(f"{where}.sha256", "'sha256' must be a lowercase 64-hex SHA-256")
-        if isinstance(ref, str) and ref:
-            key_bytes = ref.encode("utf-8")
-            if key_bytes in seen:
-                err(where, f"duplicate prompt reference {ref!r}")
-            else:
-                seen.add(key_bytes)
-            if prev_key is not None and key_bytes < prev_key:
-                err(where, "prompt records must be sorted by UTF-8 reference bytes")
-            if prev_key is None or key_bytes > prev_key:
-                prev_key = key_bytes
+        _validate_prompt_entry(entry, f"prompts[{index}]", errors, tracker)
     if errors:
         return None, errors
     return dict(obj), []
