@@ -1264,12 +1264,83 @@ def compose_result_contract(step: WorkflowStep) -> str:
     return "\n".join(lines)
 
 
+def _scalar_shape_text(scalar: str) -> str:
+    """Payload-shape wording for one scalar field type (§9.2)."""
+    if scalar == "evidence-ref":
+        return 'test identifier string (a test id as passed to the tests tools), e.g. "tests/test_x.py::test_z"'
+    if scalar == "document":
+        return "non-blank string (document text)"
+    if scalar == "string":
+        return "string"
+    if scalar == "integer":
+        return "integer (JSON number without fractions)"
+    if scalar == "boolean":
+        return "boolean (JSON true/false)"
+    return scalar
+
+
+def _list_item_plural(item: str) -> str:
+    """Plural wording for the items of a ``{list: T}`` field (§9.2)."""
+    if item == "evidence-ref":
+        return "test identifier strings"
+    if item == "document":
+        return "non-blank strings (document texts)"
+    if item == "string":
+        return "strings"
+    if item == "integer":
+        return "integers (JSON numbers without fractions)"
+    if item == "boolean":
+        return "booleans (JSON true/false)"
+    return f"{item} values"
+
+
 def _field_type_text(field_type: FieldType) -> str:
+    """Render a payload field type as a payload shape, never DSL (§9.2)."""
     if isinstance(field_type, ListType):
-        return f"{{list: {field_type.item}}}"
+        item = field_type.item
+        if item == "evidence-ref":
+            return 'JSON array of test identifier strings (test ids as passed to the tests tools), e.g. ["tests/test_x.py", "tests/test_y.py::test_z"]'
+        if item == "document":
+            return 'JSON array of non-blank strings (document texts), e.g. ["first note", "second note"]'
+        if item == "string":
+            return 'JSON array of strings, e.g. ["a", "b"]'
+        if item == "integer":
+            return "JSON array of integers (JSON numbers without fractions), e.g. [1, 2]"
+        if item == "boolean":
+            return "JSON array of booleans (JSON true/false), e.g. [true, false]"
+        return f"JSON array of {item} values"
     if isinstance(field_type, EnumType):
-        return f"{{enum: [{', '.join(field_type.values)}]}}"
-    return str(field_type)
+        quoted = ", ".join(f'"{value}"' for value in field_type.values)
+        return f"one of {quoted}"
+    return _scalar_shape_text(str(field_type))
+
+
+def _json_type_name(value: object) -> str:
+    """JSON type name for a report payload value (§9.5)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _received_text(value: object) -> str:
+    """Caller-facing description of a received payload value (§9.5)."""
+    if isinstance(value, dict):
+        keys = sorted(str(key) for key in value)
+        inner = ", ".join(f'"{key}"' for key in keys)
+        return f"object {{{inner}}}" if inner else "object {}"
+    if isinstance(value, str) and not value.strip():
+        return "blank string"
+    return _json_type_name(value)
 
 
 _REF_RE = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*)\.(facts|(?:[a-z0-9]+(?:-[a-z0-9]+)*)\.(?:[a-z0-9]+(?:-[a-z0-9]+)*))")
@@ -1358,35 +1429,47 @@ def validate_payload_value(field_type: FieldType, value: object) -> str | None:
     """Return the violation where ``value`` breaks ``field_type`` (§9.5)."""
     if isinstance(field_type, ListType):
         if not isinstance(value, list):
-            return f"expected a list of {field_type.item}, got {type(value).__name__}"
-        for item in value:
+            return (
+                f"expected a JSON array of {_list_item_plural(field_type.item)}, "
+                f"got {_received_text(value)}"
+            )
+        for index, item in enumerate(value):
             error = validate_payload_value(field_type.item, item)
             if error is not None:
-                return f"list item: {error}"
+                return f"list item {index}: {error}"
         return None
     if isinstance(field_type, EnumType):
         if value not in field_type.values:
             return f"expected one of [{', '.join(field_type.values)}], got {value!r}"
         return None
     if field_type == "document":
-        if not isinstance(value, str) or not value.strip():
-            return "expected a non-blank document string"
+        if not isinstance(value, str):
+            return (
+                "expected a non-blank document string, "
+                f"got {_received_text(value)}"
+            )
+        if not value.strip():
+            return "expected a non-blank document string, got blank string"
         return None
     if field_type == "string":
         if not isinstance(value, str):
-            return f"expected a string, got {type(value).__name__}"
+            return f"expected a string, got {_received_text(value)}"
         return None
     if field_type == "integer":
         if not isinstance(value, int) or isinstance(value, bool):
-            return f"expected an integer, got {type(value).__name__}"
+            return f"expected an integer, got {_received_text(value)}"
         return None
     if field_type == "boolean":
         if not isinstance(value, bool):
-            return f"expected a boolean, got {type(value).__name__}"
+            return f"expected a boolean, got {_received_text(value)}"
         return None
     if field_type == "evidence-ref":
-        if not isinstance(value, str) or not value.strip():
-            return "expected a non-blank test identifier"
+        if not isinstance(value, str):
+            return (
+                f"expected a test identifier string, got {_received_text(value)}"
+            )
+        if not value.strip():
+            return "expected a non-blank test identifier string, got blank string"
         return None
     return f"unknown field type {field_type!r}"
 
@@ -1403,8 +1486,9 @@ def validate_step_report(
 
     Returns the accepted ``(result_name, payload)`` or ``(None, None, errors)``
     describing every violation: an undeclared name, a payload breaking its
-    schema, or an `evidence-ref` that did not run through the tests tool and
-    pass on the current tree.
+    schema, or an `evidence-ref` — scalar or inside a ``{list: evidence-ref}``
+    field — that did not run through the tests tool and pass on the current
+    tree.
     """
     assert step.agent is not None
     errors: list[str] = []
@@ -1421,14 +1505,26 @@ def validate_step_report(
         if name not in payload:
             errors.append(f"missing payload field {name!r} for result {result!r}")
             continue
-        violation = validate_payload_value(schema[name], payload[name])
+        field_type = schema[name]
+        violation = validate_payload_value(field_type, payload[name])
         if violation is not None:
             errors.append(f"field {name!r}: {violation}")
             continue
-        if schema[name] == "evidence-ref":
+        if field_type == "evidence-ref":
             held = evidence.check(str(payload[name]), tree_id)
             if held is not None:
                 errors.append(f"field {name!r}: {held}")
+        elif isinstance(field_type, ListType) and field_type.item == "evidence-ref":
+            items = payload[name]
+            if isinstance(items, list):
+                for index, test_id in enumerate(items):
+                    if not isinstance(test_id, str):
+                        continue
+                    held = evidence.check(test_id, tree_id)
+                    if held is not None:
+                        errors.append(
+                            f"field {name!r}: list item {index}: {held}"
+                        )
     if errors:
         return None, None, errors
     return result, {str(key): payload[key] for key in payload}, []

@@ -41,6 +41,7 @@ from coding_agent.runtime.graph.agent_step import (
     bound_tool_names,
     compose_attempt_header,
     compose_execution_summary,
+    compose_result_contract,
     compose_step_opening,
     resolve_step_inputs,
     run_agent_step,
@@ -53,10 +54,12 @@ from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
+    EnumType,
     FieldType,
     InputDecl,
     InputRef,
     Instruction,
+    ListType,
     RouteTarget,
     Workflow,
     WorkflowStep,
@@ -1374,3 +1377,89 @@ def test_live_transcript_execution_labels_and_subagent(
         and record.get("kind") == "response"
         for record in records
     )
+# --- STEP-5/STEP-9: Step Result contract and list-item diagnostics (issue #772) ---
+
+
+def test_list_field_contract_describes_json_array_shape() -> None:
+    """STEP-9.2: a `{list: evidence-ref}` field reads as a JSON array, not DSL."""
+    step = _agent_step(
+        "s",
+        {
+            "done": {
+                "criteria": ListType(item="evidence-ref"),
+                "summary": "document",
+                "mode": EnumType(values=("a", "b")),
+            }
+        },
+    )
+    contract = compose_result_contract(step)
+    assert "{list:" not in contract
+    assert "{enum" not in contract
+    assert "criteria: JSON array of test identifier strings" in contract
+    assert '["tests/test_x.py", "tests/test_y.py::test_z"]' in contract
+    assert "summary: non-blank string (document text)" in contract
+    assert 'mode: one of "a", "b"' in contract
+
+
+def test_list_item_object_names_index_and_types() -> None:
+    """STEP-5: an object list item names its index and both shapes."""
+    step = _agent_step("s", {"done": {"criteria": ListType(item="evidence-ref")}})
+    accepted, _, errors = validate_step_report(
+        step,
+        "done",
+        {"criteria": [{"evidence-ref": "tests/test_x.py", "list": "tests/test_y.py"}]},
+        evidence=EvidenceStore(),
+        tree_id="tree-1",
+    )
+    assert accepted is None
+    assert len(errors) == 1
+    message = errors[0]
+    assert "list item 0" in message
+    assert "test identifier string" in message
+    assert "object" in message
+    assert '"evidence-ref"' in message and '"list"' in message
+
+
+def test_list_item_blank_string_names_index() -> None:
+    """STEP-5: a blank list item names its index and the expected shape."""
+    step = _agent_step("s", {"done": {"criteria": ListType(item="evidence-ref")}})
+    accepted, _, errors = validate_step_report(
+        step,
+        "done",
+        {"criteria": ["   "]},
+        evidence=EvidenceStore(),
+        tree_id="tree-1",
+    )
+    assert accepted is None
+    assert len(errors) == 1
+    message = errors[0]
+    assert "list item 0" in message
+    assert "test identifier" in message
+    assert "blank string" in message
+
+
+def test_list_evidence_ref_items_checked_against_store() -> None:
+    """STEP-7/STEP-9.5: `{list: evidence-ref}` items hold only on this tree."""
+    step = _agent_step("s", {"done": {"criteria": ListType(item="evidence-ref")}})
+    evidence = EvidenceStore()
+    evidence.record("tests/test_ok.py", True, "tree-1")
+    accepted, _, errors = validate_step_report(
+        step,
+        "done",
+        {"criteria": ["tests/test_ok.py", "tests/test_missing.py"]},
+        evidence=evidence,
+        tree_id="tree-1",
+    )
+    assert accepted is None
+    assert len(errors) == 1
+    assert "list item 1" in errors[0]
+    assert "tests/test_missing.py" in errors[0]
+    accepted, payload, errors = validate_step_report(
+        step,
+        "done",
+        {"criteria": ["tests/test_ok.py"]},
+        evidence=evidence,
+        tree_id="tree-1",
+    )
+    assert (accepted, errors) == ("done", [])
+    assert payload == {"criteria": ["tests/test_ok.py"]}
