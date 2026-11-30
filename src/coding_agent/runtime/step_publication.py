@@ -822,22 +822,29 @@ def run_open_pull_request(
     Every attempted write records its Effect Intent before the write and its
     Receipt — or its ``not-performed`` settlement — after it (§14.1).
 
-    A claimed Continuation carries no new commit, so where the Claim pins
-    handoff coordinates (work commit, named ref and Base Revision, never
-    model-supplied) the inherited path verifies them on the exact tree being
-    published — clean workspace, HEAD is the claimed work commit, the
-    claimed ref still resolves remotely to exactly that commit, the recorded
-    Base Revision is an ancestor, the base-to-HEAD diff is nonempty, and the
-    configured ``requires`` holds bound to that same tree — and opens the
-    pull request from the verified inherited head without a manufactured
-    commit. The head is the Attempt branch where that branch remotely serves
-    the workspace HEAD, else the verified claimed ref. Any verification miss
-    yields ``unavailable-revision`` with the actionable diagnostic and no
-    Effect Intent is written; a ref that moves after the intent settles that
-    intent ``not-performed`` per the settlement rules instead of claiming no
-    intent existed (a previously landed PR stays a receipt). The persisted
-    inherited intent carries the Claim-pinned coordinates, so settlement
-    replays the pin.
+    A verification-only claimed Continuation carries no new commit, so where
+    the Claim pins handoff coordinates (work commit, named ref and Base
+    Revision, never model-supplied) and HEAD is the claimed work commit, the
+    inherited path verifies them on the exact tree being published — clean
+    workspace, HEAD is the claimed work commit, the claimed ref still
+    resolves remotely to exactly that commit, the recorded Base Revision is
+    an ancestor, the base-to-HEAD diff is nonempty, and the configured
+    ``requires`` holds bound to that same tree — and opens the pull request
+    from the verified inherited head without a manufactured commit. The head
+    is the Attempt branch where that branch remotely serves the workspace
+    HEAD, else the verified claimed ref. Any verification miss yields
+    ``unavailable-revision`` with the actionable diagnostic and no Effect
+    Intent is written; a ref that moves after the intent settles that intent
+    ``not-performed`` per the settlement rules instead of claiming no intent
+    existed (a previously landed PR stays a receipt). The persisted inherited
+    intent carries the Claim-pinned coordinates, so settlement replays the
+    pin.
+
+    A claimed Continuation that committed new work opens an ordinary pull
+    request from its Attempt branch, as a first-round Attempt would: where
+    HEAD is a new commit, the claimed work commit must be an ancestor of
+    HEAD, and only a HEAD that does not descend from the claimed commit (or
+    an unverifiable ancestry) yields ``unavailable-revision``.
 
     The host API offers no atomic head precondition: the read-back narrows
     but does not eliminate the check-to-create race between the final
@@ -929,13 +936,61 @@ def run_open_pull_request(
             facts={"tree_id": tree},
             detail=f"error: could not read HEAD: {exc!r}",
         )
-    inherited = (
+    has_claim_pin = (
         claimed_work_commit is not None
         and claimed_ref is not None
         and claimed_base_revision is not None
     )
     head_branch = attempt_branch
     inherited_facts: dict[str, object] = {}
+    if has_claim_pin and revision != claimed_work_commit:
+        assert claimed_work_commit is not None
+        assert claimed_ref is not None
+        assert claimed_base_revision is not None
+        try:
+            descends = git.is_ancestor(claimed_work_commit, revision)
+        except Exception as exc:
+            return OpenPullRequestOutcome(
+                result="unavailable-revision",
+                revision=revision,
+                pull_number=None,
+                pull_url=None,
+                facts={
+                    "claimed_ref": claimed_ref,
+                    "claimed_work_commit": claimed_work_commit,
+                    "base_revision": claimed_base_revision,
+                    "tree_id": tree,
+                    "branch": attempt_branch,
+                    "revision": revision,
+                    "head": revision,
+                },
+                detail=(
+                    "unavailable-revision: the claimed work commit "
+                    f"{claimed_work_commit} is unverifiable in history: {exc!r}"
+                ),
+            )
+        if not descends:
+            return OpenPullRequestOutcome(
+                result="unavailable-revision",
+                revision=revision,
+                pull_number=None,
+                pull_url=None,
+                facts={
+                    "claimed_ref": claimed_ref,
+                    "claimed_work_commit": claimed_work_commit,
+                    "base_revision": claimed_base_revision,
+                    "tree_id": tree,
+                    "branch": attempt_branch,
+                    "revision": revision,
+                    "head": revision,
+                },
+                detail=(
+                    "unavailable-revision: the workspace HEAD "
+                    f"{revision} does not descend from the claimed work commit "
+                    f"{claimed_work_commit}"
+                ),
+            )
+    inherited = has_claim_pin and revision == claimed_work_commit
     if inherited:
         assert claimed_work_commit is not None
         assert claimed_ref is not None
