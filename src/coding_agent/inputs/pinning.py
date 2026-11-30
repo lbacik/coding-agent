@@ -74,6 +74,14 @@ class PinnedInput:
     """The CI Status result the ``ci-status`` filter judged (ADR 0040, §5.3)."""
     ci_status_sha: str | None = None
     """The Input Head SHA the ``ci-status`` filter judged (ADR 0040, §5.3)."""
+    resume_source_attempt: str | None = None
+    """The source Attempt of the Resume Offer this CI Resume consumed, if any (§23)."""
+    resume_head_sha: str | None = None
+    """The published Input Head SHA the claimed Resume Offer records (§23)."""
+    resume_used: int | None = None
+    """The resumes the claimed offer's series consumed including this Claim (§23)."""
+    resume_limit: int | None = None
+    """The human-authorised limit the claimed offer's series keeps (§23)."""
 
 
 def pin_from_readback(
@@ -168,4 +176,8 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         pickup_limit=pin.pickup_limit,
         ci_status_result=pin.ci_status_result,
         ci_status_sha=pin.ci_status_sha,
+        resume_source_attempt=pin.resume_source_attempt,
+        resume_head_sha=pin.resume_head_sha,
+        resume_used=pin.resume_used,
+        resume_limit=pin.resume_limit,
     )

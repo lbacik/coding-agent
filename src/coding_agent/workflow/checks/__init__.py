@@ -29,6 +29,7 @@ from coding_agent.workflow.checks.core import (
     AGENT_FIELDS,
     CEILING_FIELDS,
     CEILING_REQUIRED,
+    CI_RESUME_FIELDS,
     DEFAULTS_FIELDS,
     ENV_NAME_RE,
     GATEWAY_FIELDS,
@@ -96,6 +97,10 @@ from coding_agent.workflow.checks.handoff import (
     note_inputs_for,
     validate_round_handoff_enablement,
 )
+from coding_agent.workflow.checks.ci_resume import (
+    check_ci_resume_enablement,
+    validate_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.inputs import (
     validate_advisor,
     validate_agent_inputs,
@@ -149,6 +154,7 @@ __all__ = [
     "AGENT_FIELDS",
     "CEILING_FIELDS",
     "CEILING_REQUIRED",
+    "CI_RESUME_FIELDS",
     "DEFAULTS_FIELDS",
     "ENV_NAME_RE",
     "FLOOR_METERS",
@@ -194,6 +200,7 @@ __all__ = [
     "agent_field_type",
     "bool_at",
     "check_admission_floor",
+    "check_ci_resume_enablement",
     "check_enable_auto_merge_placement",
     "check_env_name",
     "check_graph_compilation",
@@ -235,6 +242,7 @@ __all__ = [
     "required_inputs_for",
     "str_list_at",
     "validate_advisor",
+    "validate_ci_resume_enablement",
     "validate_agent_inputs",
     "validate_agent_tools",
     "validate_ceiling",

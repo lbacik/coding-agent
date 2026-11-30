@@ -45,9 +45,11 @@ class PinStore:
                      relay_source_attempt,
                      pickup_source_attempt, pickup_ref, pickup_work_commit,
                      pickup_used, pickup_limit,
-                     ci_status_result, ci_status_sha)
+                     ci_status_result, ci_status_sha,
+                     resume_source_attempt, resume_head_sha,
+                     resume_used, resume_limit)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pin.attempt_id,
@@ -76,6 +78,10 @@ class PinStore:
                     pin.pickup_limit,
                     pin.ci_status_result,
                     pin.ci_status_sha,
+                    pin.resume_source_attempt,
+                    pin.resume_head_sha,
+                    pin.resume_used,
+                    pin.resume_limit,
                 ),
             )
             self._ctx.connection.commit()
@@ -95,7 +101,9 @@ class PinStore:
                        selection_actor_at, identity_mode, relay_source_attempt,
                        pickup_source_attempt, pickup_ref, pickup_work_commit,
                        pickup_used, pickup_limit,
-                       ci_status_result, ci_status_sha
+                       ci_status_result, ci_status_sha,
+                       resume_source_attempt, resume_head_sha,
+                       resume_used, resume_limit
                 FROM attempt_pins WHERE attempt_id = ?
                 """,
                 (attempt_id,),
@@ -129,6 +137,10 @@ class PinStore:
             pickup_limit=int(row[22]) if row[22] is not None else None,
             ci_status_result=str(row[23]) if len(row) > 23 and row[23] is not None else None,
             ci_status_sha=str(row[24]) if len(row) > 24 and row[24] is not None else None,
+            resume_source_attempt=str(row[25]) if len(row) > 25 and row[25] is not None else None,
+            resume_head_sha=str(row[26]) if len(row) > 26 and row[26] is not None else None,
+            resume_used=int(row[27]) if len(row) > 27 and row[27] is not None else None,
+            resume_limit=int(row[28]) if len(row) > 28 and row[28] is not None else None,
         )
 
     def record_pinned_comments(

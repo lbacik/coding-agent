@@ -938,6 +938,50 @@ class RoundHandoffConfig:
 
 
 @dataclass(frozen=True)
+class CiResumeConfig:
+    """A pull-request Workflow's CI Resume enablement (§23, ADR 0041).
+
+    Present only when the Workflow opts into resuming once CI settles on
+    its own push. ``max_resumes`` is the Automatic CI Resume Limit fixed
+    by the human-authorised Attempt for the series; ``label`` is the
+    Resume Label (no default); ``entry`` is the id of the ``read-ci-status``
+    step a CI Resume starts at.
+    """
+
+    max_resumes: int = described(
+        "ci-resume.max-resumes",
+        "positive_int",
+        required=True,
+        description=(
+            "The positive limit on CI Resumes per "
+            f"human-authorised series. See {GUIDE}."
+        ),
+        label="'ci-resume.max-resumes'",
+    )
+    label: str = described(
+        "ci-resume.label",
+        "nonempty_str",
+        required=True,
+        description=(
+            "The Resume Label for CI Resume offers "
+            f"(no default). See {GUIDE}."
+        ),
+        label="'ci-resume.label'",
+    )
+    entry: str = described(
+        "ci-resume.entry",
+        "custom",
+        required=True,
+        description=(
+            "The id of the `read-ci-status` step a CI Resume starts at. "
+            f"See {GUIDE}."
+        ),
+        label="'ci-resume.entry'",
+        schema={"type": "string", "pattern": ID_PATTERN},
+    )
+
+
+@dataclass(frozen=True)
 class Workflow:
     """One `workflows.<id>` entry (§2.2)."""
 
@@ -1020,6 +1064,17 @@ class Workflow:
             "check names excluded from the CI Status judgement."
         ),
         default=(),
+    )
+    ci_resume: CiResumeConfig | None = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
+        "ci-resume",
+        "custom",
+        required=False,
+        description=(
+            "CI Resume enablement for a pull-request Workflow: resume once "
+            "CI settles on its own push under a Resume Label with a positive "
+            f"resume limit. Omitted disables both. See {GUIDE}."
+        ),
+        default=None,
     )
     steps: dict[str, WorkflowStep] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "steps",

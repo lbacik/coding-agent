@@ -243,6 +243,8 @@ class ConfirmedClaim:
     live offer so the Continuation opens at the exact published work
     commit with the pinned note as input data.
     """
+    resume_offer: object | None = None
+    """The CI Resume offer this resume Claim consumed, if any (§23)."""
     pinned_comments: tuple[PinnedComment, ...] = ()
     """The Trusted Comments pinned at Claim, oldest first (§7.4, ADR 0035).
 

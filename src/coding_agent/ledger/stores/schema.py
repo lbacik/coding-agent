@@ -227,6 +227,10 @@ class SchemaStore:
             ("pickup_limit", "INTEGER"),
             ("ci_status_result", "TEXT"),
             ("ci_status_sha", "TEXT"),
+            ("resume_source_attempt", "TEXT"),
+            ("resume_head_sha", "TEXT"),
+            ("resume_used", "INTEGER"),
+            ("resume_limit", "INTEGER"),
         ):
             if column not in pin_columns:
                 self._ctx.connection.execute(

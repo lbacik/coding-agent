@@ -27,6 +27,9 @@ from coding_agent.workflow.checks.graph import (
     check_relays,
     check_required_inputs,
 )
+from coding_agent.workflow.checks.ci_resume import (
+    check_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.handoff import (
     check_hard_handoff_routes,
     check_round_handoff_enablement,
@@ -273,6 +276,7 @@ def validate_configuration_text(
         check_required_inputs(problems, workflow_where, workflow)
         check_round_handoff_notes(problems, workflow_where, workflow)
         check_round_handoff_enablement(problems, workflow_where, workflow)
+        check_ci_resume_enablement(problems, workflow_where, workflow)
 
     # End labels never equal a Selection Label in the same file (§3).
     selection_labels: dict[str, str] = {
@@ -321,6 +325,74 @@ def validate_configuration_text(
                                 f"end label {label!r} equals the Pickup Label of "
                                 f"workflow {owner_id!r}",
                             )
+
+    resume_labels: dict[str, str] = {
+        wid: workflow.ci_resume.label
+        for wid, workflow in typed_workflows.items()
+        if workflow.ci_resume is not None
+    }
+    if resume_labels:
+        # A Resume Label never equals a Selection Label or end label (§23).
+        for wid, resume in resume_labels.items():
+            for owner_id, owned in selection_labels.items():
+                if resume == owned:
+                    problems.add(
+                        f"workflows.{wid}.ci-resume.label",
+                        f"resume label {resume!r} equals the Selection Label of "
+                        f"workflow {owner_id!r}",
+                    )
+            for other_wid, other in resume_labels.items():
+                if other_wid != wid and resume == other:
+                    problems.add(
+                        f"workflows.{wid}.ci-resume.label",
+                        f"resume label {resume!r} equals the Resume Label of "
+                        f"workflow {other_wid!r}",
+                    )
+        for wid, workflow in typed_workflows.items():
+            for outcome, labels in workflow.outcomes.items():
+                for label in labels:
+                    for owner_id, resume in resume_labels.items():
+                        if label == resume:
+                            problems.add(
+                                f"workflows.{wid}.outcomes.{outcome}",
+                                f"end label {label!r} equals the Resume Label of "
+                                f"workflow {owner_id!r}: only the runtime applies "
+                                "a Resume Label",
+                            )
+        # A Resume Label never equals a Pickup or Relay Label, nor an own filter.
+        pickup_labels_all: dict[str, str] = {
+            wid: workflow.round_handoff.pickup_label
+            for wid, workflow in typed_workflows.items()
+            if workflow.round_handoff is not None
+        }
+        relay_labels_all: dict[str, str] = {
+            wid: workflow.input.relay_label
+            for wid, workflow in typed_workflows.items()
+            if workflow.input.relay_label is not None
+        }
+        for wid, resume in resume_labels.items():
+            for owner_id, pickup in pickup_labels_all.items():
+                if resume == pickup:
+                    problems.add(
+                        f"workflows.{wid}.ci-resume.label",
+                        f"resume label {resume!r} equals the Pickup Label of "
+                        f"workflow {owner_id!r}",
+                    )
+            for owner_id, relay_label in relay_labels_all.items():
+                if resume == relay_label:
+                    problems.add(
+                        f"workflows.{wid}.ci-resume.label",
+                        f"resume label {resume!r} equals the Relay Label of "
+                        f"workflow {owner_id!r}",
+                    )
+            workflow = typed_workflows[wid]
+            for field_name in ("require_all", "require_any", "exclude"):
+                entries = getattr(workflow.input, field_name)
+                if resume in entries:
+                    problems.add(
+                        f"workflows.{wid}.ci-resume.label",
+                        f"resume label {resume!r} cannot also be a filter",
+                    )
 
     check_relays(problems, typed_workflows)
 

@@ -321,6 +321,14 @@ def _workflow_record(
         record["input"]["ci_status"] = list(workflow.input.ci_status)
     if workflow.ci_exclude:
         record["ci"] = {"exclude": list(workflow.ci_exclude)}
+    # CI Resume rides only where declared, so Workflows without it record
+    # byte-identical bytes (§23, ADR 0041).
+    if workflow.ci_resume is not None:
+        record["ci_resume"] = {
+            "label": workflow.ci_resume.label,
+            "max_resumes": workflow.ci_resume.max_resumes,
+            "entry": workflow.ci_resume.entry,
+        }
     # Relay keys ride only where declared, so Workflows without a Relay
     # record byte-identical bytes (§22).
     if workflow.input.relay_label is not None:
@@ -876,6 +884,29 @@ def _is_valid_round_handoff_section(value: object) -> bool:
     return not set(value.keys()) - {"pickup_label", "max_automatic_pickups"}
 
 
+def _is_valid_ci_resume_section(value: object) -> bool:
+    """Whether an optional workflow ``ci_resume`` record is well shaped (§23).
+
+    Absent is valid (records pinned before CI Resume carry none); where
+    present it carries the ``label`` (non-empty string), the positive
+    integer ``max_resumes`` and the ``entry`` step id — nothing else.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    label = value.get("label")
+    if not isinstance(label, str) or not label:
+        return False
+    limit = value.get("max_resumes")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        return False
+    entry = value.get("entry")
+    if not isinstance(entry, str) or not entry:
+        return False
+    return not set(value.keys()) - {"label", "max_resumes", "entry"}
+
+
 def _is_hex_digest(value: object, length: int) -> bool:
     """Whether ``value`` is a lowercase hex digest of ``length`` characters."""
     return (
@@ -909,6 +940,8 @@ def _is_valid_workflow_section(value: object) -> bool:
     if not isinstance(value.get("outcomes"), Mapping):
         return False
     if not _is_valid_round_handoff_section(value.get("round_handoff")):
+        return False
+    if not _is_valid_ci_resume_section(value.get("ci_resume")):
         return False
     return _is_valid_steps_section(value.get("steps"))
 
@@ -1318,6 +1351,33 @@ def effective_relay_declared(
         return False
     outcomes = sources.get(source_workflow)
     return isinstance(outcomes, (list, tuple)) and outcome in outcomes
+
+
+@dataclass(frozen=True)
+class CiResumePolicy:
+    """The pinned CI Resume enablement (§23)."""
+
+    label: str
+    max_resumes: int
+    entry: str
+
+
+def effective_ci_resume(record: Mapping[str, Any]) -> CiResumePolicy | None:
+    """The pinned CI Resume enablement, if any (§23, ADR 0041)."""
+    section = _workflow_section(record)
+    raw = section.get("ci_resume")
+    if not isinstance(raw, Mapping):
+        return None
+    label = raw.get("label")
+    limit = raw.get("max_resumes")
+    entry = raw.get("entry")
+    if not isinstance(label, str) or not label:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return None
+    if not isinstance(entry, str) or not entry:
+        return None
+    return CiResumePolicy(label=label, max_resumes=limit, entry=entry)
 
 
 def effective_ci_exclude(record: Mapping[str, Any]) -> tuple[str, ...]:
