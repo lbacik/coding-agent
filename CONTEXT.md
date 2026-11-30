@@ -420,6 +420,10 @@ _Avoid_: commands, checks, test config
 The recorded result of the Worker running the Validation Contract's commands against the tree being judged — a Delivery Snapshot in the MVP, the current tree, whose identity the record carries, in the replacement design: the commands, their exit codes, how many tests actually executed, and the identifier of every individual failure. It is what makes "verified" a checkable claim; the model's account of a test run is never Validation Evidence.
 _Avoid_: test results, CI, report, log, green
 
+**CI Status**:
+What the Code Host reports about a pull request's Input Head from outside the Worker — its CI jobs and commit statuses, settled to one of red, green, pending or none — as of the moment it is read; a later change is not Drift and reaches the Attempt only through another read. It is data about the revision, never Validation Evidence, and it never satisfies what a publication requires.
+_Avoid_: CI state, checks, CI result, build status
+
 **Baseline Failure**:
 An individual failure, identified by name, that already occurs at the Attempt's Base Revision. It is excluded from the Publication Gate, because it is not this Attempt's debt. The unit is the failure, never the command that reported it: a command whose failures at the Delivery Snapshot are not all present at the Base Revision has produced a regression, and that blocks. Where a command cannot name its individual failures, no Baseline Failure can be established for it and the Attempt cannot claim to have shown the absence of a regression. It is not part of the MVP: a red baseline is a Readiness refusal before any model call, so no failure is ever excused. Nor is it part of the replacement design's first release, which has no baseline check of its own: a Workflow that wants a green baseline runs validation before its first change, and evidence from the base tree never satisfies what a publication requires.
 _Avoid_: pre-existing failure, known failure, flaky test, red baseline
