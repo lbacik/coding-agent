@@ -1555,6 +1555,7 @@ class PublishingOperationRunner:
             "run-validation",
             "commit-and-push",
             "update-from-base",
+            "read-ci-status",
         ):
             return self.local.run(step, seq, attempt_id, ledger)
         assert step.operation in PUBLISHING_OPERATIONS, (

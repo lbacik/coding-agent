@@ -600,6 +600,31 @@ def _skills_schema() -> dict[str, Any]:
     }
 
 
+def _ci_schema() -> dict[str, Any]:
+    """The optional pull-request-only ``ci`` mapping (ADR 0040).
+
+    ``exclude`` lists check names (Actions job names or commit-status
+    contexts) excluded from the CI Status judgement shared by the
+    ``ci-status`` filter and the ``read-ci-status`` operation.
+    """
+    return {
+        "type": "object",
+        "description": (
+            "CI Status selection shared by the `ci-status` filter and the "
+            f"`read-ci-status` operation (pull-request only). See {GUIDE}."
+        ),
+        "properties": {
+            "exclude": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Check names excluded from the CI Status judgement.",
+            },
+        },
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
 def _round_handoff_schema() -> dict[str, Any]:
     """The optional issue-only ``round-handoff`` enablement mapping (§8).
 
@@ -798,6 +823,7 @@ def build_workflow_json_schema() -> dict[str, Any]:
             },
             "start": workflow_props["start"],
             "round-handoff": _round_handoff_schema(),
+            "ci": _ci_schema(),
             "defaults": {
                 "type": "object",
                 "description": (

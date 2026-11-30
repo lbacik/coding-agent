@@ -352,6 +352,22 @@
         "additionalProperties": false,
         "description": "One Workflow: policy for one scenario (\u00a72.2). See docs/ops/workflow-configuration.md.",
         "properties": {
+          "ci": {
+            "additionalProperties": false,
+            "description": "CI Status selection shared by the `ci-status` filter and the `read-ci-status` operation (pull-request only). See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "exclude": {
+                "description": "Check names excluded from the CI Status judgement.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
           "defaults": {
             "additionalProperties": false,
             "description": "`max-executions` and `routes` for the reserved results only. No `defaults.limits`. See docs/ops/workflow-configuration.md.",
@@ -464,6 +480,20 @@
             "additionalProperties": false,
             "description": "Which Workflow Inputs the Worker selects. See docs/ops/workflow-configuration.md.",
             "properties": {
+              "ci-status": {
+                "description": "CI Status eligibility (pull-request inputs only, ADR 0040): the candidate is eligible only when the CI Status of its Input Head is in this list.",
+                "items": {
+                  "enum": [
+                    "green",
+                    "none",
+                    "pending",
+                    "red"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
               "drafts": {
                 "description": "Draft eligibility (pull-request inputs only).",
                 "enum": [
@@ -939,6 +969,28 @@
                   "if": {
                     "properties": {
                       "operation": {
+                        "const": "read-ci-status"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `read-ci-status` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
                         "const": "run-validation"
                       }
                     },
@@ -1241,7 +1293,7 @@
                   "type": "integer"
                 },
                 "operation": {
-                  "description": "A catalog Runtime Operation (check-readiness, commit-and-push, enable-auto-merge, open-pull-request, post-comment, publish-review, run-validation, update-from-base). See docs/ops/workflow-configuration.md.",
+                  "description": "A catalog Runtime Operation (check-readiness, commit-and-push, enable-auto-merge, open-pull-request, post-comment, publish-review, read-ci-status, run-validation, update-from-base). See docs/ops/workflow-configuration.md.",
                   "enum": [
                     "check-readiness",
                     "commit-and-push",
@@ -1249,6 +1301,7 @@
                     "open-pull-request",
                     "post-comment",
                     "publish-review",
+                    "read-ci-status",
                     "run-validation",
                     "update-from-base"
                   ]

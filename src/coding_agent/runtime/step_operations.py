@@ -1702,7 +1702,13 @@ class OperationRunner(Protocol):
 
 
 LOCAL_OPERATIONS = frozenset(
-    {"check-readiness", "run-validation", "commit-and-push", "update-from-base"}
+    {
+        "check-readiness",
+        "run-validation",
+        "commit-and-push",
+        "update-from-base",
+        "read-ci-status",
+    }
 )
 """The local operations this slice executes for real (§10.2–§10.4, §10.8)."""
 
@@ -1743,6 +1749,10 @@ class LocalOperationRunner:
     validation_registry: ValidationRegistry = field(default_factory=ValidationRegistry)
     budgets: AttemptBudgets | None = None
     """Live Attempt budgets for min(configured, remaining) timeouts (§11.5)."""
+    code_host: object | None = None
+    """The Code Host port ``read-ci-status`` reads through (ADR 0040)."""
+    ci_exclude: tuple[str, ...] = ()
+    """Check names excluded from the CI Status judgement (ADR 0040)."""
 
     def _pinned_text_and_sources(self) -> tuple[str | None, tuple[str, ...]]:
         """The pinned profile text and the locations searched for it."""
@@ -1931,6 +1941,64 @@ class LocalOperationRunner:
                 result=outcome_base.result,
                 payload=payload_base,
                 facts={**outcome_base.facts, "detail": outcome_base.detail},
+            )
+        if step.operation == "read-ci-status":
+            from coding_agent.runtime.ci_status import run_read_ci_status
+
+            if self.input_type != "pull-request":
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error"},
+                    facts={"error": "read-ci-status is available only in pull-request Workflows"},
+                )
+            if self.gate is not None:
+                verdict = self.gate()
+                if verdict.status != "ok":
+                    raise GateFailed(verdict.status, verdict.reason or verdict.status)
+            head_sha = self.expected_head
+            if not head_sha:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error"},
+                    facts={"error": "no Input Head to read CI Status for"},
+                )
+            if self.code_host is None:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error", "revision": head_sha},
+                    facts={"error": "no Code Host for read-ci-status", "revision": head_sha},
+                )
+            try:
+                archive_dir = None
+                getter = getattr(ledger, "archive_dir_for", None)
+                if callable(getter):
+                    try:
+                        archive_dir = getter(attempt_id)
+                    except Exception:
+                        archive_dir = None
+                outcome_ci = run_read_ci_status(
+                    host=self.code_host,  # type: ignore[arg-type]
+                    head_sha=head_sha,
+                    exclude=tuple(self.ci_exclude),
+                    archive_dir=archive_dir,
+                )
+            except GateFailed:
+                raise
+            except Exception as exc:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error", "revision": head_sha},
+                    facts={
+                        "revision": head_sha,
+                        "result": "error",
+                        "checks": [],
+                        "error": f"error: {exc}",
+                    },
+                )
+            return OperationExecution(
+                result=outcome_ci.result,
+                payload=dict(outcome_ci.payload),
+                facts={**outcome_ci.facts, "detail": outcome_ci.detail},
             )
         assert step.operation == "commit-and-push"
         branch = self.head_branch if self.input_type == "pull-request" else self.attempt_branch

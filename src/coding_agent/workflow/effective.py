@@ -314,6 +314,13 @@ def _workflow_record(
             "pickup_label": workflow.round_handoff.pickup_label,
             "max_automatic_pickups": workflow.round_handoff.max_automatic_pickups,
         }
+    # CI keys ride only where declared, so Workflows without CI Status
+    # record byte-identical bytes (ADR 0040).
+    if workflow.input.ci_status is not None:
+        assert isinstance(record["input"], dict)
+        record["input"]["ci_status"] = list(workflow.input.ci_status)
+    if workflow.ci_exclude:
+        record["ci"] = {"exclude": list(workflow.ci_exclude)}
     # Relay keys ride only where declared, so Workflows without a Relay
     # record byte-identical bytes (§22).
     if workflow.input.relay_label is not None:
@@ -1311,6 +1318,32 @@ def effective_relay_declared(
         return False
     outcomes = sources.get(source_workflow)
     return isinstance(outcomes, (list, tuple)) and outcome in outcomes
+
+
+def effective_ci_exclude(record: Mapping[str, Any]) -> tuple[str, ...]:
+    """The pinned CI exclude list shared by the filter and the operation (ADR 0040)."""
+    section = _workflow_section(record)
+    ci = section.get("ci")
+    if not isinstance(ci, Mapping):
+        return ()
+    raw = ci.get("exclude")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(entry) for entry in raw if isinstance(entry, str))
+
+
+def effective_ci_status_filter(record: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """The pinned ``input.ci-status`` filter, if any (ADR 0040)."""
+    section = _workflow_section(record)
+    workflow_input = section.get("input")
+    if not isinstance(workflow_input, Mapping):
+        return None
+    raw = workflow_input.get("ci_status")
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        return None
+    return tuple(str(entry) for entry in raw if isinstance(entry, str))
 
 
 def effective_base_branch(record: Mapping[str, Any]) -> str:

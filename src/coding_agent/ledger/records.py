@@ -301,6 +301,10 @@ class AttemptPin:
     """The pickups the claimed offer's series consumed before its round (§17)."""
     pickup_limit: int | None = None
     """The human-authorised limit the claimed offer's series keeps (§17)."""
+    ci_status_result: str | None = None
+    """The CI Status result the ``ci-status`` filter judged (ADR 0040, §5.3)."""
+    ci_status_sha: str | None = None
+    """The Input Head SHA the ``ci-status`` filter judged (ADR 0040, §5.3)."""
 
 
 @dataclass(frozen=True)

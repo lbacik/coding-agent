@@ -34,6 +34,7 @@ from coding_agent.workflow.prompt_files import (
 from coding_agent.workflow.schema import (
     ALL_OUTCOMES,
     ALWAYS_PRESENT_TOOLS,
+    CI_RESULTS,
     INPUT_COMMENTS_REF,
     INPUT_DRAFTS,
     INPUT_TYPES,
@@ -125,6 +126,29 @@ def validate_input(
                     f"{workflow_where}.input.{field_name}",
                     f"the Relay Label {relay_label!r} cannot also be a filter",
                 )
+    ci_status: tuple[str, ...] | None = None
+    if "ci-status" in mapping:
+        raw_ci = mapping["ci-status"]
+        if not isinstance(raw_ci, list) or not raw_ci or not all(
+            isinstance(entry, str) for entry in raw_ci
+        ):
+            problems.add(
+                f"{workflow_where}.input.ci-status",
+                "`ci-status` is a non-empty list of CI Status results "
+                "(`red`, `green`, `pending`, `none`)",
+            )
+        elif any(entry not in CI_RESULTS for entry in raw_ci):
+            problems.add(
+                f"{workflow_where}.input.ci-status",
+                "`ci-status` entries are `red`, `green`, `pending` or `none`",
+            )
+        elif input_type is not None and input_type != "pull-request":
+            problems.add(
+                f"{workflow_where}.input.ci-status",
+                "`ci-status` applies only to pull-request inputs",
+            )
+        else:
+            ci_status = tuple(raw_ci)
     if not isinstance(input_type, str):
         input_type = None
     if input_type is None or label is None:
@@ -138,6 +162,7 @@ def validate_input(
         drafts=drafts,
         skip_open_agent_pr=skip,
         relay_label=relay_label,
+        ci_status=ci_status,
     )
 
 def validate_ceiling(

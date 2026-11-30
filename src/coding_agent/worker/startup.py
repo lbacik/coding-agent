@@ -1091,6 +1091,24 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
             "github-checks",
             f"could not resolve the repository owner: {exc}",
         )
+    try:
+        from coding_agent.runtime.ci_status import config_uses_ci_status
+
+        if config_uses_ci_status(state.cfg):
+            from coding_agent.inputs import github as _github_adapter
+
+            _github_adapter.probe_ci_status_permissions(
+                owner=state.owner,
+                repo=state.repo,
+                token=state.token,
+                base_branch=state.cfg.target.base_branch,
+            )
+    except StartupRefused:
+        raise
+    except StartupCheckFailed as exc:
+        raise StartupRefused("github-checks", f"CI Status permission probe failed: {exc}")
+    except Exception:
+        pass
     _log_startup_phase_ok("github-checks")
 
 
@@ -1401,6 +1419,10 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         require_any=tuple(state.selected.input.require_any),
         exclude=tuple(state.selected.input.exclude),
         drafts=state.selected.input.drafts or "exclude",
+        ci_status=tuple(state.selected.input.ci_status)
+        if state.selected.input.ci_status is not None
+        else None,
+        ci_exclude=tuple(state.selected.ci_exclude),
         skip_open_agent_pr=bool(state.selected.input.skip_open_agent_pr),
         base_branch=state.cfg.target.base_branch,
         agent_login=state.identity.login,
