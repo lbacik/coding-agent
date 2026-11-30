@@ -141,6 +141,8 @@ class LedgerContext:
                         resolved_outcome = out
                     if resolved_reason is None:
                         resolved_reason = rsn
+            from coding_agent.operator.events import ContractEventScope as _Scope
+
             record = attempt_archives.emit_attempt_event(
                 self.connection,
                 archive_dir=archive,
@@ -148,10 +150,12 @@ class LedgerContext:
                 event_type=event_type,
                 text=text,
                 registry=self.registry,
-                phase=resolved_phase,
-                issue=issue,
-                outcome=resolved_outcome,
-                reason=resolved_reason,
+                scope=_Scope(
+                    phase=resolved_phase,
+                    issue=issue,
+                    outcome=resolved_outcome,
+                    reason=resolved_reason,
+                ),
             )
             self.connection.commit()
             try:

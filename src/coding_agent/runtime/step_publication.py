@@ -53,6 +53,10 @@ from coding_agent.inputs.port import (
 from coding_agent.inputs.profile import GITHUB_PROFILE
 from coding_agent.ledger.protocols import PublicationLedger, PublishingOperationLedger
 from coding_agent.runtime.effects.driver import (
+    EffectGuards,
+    EffectIdentity,
+    EffectPayload,
+    EffectPorts,
     Failed,
     Landed,
     NotPerformed,
@@ -83,6 +87,47 @@ from coding_agent.runtime.step_operations import (
 )
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
 from coding_agent.workflow.schema import DEFAULT_AUTO_MERGE_METHOD, WorkflowStep
+
+
+@dataclass(frozen=True)
+class PublicationContext:
+    """The inputs shared by the three publication operations (§10.5-§10.7)."""
+
+    attempt_id: str
+    workflow_id: str
+    input_number: int
+    config_digest: str
+    inputs: InputPort
+    code_host: CodeHostPort
+    with_body: str | None = None
+    with_requires: tuple[tuple[str, str], ...] = ()
+    validation_registry: ValidationRegistry | None = None
+    tree_id: str | None = None
+    gate: GateChecker | None = None
+    claim_active: bool = True
+    ledger: PublicationLedger | None = None
+    step_id: str = "publication"
+    seq: int = 1
+    input_type: InputType | None = None
+
+
+@dataclass(frozen=True)
+class PullRequestBranches:
+    """The branches and Base Revision a pull request is opened from."""
+
+    attempt_branch: str
+    base_branch: str
+    base_revision: str
+
+
+@dataclass(frozen=True)
+class ClaimedRevision:
+    """The Claim-pinned handoff coordinates for an inherited pull request."""
+
+    claimed_work_commit: str | None = None
+    claimed_ref: str | None = None
+    claimed_base_revision: str | None = None
+
 
 PUBLISHING_OPERATIONS = STEP_EFFECT_OPERATIONS
 """The S7b publishing operations this slice executes for real (§10.5–§10.9)."""
@@ -632,29 +677,34 @@ def run_enable_auto_merge(
         return None
 
     outcome = drive_effect(
-        inputs=inputs,
-        code_host=code_host,
-        ledger=ledger,
-        attempt_id=attempt_id,
-        step_id=step_id,
-        seq=seq,
-        ordinal=0,
-        number=input_number,
-        input_type="issue",
-        module=ENABLE_AUTO_MERGE,
-        target=AutoMergeTarget(
-            pull_number=pull_number,
-            merge_method=method,
-            revision=revision,
-            head_branch=attempt_branch,
+        identity=EffectIdentity(
+            attempt_id=attempt_id,
+            step_id=step_id,
+            seq=seq,
+            ordinal=0,
+            number=input_number,
+            input_type="issue",
         ),
-        body=f"enable-auto-merge {attempt_id}: {method} on pull request #{pull_number}",
-        intent_payload=(
-            f"enable-auto-merge {attempt_id}: {method} "
-            f"on pull request #{pull_number} at {revision}"
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=ENABLE_AUTO_MERGE,
+            target=AutoMergeTarget(
+                pull_number=pull_number,
+                merge_method=method,
+                revision=revision,
+                head_branch=attempt_branch,
+            ),
+            body=(
+                f"enable-auto-merge {attempt_id}: {method} "
+                f"on pull request #{pull_number}"
+            ),
+            intent_payload=(
+                f"enable-auto-merge {attempt_id}: {method} "
+                f"on pull request #{pull_number} at {revision}"
+            ),
+            record_intent=True,
         ),
-        record_intent=True,
-        recheck=_recheck,
+        guards=EffectGuards(recheck=_recheck),
     )
     if isinstance(outcome, (Landed, Performed)):
         pull: InputPullRequest | None = outcome.effect
@@ -753,30 +803,12 @@ def _check_gate(
 
 def run_open_pull_request(
     *,
+    context: PublicationContext,
     git: AttemptWorkspaceGit,
-    attempt_id: str,
-    workflow_id: str,
-    input_number: int,
     issue_title: str,
-    attempt_branch: str,
-    base_branch: str,
-    base_revision: str,
-    config_digest: str,
-    with_body: str | None,
+    branches: PullRequestBranches,
+    claimed: ClaimedRevision | None = None,
     draft: bool = False,
-    with_requires: tuple[tuple[str, str], ...] = (),
-    validation_registry: ValidationRegistry | None = None,
-    tree_id: str | None = None,
-    gate: GateChecker | None = None,
-    claim_active: bool = True,
-    inputs: InputPort,
-    code_host: CodeHostPort,
-    ledger: PublicationLedger | None = None,
-    step_id: str = "open-pull-request",
-    seq: int = 1,
-    claimed_work_commit: str | None = None,
-    claimed_ref: str | None = None,
-    claimed_base_revision: str | None = None,
 ) -> OpenPullRequestOutcome:
     """Open a pull request from the pushed revision (§10.5).
 
@@ -811,6 +843,28 @@ def run_open_pull_request(
     but does not eliminate the check-to-create race between the final
     re-verification and the write.
     """
+    attempt_id = context.attempt_id
+    workflow_id = context.workflow_id
+    input_number = context.input_number
+    config_digest = context.config_digest
+    with_body = context.with_body
+    with_requires = context.with_requires
+    validation_registry = context.validation_registry
+    tree_id = context.tree_id
+    gate = context.gate
+    claim_active = context.claim_active
+    inputs = context.inputs
+    code_host = context.code_host
+    ledger = context.ledger
+    step_id = context.step_id
+    seq = context.seq
+    attempt_branch = branches.attempt_branch
+    base_branch = branches.base_branch
+    base_revision = branches.base_revision
+    active_claimed = claimed if claimed is not None else ClaimedRevision()
+    claimed_work_commit = active_claimed.claimed_work_commit
+    claimed_ref = active_claimed.claimed_ref
+    claimed_base_revision = active_claimed.claimed_base_revision
     tree = tree_id if tree_id is not None else tree_identity(git.workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
     if with_requires and not registry.holds(with_requires, tree):
@@ -993,31 +1047,36 @@ def run_open_pull_request(
         return None
 
     outcome = drive_effect(
-        inputs=inputs,
-        code_host=code_host,
-        ledger=ledger,
-        attempt_id=attempt_id,
-        step_id=step_id,
-        seq=seq,
-        ordinal=0,
-        number=input_number,
-        input_type="issue",
-        module=OPEN_PULL_REQUEST,
-        target=PullRequestTarget(
-            head_branch=head_branch,
-            base_branch=base_branch,
-            title=title,
-            draft=draft,
-            revision=revision,
-            claimed_ref=claimed_ref or "",
-            claimed_work_commit=claimed_work_commit or "",
-            claimed_base_revision=claimed_base_revision or "",
-            inherited=inherited,
+        identity=EffectIdentity(
+            attempt_id=attempt_id,
+            step_id=step_id,
+            seq=seq,
+            ordinal=0,
+            number=input_number,
+            input_type="issue",
         ),
-        body=body,
-        intent_payload=f"open-pull-request {attempt_id}: {title} from {revision}\n{body}",
-        record_intent=True,
-        recheck=_recheck,
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=OPEN_PULL_REQUEST,
+            target=PullRequestTarget(
+                head_branch=head_branch,
+                base_branch=base_branch,
+                title=title,
+                draft=draft,
+                revision=revision,
+                claimed_ref=claimed_ref or "",
+                claimed_work_commit=claimed_work_commit or "",
+                claimed_base_revision=claimed_base_revision or "",
+                inherited=inherited,
+            ),
+            body=body,
+            intent_payload=(
+                f"open-pull-request {attempt_id}: {title} "
+                f"from {revision}\n{body}"
+            ),
+            record_intent=True,
+        ),
+        guards=EffectGuards(recheck=_recheck),
     )
     if isinstance(outcome, (Landed, Performed)):
         pull: InputPullRequest = outcome.effect
@@ -1103,23 +1162,9 @@ def run_open_pull_request(
 
 def run_publish_review(
     *,
+    context: PublicationContext,
     workspace: Path,
-    attempt_id: str,
-    workflow_id: str,
-    input_number: int,
     expected_head: str | None,
-    config_digest: str,
-    with_body: str | None,
-    with_requires: tuple[tuple[str, str], ...] = (),
-    validation_registry: ValidationRegistry | None = None,
-    tree_id: str | None = None,
-    gate: GateChecker | None = None,
-    claim_active: bool = True,
-    inputs: InputPort,
-    code_host: CodeHostPort,
-    ledger: PublicationLedger | None = None,
-    step_id: str = "publish-review",
-    seq: int = 1,
 ) -> PublishReviewOutcome:
     """Publish a review through the GitHub review API (§10.6).
 
@@ -1132,6 +1177,21 @@ def run_publish_review(
     Every attempted write records its Effect Intent before the write and its
     Receipt — or its ``not-performed`` settlement — after it (§14.1).
     """
+    attempt_id = context.attempt_id
+    workflow_id = context.workflow_id
+    input_number = context.input_number
+    config_digest = context.config_digest
+    with_body = context.with_body
+    with_requires = context.with_requires
+    validation_registry = context.validation_registry
+    tree_id = context.tree_id
+    gate = context.gate
+    claim_active = context.claim_active
+    inputs = context.inputs
+    code_host = context.code_host
+    ledger = context.ledger
+    step_id = context.step_id
+    seq = context.seq
     tree = tree_id if tree_id is not None else tree_identity(workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
     if with_requires and not registry.holds(with_requires, tree):
@@ -1213,20 +1273,22 @@ def run_publish_review(
         max_body_chars=code_host.profile.max_body_chars,
     )
     outcome = drive_effect(
-        inputs=inputs,
-        code_host=code_host,
-        ledger=ledger,
-        attempt_id=attempt_id,
-        step_id=step_id,
-        seq=seq,
-        ordinal=0,
-        number=input_number,
-        input_type="pull-request",
-        module=PUBLISH_REVIEW,
-        target=ReviewTarget(input_number=input_number, commit_id=head),
-        body=body,
-        intent_payload=f"publish-review {attempt_id}: review {head}\n{body}",
-        record_intent=True,
+        identity=EffectIdentity(
+            attempt_id=attempt_id,
+            step_id=step_id,
+            seq=seq,
+            ordinal=0,
+            number=input_number,
+            input_type="pull-request",
+        ),
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=PUBLISH_REVIEW,
+            target=ReviewTarget(input_number=input_number, commit_id=head),
+            body=body,
+            intent_payload=f"publish-review {attempt_id}: review {head}\n{body}",
+            record_intent=True,
+        ),
     )
     if isinstance(outcome, (Landed, Performed)):
         review: InputReview = outcome.effect
@@ -1311,23 +1373,8 @@ def run_publish_review(
 
 def run_post_comment(
     *,
+    context: PublicationContext,
     workspace: Path,
-    attempt_id: str,
-    workflow_id: str,
-    input_number: int,
-    input_type: InputType,
-    config_digest: str,
-    with_body: str | None,
-    with_requires: tuple[tuple[str, str], ...] = (),
-    validation_registry: ValidationRegistry | None = None,
-    tree_id: str | None = None,
-    gate: GateChecker | None = None,
-    claim_active: bool = True,
-    inputs: InputPort,
-    code_host: CodeHostPort,
-    ledger: PublicationLedger | None = None,
-    step_id: str = "post-comment",
-    seq: int = 1,
 ) -> PostCommentOutcome:
     """Post one comment on the input issue or pull request (§10.7).
 
@@ -1339,6 +1386,24 @@ def run_post_comment(
     Receipt after it (§14.1); an already-posted comment is found by key and
     never written twice.
     """
+    attempt_id = context.attempt_id
+    workflow_id = context.workflow_id
+    input_number = context.input_number
+    raw_input_type = context.input_type
+    assert raw_input_type is not None, "post-comment needs input_type in context"
+    input_type = raw_input_type
+    config_digest = context.config_digest
+    with_body = context.with_body
+    with_requires = context.with_requires
+    validation_registry = context.validation_registry
+    tree_id = context.tree_id
+    gate = context.gate
+    claim_active = context.claim_active
+    inputs = context.inputs
+    code_host = context.code_host
+    ledger = context.ledger
+    step_id = context.step_id
+    seq = context.seq
     tree = tree_id if tree_id is not None else tree_identity(workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
     if with_requires and not registry.holds(with_requires, tree):
@@ -1384,20 +1449,27 @@ def run_post_comment(
         max_body_chars=code_host.profile.max_body_chars,
     )
     outcome = drive_effect(
-        inputs=inputs,
-        code_host=code_host,
-        ledger=ledger,
-        attempt_id=attempt_id,
-        step_id=step_id,
-        seq=seq,
-        ordinal=0,
-        number=input_number,
-        input_type=input_type,
-        module=POST_COMMENT,
-        target=CommentTarget(input_number=input_number, input_type=input_type),
-        body=body,
-        intent_payload=f"post-comment {attempt_id}: comment on {input_type} {input_number}\n{body}",
-        record_intent=True,
+        identity=EffectIdentity(
+            attempt_id=attempt_id,
+            step_id=step_id,
+            seq=seq,
+            ordinal=0,
+            number=input_number,
+            input_type=input_type,
+        ),
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=POST_COMMENT,
+            target=CommentTarget(
+                input_number=input_number, input_type=input_type
+            ),
+            body=body,
+            intent_payload=(
+                f"post-comment {attempt_id}: comment on "
+                f"{input_type} {input_number}\n{body}"
+            ),
+            record_intent=True,
+        ),
     )
     if isinstance(outcome, (Landed, Performed)):
         comment: InputComment = outcome.effect
@@ -1527,29 +1599,35 @@ class PublishingOperationRunner:
     ) -> OperationExecution:
         """Run one ``open-pull-request`` step through its S7b executor."""
         outcome = run_open_pull_request(
+            context=PublicationContext(
+                attempt_id=attempt_id,
+                workflow_id=self.workflow_id,
+                input_number=self.local.input_number,
+                config_digest=self.config_digest,
+                inputs=self.tracker,
+                code_host=self.tracker,
+                with_body=with_body,
+                with_requires=step.with_requires,
+                validation_registry=self.local.validation_registry,
+                gate=self.local.gate,
+                claim_active=self.claim_active,
+                ledger=ledger,
+                step_id=step.id,
+                seq=seq,
+            ),
             git=self.local.git,
-            attempt_id=attempt_id,
-            workflow_id=self.workflow_id,
-            input_number=self.local.input_number,
             issue_title=self.issue_title,
-            attempt_branch=self.local.attempt_branch,
-            base_branch=self.base_branch,
-            base_revision=self.base_revision,
-            config_digest=self.config_digest,
-            with_body=with_body,
+            branches=PullRequestBranches(
+                attempt_branch=self.local.attempt_branch,
+                base_branch=self.base_branch,
+                base_revision=self.base_revision,
+            ),
+            claimed=ClaimedRevision(
+                claimed_work_commit=self.claimed_work_commit,
+                claimed_ref=self.claimed_ref,
+                claimed_base_revision=self.claimed_base_revision,
+            ),
             draft=bool(step.with_draft),
-            with_requires=step.with_requires,
-            validation_registry=self.local.validation_registry,
-            gate=self.local.gate,
-            claim_active=self.claim_active,
-            inputs=self.tracker,
-            code_host=self.tracker,
-            ledger=ledger,
-            step_id=step.id,
-            seq=seq,
-            claimed_work_commit=self.claimed_work_commit,
-            claimed_ref=self.claimed_ref,
-            claimed_base_revision=self.claimed_base_revision,
         )
         payload: dict[str, object] = {"result": outcome.result}
         if outcome.revision is not None:
@@ -1575,22 +1653,24 @@ class PublishingOperationRunner:
     ) -> OperationExecution:
         """Run one ``publish-review`` step through its S7b executor."""
         review_outcome = run_publish_review(
+            context=PublicationContext(
+                attempt_id=attempt_id,
+                workflow_id=self.workflow_id,
+                input_number=self.local.input_number,
+                config_digest=self.config_digest,
+                inputs=self.tracker,
+                code_host=self.tracker,
+                with_body=with_body,
+                with_requires=step.with_requires,
+                validation_registry=self.local.validation_registry,
+                gate=self.local.gate,
+                claim_active=self.claim_active,
+                ledger=ledger,
+                step_id=step.id,
+                seq=seq,
+            ),
             workspace=self.local.git.workspace,
-            attempt_id=attempt_id,
-            workflow_id=self.workflow_id,
-            input_number=self.local.input_number,
             expected_head=self.local.expected_head,
-            config_digest=self.config_digest,
-            with_body=with_body,
-            with_requires=step.with_requires,
-            validation_registry=self.local.validation_registry,
-            gate=self.local.gate,
-            claim_active=self.claim_active,
-            inputs=self.tracker,
-            code_host=self.tracker,
-            ledger=ledger,
-            step_id=step.id,
-            seq=seq,
         )
         review_payload: dict[str, object] = {"result": review_outcome.result}
         if review_outcome.head is not None:
@@ -1614,22 +1694,24 @@ class PublishingOperationRunner:
     ) -> OperationExecution:
         """Run one ``post-comment`` step through its S7b executor."""
         comment_outcome = run_post_comment(
+            context=PublicationContext(
+                attempt_id=attempt_id,
+                workflow_id=self.workflow_id,
+                input_number=self.local.input_number,
+                config_digest=self.config_digest,
+                inputs=self.tracker,
+                code_host=self.tracker,
+                with_body=with_body,
+                with_requires=step.with_requires,
+                validation_registry=self.local.validation_registry,
+                gate=self.local.gate,
+                claim_active=self.claim_active,
+                ledger=ledger,
+                step_id=step.id,
+                seq=seq,
+                input_type=cast(InputType, self.local.input_type),
+            ),
             workspace=self.local.git.workspace,
-            attempt_id=attempt_id,
-            workflow_id=self.workflow_id,
-            input_number=self.local.input_number,
-            input_type=cast(InputType, self.local.input_type),
-            config_digest=self.config_digest,
-            with_body=with_body,
-            with_requires=step.with_requires,
-            validation_registry=self.local.validation_registry,
-            gate=self.local.gate,
-            claim_active=self.claim_active,
-            inputs=self.tracker,
-            code_host=self.tracker,
-            ledger=ledger,
-            step_id=step.id,
-            seq=seq,
         )
         comment_payload: dict[str, object] = {"result": comment_outcome.result}
         if comment_outcome.comment_id is not None:

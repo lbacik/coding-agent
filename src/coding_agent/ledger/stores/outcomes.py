@@ -167,6 +167,8 @@ class OutcomeStore:
             )
             halt_record: dict[str, object] | None = None
             try:
+                from coding_agent.operator.events import ContractEventScope as _Scope
+
                 halt_record = dict(
                     emit_contract_event(
                         self._ctx.connection,
@@ -175,7 +177,7 @@ class OutcomeStore:
                         text=f"halted {reason}: {redacted}",
                         registry=self._ctx.registry,
                         level=LEVEL_ERROR,
-                        reason=reason,
+                        scope=_Scope(reason=reason),
                     )
                 )
             except Exception:

@@ -484,7 +484,12 @@ def test_two_members_share_the_last_tool_call_unit(
 
 def test_run_subagent_counts_unknown_calls_not_the_report() -> None:
     """Direct ``run_subagent`` bills unknown names; the exit stays free."""
-    from coding_agent.runtime.graph.subagent import run_subagent
+    from coding_agent.runtime.graph.subagent import (
+        SubagentCallbacks,
+        SubagentResources,
+        SubagentTask,
+        run_subagent,
+    )
 
     charged: list[int] = []
 
@@ -514,11 +519,17 @@ def test_run_subagent_counts_unknown_calls_not_the_report() -> None:
     )
     result = run_subagent(
         model,
-        description="review the change",
-        instructions="review the change",
-        call_id="call-1",
-        workspace=Path("/tmp"),
-        charge_tool_calls=_charge,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(
+            workspace=Path("/tmp"),
+        ),
+        callbacks=SubagentCallbacks(
+            charge_tool_calls=_charge,
+        ),
     )
     assert result.status == "reported"
     assert charged == [1]
@@ -528,7 +539,12 @@ def test_run_subagent_counts_unknown_calls_not_the_report() -> None:
 
 def test_run_subagent_crossing_batch_runs_nothing() -> None:
     """Direct ``run_subagent`` ends ``ceiling`` with no tool executed."""
-    from coding_agent.runtime.graph.subagent import run_subagent
+    from coding_agent.runtime.graph.subagent import (
+        SubagentCallbacks,
+        SubagentResources,
+        SubagentTask,
+        run_subagent,
+    )
     from coding_agent.runtime.step_limits import LimitFact
 
     crossing = LimitFact(
@@ -566,11 +582,17 @@ def test_run_subagent_crossing_batch_runs_nothing() -> None:
     )
     result = run_subagent(
         model,
-        description="review the change",
-        instructions="review the change",
-        call_id="call-1",
-        workspace=Path("/tmp"),
-        charge_tool_calls=_charge,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(
+            workspace=Path("/tmp"),
+        ),
+        callbacks=SubagentCallbacks(
+            charge_tool_calls=_charge,
+        ),
     )
     assert result.status == "no-report"
     assert result.reason == "ceiling"

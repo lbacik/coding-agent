@@ -10,6 +10,7 @@ credential-free form).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,14 @@ from coding_agent.runtime.git import (
     is_ancestor,
     remote_ref_sha,
 )
-from coding_agent.runtime.graph.agent_step import AgentStepDeps, StepAttemptFacts
+from coding_agent.runtime.graph.agent_step import (
+    AgentStepDeps,
+    StepAttemptFacts,
+    StepLimits,
+    StepModelAccess,
+    StepRecording,
+    StepWorkspace,
+)
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
 from coding_agent.runtime.graph.workflow_graph import (
     WorkflowResult,
@@ -129,35 +137,63 @@ def _live_gate(
     return gate
 
 
+@dataclass(frozen=True)
+class StepModelInputs:
+    """The raw model bundle an Attempt run wires through the Transcript."""
+
+    model: Any
+    pin: PinnedModel
+    activation_registry: ActivationRegistry
+    pins: Mapping[str, PinnedModel] | None = None
+    pin_prices: Mapping[str, TokenPrices] | None = None
+    pin_models: Mapping[str, Any] | None = None
+    model_id: str = ""
+
+
+@dataclass(frozen=True)
+class StepWorkspaceInputs:
+    """Where the Attempt works: paths, branches, profile and evidence."""
+
+    workspace_path: Path
+    tree_id: str
+    attempt_branch: str | None
+    profile: ProjectProfile | None
+    command_runner: CommandRunner
+    evidence_dir: Path
+    archive_dir: Path | None
+    profile_source: str = "target-repository"
+    profile_error: str | None = None
+
+
+@dataclass(frozen=True)
+class StepLimitsInputs:
+    """What bounds the Attempt: meters, prices and the context policy."""
+
+    budgets: AttemptBudgets
+    prices: TokenPrices
+    output_cap: int
+    context_window: ContextWindowConfig | None
+
+
+@dataclass(frozen=True)
+class StepRecordingInputs:
+    """What the Attempt records: prompts, ledger, redactions and hooks."""
+
+    prompt_texts: Mapping[str, str]
+    ledger: RunLedger
+    redactions: Redactable
+    on_activity: Callable[[], None] | None = None
+    handoff_note: str | None = None
+
+
 def build_agent_step_deps(
     *,
     attempt: StepAttemptFacts,
-    model: Any,
-    workspace_path: Path,
-    tree_id: str,
-    activation_registry: ActivationRegistry,
-    prompt_texts: Mapping[str, str],
-    ledger: RunLedger,
-    budgets: AttemptBudgets,
-    prices: TokenPrices,
-    output_cap: int,
-    context_window: ContextWindowConfig | None,
-    pin: PinnedModel,
-    redactions: Redactable,
-    attempt_branch: str | None,
-    profile: ProjectProfile | None,
-    command_runner: CommandRunner,
-    evidence_dir: Path,
+    models: StepModelInputs,
+    workspace: StepWorkspaceInputs,
+    limits: StepLimitsInputs,
+    recording: StepRecordingInputs,
     transcript: TranscriptWriter,
-    archive_dir: Path | None,
-    on_activity: Callable[[], None] | None = None,
-    profile_source: str = "target-repository",
-    profile_error: str | None = None,
-    handoff_note: str | None = None,
-    pins: Mapping[str, PinnedModel] | None = None,
-    pin_prices: Mapping[str, TokenPrices] | None = None,
-    pin_models: Mapping[str, Any] | None = None,
-    model_id: str = "",
 ) -> AgentStepDeps:
     """Build every agent Step Execution's deps exactly as the Attempt run does.
 
@@ -169,43 +205,59 @@ def build_agent_step_deps(
     the ledger pin id where an Advisor uses the Pinned Model (§9).
     """
     wrapped_pin_models: dict[str, Any] = {}
-    for pin_key, pin_model in (pin_models or {}).items():
+    for pin_key, pin_model in (models.pin_models or {}).items():
         if isinstance(pin_model, TranscriptModel):
             wrapped_pin_models[pin_key] = pin_model
         else:
             wrapped_pin_models[pin_key] = TranscriptModel(pin_model, transcript)
-    deps = AgentStepDeps(
-        attempt=attempt,
-        model=TranscriptModel(model, transcript),
-        workspace=workspace_path,
-        tree_id=tree_id,
-        activation_registry=activation_registry,
-        prompt_texts=dict(prompt_texts),
-        ledger=ledger,
-        budgets=budgets,
-        prices=prices,
-        output_cap=output_cap,
-        context_window=context_window,
-        pin=pin,
-        is_gateway=pin.is_gateway,
-        redactions=redactions,
-        attempt_branch=attempt_branch,
-        profile=profile,
-        profile_source=profile_source,
-        profile_error=profile_error,
-        runner=command_runner,
-        evidence_dir=evidence_dir,
-        on_activity=on_activity,
-        pins=dict(pins) if pins is not None else {},
-        pin_prices=dict(pin_prices) if pin_prices is not None else {},
+    model_access = StepModelAccess(
+        model=TranscriptModel(models.model, transcript),
+        pin=models.pin,
+        activation_registry=models.activation_registry,
+        pins=dict(models.pins) if models.pins is not None else {},
+        pin_prices=(
+            dict(models.pin_prices) if models.pin_prices is not None else {}
+        ),
         pin_models=wrapped_pin_models,
-        model_id=model_id,
+        model_id=models.model_id,
     )
-    deps.archive_dir = archive_dir
-    deps.handoff_note = handoff_note
+    step_limits = StepLimits(
+        budgets=limits.budgets,
+        prices=limits.prices,
+        output_cap=limits.output_cap,
+        context_window=limits.context_window,
+        is_gateway=models.pin.is_gateway,
+    )
+    step_workspace = StepWorkspace(
+        attempt=attempt,
+        workspace=workspace.workspace_path,
+        tree_id=workspace.tree_id,
+        runner=workspace.command_runner,
+        evidence_dir=workspace.evidence_dir,
+        profile=workspace.profile,
+        attempt_branch=workspace.attempt_branch,
+        profile_source=workspace.profile_source,
+        profile_error=workspace.profile_error,
+        archive_dir=workspace.archive_dir,
+    )
+    step_recording = StepRecording(
+        ledger=recording.ledger,
+        prompt_texts=dict(recording.prompt_texts),
+        redactions=recording.redactions,
+        on_activity=recording.on_activity,
+        handoff_note=recording.handoff_note,
+    )
+    deps = AgentStepDeps(
+        model_access=model_access,
+        limits=step_limits,
+        workspace_git=step_workspace,
+        recording=step_recording,
+    )
     from coding_agent.runtime.graph.agent_model_request import wire_meter_to_ledger
 
-    wire_meter_to_ledger(budgets, ledger, attempt_id=attempt.attempt_id)
+    wire_meter_to_ledger(
+        limits.budgets, recording.ledger, attempt_id=attempt.attempt_id
+    )
     return deps
 
 
@@ -462,32 +514,40 @@ def run_attempt(
         phase_hook = live.set_phase if live is not None else None
         deps = build_agent_step_deps(
             attempt=facts,
-            model=ready.model,
-            workspace_path=workspace.path,
-            tree_id=tree_identity(workspace.path),
-            activation_registry=ready.activation_registry,
-            prompt_texts=ready.prompt_texts,
-            ledger=ready.ledger,
-            budgets=attempt_budgets,
-            prices=ready.price,
-            output_cap=ready.output_cap,
-            context_window=ready.context_window,
-            pin=ready.pin,
-            redactions=registry,
-            attempt_branch=working_branch,
-            profile=profile,
-            command_runner=ready.command_runner,
-            evidence_dir=evidence_dir,
+            models=StepModelInputs(
+                model=ready.model,
+                pin=ready.pin,
+                activation_registry=ready.activation_registry,
+                pins=ready.pins,
+                pin_prices=ready.pin_prices,
+                pin_models=ready.pin_models,
+                model_id=ready.model_decl.id,
+            ),
+            workspace=StepWorkspaceInputs(
+                workspace_path=workspace.path,
+                tree_id=tree_identity(workspace.path),
+                attempt_branch=working_branch,
+                profile=profile,
+                command_runner=ready.command_runner,
+                evidence_dir=evidence_dir,
+                archive_dir=archive_dir,
+                profile_source=profile_source,
+                profile_error=profile_error,
+            ),
+            limits=StepLimitsInputs(
+                budgets=attempt_budgets,
+                prices=ready.price,
+                output_cap=ready.output_cap,
+                context_window=ready.context_window,
+            ),
+            recording=StepRecordingInputs(
+                prompt_texts=ready.prompt_texts,
+                ledger=ready.ledger,
+                redactions=registry,
+                on_activity=(live.touch if live is not None else None),
+                handoff_note=continuation_note,
+            ),
             transcript=transcript,
-            archive_dir=archive_dir,
-            on_activity=(live.touch if live is not None else None),
-            profile_source=profile_source,
-            profile_error=profile_error,
-            handoff_note=continuation_note,
-            pins=ready.pins,
-            pin_prices=ready.pin_prices,
-            pin_models=ready.pin_models,
-            model_id=ready.model_decl.id,
         )
         # The provenance footer carries the Attempt's own Effective
         # Configuration digest, stored in the Run Ledger at Claim

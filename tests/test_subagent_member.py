@@ -271,9 +271,9 @@ def _run_member(
     script: list[AIMessage],
 ) -> Any:
     """Admit one member and run it to its ending through the single entry."""
-    member = SubagentMember.admit(deps, step, 1, "s1", "look", "read files", record_event)
+    member = SubagentMember.admit(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, 1, "s1", "look", "read files", record_event)
     assert member.early_outcome is None
-    return member.run(deps, step, record_event, request_model=_scripted_request(script))
+    return member.run(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, record_event, request_model=_scripted_request(script))
 
 
 def _payload_of(event: dict[str, object]) -> dict[str, object]:
@@ -477,9 +477,9 @@ def test_member_discarded_in_flight_response_stays_metered(
     )
     events, record_event = _events()
 
-    member = SubagentMember.admit(deps, step, 1, "s1", "look", "read files", record_event)
+    member = SubagentMember.admit(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, 1, "s1", "look", "read files", record_event)
     assert member.early_outcome is None
-    outcome = member.run(deps, step, record_event)
+    outcome = member.run(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, record_event)
 
     assert outcome.ok is False
     assert outcome.report is None
@@ -961,10 +961,10 @@ def test_member_pin_violation_ends_with_no_report_and_reraises(
     deps = _member_deps(model, workspace, tmp_path, ledger, budgets)
     events, record_event = _events()
 
-    member = SubagentMember.admit(deps, step, 1, "s1", "look", "read files", record_event)
+    member = SubagentMember.admit(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, 1, "s1", "look", "read files", record_event)
     assert member.early_outcome is None
     with pytest.raises(PinViolation):
-        member.run(deps, step, record_event)
+        member.run(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, record_event)
 
     payload = _ended(events)
     assert payload["reported"] is False
@@ -1000,8 +1000,8 @@ def test_member_run_without_request_model_uses_shared_lifecycle(
     deps = _member_deps(model, workspace, tmp_path, ledger, budgets)
     events, record_event = _events()
 
-    member = SubagentMember.admit(deps, step, 1, "s1", "look", "read files", record_event)
-    outcome = member.run(deps, step, record_event)
+    member = SubagentMember.admit(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, 1, "s1", "look", "read files", record_event)
+    outcome = member.run(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, record_event)
 
     assert outcome.ok is True
     assert outcome.report == "findings"

@@ -755,31 +755,66 @@ def _direct_request(
     return response
 
 
+@dataclass(frozen=True)
+class SubagentTask:
+    """What the Sub-agent is asked to do: identity and framing."""
+
+    description: str
+    instructions: str
+    call_id: str
+    opening_text: str | None = None
+    report_tool_name: str = REPORT_SUBAGENT_TOOL
+    tool_set: tuple[BaseTool, ...] | None = None
+    shared_record: SubagentRecord | None = None
+    context_state: ConversationContextState | None = None
+
+
+@dataclass(frozen=True)
+class SubagentResources:
+    """Where the Sub-agent works: workspace, store, redactions and pricing."""
+
+    workspace: Path
+    artifact_store: ArtifactStore | None = None
+    redactions: Redactable = None
+    price: TokenPrices | None = None
+    is_gateway: bool = False
+
+
+@dataclass(frozen=True)
+class SubagentLimits:
+    """The bounds in force for one Sub-agent run."""
+
+    result_cap_limit: int = DEFAULT_RESULT_CAP_LIMIT
+    context_window: ContextWindowConfig | None = None
+    max_rounds: int = MAX_SUBAGENT_ROUNDS
+
+
+@dataclass(frozen=True)
+class SubagentCallbacks:
+    """The caller's live hooks a Sub-agent run observes."""
+
+    on_response: Callable[[BaseMessage], None] | None = None
+    is_stopped: Callable[[], bool] | None = None
+    charge_tool_calls: SubagentToolCharge | None = None
+    request_model: SubagentModelRequest | None = None
+
+
+@dataclass(frozen=True)
+class SubagentBase:
+    """The revisions the Sub-agent reads the change against."""
+
+    base_revision: str | None = None
+    base_tip: str | None = None
+
+
 def run_subagent(
     model: InvokableToolModel,
     *,
-    description: str,
-    instructions: str,
-    call_id: str,
-    workspace: Path,
-    artifact_store: ArtifactStore | None = None,
-    result_cap_limit: int = DEFAULT_RESULT_CAP_LIMIT,
-    redactions: Redactable = None,
-    price: TokenPrices | None = None,
-    base_revision: str | None = None,
-    base_tip: str | None = None,
-    is_gateway: bool = False,
-    on_response: Callable[[BaseMessage], None] | None = None,
-    is_stopped: Callable[[], bool] | None = None,
-    context_window: ContextWindowConfig | None = None,
-    request_model: SubagentModelRequest | None = None,
-    charge_tool_calls: SubagentToolCharge | None = None,
-    context_state: ConversationContextState | None = None,
-    report_tool_name: str = REPORT_SUBAGENT_TOOL,
-    opening_text: str | None = None,
-    tool_set: tuple[BaseTool, ...] | None = None,
-    shared_record: SubagentRecord | None = None,
-    max_rounds: int = MAX_SUBAGENT_ROUNDS,
+    task: SubagentTask,
+    resources: SubagentResources,
+    limits: SubagentLimits | None = None,
+    callbacks: SubagentCallbacks | None = None,
+    base: SubagentBase | None = None,
 ) -> SubagentResult:
     """Run one Sub-agent conversation to its report (contract §8, §11).
 
@@ -855,9 +890,34 @@ def run_subagent(
     Advisor runner passes its own worker-authored opening as ``opening_text``,
     its own read-only tool set (ending in its own report tool) as
     ``tool_set``, the record that report tool shares as ``shared_record``,
-    and that tool's name as ``report_tool_name``. Defaults preserve the
+    and that tool\'s name as ``report_tool_name``. Defaults preserve the
     Sub-agent shape exactly.
     """
+    active_limits = limits if limits is not None else SubagentLimits()
+    active_callbacks = callbacks if callbacks is not None else SubagentCallbacks()
+    active_base = base if base is not None else SubagentBase()
+    description = task.description
+    instructions = task.instructions
+    call_id = task.call_id
+    opening_text = task.opening_text
+    report_tool_name = task.report_tool_name
+    tool_set = task.tool_set
+    shared_record = task.shared_record
+    context_state = task.context_state
+    workspace = resources.workspace
+    artifact_store = resources.artifact_store
+    redactions = resources.redactions
+    price = resources.price
+    is_gateway = resources.is_gateway
+    result_cap_limit = active_limits.result_cap_limit
+    context_window = active_limits.context_window
+    max_rounds = active_limits.max_rounds
+    on_response = active_callbacks.on_response
+    is_stopped = active_callbacks.is_stopped
+    charge_tool_calls = active_callbacks.charge_tool_calls
+    request_model = active_callbacks.request_model
+    base_revision = active_base.base_revision
+    base_tip = active_base.base_tip
     state = context_state if context_state is not None else ConversationContextState()
     """This conversation's anchoring state: a Sub-agent anchors on its own responses only."""
 

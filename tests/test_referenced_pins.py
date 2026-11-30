@@ -345,7 +345,6 @@ def test_request_on_second_pin_holds_and_settles_at_its_prices(
     monkeypatch.setattr(deps.budgets, "admit_request", _spy)
     messages: list[BaseMessage] = [HumanMessage(content="hello")]
     result = run_model_request(
-        deps,
         witness,
         step.id,
         1,
@@ -353,7 +352,11 @@ def test_request_on_second_pin_holds_and_settles_at_its_prices(
         messages,
         [],
         request_pin=request_pin,
-    )
+    
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AIMessage)
     # The Admission hold priced the second pin: its cap, prices and kind.
@@ -416,7 +419,6 @@ def test_identity_matching_workflow_pin_but_not_conversation_pin_violates(
     messages: list[BaseMessage] = [HumanMessage(content="hello")]
     with pytest.raises(PinViolation):
         run_model_request(
-            deps,
             witness,
             step.id,
             1,
@@ -424,7 +426,11 @@ def test_identity_matching_workflow_pin_but_not_conversation_pin_violates(
             messages,
             [],
             request_pin=request_pin,
-        )
+        
+            model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
     # The existing reaction: the response is discarded and its usage charged.
     assert len(messages) == 1
     assert deps.budgets.attempt_totals().cost_usd > 0

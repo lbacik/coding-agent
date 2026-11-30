@@ -56,7 +56,13 @@ from coding_agent.provider.observed_identity import (
     PIN_VIOLATION_DETAIL,
     PIN_VIOLATION_REASON,
 )
-from coding_agent.runtime.effects.driver import Failed, drive_effect
+from coding_agent.runtime.effects.driver import (
+    EffectIdentity,
+    EffectPayload,
+    EffectPorts,
+    Failed,
+    drive_effect,
+)
 from coding_agent.runtime.effects.modules import TerminalCommentTarget
 from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.runtime.relay import (
@@ -777,20 +783,22 @@ def perform_terminal_writes(
             if _has_terminal_receipt(ledger, attempt_id, TERMINAL_COMMENT_ORDINAL):
                 continue
             outcome = drive_effect(
-                inputs=inputs,
-                code_host=code_host,
-                ledger=ledger,
-                attempt_id=attempt_id,
-                step_id=FINALISATION_STEP,
-                seq=FINALISATION_EXECUTION,
-                ordinal=TERMINAL_COMMENT_ORDINAL,
-                number=number,
-                input_type=input_type,
-                module=TERMINAL_COMMENT,
-                target=TerminalCommentTarget(),
-                body=comment_body,
-                intent_payload=comment_body,
-                record_intent=True,
+                identity=EffectIdentity(
+                    attempt_id=attempt_id,
+                    step_id=FINALISATION_STEP,
+                    seq=FINALISATION_EXECUTION,
+                    ordinal=TERMINAL_COMMENT_ORDINAL,
+                    number=number,
+                    input_type=input_type,
+                ),
+                ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+                payload=EffectPayload(
+                    module=TERMINAL_COMMENT,
+                    target=TerminalCommentTarget(),
+                    body=comment_body,
+                    intent_payload=comment_body,
+                    record_intent=True,
+                ),
             )
             if isinstance(outcome, Failed):
                 raise outcome.error

@@ -93,8 +93,13 @@ from coding_agent.runtime.graph.agent_model_request import (
     run_model_request,
 )
 from coding_agent.runtime.graph.subagent import (
+    SubagentBase,
+    SubagentCallbacks,
+    SubagentLimits,
     SubagentRecord,
+    SubagentResources,
     SubagentResult,
+    SubagentTask,
     run_subagent,
     validate_spawn_args,
 )
@@ -930,128 +935,270 @@ class ShutdownRequested(Exception):
         self.seq = seq
 
 
-@dataclass
-class AgentStepDeps:
-    """Everything one `agent` Step Execution needs besides the step (§9)."""
+@dataclass(frozen=True)
+class StepModelAccess:
+    """Who answers: the model, its pin and every referenced pin (§9.1)."""
 
-    attempt: StepAttemptFacts
     model: InvokableToolModel
-    workspace: Path
-    tree_id: str
     pin: PinnedModel
     """The Attempt's one Pinned Model the step loop asserts every response against (§9.1)."""
     activation_registry: ActivationRegistry
-    """The Worker's startup activation snapshot (§9.3).
+    """The Worker's startup activation snapshot (§9.3)."""
+    pins: Mapping[str, PinnedModel] = field(default_factory=dict)
+    """Every referenced pin, by pin id, in assertion order (§9.1)."""
+    pin_prices: Mapping[str, TokenPrices] = field(default_factory=dict)
+    """Every referenced pin's per-bucket prices, by pin id (§11.4)."""
+    pin_models: Mapping[str, Any] = field(default_factory=dict)
+    """Every referenced pin's built chat model, by pin id (§9.1)."""
+    model_id: str = ""
+    """The Workflow's configured `models` id, for the ledger pin id (§13.2)."""
 
-    Every activation — static instructions (keeping their position among
-    prompt instructions) and the on-demand tool — goes through the one
-    exact-name lookup and delivery on this registry, and the skill files are
-    never read again.
-    """
-    ledger: RunLedger
-    """The Run Ledger mirroring holds and per-execution usage (§13.2)."""
+
+@dataclass(frozen=True)
+class StepLimits:
+    """What bounds the step: meters, prices, caps and the context policy."""
+
     budgets: AttemptBudgets
     """The Attempt's live meter state: spend, holds and admission (§11)."""
     prices: TokenPrices
     """The settlement prices behind every response (§11.4)."""
     output_cap: int
     """The per-request output cap carried into every model call (§11)."""
-    profile: ProjectProfile | None
-    """The pinned Validation Contract binding the ``tests`` tools (§9.4).
+    context_window: ContextWindowConfig | None = None
+    """The step's Pinned Model context policy (§9.9)."""
+    max_parallel_subagents: int = 2
+    is_gateway: bool = False
+    """Whether the Attempt's pin reaches its model through a Model Gateway."""
+    advisor_tally: AdvisorCallTally = field(default_factory=AdvisorCallTally)
+    """Attempt-wide counter assigning call ids to Advisor calls (§9)."""
 
-    ``None`` where the Workflow needs no Validation Contract and none
-    could be pinned: no tool such a step holds binds against it, and the
-    ``shell`` tool runs in the workspace root instead of the contract's
-    working directory.
-    """
+
+@dataclass(frozen=True)
+class StepWorkspace:
+    """Where the step works: Attempt facts, tree, runner and profile."""
+
+    attempt: StepAttemptFacts
+    workspace: Path
+    tree_id: str
     runner: CommandRunner
     """The credential-free command runner behind ``shell`` and ``tests`` (§9.4)."""
     evidence_dir: Path
     """The per-Attempt evidence directory the ``tests`` tools record into (§9.5)."""
-    evidence: EvidenceStore = field(default_factory=EvidenceStore)
-    prompt_texts: Mapping[str, str] = field(default_factory=dict)
-    archive_dir: Path | None = None
-    artifact_store: ArtifactStore = field(default_factory=InMemoryArtifactStore)
-    context_window: ContextWindowConfig | None = None
-    """The step's Pinned Model context policy (§9.9).
-
-    The context-threshold end and the Pinned Prefix refusal compare the
-    next-request Conversation Context against ``usable_threshold`` — never
-    the raw ``threshold_tokens``, which the Effective Configuration and the
-    Status Snapshot keep reporting. ``None`` disables the guard (tests only).
-    """
-    max_parallel_subagents: int = 2
-    redactions: Redactable = None
-    changed_files: tuple[str, ...] = ()
+    profile: ProjectProfile | None = None
+    """The pinned Validation Contract binding the ``tests`` tools (§9.4)."""
     attempt_branch: str | None = None
-    is_gateway: bool = False
-    """Whether the Attempt's pin reaches its model through a Model Gateway.
+    changed_files: tuple[str, ...] = ()
+    profile_source: str = "target-repository"
+    """Where the pinned profile came from (§10.2, ADR 0030, ADR 0037)."""
+    profile_error: str | None = None
+    """Why no profile could be pinned, where ``profile_source`` is ``none``."""
+    archive_dir: Path | None = None
 
-    A gateway pin's settlement prices an unreported cache write's remainder
-    at max(input, cache-write) and records the ledger marker (§11.4);
-    direct pins settle at the plain input rate, unchanged.
-    """
+
+@dataclass(frozen=True)
+class StepRecording:
+    """Where the step records: ledger, artifacts, redactions and live hooks."""
+
+    ledger: RunLedger
+    """The Run Ledger mirroring holds and per-execution usage (§13.2)."""
+    evidence: EvidenceStore = field(default_factory=EvidenceStore)
+    artifact_store: ArtifactStore = field(default_factory=InMemoryArtifactStore)
+    prompt_texts: Mapping[str, str] = field(default_factory=dict)
+    redactions: Redactable = None
     on_activity: Callable[[], None] | None = None
-    """Best-effort activity hook, called once per settled model response.
-
-    The Worker binds the live view's ``touch`` here so ``status`` stays
-    fresh while the model works: every settled response — with usage
-    metadata or settled empty — moves ``last_activity_at`` without a
-    phase change. ``None`` where no live view observes the run.
-    """
-    handoff_note: str | None = None
-    """The Continuation's pinned handoff note, where this Attempt picks up (§8).
-
-    Pinned Attempt data for declaring steps: the exact bounded note from the
-    consumed Round Handoff offer. ``None`` on a fresh Attempt, where the
-    special ``round-handoff.note`` input reads as absent. It carries no
-    instruction authority.
-    """
+    """Best-effort activity hook, called once per settled model response."""
     is_stopped: Callable[[], bool] = field(
         default_factory=lambda: is_shutdown_requested
     )
-    """The stop-signal source the step loop and Sub-agents observe (§12).
+    """The stop-signal source the step loop and Sub-agents observe (§12)."""
+    handoff_note: str | None = None
+    """The Continuation's pinned handoff note, where this Attempt picks up (§8)."""
 
-    Defaults to the process-wide SIGTERM flag, so production observes a live
-    SIGTERM at every stop point without further wiring; tests inject a scripted
-    flag instead of touching global state. The loop raises
-    :class:`ShutdownRequested` once this reports the signal, and each
-    spawn-group member polls it as its single stop predicate.
-    """
-    pins: Mapping[str, PinnedModel] = field(default_factory=dict)
-    """Every referenced pin, by pin id, in assertion order (§9.1).
 
-    The Workflow's own pin plus each step's Advisor pin: an Advisor
-    conversation is asserted against (and priced at) its own pin.
-    Empty where the Workflow names no Advisor pin (tests only).
-    """
-    pin_prices: Mapping[str, TokenPrices] = field(default_factory=dict)
-    """Every referenced pin's per-bucket prices, by pin id (§11.4)."""
-    pin_models: Mapping[str, Any] = field(default_factory=dict)
-    """Every referenced pin's built chat model, by pin id (§9.1).
+@dataclass
+class AgentStepDeps:
+    """Everything one `agent` Step Execution needs besides the step (§9).
 
-    The Advisor runner forks the entry for its pin under the Advisor
-    conversation label; a missing entry falls back to the step's own
-    model (tests only).
+    Made of named groups: model access, limits and accounting, workspace
+    and Git, recording and events. Each consumer receives only the groups
+    it reads; the flat properties below keep existing readers working.
     """
-    model_id: str = ""
-    """The Workflow's configured `models` id, for the ledger pin id (§13.2).
 
-    Carried because :class:`PinnedModel` holds no config id: an Advisor
-    running on the Pinned Model records the Workflow's own id.
-    """
-    advisor_tally: AdvisorCallTally = field(default_factory=AdvisorCallTally)
-    """Attempt-wide counter assigning call ids to Advisor calls (§9).
+    model_access: StepModelAccess
+    limits: StepLimits
+    workspace_git: StepWorkspace
+    recording: StepRecording
 
-    Owned by the Attempt's deps (built once per Attempt run), so the
-    ``advisor_started`` / ``advisor_ended`` ledger events pair across Step
-    Executions and never collide with a Sub-agent's call ids.
-    """
-    profile_source: str = "target-repository"
-    """Where the pinned profile came from: ``target-repository``,
-    ``workflow-configuration`` or ``none`` (§10.2, ADR 0030, ADR 0037)."""
-    profile_error: str | None = None
-    """Why no profile could be pinned, where ``profile_source`` is ``none``."""
+    @property
+    def attempt(self) -> StepAttemptFacts:
+        return self.workspace_git.attempt
+
+    @property
+    def model(self) -> InvokableToolModel:
+        return self.model_access.model
+
+    @property
+    def workspace(self) -> Path:
+        return self.workspace_git.workspace
+
+    @property
+    def tree_id(self) -> str:
+        return self.workspace_git.tree_id
+
+    @property
+    def pin(self) -> PinnedModel:
+        return self.model_access.pin
+
+    @property
+    def activation_registry(self) -> ActivationRegistry:
+        return self.model_access.activation_registry
+
+    @property
+    def ledger(self) -> RunLedger:
+        return self.recording.ledger
+
+    @property
+    def budgets(self) -> AttemptBudgets:
+        return self.limits.budgets
+
+    @property
+    def prices(self) -> TokenPrices:
+        return self.limits.prices
+
+    @property
+    def output_cap(self) -> int:
+        return self.limits.output_cap
+
+    @property
+    def profile(self) -> ProjectProfile | None:
+        return self.workspace_git.profile
+
+    @property
+    def runner(self) -> CommandRunner:
+        return self.workspace_git.runner
+
+    @property
+    def evidence_dir(self) -> Path:
+        return self.workspace_git.evidence_dir
+
+    @property
+    def evidence(self) -> EvidenceStore:
+        return self.recording.evidence
+
+    @property
+    def prompt_texts(self) -> Mapping[str, str]:
+        return self.recording.prompt_texts
+
+    @prompt_texts.setter
+    def prompt_texts(self, value: Mapping[str, str]) -> None:
+        object.__setattr__(self.recording, "prompt_texts", value)
+
+    @property
+    def archive_dir(self) -> Path | None:
+        return self.workspace_git.archive_dir
+
+    @archive_dir.setter
+    def archive_dir(self, value: Path | None) -> None:
+        object.__setattr__(
+            self.workspace_git, "archive_dir", value
+        )
+
+    @property
+    def artifact_store(self) -> ArtifactStore:
+        return self.recording.artifact_store
+
+    @property
+    def context_window(self) -> ContextWindowConfig | None:
+        return self.limits.context_window
+
+    @context_window.setter
+    def context_window(self, value: ContextWindowConfig | None) -> None:
+        object.__setattr__(self.limits, "context_window", value)
+
+    @property
+    def max_parallel_subagents(self) -> int:
+        return self.limits.max_parallel_subagents
+
+    @property
+    def redactions(self) -> Redactable:
+        return self.recording.redactions
+
+    @property
+    def changed_files(self) -> tuple[str, ...]:
+        return self.workspace_git.changed_files
+
+    @property
+    def attempt_branch(self) -> str | None:
+        return self.workspace_git.attempt_branch
+
+    @property
+    def is_gateway(self) -> bool:
+        return self.limits.is_gateway
+
+    @property
+    def on_activity(self) -> Callable[[], None] | None:
+        return self.recording.on_activity
+
+    @property
+    def handoff_note(self) -> str | None:
+        return self.recording.handoff_note
+
+    @handoff_note.setter
+    def handoff_note(self, value: str | None) -> None:
+        object.__setattr__(self.recording, "handoff_note", value)
+
+    @property
+    def is_stopped(self) -> Callable[[], bool]:
+        return self.recording.is_stopped
+
+    @is_stopped.setter
+    def is_stopped(self, value: Callable[[], bool]) -> None:
+        object.__setattr__(self.recording, "is_stopped", value)
+
+    @property
+    def pins(self) -> Mapping[str, PinnedModel]:
+        return self.model_access.pins
+
+    @pins.setter
+    def pins(self, value: Mapping[str, PinnedModel]) -> None:
+        object.__setattr__(self.model_access, "pins", value)
+
+    @property
+    def pin_prices(self) -> Mapping[str, TokenPrices]:
+        return self.model_access.pin_prices
+
+    @pin_prices.setter
+    def pin_prices(self, value: Mapping[str, TokenPrices]) -> None:
+        object.__setattr__(self.model_access, "pin_prices", value)
+
+    @property
+    def pin_models(self) -> Mapping[str, Any]:
+        return self.model_access.pin_models
+
+    @pin_models.setter
+    def pin_models(self, value: Mapping[str, Any]) -> None:
+        object.__setattr__(self.model_access, "pin_models", value)
+
+    @property
+    def model_id(self) -> str:
+        return self.model_access.model_id
+
+    @model_id.setter
+    def model_id(self, value: str) -> None:
+        object.__setattr__(self.model_access, "model_id", value)
+
+    @property
+    def advisor_tally(self) -> AdvisorCallTally:
+        return self.limits.advisor_tally
+
+    @property
+    def profile_source(self) -> str:
+        return self.workspace_git.profile_source
+
+    @property
+    def profile_error(self) -> str | None:
+        return self.workspace_git.profile_error
+
 
 
 def compose_attempt_header(attempt: StepAttemptFacts) -> str:
@@ -1909,9 +2056,9 @@ def _threshold_outcome_for(
     """
     from coding_agent.runtime.context_budget import threshold_outcome
 
-    hard_usable = _hard_usable_for(step, deps)
+    hard_usable = _hard_usable_for(step, deps.limits)
     if hard_usable is not None:
-        soft_usable = _soft_usable_for(step, deps)
+        soft_usable = _soft_usable_for(step, deps.limits)
         outcome = threshold_outcome(
             context.value,
             hard_usable=hard_usable,
@@ -2211,7 +2358,6 @@ def _agent_step_request_model(
     if crossing is not None:
         return crossing
     request_result = request_model_response(
-        state.deps,
         state.tally,
         state.witness,
         state.step.id,
@@ -2219,6 +2365,10 @@ def _agent_step_request_model(
         state.bound_model,
         state.messages,
         state.tools,
+        model_access=state.deps.model_access,
+        limits=state.deps.limits,
+        attempt=state.deps.attempt,
+        recording=state.deps.recording,
         premeasured=next_context,
     )
     if isinstance(request_result, AgentStepOutcome):
@@ -2246,7 +2396,7 @@ def _agent_step_charge_calls(
         if str(call.get("name")) != REPORT_TOOL_NAME
     ]
     tool_fact = state.deps.budgets.note_tool_calls(state.step.id, len(billable))
-    _flush_attempt_usage(state.deps)
+    _flush_attempt_usage(state.deps.limits, state.deps.recording, state.deps.attempt)
     if tool_fact is not None:
         state.tally.tool_calls += len(calls)
         return state.tally.limit(
@@ -2686,7 +2836,7 @@ def _run_advisor_call(
     question_bytes = question.encode("utf-8")
     question_sha = hashlib.sha256(question_bytes).hexdigest()
     if advisor_decl.model is None:
-        request_pin = RequestPin.from_deps(deps)
+        request_pin = RequestPin.from_groups(deps.model_access, deps.limits)
         pin_id = deps.model_id
         base_model = deps.model
     else:
@@ -2806,13 +2956,16 @@ def _run_advisor_call(
         this_hold = first_hold
         first_hold = None
         return run_model_request(
-            deps,
             witness,
             step.id,
             seq,
             bound_model,
             request_messages,
             request_tools,
+            model_access=deps.model_access,
+            limits=deps.limits,
+            attempt=deps.attempt,
+            recording=deps.recording,
             first_hold=this_hold,
             record_main_context=False,
             origin="subagent",
@@ -2822,33 +2975,43 @@ def _run_advisor_call(
 
     def _charge_tool_calls(count: int) -> LimitFact | None:
         member_fact = deps.budgets.note_tool_calls(step.id, count, origin="subagent")
-        _flush_attempt_usage(deps)
+        _flush_attempt_usage(deps.limits, deps.recording, deps.attempt)
         return member_fact
 
     try:
         result = run_subagent(
             fork_advisor_conversation(base_model, call_id, question_sha),
-            description=preview,
-            instructions=question,
-            call_id=call_id,
-            workspace=deps.workspace,
-            artifact_store=deps.artifact_store,
-            redactions=deps.redactions,
-            base_revision=deps.attempt.base_revision,
-            base_tip=deps.attempt.base_tip,
-            price=request_pin.prices,
-            is_gateway=request_pin.is_gateway,
-            on_response=_note_response,
-            is_stopped=deps.is_stopped,
-            request_model=_request_model,
-            context_window=request_pin.context_window,
-            charge_tool_calls=_charge_tool_calls,
-            context_state=member_state,
-            report_tool_name=REPORT_ADVICE_TOOL,
-            opening_text=opening_text,
-            tool_set=tools,
-            shared_record=record,
-            max_rounds=request_pin.pin.max_rounds,
+            task=SubagentTask(
+                description=preview,
+                instructions=question,
+                call_id=call_id,
+                opening_text=opening_text,
+                report_tool_name=REPORT_ADVICE_TOOL,
+                tool_set=tools,
+                shared_record=record,
+                context_state=member_state,
+            ),
+            resources=SubagentResources(
+                workspace=deps.workspace,
+                artifact_store=deps.artifact_store,
+                redactions=deps.redactions,
+                price=request_pin.prices,
+                is_gateway=request_pin.is_gateway,
+            ),
+            limits=SubagentLimits(
+                context_window=request_pin.context_window,
+                max_rounds=request_pin.pin.max_rounds,
+            ),
+            callbacks=SubagentCallbacks(
+                on_response=_note_response,
+                is_stopped=deps.is_stopped,
+                charge_tool_calls=_charge_tool_calls,
+                request_model=_request_model,
+            ),
+            base=SubagentBase(
+                base_revision=deps.attempt.base_revision,
+                base_tip=deps.attempt.base_tip,
+            ),
         )
     except PinViolation as exc:
         # A pin-violating Advisor ends with no report (§9.1, §12): its own
@@ -2976,7 +3139,16 @@ def _run_spawn_group(
     """
     members = [
         SubagentMember.admit(
-            deps, step, seq, call_id, description, instructions, record_event
+            deps.model_access,
+            deps.limits,
+            deps.workspace_git,
+            deps.recording,
+            step,
+            seq,
+            call_id,
+            description,
+            instructions,
+            record_event,
         )
         for _, call_id, description, instructions in ordered
     ]
@@ -2995,16 +3167,23 @@ def _run_spawn_group(
         # record no queued/started/ended events.
         if deps.is_stopped():
             for queued in members[index:]:
-                queued.discard_before_start(deps)
+                queued.discard_before_start()
             raise ShutdownRequested(step_id=step.id, seq=seq)
         try:
-            outcome = member.run(deps, step, record_event)
+            outcome = member.run(
+                deps.model_access,
+                deps.limits,
+                deps.workspace_git,
+                deps.recording,
+                step,
+                record_event,
+            )
         except PinViolation:
             # A pin-violating member ends with no report and its own
             # ``pin-violation`` ended event recorded by the member itself;
             # the violation propagates — no further member runs.
             for queued in members[index + 1 :]:
-                queued.discard_before_start(deps)
+                queued.discard_before_start()
             raise
         outcomes.append((outcome.text, outcome.report, outcome.ok))
         group_billable += outcome.billable_tool_calls

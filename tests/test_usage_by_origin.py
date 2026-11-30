@@ -749,7 +749,7 @@ def test_pin_path_empty_settle_still_counts_response(tmp_path: Path) -> None:
     assert hold is not None
 
     _settle_response_spend(
-        deps,
+        deps.limits, deps.recording,
         STEP_ID,
         hold,
         AIMessage(content="", usage_metadata=None),

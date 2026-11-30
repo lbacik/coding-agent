@@ -443,7 +443,11 @@ def test_pointer_inherited_by_reserved_receiver_resolves(
 
 def test_subagent_unknown_args_on_read_file_refused(tmp_path: Path) -> None:
     """The Sub-agent loop refuses unknown arguments without running the tool."""
-    from coding_agent.runtime.graph.subagent import run_subagent
+    from coding_agent.runtime.graph.subagent import (
+        SubagentResources,
+        SubagentTask,
+        run_subagent,
+    )
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -479,10 +483,14 @@ def test_subagent_unknown_args_on_read_file_refused(tmp_path: Path) -> None:
     )
     result = run_subagent(
         model,
-        description="review the change",
-        instructions="review the change",
-        call_id="call-1",
-        workspace=workspace,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
     )
     assert result.status == "reported"
     tool_texts = [
@@ -502,7 +510,11 @@ def test_subagent_report_exit_keeps_its_own_validation(
     tmp_path: Path,
 ) -> None:
     """The Sub-agent report exit is not refused for unknown arguments."""
-    from coding_agent.runtime.graph.subagent import run_subagent
+    from coding_agent.runtime.graph.subagent import (
+        SubagentResources,
+        SubagentTask,
+        run_subagent,
+    )
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -522,10 +534,14 @@ def test_subagent_report_exit_keeps_its_own_validation(
     )
     result = run_subagent(
         model,
-        description="review the change",
-        instructions="review the change",
-        call_id="call-1",
-        workspace=workspace,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
     )
     assert result.status == "reported"
     assert result.report == "findings here"

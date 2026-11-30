@@ -31,7 +31,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from coding_agent.operator.events import ContractEventScope
 
 from coding_agent.runtime.redaction import Redactable
 
@@ -393,10 +396,7 @@ def emit_attempt_event(
     text: str,
     registry: Redactable = None,
     created_at: str | None = None,
-    phase: str | None = None,
-    issue: int | None = None,
-    outcome: str | None = None,
-    reason: str | None = None,
+    scope: ContractEventScope | None = None,
 ) -> dict[str, Any]:
     """Record one Attempt-scoped Contract Event, in the DB and in the archive.
 
@@ -417,8 +417,9 @@ def emit_attempt_event(
     producer afterwards is evidence of a repeated transition and stays out
     of the sealed bytes.
     """
-    from coding_agent.operator.events import emit_contract_event
+    from coding_agent.operator.events import ContractEventScope, emit_contract_event
 
+    extra = scope if scope is not None else ContractEventScope()
     record = emit_contract_event(
         connection,
         process_started_at=process_started_for_archive(connection),
@@ -426,11 +427,19 @@ def emit_attempt_event(
         text=text,
         registry=registry,
         created_at=created_at,
-        attempt_id=attempt_id,
-        phase=phase,
-        issue=issue,
-        outcome=outcome,
-        reason=reason,
+        scope=ContractEventScope(
+            attempt_id=attempt_id,
+            phase=extra.phase,
+            issue=extra.issue,
+            outcome=extra.outcome,
+            reason=extra.reason,
+            request_id=extra.request_id,
+            kind=extra.kind,
+            acknowledgement=extra.acknowledgement,
+            check=extra.check,
+            result=extra.result,
+            agent_version=extra.agent_version,
+        ),
     )
     record = {"attempt_id": attempt_id, **record}
     if archive_dir is None:

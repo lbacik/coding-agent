@@ -25,6 +25,7 @@ commits); reads open their own short connection.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from typing import Any
 
 from coding_agent.operator.contract import to_z, utc_now_z
@@ -155,6 +156,30 @@ def _default_level(event_type: str) -> str:
     return LEVEL_INFO
 
 
+@dataclass(frozen=True)
+class ContractEventScope:
+    """The optional per-event fields of one Contract Event (spec §10).
+
+    A frozen value object gathering the eleven fields that travel together:
+    ``attempt_id``/``phase``/``issue``/``outcome`` for Attempt-scoped events,
+    ``request_id``/``kind``/``acknowledgement`` for command events,
+    ``check``/``result`` for ``startup_check``, ``reason`` for ``halted``
+    and ``agent_version`` for ``process_started``. ``None`` means absent.
+    """
+
+    attempt_id: str | None = None
+    phase: str | None = None
+    issue: int | None = None
+    request_id: str | None = None
+    kind: str | None = None
+    acknowledgement: str | None = None
+    outcome: str | None = None
+    reason: str | None = None
+    check: str | None = None
+    result: str | None = None
+    agent_version: str | None = None
+
+
 def emit_contract_event(
     connection: sqlite3.Connection,
     *,
@@ -164,17 +189,7 @@ def emit_contract_event(
     registry: Redactable = None,
     created_at: str | None = None,
     level: str | None = None,
-    attempt_id: str | None = None,
-    phase: str | None = None,
-    issue: int | None = None,
-    request_id: str | None = None,
-    kind: str | None = None,
-    acknowledgement: str | None = None,
-    outcome: str | None = None,
-    reason: str | None = None,
-    check: str | None = None,
-    result: str | None = None,
-    agent_version: str | None = None,
+    scope: ContractEventScope | None = None,
 ) -> dict[str, Any]:
     """Record one Contract Event in the caller's transaction (no commit).
 
@@ -193,6 +208,7 @@ def emit_contract_event(
     events. ``level`` defaults to ``error`` for ``halted`` and ``info``
     otherwise.
     """
+    active = scope if scope is not None else ContractEventScope()
     redacted = registry_from(registry).redact(text)
     capped = cap_text(redacted)
     moment = to_z(created_at) if created_at is not None else utc_now_z()
@@ -215,17 +231,17 @@ def emit_contract_event(
             capped,
             moment,
             resolved_level,
-            attempt_id,
-            phase,
-            issue,
-            request_id,
-            kind,
-            acknowledgement,
-            outcome,
-            reason,
-            check,
-            result,
-            agent_version,
+            active.attempt_id,
+            active.phase,
+            active.issue,
+            active.request_id,
+            active.kind,
+            active.acknowledgement,
+            active.outcome,
+            active.reason,
+            active.check,
+            active.result,
+            active.agent_version,
         ),
     )
     connection.execute(
@@ -241,28 +257,28 @@ def emit_contract_event(
         "text": capped,
         "process_started_at": normalized_process,
     }
-    if attempt_id is not None:
-        record["attempt_id"] = attempt_id
-    if phase is not None:
-        record["phase"] = phase
-    if issue is not None:
-        record["issue"] = issue
-    if request_id is not None:
-        record["request_id"] = request_id
-    if kind is not None:
-        record["kind"] = kind
-    if acknowledgement is not None:
-        record["acknowledgement"] = acknowledgement
-    if outcome is not None:
-        record["outcome"] = outcome
-    if reason is not None:
-        record["reason"] = reason
-    if check is not None:
-        record["check"] = check
-    if result is not None:
-        record["result"] = result
-    if agent_version is not None:
-        record["agent_version"] = agent_version
+    if active.attempt_id is not None:
+        record["attempt_id"] = active.attempt_id
+    if active.phase is not None:
+        record["phase"] = active.phase
+    if active.issue is not None:
+        record["issue"] = active.issue
+    if active.request_id is not None:
+        record["request_id"] = active.request_id
+    if active.kind is not None:
+        record["kind"] = active.kind
+    if active.acknowledgement is not None:
+        record["acknowledgement"] = active.acknowledgement
+    if active.outcome is not None:
+        record["outcome"] = active.outcome
+    if active.reason is not None:
+        record["reason"] = active.reason
+    if active.check is not None:
+        record["check"] = active.check
+    if active.result is not None:
+        record["result"] = active.result
+    if active.agent_version is not None:
+        record["agent_version"] = active.agent_version
     return record
 
 

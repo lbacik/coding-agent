@@ -167,9 +167,11 @@ def _emit_command_event(
         text=text,
         registry=registry,
         level=contract_events.LEVEL_INFO,
-        request_id=request_id,
-        kind=kind,
-        acknowledgement=acknowledgement or None,
+        scope=contract_events.ContractEventScope(
+            request_id=request_id,
+            kind=kind,
+            acknowledgement=acknowledgement or None,
+        ),
     )
     queue_pending_event(connection, record)
     return record

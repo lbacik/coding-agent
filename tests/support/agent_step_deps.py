@@ -23,9 +23,14 @@ from coding_agent.runtime.graph.agent_step import (
     AgentStepDeps,
     EvidenceStore,
     StepAttemptFacts,
+    StepLimits,
+    StepModelAccess,
+    StepRecording,
+    StepWorkspace,
 )
 from coding_agent.runtime.redaction import Redactable
 from coding_agent.runtime.result_capping import ArtifactStore, InMemoryArtifactStore
+from coding_agent.runtime.shutdown import is_shutdown_requested
 from coding_agent.runtime.step_limits import AttemptBudgets, build_budgets
 from coding_agent.runtime.transcript import (
     TRANSCRIPT_FILE_NAME,
@@ -234,37 +239,48 @@ def make_agent_step_deps(
             TranscriptWriter(resolved_archive_dir / TRANSCRIPT_FILE_NAME, redactions),
         )
     deps = AgentStepDeps(
-        attempt=resolved_attempt,
-        model=inner_model,
-        workspace=workspace,
-        tree_id="tree-1",
-        pin=pin if pin is not None else make_pin(),
-        activation_registry=(
-            activation_registry
-            if activation_registry is not None
-            else ActivationRegistry(bodies={})
+        model_access=StepModelAccess(
+            model=inner_model,
+            pin=pin if pin is not None else make_pin(),
+            activation_registry=(
+                activation_registry
+                if activation_registry is not None
+                else ActivationRegistry(bodies={})
+            ),
         ),
-        ledger=resolved_ledger,
-        budgets=resolved_budgets,
-        prices=resolved_prices,
-        output_cap=output_cap,
-        profile=resolved_profile,
-        runner=resolved_runner,
-        evidence_dir=resolved_evidence_dir,
-        evidence=evidence if evidence is not None else EvidenceStore(),
-        prompt_texts=dict(prompt_texts) if prompt_texts is not None else {},
-        archive_dir=resolved_archive_dir,
-        artifact_store=artifact_store if artifact_store is not None else InMemoryArtifactStore(),
-        context_window=context_window,
-        max_parallel_subagents=max_parallel_subagents,
-        redactions=redactions,
-        changed_files=changed_files,
-        attempt_branch=attempt_branch,
-        is_gateway=is_gateway,
-        on_activity=on_activity,
+        limits=StepLimits(
+            budgets=resolved_budgets,
+            prices=resolved_prices,
+            output_cap=output_cap,
+            context_window=context_window,
+            max_parallel_subagents=max_parallel_subagents,
+            is_gateway=is_gateway,
+        ),
+        workspace_git=StepWorkspace(
+            attempt=resolved_attempt,
+            workspace=workspace,
+            tree_id="tree-1",
+            runner=resolved_runner,
+            evidence_dir=resolved_evidence_dir,
+            profile=resolved_profile,
+            attempt_branch=attempt_branch,
+            changed_files=changed_files,
+            archive_dir=resolved_archive_dir,
+        ),
+        recording=StepRecording(
+            ledger=resolved_ledger,
+            evidence=evidence if evidence is not None else EvidenceStore(),
+            artifact_store=artifact_store
+            if artifact_store is not None
+            else InMemoryArtifactStore(),
+            prompt_texts=dict(prompt_texts) if prompt_texts is not None else {},
+            redactions=redactions,
+            on_activity=on_activity,
+            is_stopped=is_stopped
+            if is_stopped is not None
+            else is_shutdown_requested,
+        ),
     )
-    if is_stopped is not None:
-        deps.is_stopped = is_stopped
     from coding_agent.runtime.graph.agent_model_request import wire_meter_to_ledger
 
     wire_meter_to_ledger(

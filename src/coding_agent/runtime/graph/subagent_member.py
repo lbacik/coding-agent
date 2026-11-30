@@ -59,8 +59,13 @@ from coding_agent.runtime.graph.subagent import (
     SUBAGENT_ENDED_KIND,
     SUBAGENT_QUEUED_KIND,
     SUBAGENT_STARTED_KIND,
+    SubagentBase,
+    SubagentCallbacks,
+    SubagentLimits,
     SubagentRecord,
+    SubagentResources,
     SubagentResult,
+    SubagentTask,
     build_subagent_tools,
     estimate_spawn_admission,
     run_subagent,
@@ -70,7 +75,12 @@ from coding_agent.runtime.graph.subagent import (
 from coding_agent.runtime.transcript import fork_subagent_conversation
 
 if TYPE_CHECKING:
-    from coding_agent.runtime.graph.agent_step import AgentStepDeps
+    from coding_agent.runtime.graph.agent_step import (
+        StepLimits,
+        StepModelAccess,
+        StepRecording,
+        StepWorkspace,
+    )
     from coding_agent.runtime.step_limits import AdmissionHold, LimitFact
     from coding_agent.workflow.schema import WorkflowStep
 
@@ -132,7 +142,10 @@ class SubagentMember:
     @classmethod
     def admit(
         cls,
-        deps: AgentStepDeps,
+        model_access: StepModelAccess,
+        limits: StepLimits,
+        workspace: StepWorkspace,
+        recording: StepRecording,
         step: WorkflowStep,
         seq: int,
         call_id: str,
@@ -168,19 +181,19 @@ class SubagentMember:
         assert isinstance(description, str) and isinstance(instructions, str)
         record = SubagentRecord(description=description)
         tools = build_subagent_tools(
-            deps.workspace,
+            workspace.workspace,
             record,
-            artifact_store=deps.artifact_store,
-            base_revision=deps.attempt.base_revision,
+            artifact_store=recording.artifact_store,
+            base_revision=workspace.attempt.base_revision,
             change_artifact_id=f"read-change-{call_id}",
-            base_tip=deps.attempt.base_tip,
+            base_tip=workspace.attempt.base_tip,
         )
         estimate = estimate_spawn_admission(instructions, tools)
-        fact, hold = deps.budgets.admit_hold(
+        fact, hold = limits.budgets.admit_hold(
             step.id,
             estimate,
             seq=seq,
-            output_cap=deps.output_cap,
+            output_cap=limits.output_cap,
             origin="subagent",
         )
         if fact is not None:
@@ -188,7 +201,7 @@ class SubagentMember:
                 SUBAGENT_QUEUED_KIND,
                 f"sub-agent refused {call_id!r}",
                 {
-                    "attempt_id": deps.attempt.attempt_id,
+                    "attempt_id": workspace.attempt.attempt_id,
                     "step_id": step.id,
                     "seq": seq,
                     "call_id": call_id,
@@ -199,11 +212,11 @@ class SubagentMember:
                 SUBAGENT_ENDED_KIND,
                 f"sub-agent ended {call_id!r}",
                 refused_subagent_ended_payload(
-                    attempt_id=deps.attempt.attempt_id,
+                    attempt_id=workspace.attempt.attempt_id,
                     step_id=step.id,
                     seq=seq,
                     call_id=call_id,
-                    max_rounds=deps.pin.max_rounds,
+                    max_rounds=model_access.pin.max_rounds,
                 ),
             )
             return cls(
@@ -235,7 +248,7 @@ class SubagentMember:
             hold=hold,
         )
 
-    def discard_before_start(self, deps: AgentStepDeps) -> None:
+    def discard_before_start(self) -> None:
         """Settle an admitted member that never starts (stop observed).
 
         The spawn-time hold settles empty — the member spent nothing — and
@@ -248,7 +261,10 @@ class SubagentMember:
 
     def run(
         self,
-        deps: AgentStepDeps,
+        model_access: StepModelAccess,
+        limits: StepLimits,
+        workspace: StepWorkspace,
+        recording: StepRecording,
         step: WorkflowStep,
         record_event: Callable[[str, str, dict[str, object]], None],
         *,
@@ -277,7 +293,7 @@ class SubagentMember:
             SUBAGENT_QUEUED_KIND,
             f"sub-agent queued {self.call_id!r}",
             {
-                "attempt_id": deps.attempt.attempt_id,
+                "attempt_id": workspace.attempt.attempt_id,
                 "step_id": self.step_id,
                 "seq": self.seq,
                 "call_id": self.call_id,
@@ -288,21 +304,21 @@ class SubagentMember:
             SUBAGENT_STARTED_KIND,
             f"sub-agent started {self.call_id!r}",
             {
-                "attempt_id": deps.attempt.attempt_id,
+                "attempt_id": workspace.attempt.attempt_id,
                 "step_id": self.step_id,
                 "seq": self.seq,
                 "call_id": self.call_id,
                 "description": self.description,
             },
         )
-        before_cell = deps.budgets.step_by_origin(self.step_id)["subagent"]
+        before_cell = limits.budgets.step_by_origin(self.step_id)["subagent"]
         member_started = time.monotonic()
         first_hold: AdmissionHold | None = self.hold
         self.hold = None
         witness = PinWitness(
             record_event=record_event,
-            attempt_id=deps.attempt.attempt_id,
-            pin=deps.pin,
+            attempt_id=workspace.attempt.attempt_id,
+            pin=model_access.pin,
             step_id=self.step_id,
             seq=self.seq,
             call_id=self.call_id,
@@ -313,7 +329,7 @@ class SubagentMember:
             # The shared lifecycle already asserted the response against the
             # pin and recorded its identity: only the observed model is
             # collected here, for the ``subagent_ended`` answering model.
-            if deps.pin.is_gateway:
+            if model_access.pin.is_gateway:
                 response_models.append(gateway_identity_of(response).model_group)
             else:
                 response_models.append(observed_response_model(response))
@@ -327,13 +343,16 @@ class SubagentMember:
             this_hold = first_hold
             first_hold = None
             return run_model_request(
-                deps,
                 witness,
                 self.step_id,
                 self.seq,
                 bound_model,
                 request_messages,
                 request_tools,
+                model_access=model_access,
+                limits=limits,
+                attempt=workspace.attempt,
+                recording=recording,
                 first_hold=this_hold,
                 record_main_context=False,
                 origin="subagent",
@@ -341,36 +360,48 @@ class SubagentMember:
             )
 
         def _charge_tool_calls(count: int) -> LimitFact | None:
-            fact = deps.budgets.note_tool_calls(
+            fact = limits.budgets.note_tool_calls(
                 self.step_id, count, origin="subagent"
             )
-            _flush_attempt_usage(deps)
+            _flush_attempt_usage(limits, recording, workspace.attempt)
             return fact
 
         try:
             result = run_subagent(
-                fork_subagent_conversation(deps.model, self.call_id, self.description),
-                description=self.description,
-                instructions=self.instructions,
-                call_id=self.call_id,
-                workspace=deps.workspace,
-                artifact_store=deps.artifact_store,
-                redactions=deps.redactions,
-                base_revision=deps.attempt.base_revision,
-                base_tip=deps.attempt.base_tip,
-                price=_prices_for(deps),
-                is_gateway=_is_gateway_for(deps),
-                on_response=_note_response,
-                is_stopped=deps.is_stopped,
-                request_model=request_model
-                if request_model is not None
-                else _default_request_model,
-                context_window=deps.context_window,
-                charge_tool_calls=_charge_tool_calls,
-                context_state=self.member_state,
-                tool_set=self.tools,
-                shared_record=self.record,
-                max_rounds=deps.pin.max_rounds,
+                fork_subagent_conversation(
+                    model_access.model, self.call_id, self.description
+                ),
+                task=SubagentTask(
+                    description=self.description,
+                    instructions=self.instructions,
+                    call_id=self.call_id,
+                    context_state=self.member_state,
+                    tool_set=self.tools,
+                    shared_record=self.record,
+                ),
+                resources=SubagentResources(
+                    workspace=workspace.workspace,
+                    artifact_store=recording.artifact_store,
+                    redactions=recording.redactions,
+                    price=_prices_for(limits),
+                    is_gateway=_is_gateway_for(limits),
+                ),
+                limits=SubagentLimits(
+                    context_window=limits.context_window,
+                    max_rounds=model_access.pin.max_rounds,
+                ),
+                callbacks=SubagentCallbacks(
+                    on_response=_note_response,
+                    is_stopped=recording.is_stopped,
+                    charge_tool_calls=_charge_tool_calls,
+                    request_model=request_model
+                    if request_model is not None
+                    else _default_request_model,
+                ),
+                base=SubagentBase(
+                    base_revision=workspace.attempt.base_revision,
+                    base_tip=workspace.attempt.base_tip,
+                ),
             )
         except PinViolation as exc:
             # A pin-violating member ends with no report: its own spend
@@ -386,8 +417,8 @@ class SubagentMember:
                     first_hold.settle(
                         response_usage(
                             exc.response,
-                            _prices_for(deps),
-                            is_gateway=_is_gateway_for(deps),
+                            _prices_for(limits),
+                            is_gateway=_is_gateway_for(limits),
                         ),
                         self.step_id,
                         origin="subagent",
@@ -395,13 +426,13 @@ class SubagentMember:
                     )
             first_hold = None
             member_cell = (
-                deps.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
+                limits.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
             )
             record_event(
                 SUBAGENT_ENDED_KIND,
                 f"sub-agent ended {self.call_id!r}",
                 pin_violation_subagent_ended_payload(
-                    attempt_id=deps.attempt.attempt_id,
+                    attempt_id=workspace.attempt.attempt_id,
                     step_id=self.step_id,
                     seq=self.seq,
                     call_id=self.call_id,
@@ -409,7 +440,7 @@ class SubagentMember:
                     member_cell=member_cell,
                     duration_seconds=time.monotonic() - member_started,
                     peak=self.member_state.peak,
-                    max_rounds=deps.pin.max_rounds,
+                    max_rounds=model_access.pin.max_rounds,
                 ),
             )
             raise
@@ -420,12 +451,12 @@ class SubagentMember:
         # touches holds.
         if first_hold is not None:
             first_hold.close()
-        member_cell = deps.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
+        member_cell = limits.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
         record_event(
             SUBAGENT_ENDED_KIND,
             f"sub-agent ended {self.call_id!r}",
             subagent_ended_payload(
-                attempt_id=deps.attempt.attempt_id,
+                attempt_id=workspace.attempt.attempt_id,
                 step_id=self.step_id,
                 seq=self.seq,
                 call_id=self.call_id,
@@ -433,8 +464,8 @@ class SubagentMember:
                 response_models=response_models,
                 member_cell=member_cell,
                 usable_threshold=(
-                    deps.context_window.usable_threshold
-                    if deps.context_window is not None
+                    limits.context_window.usable_threshold
+                    if limits.context_window is not None
                     else None
                 ),
             ),

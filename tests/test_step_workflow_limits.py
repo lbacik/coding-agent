@@ -763,7 +763,7 @@ def test_lim7_spawn_admissions_are_recorded_durably(
         events.append({"kind": kind, "detail": detail, "payload": payload})
 
     member = SubagentMember.admit(
-        deps,
+        deps.model_access, deps.limits, deps.workspace_git, deps.recording,
         workflow.steps["process"],
         1,
         "spawn-1",
@@ -797,7 +797,7 @@ def test_lim7_spawn_admissions_are_recorded_durably(
         return response
 
     outcome = member.run(
-        deps, workflow.steps["process"], record_event, request_model=_request
+        deps.model_access, deps.limits, deps.workspace_git, deps.recording, workflow.steps["process"], record_event, request_model=_request
     )
     assert outcome.ok is True
     assert outcome.report == "findings"

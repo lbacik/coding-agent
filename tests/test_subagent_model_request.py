@@ -636,7 +636,6 @@ def test_shared_lifecycle_settles_subagent_spend_without_main_notes(
     assert fact is None and first_hold is not None
 
     result = run_model_request(
-        deps,
         witness,
         step.id,
         1,
@@ -645,7 +644,11 @@ def test_shared_lifecycle_settles_subagent_spend_without_main_notes(
         [],
         first_hold=first_hold,
         record_main_context=False,
-    )
+    
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AIMessage)
     assert budgets.step_totals(step.id).tokens == 110

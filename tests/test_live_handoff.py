@@ -20,7 +20,10 @@ import pytest
 from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
+    HandoffAnnotation,
+    HandoffAttempt,
     HandoffDiagnostic,
+    HandoffRevision,
     LiveClaim,
     RoundHandoffOffer,
     build_live_preparation,
@@ -291,8 +294,8 @@ def _decide_via_module(
 # --- the pure preparation constructor --------------------------------------------------
 
 
-def test_live_preparation_needs_the_publishing_path() -> None:
-    """Off the path there is no preparation and no diagnostic section."""
+def _preparation_kwargs(**overrides: Any) -> dict[str, Any]:
+    """Group the flat publishing-path facts into the new parameter objects."""
     base: dict[str, Any] = {
         "workflow_id": "implement",
         "issue": NUMBER,
@@ -310,13 +313,51 @@ def test_live_preparation_needs_the_publishing_path() -> None:
         "push_landed": True,
         "remote_verified": True,
     }
+    base.update(overrides)
+    return {
+        "attempt": HandoffAttempt(
+            workflow_id=str(base["workflow_id"]),
+            issue=int(base["issue"]),
+            attempt=str(base["attempt"]),
+            outcome=str(base["outcome"]),
+            ending_step=str(base["ending_step"]),
+            step_result=str(base["step_result"]),
+        ),
+        "annotation": HandoffAnnotation(
+            pickup_label=base["pickup_label"],
+            limit=base["limit"],
+            annotation_kind=base["annotation_kind"],
+            note_text=base["note_text"],
+        ),
+        "revision": HandoffRevision(
+            work_commit=base["work_commit"],
+            ref=base["ref"],
+            base_revision=base["base_revision"],
+            push_landed=bool(base["push_landed"]),
+            remote_verified=bool(base["remote_verified"]),
+        ),
+    }
 
-    assert build_live_preparation(**base) is not None
-    assert build_live_preparation(**{**base, "outcome": "completed"}) is None
-    assert build_live_preparation(**{**base, "pickup_label": None}) is None
-    assert build_live_preparation(**{**base, "limit": None}) is None
-    assert build_live_preparation(**{**base, "annotation_kind": None}) is None
-    assert build_live_preparation(**{**base, "annotation_kind": "soft"}) is None
+
+def test_live_preparation_needs_the_publishing_path() -> None:
+    """Off the path there is no preparation and no diagnostic section."""
+
+    assert build_live_preparation(**_preparation_kwargs()) is not None
+    assert (
+        build_live_preparation(**_preparation_kwargs(outcome="completed")) is None
+    )
+    assert (
+        build_live_preparation(**_preparation_kwargs(pickup_label=None)) is None
+    )
+    assert build_live_preparation(**_preparation_kwargs(limit=None)) is None
+    assert (
+        build_live_preparation(**_preparation_kwargs(annotation_kind=None))
+        is None
+    )
+    assert (
+        build_live_preparation(**_preparation_kwargs(annotation_kind="soft"))
+        is None
+    )
 
 
 # --- the note resolution ------------------------------------------------------------------
