@@ -73,10 +73,11 @@ from coding_agent.runtime.git import (
     head_revision,
     read_file_at_revision,
 )
+from coding_agent.runtime.step_limits import AttemptBudgets
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
 from coding_agent.validate.harness import CommandContext, run_validation_contract
 from coding_agent.validate.results import RawCommandResult, classify
-from coding_agent.validate.runner import CommandRunner
+from coding_agent.validate.runner import CommandRunner, capped_runner
 from coding_agent.workflow.schema import WorkflowStep
 
 PROFILE_RELPATH = "docs/agents/project-profile.yml"
@@ -1740,6 +1741,8 @@ class LocalOperationRunner:
     _profile_loaded: bool = field(default=False, init=False, repr=False)
     _profile_error: str | None = field(default=None, init=False, repr=False)
     validation_registry: ValidationRegistry = field(default_factory=ValidationRegistry)
+    budgets: AttemptBudgets | None = None
+    """Live Attempt budgets for min(configured, remaining) timeouts (§11.5)."""
 
     def _pinned_text_and_sources(self) -> tuple[str | None, tuple[str, ...]]:
         """The pinned profile text and the locations searched for it."""
@@ -1804,6 +1807,29 @@ class LocalOperationRunner:
         profile, _ = self.pin_validation_contract()
         return profile
 
+    def _step_runner(self, step: WorkflowStep) -> CommandRunner:
+        """This operation step's runner (§11.5).
+
+        ``min(configured, remaining step / pool / reserve time)`` where
+        budgets are bound and remaining is positive; the configured
+        timeout otherwise, so a post-ceiling operation (§11.6) still runs
+        under its code-owned timeout instead of an exhausted zero bound.
+        """
+        base = self.runner
+        budgets = self.budgets
+        if budgets is None:
+            return base
+        try:
+            allowed = budgets.command_timeout_for(step.id)
+        except Exception:
+            return base
+        if allowed <= 0:
+            return base
+        try:
+            return capped_runner(base, allowed)
+        except ValueError:
+            return base
+
     def run(
         self,
         step: WorkflowStep,
@@ -1834,7 +1860,7 @@ class LocalOperationRunner:
                     matrix=self.matrix,
                     service_env=self.service_env,
                     prober=self.prober,
-                    runner=self.runner,
+                    runner=self._step_runner(step),
                     evidence_dir=self.evidence_dir,
                 )
             else:
@@ -1851,7 +1877,7 @@ class LocalOperationRunner:
                     matrix=self.matrix,
                     service_env=self.service_env,
                     prober=self.prober,
-                    runner=self.runner,
+                    runner=self._step_runner(step),
                     evidence_dir=self.evidence_dir,
                     profile_source="workflow-configuration",
                     profile_origin="workflow-configuration",
@@ -1877,7 +1903,7 @@ class LocalOperationRunner:
             validation = run_run_validation(
                 workspace=self.git.workspace,
                 profile=profile,
-                runner=self.runner,
+                runner=self._step_runner(step),
                 evidence_dir=self.evidence_dir,
             )
             self.validation_registry.record(

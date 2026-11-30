@@ -1206,7 +1206,7 @@ def test_policy_record_shape_and_digest_sensitivity() -> None:
 _OLD_V4_NO_THRESHOLDS_BYTES = (
     '{"activations":{},"file":{"model":"sonnet","skills":[],"target":{"base_branch":"main",'
     '"kind":"github","repository":"example-owner/example-repo","token_env":"GITHUB_TOKEN"},'
-    '"worker":{"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0}},'
+    '"worker":{"command_timeout_seconds":600.0,"poll_interval_seconds":60.0,"shutdown_grace_seconds":30.0}},'
     '"pinned_model":{"api_key_env":"ANTHROPIC_API_KEY","context_threshold_tokens":80000,'
     '"context_window":{"request_overhead_tokens":1000,"safety_margin_tokens":1000,'
     '"threshold_tokens":80000},"effort":"medium","endpoint":"messages","gateway_kind":null,'
@@ -1227,12 +1227,13 @@ _OLD_V4_NO_THRESHOLDS_BYTES = (
     '"with_method":null,"with_requires":[]}}}}'
 )
 """Historical golden bytes: the canonical v4 record with no step declaring
-`context-thresholds`, recorded before #606 so later changes prove they keep
-old bytes stable. `with_method` joined the record with `enable-auto-merge`
-(#761); like the earlier `with_*` keys it is always present, null where the
-step names no method."""
+`context-thresholds`, recorded before #606 (worker entry extended with
+`command-timeout-seconds` by #759; `with_method` joined with `enable-auto-merge`
+by #761) so later changes prove they keep old bytes stable. Like the earlier
+`with_*` keys `with_method` is always present, null where the step names no
+method."""
 
-_OLD_V4_NO_THRESHOLDS_DIGEST = "0d523edd8175afedd68709cb99caa30df6ee0377402e4187bb0136db45caf762"
+_OLD_V4_NO_THRESHOLDS_DIGEST = "98bc6426e7b93fc5925af510a8c2116e84b538757c9c1a7e513792ffacfb63de"
 """The SHA-256 of the golden bytes above."""
 
 

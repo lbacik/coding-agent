@@ -1385,7 +1385,8 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         credential_env_vars(
             state.token_env,
             *(decl.api_key_env for decl in state.referenced_decls),
-        )
+        ),
+        timeout_seconds=state.cfg.worker.command_timeout_seconds,
     )
     state.uninstall_streams = install_stream_redaction(state.registry)
     stack.callback(state.uninstall_streams)

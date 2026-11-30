@@ -233,6 +233,12 @@ DEFAULT_SHUTDOWN_GRACE_SECONDS = 30.0
 DEFAULT_MAX_PARALLEL_SUBAGENTS = 2
 """Default concurrent Sub-agents per group (§2.2)."""
 
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 600.0
+"""Default per-command timeout in seconds (§2.1, §11.5)."""
+
+MAX_COMMAND_TIMEOUT_SECONDS = 3600.0
+"""Code-owned upper bound for the per-command timeout (§2.1, §11.5)."""
+
 
 # --- Typed shape ---------------------------------------------------------------
 
@@ -455,6 +461,20 @@ class WorkerSettings:
         required=False,
         description="SIGTERM grace for the live Attempt.",
         default=DEFAULT_SHUTDOWN_GRACE_SECONDS,
+    )
+    command_timeout_seconds: float = described(
+        "command-timeout-seconds",
+        "command_timeout",
+        required=False,
+        description=(
+            "Per-command timeout in seconds: every workspace command "
+            "(readiness bootstrap, run-validation, the tests tools and "
+            "shell) runs in its own process group with "
+            "min(configured, remaining step / pool / reserve time). "
+            "Raise it on a slow or shared host where the fixed 600 s bound "
+            "times out a correct tree."
+        ),
+        default=DEFAULT_COMMAND_TIMEOUT_SECONDS,
     )
 
 

@@ -42,7 +42,6 @@ from coding_agent.operator.live import LiveView
 from coding_agent.operator.paths import (
     OPERATOR_SOCKET_ENV_VAR,
     clear_current_socket,
-    client_socket_path,
     get_current_socket,
 )
 from coding_agent.operator.store import OperatorStore
@@ -172,6 +171,7 @@ def _run_in_background(
     workflow_runner: Callable[..., WorkflowResult] | None = None,
 ) -> tuple[threading.Thread, dict[str, Any]]:
     """Start ``run_worker`` in a daemon thread; return it and its result slot."""
+    clear_current_socket()
     monkeypatch.setenv("GITHUB_TOKEN", "github_pat_testtoken")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     fakes = make_worker_ports(
@@ -245,6 +245,16 @@ def _default_socket_for(base_dir: Path) -> Path:
 def _wait_for_socket(
     timeout_seconds: float = 10.0, *, expected: Path | None = None
 ) -> Path:
+    """Wait for this process's background Worker socket.
+
+    The in-process listener records its socket via ``set_current_socket``;
+    waiting on ``client_socket_path()`` instead would return the ambient
+    production default immediately wherever a live Worker already bound it
+    (for example when the suite itself runs inside a Worker), dialling the
+    wrong Worker. Poll the in-process socket so the wait below always
+    reaches the background Worker this test started. Pass ``expected`` to
+    wait for one specific default-layout socket.
+    """
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         if expected is not None:
@@ -257,9 +267,9 @@ def _wait_for_socket(
                 return expected
             time.sleep(0.05)
             continue
-        path = client_socket_path()
-        if path.exists():
-            return path
+        current = get_current_socket()
+        if current is not None and current.exists():
+            return current
         time.sleep(0.05)
     raise AssertionError("operator socket never appeared")
 

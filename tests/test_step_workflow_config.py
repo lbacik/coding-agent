@@ -489,6 +489,7 @@ def test_missing_worker_block_and_fan_out_take_the_defaults(
     assert cfg is not None
     assert cfg.worker.poll_interval_seconds == 60
     assert cfg.worker.shutdown_grace_seconds == 30
+    assert cfg.worker.command_timeout_seconds == 600.0
     assert cfg.workflows["review"].max_parallel_subagents == 2
 
 
@@ -496,7 +497,10 @@ def test_explicit_worker_and_fan_out_values_are_used_as_given(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _without_env(monkeypatch)
-    text = _minimal_config() + "worker:\n  poll-interval-seconds: 10\n  shutdown-grace-seconds: 5\n"
+    text = (
+        _minimal_config()
+        + "worker:\n  poll-interval-seconds: 10\n  shutdown-grace-seconds: 5\n  command-timeout-seconds: 900\n"
+    )
     text = text.replace("label: agent:review}", "label: agent:review}\n    max-parallel-subagents: 3")
     config = _write_config(tmp_path, text)
 
@@ -506,6 +510,7 @@ def test_explicit_worker_and_fan_out_values_are_used_as_given(
     assert cfg is not None
     assert cfg.worker.poll_interval_seconds == 10
     assert cfg.worker.shutdown_grace_seconds == 5
+    assert cfg.worker.command_timeout_seconds == 900.0
     assert cfg.workflows["review"].max_parallel_subagents == 3
 
 

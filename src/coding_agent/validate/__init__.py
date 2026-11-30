@@ -35,15 +35,18 @@ from coding_agent.validate.junit import (
 )
 from coding_agent.validate.results import Outcome, RawCommandResult, classify
 from coding_agent.validate.runner import (
+    CappedCommandRunner,
     CommandRunner,
     CredentialStrippedCommandRunner,
     ExecutedCommand,
     SubprocessCommandRunner,
+    capped_runner,
 )
 
 __all__ = [
     "BaseRevisionRunner",
     "BaselineFailure",
+    "CappedCommandRunner",
     "CommandBaseRevisionRunner",
     "CommandContext",
     "CommandEvidence",
@@ -64,6 +67,7 @@ __all__ = [
     "Unclaimable",
     "UnknownCheckError",
     "ValidationEvidence",
+    "capped_runner",
     "classify",
     "diagnostic_requests_loop_stop",
     "evaluate_validation",

@@ -383,6 +383,7 @@ def _file_record(config: WorkflowConfiguration, workflow: Workflow) -> dict[str,
         "worker": {
             "poll_interval_seconds": config.worker.poll_interval_seconds,
             "shutdown_grace_seconds": config.worker.shutdown_grace_seconds,
+            "command_timeout_seconds": config.worker.command_timeout_seconds,
         },
         "skills": _requirements_record(config),
     }

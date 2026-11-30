@@ -217,6 +217,26 @@ def positive_number_at(
         return None
     return float(value)
 
+
+def command_timeout_at(
+    value: Any, where: str, problems: Problems, what: str
+) -> float | None:
+    """A per-command timeout: positive and within the code-owned maximum."""
+    from coding_agent.workflow.schema import MAX_COMMAND_TIMEOUT_SECONDS
+
+    if not is_number(value) or float(value) <= 0:
+        problems.add(where, f"{what} must be a positive number, got {value!r}")
+        return None
+    if float(value) > MAX_COMMAND_TIMEOUT_SECONDS:
+        problems.add(
+            where,
+            f"{what} must not exceed the code-owned maximum "
+            f"({MAX_COMMAND_TIMEOUT_SECONDS:g} seconds), got {value!r}",
+        )
+        return None
+    return float(value)
+
+
 def _is_plain_int(value: Any) -> TypeGuard[int]:
     """Whether ``value`` is a plain ``int``: bools are never integers here."""
     return type(value) is int
@@ -293,6 +313,8 @@ def check_value(
         return int_ge_1_at(value, where, problems, desc.label)
     if desc.kind == "int_1_32":
         return int_1_32_at(value, where, problems, desc.label)
+    if desc.kind == "command_timeout":
+        return command_timeout_at(value, where, problems, desc.label)
     if desc.kind == "str_list":
         return str_list_at(value, where, problems, desc.label)
     raise AssertionError(

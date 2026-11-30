@@ -409,6 +409,7 @@ def make_test_record(
             "worker": {
                 "poll_interval_seconds": 5,
                 "shutdown_grace_seconds": 30,
+                "command_timeout_seconds": 600.0,
             },
             "skills": [],
         },

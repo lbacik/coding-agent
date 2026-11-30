@@ -386,6 +386,7 @@ def run_attempt(
             output_cap=ready.output_cap,
             attempt_id=claimed.attempt_id,
             is_gateway=ready.pin.is_gateway,
+            code_owned_command_timeout=ready.config.worker.command_timeout_seconds,
         )
         author_name, author_email = noreply_author(ready.identity)
         pinned_override_text = pinned_profile_text(
@@ -427,6 +428,7 @@ def run_attempt(
             else None,
             input_number=claimed.input_number,
             profile_text_override=pinned_override_text,
+            budgets=attempt_budgets,
         )
         profile, profile_detail = local_runner.pin_validation_contract()
         if profile is not None:
