@@ -56,6 +56,15 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
+from coding_agent.inputs.tracker_common import (
+    body_carries_any_marker,
+    comment_author_is_agent,
+    copy_posted_comment,
+    find_owned_marker_comment,
+    is_idempotent_missing,
+    marker_present_in_body,
+    should_skip_label_write,
+)
 
 if TYPE_CHECKING:
     from coding_agent.identity.startup import StartupCheckResult
@@ -581,9 +590,9 @@ class GitHubStepTracker:
         body = payload.get("body") or ""
         text = body if isinstance(body, str) else ""
         if marker is not None:
-            present = marker in text
+            present = marker_present_in_body(text, marker)
         else:
-            present = "attempt=" in text and "kind=" in text
+            present = body_carries_any_marker(text)
         created = payload.get("created_at")
         updated = payload.get("updated_at")
         return InputComment(
@@ -598,9 +607,12 @@ class GitHubStepTracker:
 
     def _comment_author_matches(self, candidate: InputComment) -> bool:
         """Whether ``candidate`` is authored by the Agent Identity (§14)."""
-        if self.agent_id is not None:
-            return candidate.author_id == self.agent_id
-        return candidate.author_login == self.agent_login
+        return comment_author_is_agent(
+            agent_id=self.agent_id,
+            agent_login=self.agent_login,
+            author_id=candidate.author_id,
+            author_login=candidate.author_login,
+        )
 
     def post_claim_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
@@ -658,13 +670,11 @@ class GitHubStepTracker:
     ) -> InputComment | None:
         """Find our comment by Attempt Marker (§14)."""
         rendered = self.format_marker(marker)
-        for comment in self.list_comments(number, input_type):
-            if rendered not in comment.body:
-                continue
-            if not self._comment_author_matches(comment):
-                continue
-            return comment
-        return None
+        return find_owned_marker_comment(
+            self.list_comments(number, input_type),
+            rendered,
+            self._comment_author_matches,
+        )
 
     def delete_comment(self, comment_id: int) -> None:
         """Delete one of the Worker's own comments (§6.2, §16.2)."""
@@ -672,7 +682,7 @@ class GitHubStepTracker:
             "DELETE",
             f"/repos/{self.owner}/{self.repo}/issues/comments/{comment_id}",
         )
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code != 204:
             raise _write_error(
@@ -686,13 +696,7 @@ class GitHubStepTracker:
     ) -> InputComment:
         """Post one comment on the input, body already rendered (§10.7)."""
         posted = self.post_claim_comment(number, input_type, body, marker)
-        return InputComment(
-            comment_id=posted.comment_id,
-            body=posted.body,
-            author_login=posted.author_login,
-            author_id=posted.author_id,
-            marker_present=posted.marker_present,
-        )
+        return copy_posted_comment(posted)
 
     def publish_review(
         self, number: int, *, commit_id: str, body: str, marker: AttemptMarker
@@ -727,7 +731,7 @@ class GitHubStepTracker:
                 else self.agent_id
             ),
             commit_id=commit_id,
-            marker_present="attempt=" in body and "kind=" in body,
+            marker_present=body_carries_any_marker(body),
         )
 
     def list_reviews(self, number: int) -> list[InputReview]:
@@ -781,12 +785,14 @@ class GitHubStepTracker:
         """Find our review by Attempt Marker (§14)."""
         rendered = self.format_marker(marker)
         for review in self.list_reviews(number):
-            if rendered not in review.body:
+            if not marker_present_in_body(review.body, rendered):
                 continue
-            if self.agent_id is not None:
-                if review.author_id != self.agent_id:
-                    continue
-            elif review.author_login != self.agent_login:
+            if not comment_author_is_agent(
+                agent_id=self.agent_id,
+                agent_login=self.agent_login,
+                author_id=review.author_id,
+                author_login=review.author_login,
+            ):
                 continue
             return review
         return None
@@ -802,9 +808,9 @@ class GitHubStepTracker:
         body = payload.get("body") or ""
         text = body if isinstance(body, str) else ""
         if marker is not None:
-            present = marker in text
+            present = marker_present_in_body(text, marker)
         else:
-            present = "attempt=" in text and "kind=" in text
+            present = body_carries_any_marker(text)
         return InputPullRequest(
             number=int(payload.get("number", 0)),
             url=str(payload.get("html_url", "")),
@@ -826,9 +832,12 @@ class GitHubStepTracker:
 
     def _pull_request_author_matches(self, candidate: InputPullRequest) -> bool:
         """Whether ``candidate`` is authored by the Agent Identity (§14)."""
-        if self.agent_id is not None:
-            return candidate.author_id == self.agent_id
-        return candidate.author_login == self.agent_login
+        return comment_author_is_agent(
+            agent_id=self.agent_id,
+            agent_login=self.agent_login,
+            author_id=candidate.author_id,
+            author_login=candidate.author_login,
+        )
 
     def open_pull_request(
         self,
@@ -1157,7 +1166,9 @@ class GitHubStepTracker:
             "DELETE",
             f"{self._issue_path(number)}/labels/{quote(label, safe='')}",
         )
-        if response.status_code in (200, 404):
+        if response.status_code == 200 or is_idempotent_missing(
+            response.status_code
+        ):
             return
         raise _write_error(
             "DELETE",
@@ -1170,7 +1181,7 @@ class GitHubStepTracker:
     ) -> None:
         """Apply end labels declared for the Terminal Outcome (§15.3)."""
         _ = input_type
-        if not labels:
+        if should_skip_label_write(labels):
             return
         response = self._request(
             "POST",

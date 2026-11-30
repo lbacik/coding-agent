@@ -56,6 +56,11 @@ from coding_agent.inputs.port import (
     LabeledEvent,
     TrackedInput,
 )
+from coding_agent.inputs.tracker_common import (
+    is_idempotent_missing,
+    opaque_author_is_agent,
+    should_skip_label_write,
+)
 from coding_agent.jira.client import JiraClient
 from coding_agent.jira.errors import request_with_retry
 
@@ -879,7 +884,10 @@ class JiraTracker:
         carrying the marker text from another account is never ours.
         """
         for comment, author_account_id in self._list_raw_comments(number, input_type):
-            if author_account_id != self.account_id:
+            if not opaque_author_is_agent(
+                account_id=self.account_id,
+                author_account_id=author_account_id,
+            ):
                 continue
             value = self._read_marker_property(comment.comment_id)
             if value is None:
@@ -905,7 +913,7 @@ class JiraTracker:
             )
         path = f"/rest/api/3/issue/{key}/comment/{comment_id}"
         response = self._request("DELETE", path)
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code not in (200, 204):
             raise _write_error("DELETE", path, response)
@@ -991,7 +999,7 @@ class JiraTracker:
         response = self._request(
             "PUT", path, json={"update": {"labels": [{"remove": label}]}}
         )
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code not in (200, 204):
             raise _write_error("PUT", path, response)
@@ -1001,7 +1009,7 @@ class JiraTracker:
     ) -> None:
         """Apply end labels declared for the Terminal Outcome (§15.3)."""
         _ = input_type
-        if not labels:
+        if should_skip_label_write(labels):
             return
         path = self._issue_path(number)
         response = self._request(

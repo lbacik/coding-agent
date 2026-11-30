@@ -27,16 +27,72 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from types import TracebackType
-from typing import Any, Self
+from typing import Any
 
 from coding_agent.provider.price_table import TokenPrices
+from coding_agent.runtime.budget_allowances import (
+    ceiling_by_meter as _allowance_ceiling_by_meter,
+)
+from coding_agent.runtime.budget_allowances import (
+    effective_command_timeout as _allowance_effective_command_timeout,
+)
+from coding_agent.runtime.budget_allowances import (
+    effective_model_timeout as _allowance_effective_model_timeout,
+)
+from coding_agent.runtime.budget_allowances import (
+    is_reserved_step as _allowance_is_reserved_step,
+)
+from coding_agent.runtime.budget_allowances import (
+    meter_held as _allowance_meter_held,
+)
+from coding_agent.runtime.budget_allowances import (
+    meter_spend as _allowance_meter_spend,
+)
+from coding_agent.runtime.budget_allowances import (
+    reserved_allowances as _allowance_reserved_allowances,
+)
+from coding_agent.runtime.budget_allowances import (
+    step_allowance as _allowance_step_allowance,
+)
+from coding_agent.runtime.budget_allowances import (
+    work_pool as _allowance_work_pool,
+)
+from coding_agent.runtime.budget_allowances import (
+    worst_case_bound as _allowance_worst_case_bound,
+)
+from coding_agent.runtime.budget_charges import (
+    MainContext,
+)
+from coding_agent.runtime.budget_charges import (
+    as_count as _charges_as_count,
+)
+from coding_agent.runtime.budget_charges import (
+    as_dollars as _charges_as_dollars,
+)
+from coding_agent.runtime.budget_charges import (
+    by_origin_from_readable as _charges_by_origin_from_readable,
+)
+from coding_agent.runtime.budget_charges import (
+    cell_from_totals as _charges_cell_from_totals,
+)
+from coding_agent.runtime.budget_charges import (
+    restore_counter as _charges_restore_counter,
+)
+from coding_agent.runtime.budget_charges import (
+    usage_totals_from_readable as _charges_usage_totals_from_readable,
+)
+from coding_agent.runtime.budget_holds import (
+    AdmissionHold as _BudgetAdmissionHold,
+)
+from coding_agent.runtime.budget_holds import HoldRegistry
+from coding_agent.runtime.budget_holds import (
+    normalize_hold_origin as _hold_normalize_origin,
+)
 from coding_agent.runtime.ceilings import (
     ORIGINS,
     OriginCell,
     UsageOrigin,
     UsageTotals,
-    origin_cell_from_readable,
 )
 from coding_agent.workflow.schema import METERS, AttemptCeiling, Workflow, WorkflowStep
 
@@ -108,67 +164,37 @@ class LimitFact:
 
 def reserved_allowances(workflow: Workflow) -> dict[str, dict[str, float]]:
     """The complete allowance of every Reserved Step, per meter (§11.3)."""
-    return {
-        step_id: dict(step.limits)
-        for step_id, step in workflow.steps.items()
-        if step.reserved
-    }
+    return _allowance_reserved_allowances(workflow)
 
 
 def work_pool(workflow: Workflow) -> dict[str, float]:
     """The Work Pool: Attempt Ceiling minus Σ Reserved allowances (§11.3)."""
-    ceiling = workflow.ceiling.by_meter()
-    reserved = reserved_allowances(workflow)
-    pool: dict[str, float] = {}
-    for meter in METERS:
-        pool[meter] = ceiling[meter] - sum(
-            allow.get(meter, 0.0) for allow in reserved.values()
-        )
-    return pool
+    return _allowance_work_pool(workflow)
 
 
 def is_reserved_step(workflow: Workflow, step_id: str) -> bool:
     """Whether ``step_id`` draws only on its own allowance (§11.3)."""
-    step = workflow.steps.get(step_id)
-    return step is not None and step.reserved
+    return _allowance_is_reserved_step(workflow, step_id)
 
 
 def step_allowance(step: WorkflowStep) -> dict[str, float] | None:
     """The step's Step Allowance, or ``None`` where it declares none (§11.2)."""
-    if not step.limits:
-        return None
-    return dict(step.limits)
+    return _allowance_step_allowance(step)
 
 
 def ceiling_by_meter(ceiling: AttemptCeiling) -> dict[str, float]:
     """The Attempt Ceiling as meter name to allowance."""
-    return ceiling.by_meter()
+    return _allowance_ceiling_by_meter(ceiling)
 
 
 def _meter_spend(
     totals: UsageTotals, elapsed_seconds: float, meter: str
 ) -> float:
-    if meter == "cost-usd":
-        return totals.cost_usd
-    if meter == "effective-tokens":
-        return float(totals.effective_tokens)
-    if meter == "tool-calls":
-        return float(totals.tool_calls)
-    if meter == "wall-clock-minutes":
-        return elapsed_seconds / 60.0
-    raise ValueError(f"unknown meter {meter!r}")
+    return _allowance_meter_spend(totals, elapsed_seconds, meter)
 
 
 def _meter_held(held_tokens: int, held_cost: float, meter: str) -> float:
-    if meter == "cost-usd":
-        return held_cost
-    if meter == "effective-tokens":
-        return float(held_tokens)
-    if meter == "tool-calls":
-        return 0.0
-    if meter == "wall-clock-minutes":
-        return 0.0
-    raise ValueError(f"unknown meter {meter!r}")
+    return _allowance_meter_held(held_tokens, held_cost, meter)
 
 
 def worst_case_bound(
@@ -178,40 +204,9 @@ def worst_case_bound(
     *,
     is_gateway: bool = False,
 ) -> tuple[int, float]:
-    """The admission bound for one model request (§11.4).
-
-    The local context estimate priced as uncached input, plus the request's
-    output cap. Returns ``(bound_tokens, bound_cost_usd)``: the token bound
-    counts against the ``effective-tokens`` meter, the dollar bound against
-    ``cost-usd``. Where no price is bound (the unit-test seam) the dollar
-    bound is zero but the token bound still applies.
-
-    A gateway pin prices its context estimate at max(input, cache-write)
-    (step-workflow contract §11.4), so Admission and settlement agree: the
-    estimate may include an unreported cache write. Direct pins price the
-    estimate at the plain input rate, unchanged. The arithmetic lives in
-    :mod:`coding_agent.runtime.context_budget` (the single pricing core);
-    this keeps the ``TokenPrices | None`` seam.
-    """
-    from coding_agent.runtime.context_budget import priced_bound
-
-    if prices is None:
-        bound_tokens, _ = priced_bound(
-            estimate_tokens,
-            output_cap,
-            input_price=0.0,
-            output_price=0.0,
-            cache_write_price=0.0,
-            is_gateway=False,
-        )
-        return bound_tokens, 0.0
-    return priced_bound(
-        estimate_tokens,
-        output_cap,
-        input_price=prices.input,
-        output_price=prices.output,
-        cache_write_price=prices.cache_write,
-        is_gateway=is_gateway,
+    """The admission bound for one model request (§11.4)."""
+    return _allowance_worst_case_bound(
+        estimate_tokens, output_cap, prices, is_gateway=is_gateway
     )
 
 
@@ -219,18 +214,18 @@ def effective_model_timeout(
     remaining_wall_seconds: float, code_owned_seconds: float
 ) -> float:
     """One model request's timeout: min(code-owned, remaining) (§11.5)."""
-    if remaining_wall_seconds <= 0:
-        return 0.0
-    return min(code_owned_seconds, remaining_wall_seconds)
+    return _allowance_effective_model_timeout(
+        remaining_wall_seconds, code_owned_seconds
+    )
 
 
 def effective_command_timeout(
     remaining_wall_seconds: float, code_owned_seconds: float
 ) -> float:
     """One command's timeout: min(code-owned, remaining) (§11.5)."""
-    if remaining_wall_seconds <= 0:
-        return 0.0
-    return min(code_owned_seconds, remaining_wall_seconds)
+    return _allowance_effective_command_timeout(
+        remaining_wall_seconds, code_owned_seconds
+    )
 
 
 HoldRecordSink = Callable[[str, int, str, int, float], None]
@@ -245,204 +240,11 @@ UsageFlushSink = Callable[[], None]
 
 def _normalize_origin(origin: object) -> UsageOrigin:
     """One origin, or ``main`` where the caller passed an unknown value."""
-    if origin in ORIGINS:
-        return str(origin)
-    return "main"
+    return _hold_normalize_origin(origin)
 
 
-class AdmissionHold:
-    """One scoped admission hold: spend, mirror and flush as one operation.
+AdmissionHold = _BudgetAdmissionHold
 
-    Returned by :meth:`AttemptBudgets.admit_hold` (and, without a ledger
-    mirror, by :meth:`AttemptBudgets.admit_request`). Each of :meth:`settle`,
-    :meth:`charge` and :meth:`close` updates authoritative spend first, then
-    mirrors to the Run Ledger, then flushes Attempt usage — all internally,
-    so callers make one call instead of three. Mirror and flush are
-    best-effort: a ledger failure never fails admission, settlement,
-    charging, or the Step Execution.
-
-    A hold that is closed or exits its context without an explicit
-    settle/charge settles empty: zero spend, ledger status settled
-    (not charged), usage flush still fires. Explicit charge remains the only
-    path booking the admitted worst case. Settling or charging an already
-    closed hold is a safe no-op returning current totals.
-    """
-
-    def __init__(
-        self,
-        budgets: AttemptBudgets,
-        *,
-        hold_id: str,
-        step_id: str,
-        seq: int | None,
-        bound_tokens: int,
-        bound_cost_usd: float,
-        origin: UsageOrigin,
-        closed: bool = False,
-    ) -> None:
-        self._budgets = budgets
-        self._hold_id = hold_id
-        self._step_id = step_id
-        self.seq = seq
-        self._bound_tokens = bound_tokens
-        self._bound_cost_usd = bound_cost_usd
-        self._origin = origin
-        self._closed = closed
-
-    @property
-    def hold_id(self) -> str:
-        """This hold's id, the Run Ledger admission-hold row key."""
-        return self._hold_id
-
-    @property
-    def step_id(self) -> str:
-        """The step this hold was admitted under."""
-        return self._step_id
-
-    @property
-    def bound_tokens(self) -> int:
-        """The admitted worst-case token bound."""
-        return self._bound_tokens
-
-    @property
-    def bound_cost_usd(self) -> float:
-        """The admitted worst-case dollar bound."""
-        return self._bound_cost_usd
-
-    @property
-    def origin(self) -> UsageOrigin:
-        """The origin this hold settles under where none is passed."""
-        return self._origin
-
-    @property
-    def closed(self) -> bool:
-        """Whether the hold already settled, charged, or closed empty."""
-        return self._closed
-
-    def settle(
-        self,
-        actual: UsageTotals,
-        step_id: str | None = None,
-        *,
-        origin: UsageOrigin | None = None,
-        responses: int = 0,
-        responses_without_usage: int = 0,
-    ) -> UsageTotals:
-        """Settle the hold with the actual usage on response (§11.4).
-
-        A safe no-op returning current totals where already closed.
-        """
-        budgets = self._budgets
-        with budgets._lock:
-            if self._closed:
-                return budgets._attempt
-            self._closed = True
-            resolved = step_id or self._step_id
-            resolved_origin: UsageOrigin = _normalize_origin(
-                origin if origin is not None else self._origin
-            )
-            budgets._attempt = budgets._attempt + actual
-            if resolved:
-                budgets._per_step[resolved] = (
-                    budgets._per_step.get(resolved, UsageTotals()) + actual
-                )
-            if responses or responses_without_usage or (
-                actual.input_tokens
-                or actual.output_tokens
-                or actual.cache_read_tokens
-                or actual.cache_write_tokens
-                or actual.effective_tokens
-                or actual.cost_usd
-                or actual.tool_calls
-            ):
-                budgets._add_origin_cell(
-                    resolved,
-                    resolved_origin,
-                    budgets._cell_from_totals(
-                        actual,
-                        responses=responses,
-                        responses_without_usage=responses_without_usage,
-                    ),
-                )
-            totals = budgets._attempt
-        budgets._mirror_settle(self._hold_id, charged=False)
-        budgets._mirror_flush()
-        return totals
-
-    def charge(
-        self,
-        *,
-        origin: UsageOrigin | None = None,
-        response_arrived: bool = False,
-    ) -> UsageTotals:
-        """Charge the hold's admitted worst case (LIM-8).
-
-        A safe no-op returning current totals where already closed. See
-        :meth:`AttemptBudgets.charge_hold` for the accounting.
-        """
-        budgets = self._budgets
-        with budgets._lock:
-            if self._closed:
-                return budgets._attempt
-            self._closed = True
-            resolved_origin: UsageOrigin = _normalize_origin(
-                origin if origin is not None else self._origin
-            )
-            worst = UsageTotals(
-                tokens=self._bound_tokens,
-                effective_tokens=self._bound_tokens,
-                cost_usd=self._bound_cost_usd,
-                input_tokens=self._bound_tokens,
-                output_tokens=0,
-                cost_input_usd=self._bound_cost_usd,
-            )
-            budgets._attempt = budgets._attempt + worst
-            budgets._per_step[self._step_id] = (
-                budgets._per_step.get(self._step_id, UsageTotals()) + worst
-            )
-            budgets._add_origin_cell(
-                self._step_id,
-                resolved_origin,
-                OriginCell(
-                    input_tokens=self._bound_tokens,
-                    cost_input_usd=self._bound_cost_usd,
-                    effective_tokens=self._bound_tokens,
-                    responses=1,
-                    responses_without_usage=1,
-                    requests_without_response=0 if response_arrived else 1,
-                ),
-            )
-            totals = budgets._attempt
-        budgets._mirror_settle(self._hold_id, charged=True)
-        budgets._mirror_flush()
-        return totals
-
-    def close(self) -> UsageTotals:
-        """Settle an unused hold empty: zero spend, settled, flush fires.
-
-        A safe no-op returning current totals where already closed.
-        """
-        return self.settle(UsageTotals())
-
-    def __enter__(self) -> Self:
-        """Enter the hold's scope: exit settles it empty unless settled."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        """Exit the hold's scope, settling empty where still open."""
-        self.close()
-
-    # No __del__ backstop by design: settling takes the meter lock and
-    # performs ledger I/O, neither of which is safe during garbage
-    # collection (a hang there is not an exception and cannot be swallowed,
-    # unlike ledger failures). Every lifecycle ends its hold explicitly —
-    # settle, charge, or close — and the meter retains each hold so a
-    # repeated settle/charge stays a no-op (criterion 4).
 
 
 @dataclass
@@ -548,16 +350,10 @@ class AttemptBudgets:
     _per_step: dict[str, UsageTotals] = field(default_factory=dict)
     _origin_cells: dict[tuple[str, str], OriginCell] = field(default_factory=dict)
     _origins_enabled: bool = field(default=True)
-    _held: dict[str, AdmissionHold] = field(default_factory=dict, repr=False)
+    _held: HoldRegistry = field(default_factory=HoldRegistry, repr=False)
     _step_seconds: dict[str, float] = field(default_factory=dict)
-    _context_used: int | None = None
-    _context_peak: int | None = None
-    _context_estimate: int | None = None
-    _context_estimate_basis: str = "estimated"
-    _context_conversation: str | None = None
-    _main_cache_read: int = 0
-    _main_cache_input: int = 0
-    _main_cache_missing: int = 0
+    _main_context: MainContext = field(default_factory=MainContext, repr=False)
+    """The main conversation's context ledger (charging and snapshots)."""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def note_main_context_estimate(
@@ -573,11 +369,7 @@ class AttemptBudgets:
         records here — Sub-agent admissions never call this.
         """
         with self._lock:
-            self._context_estimate = estimate
-            self._context_estimate_basis = (
-                basis if basis in ("anchored", "estimated") else "estimated"
-            )
-            self._context_conversation = conversation
+            self._main_context.note_estimate(estimate, conversation, basis=basis)
 
     def note_main_context_used(self, used: int | None, conversation: str) -> None:
         """One settled main-conversation response's context size, if measured.
@@ -590,13 +382,7 @@ class AttemptBudgets:
         here — Sub-agent responses never call this.
         """
         with self._lock:
-            self._context_conversation = conversation
-            if used is None:
-                self._context_used = None
-                return
-            self._context_used = used
-            if self._context_peak is None or used > self._context_peak:
-                self._context_peak = used
+            self._main_context.note_used(used, conversation)
 
     def note_main_cache_hit(
         self, cache_read_tokens: int, input_tokens: int, conversation: str
@@ -609,9 +395,9 @@ class AttemptBudgets:
         the main conversation's own.
         """
         with self._lock:
-            self._context_conversation = conversation
-            self._main_cache_read += max(0, cache_read_tokens)
-            self._main_cache_input += max(0, input_tokens)
+            self._main_context.note_cache_hit(
+                cache_read_tokens, input_tokens, conversation
+            )
 
     def note_main_cache_missing(self, conversation: str) -> None:
         """Count one settled main-conversation response without usage.
@@ -622,8 +408,7 @@ class AttemptBudgets:
         this — the count is main-conversation only.
         """
         with self._lock:
-            self._context_conversation = conversation
-            self._main_cache_missing += 1
+            self._main_context.note_cache_missing(conversation)
 
     def reset_main_context(self, conversation: str) -> None:
         """A fresh main conversation: a new Step Execution.
@@ -636,9 +421,7 @@ class AttemptBudgets:
         responses, so only the used figure drops.
         """
         with self._lock:
-            self._context_conversation = conversation
-            self._context_used = None
-            self._context_estimate = None
+            self._main_context.reset(conversation)
 
     def main_context_snapshot(self) -> dict[str, Any]:
         """The main conversation's context for the Attempt usage flush.
@@ -650,16 +433,7 @@ class AttemptBudgets:
         ``status`` serves prepared state without reading the Transcript.
         """
         with self._lock:
-            return {
-                "used": self._context_used,
-                "peak": self._context_peak,
-                "estimate": self._context_estimate,
-                "estimate_basis": self._context_estimate_basis,
-                "conversation": self._context_conversation,
-                "cache_read": self._main_cache_read,
-                "cache_input": self._main_cache_input,
-                "responses_without_usage": self._main_cache_missing,
-            }
+            return self._main_context.snapshot()
 
     def restore_main_context(self, context: Mapping[str, Any] | None) -> None:
         """Resume the main-conversation context from the last flush (§11, C-LIM-1).
@@ -672,33 +446,7 @@ class AttemptBudgets:
         if not isinstance(context, Mapping):
             return
         with self._lock:
-            used = context.get("used")
-            peak = context.get("peak")
-            estimate = context.get("estimate")
-            conversation = context.get("conversation")
-            self._context_used = (
-                used if isinstance(used, int) and not isinstance(used, bool) else None
-            )
-            self._context_peak = (
-                peak if isinstance(peak, int) and not isinstance(peak, bool) else None
-            )
-            self._context_estimate = (
-                estimate
-                if isinstance(estimate, int) and not isinstance(estimate, bool)
-                else None
-            )
-            basis = context.get("estimate_basis")
-            self._context_estimate_basis = (
-                basis if basis in ("anchored", "estimated") else "estimated"
-            )
-            self._context_conversation = (
-                conversation if isinstance(conversation, str) else None
-            )
-            self._main_cache_read = _restore_counter(context.get("cache_read"))
-            self._main_cache_input = _restore_counter(context.get("cache_input"))
-            self._main_cache_missing = _restore_counter(
-                context.get("responses_without_usage")
-            )
+            self._main_context.restore(context)
 
     @property
     def pool(self) -> dict[str, float]:
@@ -733,17 +481,12 @@ class AttemptBudgets:
         is gone — a scoped hold settles itself idempotently.
         """
         with self._lock:
-            return tuple(
-                hold_id for hold_id, hold in self._held.items() if not hold.closed
-            )
+            return self._held.open_hold_ids()
 
     def open_hold(self, hold_id: str) -> AdmissionHold | None:
         """The still-open scoped hold for ``hold_id``, if one is held."""
         with self._lock:
-            hold = self._held.get(hold_id)
-            if hold is None or hold.closed:
-                return None
-            return hold
+            return self._held.open_hold(hold_id)
 
     def attempt_totals(self) -> UsageTotals:
         """Cumulative Attempt spend, excluding in-flight holds."""
@@ -835,17 +578,8 @@ class AttemptBudgets:
         requests_without_response: int = 0,
     ) -> OriginCell:
         """One origin delta from settled bucket totals plus response counts."""
-        return OriginCell(
-            input_tokens=actual.input_tokens,
-            cache_read_tokens=actual.cache_read_tokens,
-            cache_write_tokens=actual.cache_write_tokens,
-            output_tokens=actual.output_tokens,
-            cost_input_usd=actual.cost_input_usd,
-            cost_output_usd=actual.cost_output_usd,
-            cost_cache_read_usd=actual.cost_cache_read_usd,
-            cost_cache_write_usd=actual.cost_cache_write_usd,
-            effective_tokens=actual.effective_tokens,
-            tool_calls=actual.tool_calls,
+        return _charges_cell_from_totals(
+            actual,
             responses=responses,
             responses_without_usage=responses_without_usage,
             requests_without_response=requests_without_response,
@@ -854,15 +588,7 @@ class AttemptBudgets:
     def held_totals(self) -> tuple[int, float]:
         """The in-flight worst case currently held (tokens, dollars)."""
         with self._lock:
-            tokens = sum(
-                hold.bound_tokens for hold in self._held.values() if not hold.closed
-            )
-            cost = sum(
-                hold.bound_cost_usd
-                for hold in self._held.values()
-                if not hold.closed
-            )
-            return tokens, cost
+            return self._held.held_totals()
 
     def _pool_spent(self, step_id: str) -> tuple[UsageTotals, float]:
         """Spend counting against the Work Pool (non-reserved steps only)."""
@@ -1041,7 +767,7 @@ class AttemptBudgets:
             return fact, None
         hold_id = f"hold-{uuid.uuid4().hex[:12]}"
         with self._lock:
-            self._held[hold_id] = AdmissionHold(
+            self._held.register(hold_id, AdmissionHold(
                 self,
                 hold_id=hold_id,
                 step_id=step_id,
@@ -1050,6 +776,7 @@ class AttemptBudgets:
                 bound_cost_usd=bound_cost,
                 origin=_normalize_origin(origin),
             )
+        )
         return None, hold_id
 
     def admit_hold(
@@ -1101,10 +828,7 @@ class AttemptBudgets:
     def hold_bound(self, hold_id: str) -> tuple[int, float] | None:
         """The worst-case bound one open hold carries, if still held."""
         with self._lock:
-            held = self._held.get(hold_id)
-            if held is None or held.closed:
-                return None
-            return held.bound_tokens, held.bound_cost_usd
+            return self._held.hold_bound(hold_id)
 
     def settle_hold(
         self,
@@ -1159,7 +883,7 @@ class AttemptBudgets:
                     ),
                 )
             totals = self._attempt
-            self._held[hold_id] = AdmissionHold(
+            self._held.register(hold_id, AdmissionHold(
                 self,
                 hold_id=hold_id,
                 step_id=step_id,
@@ -1169,6 +893,7 @@ class AttemptBudgets:
                 origin=_normalize_origin(origin),
                 closed=True,
             )
+        )
         self._mirror_settle(hold_id, charged=False)
         self._mirror_flush()
         return totals
@@ -1207,7 +932,7 @@ class AttemptBudgets:
         # nothing — but still mirror and flush — leaving a closed tombstone.
         with self._lock:
             totals = self._attempt
-            self._held[hold_id] = AdmissionHold(
+            self._held.register(hold_id, AdmissionHold(
                 self,
                 hold_id=hold_id,
                 step_id="",
@@ -1217,6 +942,7 @@ class AttemptBudgets:
                 origin=_normalize_origin(origin),
                 closed=True,
             )
+        )
         self._mirror_settle(hold_id, charged=True)
         self._mirror_flush()
         return totals
@@ -1379,95 +1105,40 @@ def attempt_opened_at_now() -> datetime:
 
 
 def _restore_counter(value: Any) -> int:
-    """A restored main-conversation cache counter, or zero where absent.
-
-    Ledgers flushed before the counters travelled in the payload carry no
-    such key: after a restart they restart from zero rather than inventing
-    a number.
-    """
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int) and value >= 0:
-        return value
-    return 0
+    """A restored main-conversation cache counter, or zero where absent."""
+    return _charges_restore_counter(value)
 
 
 def _as_count(value: Any) -> int:
     """A readable token count, or zero where the payload lacks it."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    return 0
+    return _charges_as_count(value)
 
 
 def _as_dollars(value: Any) -> float:
     """A readable dollar amount, or zero where the payload lacks it."""
-    if isinstance(value, bool):
-        return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    return 0.0
+    return _charges_as_dollars(value)
 
 
 def usage_totals_from_readable(usage: Mapping[str, Any]) -> UsageTotals:
     """Rebuild Attempt spend from a flushed usage payload (§11, C-LIM-1)."""
-    return UsageTotals(
-        tokens=_as_count(usage.get("tokens")),
-        effective_tokens=_as_count(usage.get("effective_tokens")),
-        cost_usd=_as_dollars(usage.get("cost_usd")),
-        tool_calls=_as_count(usage.get("tool_calls")),
-        input_tokens=_as_count(usage.get("input_tokens")),
-        output_tokens=_as_count(usage.get("output_tokens")),
-        cache_read_tokens=_as_count(usage.get("cache_read_tokens")),
-        cache_write_tokens=_as_count(usage.get("cache_write_tokens")),
-        cost_input_usd=_as_dollars(usage.get("cost_input_usd")),
-        cost_output_usd=_as_dollars(usage.get("cost_output_usd")),
-        cost_cache_read_usd=_as_dollars(usage.get("cost_cache_read_usd")),
-        cost_cache_write_usd=_as_dollars(usage.get("cost_cache_write_usd")),
-    )
+    return _charges_usage_totals_from_readable(usage)
 
 
-def by_origin_from_readable(payload: Mapping[str, Any] | None) -> dict[str, OriginCell] | None:
-    """One flush payload's ``by_origin`` cells, or ``None`` where not recorded.
-
-    ``None`` where the payload carries no ``by_origin`` (an archived ledger):
-    per-origin figures then read ``unavailable`` with reason ``not recorded``,
-    and later flushes carry none. Old spend is never assigned to ``main``.
-    """
-    if not isinstance(payload, Mapping):
-        return None
-    raw = payload.get("by_origin")
-    if not isinstance(raw, Mapping):
-        return None
-    cells: dict[str, OriginCell] = {}
-    for origin in ORIGINS:
-        value = raw.get(origin)
-        if not isinstance(value, Mapping):
-            return None
-        cells[origin] = origin_cell_from_readable(value)
-    return cells
+def by_origin_from_readable(
+    payload: Mapping[str, Any] | None,
+) -> dict[str, OriginCell] | None:
+    """One flush payload's ``by_origin`` cells, or ``None`` where not recorded."""
+    return _charges_by_origin_from_readable(payload)
 
 
 def restore_budgets_from_usage(
     budgets: AttemptBudgets, payload: Mapping[str, Any] | None
 ) -> None:
-    """Resume ``budgets`` from the last flushed usage payload, if any.
-
-    Both the spend meter and the main-conversation context (so the peak
-    survives a Worker restart) come back from the same flush. ``usage``
-    and ``by_origin`` restore together: where the last flush has no
-    ``by_origin``, later flushes carry none and per-origin figures stay
-    ``unavailable``.
-    """
+    """Resume ``budgets`` from the last flushed usage payload, if any."""
     if not isinstance(payload, Mapping):
         return
     context = payload.get("context")
-    budgets.restore_main_context(
-        context if isinstance(context, Mapping) else None
-    )
+    budgets.restore_main_context(context if isinstance(context, Mapping) else None)
     raw = payload.get("usage")
     if not isinstance(raw, Mapping):
         return
