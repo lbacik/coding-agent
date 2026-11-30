@@ -14,6 +14,10 @@ the same diagnostics in the same order.
 
 from __future__ import annotations
 
+from coding_agent.workflow.checks.ci_resume import (
+    check_ci_resume_enablement,
+    validate_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.config import (
     ROOT_FIELDS_V4,
     ROOT_REQUIRED_V4,
@@ -96,10 +100,6 @@ from coding_agent.workflow.checks.handoff import (
     first_agent_steps,
     note_inputs_for,
     validate_round_handoff_enablement,
-)
-from coding_agent.workflow.checks.ci_resume import (
-    check_ci_resume_enablement,
-    validate_ci_resume_enablement,
 )
 from coding_agent.workflow.checks.inputs import (
     validate_advisor,
@@ -242,10 +242,10 @@ __all__ = [
     "required_inputs_for",
     "str_list_at",
     "validate_advisor",
-    "validate_ci_resume_enablement",
     "validate_agent_inputs",
     "validate_agent_tools",
     "validate_ceiling",
+    "validate_ci_resume_enablement",
     "validate_configuration_text",
     "validate_context_thresholds",
     "validate_defaults",

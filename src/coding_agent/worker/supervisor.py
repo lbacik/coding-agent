@@ -140,6 +140,7 @@ def run_worker(
                 merge_base_resolver=_merge_base_resolver(ready),
                 pickup_config=_verified_pickup_config(ready),
                 relay_config=ready.relay_config,
+                resume_config=ready.resume_config,
             ),
             run_one_attempt=run_one_attempt,
             sleep=sleep,

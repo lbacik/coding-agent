@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.relay import RelayConfig
+    from coding_agent.inputs.resume import ResumeConfig
 
 from coding_agent.attempt_id import AttemptId
 from coding_agent.inputs.authorisation import IdentityMode
@@ -278,6 +279,11 @@ class WorkerLoopConfig:
 
     ``None`` where the running Workflow declares no ``input.relay-label``.
     """
+    resume_config: ResumeConfig | None = None
+    """The CI Resume intake parameters, tried ahead of selection (§23).
+
+    ``None`` where the running Workflow declares no ``ci-resume``.
+    """
 
 
 @dataclass(frozen=True)
@@ -298,6 +304,21 @@ def _print_relay_diagnostic(issue: int, reason: str) -> None:
     """
     print(
         f"run: relay: #{issue} carries the Relay Label but is not "
+        f"authorised ({reason}); no Claim opened",
+        file=sys.stderr,
+    )
+
+
+def _print_resume_diagnostic(number: int, reason: str) -> None:
+    """Say why a Resume Label on ``number`` authorises nothing (§23).
+
+    Diagnosed before model work: no Claim and no write; the label stays on
+    the pull request and a human removes it. Unsettled CI (``pending`` or
+    ``none``) is not diagnosed here: the offer is left untouched and the
+    poll records a diagnostic event instead.
+    """
+    print(
+        f"run: resume: #{number} carries the Resume Label but is not "
         f"authorised ({reason}); no Claim opened",
         file=sys.stderr,
     )
@@ -330,6 +351,10 @@ def _pin_to_input(pin: AttemptPin) -> PinnedInput:
         pickup_work_commit=pin.pickup_work_commit,
         pickup_used=pin.pickup_used,
         pickup_limit=pin.pickup_limit,
+        resume_source_attempt=pin.resume_source_attempt,
+        resume_head_sha=pin.resume_head_sha,
+        resume_used=pin.resume_used,
+        resume_limit=pin.resume_limit,
         ci_status_result=pin.ci_status_result,
         ci_status_sha=pin.ci_status_sha,
     )
@@ -845,6 +870,8 @@ def _poll_select_and_claim(state: _PollState) -> _PollSweepDecision | int:
             pickup=state.loop_config.pickup_config,
             relay=state.loop_config.relay_config,
             relay_diagnose=_print_relay_diagnostic,
+            resume=state.loop_config.resume_config,
+            resume_diagnose=_print_resume_diagnostic,
         )
     except CredentialFailure as exc:
         print(

@@ -19,6 +19,7 @@ Model-free and network-free, like :mod:`coding_agent.runtime.relay`.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -86,6 +87,139 @@ class ResumeDiagnostic:
 
     reason: str
     detail: str
+
+
+@dataclass(frozen=True)
+class LiveResumeClaim:
+    """The pinned Claim facts a live Resume decision reads (§23).
+
+    ``resume_head_sha``/``resume_used``/``resume_limit`` carry the claimed
+    offer's recorded head and counter where this Attempt is itself a CI
+    Resume; ``None`` on a fresh human-authorised Attempt. ``None`` from
+    the accessor means no pin could be read.
+    """
+
+    selection_actor: str | None = None
+    selection_actor_id: int | None = None
+    selection_actor_type: str | None = None
+    selection_actor_at: str | None = None
+    identity_mode: str | None = None
+    resume_head_sha: str | None = None
+    resume_used: int | None = None
+    resume_limit: int | None = None
+
+
+def _is_full_sha(value: object) -> bool:
+    """Whether ``value`` is a full 40-hex-char SHA (§23)."""
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def decide_live_ci_resume(
+    *,
+    workflow_id: str,
+    pull_request: int,
+    attempt: str,
+    outcome: str,
+    ended: bool,
+    ending_step: str,
+    step_result: str,
+    route_end: str | None,
+    step_operation: str | None,
+    resume_label: str | None,
+    deployed_limit: int | None,
+    read_claim: Callable[[], LiveResumeClaim | None],
+    push_evidence: Callable[[], tuple[bool, str | None]],
+) -> CiResumeRecord | ResumeDiagnostic | None:
+    """Decide the live Resume Offer from the taken Route through the outcome (§23).
+
+    The one live entry the Worker calls unconditionally: enablement facts
+    (``resume_label``/``deployed_limit``), taken-Route facts
+    (``outcome``, ``ended``, ``ending_step``, ``step_result``,
+    ``route_end``, ``step_operation``) and lazy Git and Run Ledger
+    evidence. Off the publishing path — disabled, not ended, a
+    non-``unfinished`` outcome, a missing Route, a non-``unfinished`` Route
+    end, a step whose operation is not ``read-ci-status``, or a result
+    outside ``pending``/``none`` — returns ``None`` without invoking any
+    evidence accessor, so the Attempt keeps its ordinary terminal path.
+    On the publishing path resolves the published Input Head (the
+    Attempt's own push, or, in a CI Resume, the claimed offer's recorded
+    head), computes the series counter, and returns either an offer or one
+    of the closed diagnostics. ``None`` where the series published
+    nothing, so ADR 0040 behaviour applies and the Selection Label is
+    consumed.
+    """
+    if resume_label is None or deployed_limit is None:
+        return None
+    if not (ended and outcome == "unfinished"):
+        return None
+    if route_end != "unfinished":
+        return None
+    if step_operation != "read-ci-status":
+        return None
+    if step_result not in ("pending", "none"):
+        return None
+    claim = read_claim()
+    snapshot = claim if claim is not None else LiveResumeClaim()
+    if (
+        snapshot.resume_used is not None
+        and snapshot.resume_limit is not None
+        and snapshot.resume_head_sha is not None
+    ):
+        used = snapshot.resume_used
+        limit = snapshot.resume_limit
+        claimed_head = snapshot.resume_head_sha
+    else:
+        used = 0
+        limit = deployed_limit
+        claimed_head = None
+    push_landed, landed_revision = push_evidence()
+    head_sha: str | None = None
+    if push_landed and _is_full_sha(landed_revision):
+        assert isinstance(landed_revision, str)
+        head_sha = landed_revision
+    elif claimed_head is not None and _is_full_sha(claimed_head):
+        head_sha = claimed_head
+    if head_sha is None:
+        return None
+    if used >= limit:
+        return ResumeDiagnostic(
+            reason="resume-exhausted",
+            detail=(
+                f"CI Resume: the series of {attempt} is exhausted "
+                f"({used}/{limit}); no Resume Offer is made"
+            ),
+        )
+    if not snapshot.selection_actor or not isinstance(
+        snapshot.selection_actor_id, int
+    ):
+        return ResumeDiagnostic(
+            reason=CI_RESUME_MISSING_AUTHORISATION,
+            detail=(
+                f"CI Resume: {attempt} pinned no human authorisation to "
+                "carry; no Resume Offer is made"
+            ),
+        )
+    assert isinstance(snapshot.selection_actor_id, int)
+    return CiResumeRecord(
+        source_attempt=attempt,
+        workflow=workflow_id,
+        pull_request=pull_request,
+        head_sha=head_sha,
+        resume_label=resume_label,
+        origin=ResumeOriginAuthorisation(
+            actor=snapshot.selection_actor,
+            actor_id=snapshot.selection_actor_id,
+            actor_type=snapshot.selection_actor_type or "",
+            actor_at=snapshot.selection_actor_at or "",
+        ),
+        used=used,
+        limit=limit,
+        identity_mode=snapshot.identity_mode or "",
+    )
 
 
 def render_ci_resume_block(record: CiResumeRecord) -> str:

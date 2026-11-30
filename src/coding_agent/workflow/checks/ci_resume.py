@@ -9,7 +9,6 @@ directly to ``{end: unfinished}``) and §23 (ADR 0041).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any
 
 from coding_agent.workflow.checks.core import (

@@ -10,6 +10,9 @@ from typing import Any
 from coding_agent.workflow._fields import (
     described_map,
 )
+from coding_agent.workflow.checks.ci_resume import (
+    validate_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.core import (
     DEFAULTS_FIELDS,
     ID_RE,
@@ -20,9 +23,6 @@ from coding_agent.workflow.checks.core import (
     check_keys,
     check_leaf,
     mapping_at,
-)
-from coding_agent.workflow.checks.ci_resume import (
-    validate_ci_resume_enablement,
 )
 from coding_agent.workflow.checks.handoff import (
     validate_round_handoff_enablement,

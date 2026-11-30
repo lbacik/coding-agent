@@ -12,6 +12,9 @@ from coding_agent.workflow._fields import (
     section_keys,
     section_required,
 )
+from coding_agent.workflow.checks.ci_resume import (
+    check_ci_resume_enablement,
+)
 from coding_agent.workflow.checks.core import (
     Problems,
     check_id,
@@ -26,9 +29,6 @@ from coding_agent.workflow.checks.graph import (
     check_reachability,
     check_relays,
     check_required_inputs,
-)
-from coding_agent.workflow.checks.ci_resume import (
-    check_ci_resume_enablement,
 )
 from coding_agent.workflow.checks.handoff import (
     check_hard_handoff_routes,

@@ -45,6 +45,7 @@ from coding_agent.inputs.claim import (
 )
 from coding_agent.inputs.lane import LaneConfig
 from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
+from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
@@ -54,7 +55,6 @@ from coding_agent.inputs.port import (
 )
 from coding_agent.ledger.protocols import ClaimLedger
 from coding_agent.operator.commands import CommandRecord
-from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.runtime.ci_resume import CiResumeRecord, parse_ci_resume_block
 from coding_agent.workflow.effective import effective_ci_resume
 
@@ -493,6 +493,7 @@ def sweep_resume(
     priority: CommandRecord | int | None = None,
     known_branches: Iterable[str] = (),
     known_markers: Iterable[str] = (),
+    merge_base_resolver: Callable[[str, str], str] | None = None,
     diagnose: ResumeDiagnostic | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run one CI Resume sweep: the first eligible offer wins (§23)."""
@@ -509,10 +510,7 @@ def sweep_resume(
     except Exception:
         return None
     for candidate in sorted(candidates, key=_sort_key):
-        try:
-            comments = inputs.list_comments(candidate.number, candidate.input_type)
-        except Exception:
-            continue
+        comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_terminal_resume(
             comments,
             agent_id=claim_agent_id,
@@ -535,9 +533,12 @@ def sweep_resume(
         if guard is not None:
             # Unsettled CI is not yet eligible: left untouched with no
             # write; the poll records a diagnostic event (§23 decision 6).
-            if guard in ("resume-replaced", "resume-undeclared", "resume-exhausted"):
-                if diagnose is not None:
-                    diagnose(candidate.number, guard)
+            if diagnose is not None and guard in (
+                "resume-replaced",
+                "resume-undeclared",
+                "resume-exhausted",
+            ):
+                diagnose(candidate.number, guard)
             continue
         if found is None:
             continue
@@ -553,6 +554,7 @@ def sweep_resume(
             source_comment=found[1],
             known_branches=known_branches,
             known_markers=known_markers,
+            merge_base_resolver=merge_base_resolver,
             priority_request_id=(
                 priority_request_id if candidate.number == priority_issue else None
             ),

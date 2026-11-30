@@ -56,6 +56,13 @@ from coding_agent.provider.observed_identity import (
     PIN_VIOLATION_DETAIL,
     PIN_VIOLATION_REASON,
 )
+from coding_agent.runtime.ci_resume import (
+    CiResumeRecord,
+    ResumeDiagnostic,
+    parse_ci_resume_block,
+    render_ci_resume_section,
+    render_resume_diagnostic,
+)
 from coding_agent.runtime.effects.driver import (
     EffectIdentity,
     EffectPayload,
@@ -81,6 +88,7 @@ from coding_agent.runtime.round_handoff import (
     render_handoff_section,
 )
 from coding_agent.workflow.effective import (
+    effective_ci_resume,
     effective_end_labels_for_all,
     effective_relay_label,
     effective_relay_target,
@@ -444,6 +452,38 @@ def _replay_relay_label(stored_comment: str) -> str | None:
     return record.relay_label if record is not None else None
 
 
+def _replay_resume_label(stored_comment: str) -> str | None:
+    """The Resume Label a stored terminal comment still offers, if any (§23).
+
+    Parses the recorded comment's own machine-readable block: a valid
+    non-exhausted record replays its exact Resume Label, while an exhausted
+    record, a diagnostic, or an ordinary comment replays the configured end
+    labels. Forged or truncated blocks read as absent and never verify.
+    """
+    offer = parse_ci_resume_block(stored_comment)
+    if offer is None or offer.used >= offer.limit:
+        return None
+    return offer.resume_label
+
+
+def _resume_consumed(record: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The Resume Label this Attempt's own Workflow consumes, as a tuple (§23).
+
+    The Workflow's own pinned Resume Label, removed when its Attempt ends.
+    ``()`` where the Attempt pins no full-shape record or declares no
+    ``ci-resume``. The record arrives from the path's single ledger load; a
+    fetch failure propagates at the load, never as a silently skipped
+    removal.
+    """
+    if record is None:
+        return ()
+    try:
+        policy = effective_ci_resume(record)
+    except Exception:
+        return ()
+    return (policy.label,) if policy is not None else ()
+
+
 def _relay_consumed(record: Mapping[str, Any] | None) -> tuple[str, ...]:
     """The Relay Label this Attempt's own Workflow consumes, as a tuple (§22).
 
@@ -726,11 +766,12 @@ def _resolve_terminal_labels(
     rows without pins. Step 1 is the pinned-identity resolution
     (:func:`_resolve_terminal_plan`); step 2 replaces the step-1 end
     labels with the stored comment's own valid non-exhausted Pickup Label
-    for a recorded ``unfinished`` outcome; step 3 appends the stored
-    comment's own Relay Label. The consumed labels to remove are the
-    Workflow's own pinned Relay Label, unchanged. The comment parsing
-    reuses the existing block semantics: exhausted, diagnostic,
-    malformed, forged, truncated or absent blocks keep the step-1 labels.
+    or Resume Label for a recorded ``unfinished`` outcome; step 3 appends
+    the stored comment's own Relay Label. The consumed labels to remove are
+    the Workflow's own pinned Relay Label and Resume Label, unchanged. The
+    comment parsing reuses the existing block semantics: exhausted,
+    diagnostic, malformed, forged, truncated or absent blocks keep the
+    step-1 labels.
     """
     selection, end_labels = _resolve_terminal_plan(
         record, outcome, fallback_selection, fallback_end_labels
@@ -739,10 +780,14 @@ def _resolve_terminal_labels(
         pickup = _replay_pickup_label(stored_comment)
         if pickup is not None:
             end_labels = (pickup,)
+        else:
+            resume = _replay_resume_label(stored_comment)
+            if resume is not None:
+                end_labels = (resume,)
     relay = _replay_relay_label(stored_comment)
     if relay is not None:
         end_labels = (*end_labels, relay)
-    return selection, end_labels, _relay_consumed(record)
+    return selection, end_labels, (*_relay_consumed(record), *_resume_consumed(record))
 
 
 def perform_terminal_writes(
@@ -1208,6 +1253,7 @@ def finish_attempt(
     end_labels_for: Mapping[str, Sequence[str]],
     uncommitted_count: int = 0,
     handoff: RoundHandoffOffer | HandoffDiagnostic | None = None,
+    resume: CiResumeRecord | ResumeDiagnostic | None = None,
 ) -> FinalisedAttempt:
     """End one Attempt through its outcome decision: the single entry point.
 
@@ -1220,15 +1266,19 @@ def finish_attempt(
     and never re-decides it) and §8 (a prepared Round Handoff offer settles
     its terminal comment, the consumed intake label and the Pickup Label
     before releasing assignment; the Pickup Label replaces the configured
-    ``unfinished`` labels for an eligible round).
+    ``unfinished`` labels for an eligible round) and §23 (a prepared CI
+    Resume offer settles its terminal comment, the consumed intake label
+    and the Resume Label before releasing assignment; the Resume Label
+    replaces the configured ``unfinished`` labels for an eligible read).
 
     The sequence, enforced here and tested here: refuse where a settleable
     Effect Intent is still unsettled (settling stays the caller's job);
     close open Step Executions with the decision's close reason; where an
     outcome is already recorded, ignore the decision — and the passed
-    handoff — and replay the recorded row's comment and writes (ADR 0017:
+    handoff and resume — and replay the recorded row's comment and writes (ADR 0017:
     finish a recorded outcome, never re-decide it), with the stored
-    comment's own valid non-exhausted record replaying its Pickup Label;
+    comment's own valid non-exhausted record replaying its Pickup Label or
+    Resume Label;
     otherwise render the terminal comment (carrying the offer's record
     block or the no-pickup diagnostic above the terminal marker) and record
     the full Terminal Outcome row once — outcome, reason, comment, writes —
@@ -1239,7 +1289,7 @@ def finish_attempt(
     Both the live-finish path and the replay path resolve the terminal
     labels from the recorded row with :func:`_resolve_terminal_labels`:
     a valid non-exhausted offer in the stored comment replaces the
-    configured end labels with its exact Pickup Label for a recorded
+    configured end labels with its exact Pickup Label or Resume Label for a recorded
     ``unfinished`` outcome; an exhausted offer or a diagnostic keeps the
     configured labels, as does any non-``unfinished`` outcome; a recorded
     Relay appends its receiver Relay Label. A live ``unfinished`` end that
@@ -1324,7 +1374,13 @@ def finish_attempt(
     relay_section, _ = _prepare_relay(
         live_record, live_pin, attempt_id=attempt_id, outcome=resolved.outcome
     )
-    section_parts = [part for part in (handoff_section, relay_section) if part]
+    resume_section = ""
+    if resolved.outcome == "unfinished":
+        if isinstance(resume, CiResumeRecord):
+            resume_section = render_ci_resume_section(resume)
+        elif isinstance(resume, ResumeDiagnostic):
+            resume_section = render_resume_diagnostic(resume.reason, resume.detail)
+    section_parts = [part for part in (handoff_section, relay_section, resume_section) if part]
     handoff_section = "\n\n".join(section_parts)
     comments_section = ""
     try:
