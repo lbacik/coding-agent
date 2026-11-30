@@ -32,6 +32,7 @@ from coding_agent.workflow.checks.core import (
     nonempty_str_at,
 )
 from coding_agent.workflow.schema import (
+    DEFAULT_COMMAND_TIMEOUT_SECONDS,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
     EFFORTS,
@@ -322,6 +323,9 @@ def validate_worker(problems: Problems, data: Mapping[str, Any]) -> WorkerSettin
         ),
         shutdown_grace_seconds=checked.get(
             "shutdown-grace-seconds", DEFAULT_SHUTDOWN_GRACE_SECONDS
+        ),
+        command_timeout_seconds=checked.get(
+            "command-timeout-seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
         ),
     )
 
