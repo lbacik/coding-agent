@@ -56,6 +56,15 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
+from coding_agent.inputs.tracker_common import (
+    PAGE_NUMBERS,
+    Authored,
+    Page,
+    authored_by_agent,
+    collect_pages,
+    first_match,
+    is_idempotent_missing,
+)
 
 if TYPE_CHECKING:
     from coding_agent.identity.startup import StartupCheckResult
@@ -308,41 +317,48 @@ class GitHubStepTracker:
             )
         return candidate
 
+    def _list_page(
+        self, path: str, params: dict[str, Any], page: int
+    ) -> Page:
+        """Read one numbered page of a listing endpoint (§14)."""
+        response = self._request(
+            "GET", path, params={**params, "per_page": _PAGE_SIZE, "page": page}
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET {path} returned {response.status_code}: {response.text}"
+            )
+        batch = response.json()
+        if not isinstance(batch, list):
+            raise StepTrackerError(f"GET {path} returned an unexpected body")
+        return Page(entries=batch)
+
+    def _list_all[T](
+        self,
+        path: str,
+        convert: Callable[[dict[str, Any]], T],
+        params: dict[str, Any] | None = None,
+    ) -> list[T]:
+        """Every entry of a listing endpoint, page by page, in list order."""
+        return collect_pages(
+            lambda page: self._list_page(path, params or {}, page),
+            convert,
+            paging=PAGE_NUMBERS,
+            page_size=_PAGE_SIZE,
+        )
+
     def _list_labeled_inputs(self, selection_label: str) -> list[dict[str, Any]]:
         """One paginated sweep of the open inputs carrying the label (§5.2)."""
-        found: list[dict[str, Any]] = []
-        page = 1
-        while True:
-            response = self._request(
-                "GET",
-                f"/repos/{self.owner}/{self.repo}/issues",
-                params={
-                    "labels": selection_label,
-                    "state": "open",
-                    "sort": "created",
-                    "direction": "asc",
-                    "per_page": _PAGE_SIZE,
-                    "page": page,
-                },
-            )
-            if response.status_code != 200:
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/issues returned "
-                    f"{response.status_code}: {response.text}"
-                )
-            batch = response.json()
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/issues returned "
-                    "an unexpected body"
-                )
-            for entry in batch:
-                if isinstance(entry, dict):
-                    found.append(entry)
-            if len(batch) < _PAGE_SIZE:
-                break
-            page += 1
-        return found
+        return self._list_all(
+            f"/repos/{self.owner}/{self.repo}/issues",
+            lambda entry: entry,
+            {
+                "labels": selection_label,
+                "state": "open",
+                "sort": "created",
+                "direction": "asc",
+            },
+        )
 
     def list_issue_candidates(self, selection_label: str) -> list[TrackedInput]:
         """List the open issues carrying ``selection_label`` (§5.2).
@@ -383,60 +399,38 @@ class GitHubStepTracker:
         Read-only: the ``skip-open-agent-pr`` scan looks for the Agent
         Identity's open pull request bearing an issue's Attempt Marker.
         """
-        found: list[TrackedInput] = []
-        page = 1
-        while True:
-            response = self._request(
-                "GET",
-                f"/repos/{self.owner}/{self.repo}/pulls",
-                params={"state": "open", "per_page": _PAGE_SIZE, "page": page},
+
+        def _open_pull(entry: dict[str, Any]) -> TrackedInput:
+            user = entry.get("user") or {}
+            return TrackedInput(
+                number=int(entry.get("number", 0)),
+                input_type="pull-request",
+                title=str(entry.get("title") or ""),
+                body=str(entry.get("body") or ""),
+                is_open=entry.get("state") == "open",
+                labels=tuple(
+                    str(label.get("name"))
+                    for label in entry.get("labels") or []
+                    if isinstance(label, dict) and label.get("name")
+                ),
+                assignees=tuple(
+                    str(assignee.get("login"))
+                    for assignee in entry.get("assignees") or []
+                    if isinstance(assignee, dict) and assignee.get("login")
+                ),
+                created_at=str(entry.get("created_at") or ""),
+                author_login=str(user.get("login", "")),
+                author_id=(
+                    int(user["id"])
+                    if isinstance(user.get("id"), int)
+                    else None
+                ),
+                draft=bool(entry.get("draft", False)),
             )
-            if response.status_code != 200:
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/pulls returned "
-                    f"{response.status_code}: {response.text}"
-                )
-            batch = response.json()
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/pulls returned "
-                    "an unexpected body"
-                )
-            for entry in batch:
-                if not isinstance(entry, dict):
-                    continue
-                user = entry.get("user") or {}
-                found.append(
-                    TrackedInput(
-                        number=int(entry.get("number", 0)),
-                        input_type="pull-request",
-                        title=str(entry.get("title") or ""),
-                        body=str(entry.get("body") or ""),
-                        is_open=entry.get("state") == "open",
-                        labels=tuple(
-                            str(label.get("name"))
-                            for label in entry.get("labels") or []
-                            if isinstance(label, dict) and label.get("name")
-                        ),
-                        assignees=tuple(
-                            str(assignee.get("login"))
-                            for assignee in entry.get("assignees") or []
-                            if isinstance(assignee, dict) and assignee.get("login")
-                        ),
-                        created_at=str(entry.get("created_at") or ""),
-                        author_login=str(user.get("login", "")),
-                        author_id=(
-                            int(user["id"])
-                            if isinstance(user.get("id"), int)
-                            else None
-                        ),
-                        draft=bool(entry.get("draft", False)),
-                    )
-                )
-            if len(batch) < _PAGE_SIZE:
-                break
-            page += 1
-        return found
+
+        return self._list_all(
+            f"/repos/{self.owner}/{self.repo}/pulls", _open_pull, {"state": "open"}
+        )
 
     def read_labeled_event(
         self, number: int, input_type: InputType, label: str
@@ -449,50 +443,32 @@ class GitHubStepTracker:
         such event exists.
         """
         _ = input_type
-        latest: LabeledEvent | None = None
-        page = 1
-        while True:
-            response = self._request(
-                "GET",
-                f"{self._issue_path(number)}/events",
-                params={"per_page": _PAGE_SIZE, "page": page},
+
+        def _labeled(entry: dict[str, Any]) -> LabeledEvent | None:
+            if entry.get("event") != "labeled":
+                return None
+            event_label = entry.get("label") or {}
+            if event_label.get("name") != label:
+                return None
+            actor = entry.get("actor") or {}
+            return LabeledEvent(
+                label=label,
+                actor_login=str(actor.get("login", "")),
+                actor_id=(
+                    int(actor["id"])
+                    if isinstance(actor.get("id"), int)
+                    else None
+                ),
+                actor_type=str(actor.get("type", "")),
+                created_at=str(entry.get("created_at") or ""),
             )
-            if response.status_code != 200:
-                raise StepTrackerError(
-                    f"GET {self._issue_path(number)}/events returned "
-                    f"{response.status_code}: {response.text}"
-                )
-            batch = response.json()
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET {self._issue_path(number)}/events returned "
-                    "an unexpected body"
-                )
-            for entry in batch:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("event") != "labeled":
-                    continue
-                event_label = entry.get("label") or {}
-                if event_label.get("name") != label:
-                    continue
-                actor = entry.get("actor") or {}
-                candidate = LabeledEvent(
-                    label=label,
-                    actor_login=str(actor.get("login", "")),
-                    actor_id=(
-                        int(actor["id"])
-                        if isinstance(actor.get("id"), int)
-                        else None
-                    ),
-                    actor_type=str(actor.get("type", "")),
-                    created_at=str(entry.get("created_at") or ""),
-                )
-                if latest is None or candidate.created_at >= latest.created_at:
-                    latest = candidate
-            if len(batch) < _PAGE_SIZE:
-                break
-            page += 1
+
+        latest: LabeledEvent | None = None
+        for candidate in self._list_all(f"{self._issue_path(number)}/events", _labeled):
+            if candidate is None:
+                continue
+            if latest is None or candidate.created_at >= latest.created_at:
+                latest = candidate
         return latest
 
     def has_open_blocker(self, number: int, input_type: InputType) -> bool:
@@ -596,11 +572,11 @@ class GitHubStepTracker:
             updated_at=str(updated) if isinstance(updated, str) else None,
         )
 
-    def _comment_author_matches(self, candidate: InputComment) -> bool:
+    def _authored_by_agent(self, candidate: Authored) -> bool:
         """Whether ``candidate`` is authored by the Agent Identity (§14)."""
-        if self.agent_id is not None:
-            return candidate.author_id == self.agent_id
-        return candidate.author_login == self.agent_login
+        return authored_by_agent(
+            candidate, agent_id=self.agent_id, agent_login=self.agent_login
+        )
 
     def post_claim_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
@@ -626,45 +602,20 @@ class GitHubStepTracker:
     def list_comments(self, number: int, input_type: InputType) -> list[InputComment]:
         """List the input's comments, oldest first (§6.1, §14)."""
         _ = input_type
-        found: list[InputComment] = []
-        page = 1
-        while True:
-            response = self._request(
-                "GET",
-                f"{self._issue_path(number)}/comments",
-                params={"per_page": _PAGE_SIZE, "page": page},
-            )
-            if response.status_code != 200:
-                raise StepTrackerError(
-                    f"GET {self._issue_path(number)}/comments returned "
-                    f"{response.status_code}: {response.text}"
-                )
-            batch = response.json()
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET {self._issue_path(number)}/comments returned "
-                    "an unexpected body"
-                )
-            for entry in batch:
-                if isinstance(entry, dict):
-                    found.append(self._comment_from_payload(entry))
-            if len(batch) < _PAGE_SIZE:
-                break
-            page += 1
-        return found
+        return self._list_all(
+            f"{self._issue_path(number)}/comments", self._comment_from_payload
+        )
 
     def find_comment_by_marker(
         self, number: int, input_type: InputType, marker: AttemptMarker
     ) -> InputComment | None:
         """Find our comment by Attempt Marker (§14)."""
         rendered = self.format_marker(marker)
-        for comment in self.list_comments(number, input_type):
-            if rendered not in comment.body:
-                continue
-            if not self._comment_author_matches(comment):
-                continue
-            return comment
-        return None
+        return first_match(
+            self.list_comments(number, input_type),
+            lambda comment: rendered in comment.body,
+            self._authored_by_agent,
+        )
 
     def delete_comment(self, comment_id: int) -> None:
         """Delete one of the Worker's own comments (§6.2, §16.2)."""
@@ -672,7 +623,7 @@ class GitHubStepTracker:
             "DELETE",
             f"/repos/{self.owner}/{self.repo}/issues/comments/{comment_id}",
         )
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code != 204:
             raise _write_error(
@@ -732,64 +683,37 @@ class GitHubStepTracker:
 
     def list_reviews(self, number: int) -> list[InputReview]:
         """List the pull request's reviews, oldest first (§14)."""
-        found: list[InputReview] = []
-        page = 1
-        while True:
-            response = self._request(
-                "GET",
-                f"/repos/{self.owner}/{self.repo}/pulls/{number}/reviews",
-                params={"per_page": _PAGE_SIZE, "page": page},
+
+        def _review(entry: dict[str, Any]) -> InputReview:
+            user = entry.get("user") or {}
+            body = entry.get("body") or ""
+            return InputReview(
+                review_id=int(entry.get("id", 0)),
+                body=body if isinstance(body, str) else "",
+                author_login=str(user.get("login", "")),
+                author_id=(
+                    int(user["id"])
+                    if isinstance(user.get("id"), int)
+                    else None
+                ),
+                commit_id=str(entry.get("commit_id") or "") or None,
+                marker_present=False,
             )
-            if response.status_code != 200:
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/pulls/{number}/reviews "
-                    f"returned {response.status_code}: {response.text}"
-                )
-            batch = response.json()
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET /repos/{self.owner}/{self.repo}/pulls/{number}/reviews "
-                    "returned an unexpected body"
-                )
-            for entry in batch:
-                if not isinstance(entry, dict):
-                    continue
-                user = entry.get("user") or {}
-                body = entry.get("body") or ""
-                found.append(
-                    InputReview(
-                        review_id=int(entry.get("id", 0)),
-                        body=body if isinstance(body, str) else "",
-                        author_login=str(user.get("login", "")),
-                        author_id=(
-                            int(user["id"])
-                            if isinstance(user.get("id"), int)
-                            else None
-                        ),
-                        commit_id=str(entry.get("commit_id") or "") or None,
-                        marker_present=False,
-                    )
-                )
-            if len(batch) < _PAGE_SIZE:
-                break
-            page += 1
-        return found
+
+        return self._list_all(
+            f"/repos/{self.owner}/{self.repo}/pulls/{number}/reviews", _review
+        )
 
     def find_review_by_marker(
         self, number: int, marker: AttemptMarker
     ) -> InputReview | None:
         """Find our review by Attempt Marker (§14)."""
         rendered = self.format_marker(marker)
-        for review in self.list_reviews(number):
-            if rendered not in review.body:
-                continue
-            if self.agent_id is not None:
-                if review.author_id != self.agent_id:
-                    continue
-            elif review.author_login != self.agent_login:
-                continue
-            return review
-        return None
+        return first_match(
+            self.list_reviews(number),
+            lambda review: rendered in review.body,
+            self._authored_by_agent,
+        )
 
     @staticmethod
     def _pull_request_from_payload(
@@ -823,12 +747,6 @@ class GitHubStepTracker:
             merged=bool(payload.get("merged", False)),
             node_id=str(payload.get("node_id") or "") or None,
         )
-
-    def _pull_request_author_matches(self, candidate: InputPullRequest) -> bool:
-        """Whether ``candidate`` is authored by the Agent Identity (§14)."""
-        if self.agent_id is not None:
-            return candidate.author_id == self.agent_id
-        return candidate.author_login == self.agent_login
 
     def open_pull_request(
         self,
@@ -921,7 +839,7 @@ class GitHubStepTracker:
                 continue
             if not candidate.marker_present:
                 continue
-            if not self._pull_request_author_matches(candidate):
+            if not self._authored_by_agent(candidate):
                 continue
             matching.append(candidate)
         for candidate in matching:
@@ -1046,7 +964,7 @@ class GitHubStepTracker:
             candidate = self._pull_request_from_payload(entry)
             if candidate.head_branch != head_branch:
                 continue
-            if not self._pull_request_author_matches(candidate):
+            if not self._authored_by_agent(candidate):
                 continue
             if candidate.state == "open":
                 return candidate
@@ -1157,7 +1075,9 @@ class GitHubStepTracker:
             "DELETE",
             f"{self._issue_path(number)}/labels/{quote(label, safe='')}",
         )
-        if response.status_code in (200, 404):
+        if response.status_code == 200 or is_idempotent_missing(
+            response.status_code
+        ):
             return
         raise _write_error(
             "DELETE",

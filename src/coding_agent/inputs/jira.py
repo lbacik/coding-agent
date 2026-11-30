@@ -56,6 +56,13 @@ from coding_agent.inputs.port import (
     LabeledEvent,
     TrackedInput,
 )
+from coding_agent.inputs.tracker_common import (
+    OFFSETS,
+    Page,
+    collect_pages,
+    first_match,
+    is_idempotent_missing,
+)
 from coding_agent.jira.client import JiraClient
 from coding_agent.jira.errors import request_with_retry
 
@@ -489,49 +496,56 @@ class JiraTracker:
 
     def _search_issues(self, jql: str, fields: str) -> list[dict[str, Any]]:
         """One paginated JQL sweep, oldest first (§5.2)."""
-        found: list[dict[str, Any]] = []
-        start_at = 0
-        while True:
-            response = self._request(
-                "GET",
-                "/rest/api/3/search",
-                params={
+        path = "/rest/api/3/search"
+        return collect_pages(
+            lambda start_at: self._read_page(
+                path,
+                "issues",
+                {
                     "jql": jql,
                     "fields": fields,
                     "startAt": start_at,
                     "maxResults": _PAGE_SIZE,
                 },
-            )
-            if response.status_code != 200:
-                raise _read_error("GET", "/rest/api/3/search", response)
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise StepTrackerError(
-                    "GET /rest/api/3/search returned an unexpected body",
-                    method="GET",
-                    path="/rest/api/3/search",
-                    status_code=200,
-                    failure_class="jira",
-                )
-            batch = payload.get("issues") or []
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    "GET /rest/api/3/search returned an unexpected body",
-                    method="GET",
-                    path="/rest/api/3/search",
-                    status_code=200,
-                    failure_class="jira",
-                )
-            for entry in batch:
-                if isinstance(entry, dict):
-                    found.append(entry)
-            total = payload.get("total")
-            start_at += len(batch)
-            if len(batch) < _PAGE_SIZE:
-                break
-            if isinstance(total, int) and start_at >= total:
-                break
-        return found
+            ),
+            lambda entry: entry,
+            paging=OFFSETS,
+            page_size=_PAGE_SIZE,
+        )
+
+    def _read_page(
+        self,
+        path: str,
+        entries_key: str,
+        params: dict[str, Any],
+        *,
+        missing: InputNotFound | None = None,
+    ) -> Page:
+        """Read one ``startAt`` page of a listing endpoint (§14).
+
+        ``missing`` is raised for a 404 where the listed resource itself
+        can be absent; otherwise a 404 is an ordinary read failure.
+        """
+        response = self._request("GET", path, params=params)
+        if missing is not None and response.status_code == 404:
+            raise missing
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        unexpected = StepTrackerError(
+            f"GET {path} returned an unexpected body",
+            method="GET",
+            path=path,
+            status_code=200,
+            failure_class="jira",
+        )
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise unexpected
+        batch = payload.get(entries_key) or []
+        if not isinstance(batch, list):
+            raise unexpected
+        total = payload.get("total")
+        return Page(entries=batch, total=total if isinstance(total, int) else None)
 
     @staticmethod
     def _issue_number(key: Any) -> int | None:
@@ -783,49 +797,18 @@ class JiraTracker:
         """List the issue's comments, oldest first, with author account ids."""
         _ = input_type
         key = f"{self.project}-{number}"
-        found: list[tuple[InputComment, str]] = []
-        start_at = 0
-        while True:
-            response = self._request(
-                "GET",
-                f"/rest/api/3/issue/{key}/comment",
-                params={"startAt": start_at, "maxResults": _PAGE_SIZE},
-            )
-            if response.status_code == 404:
-                raise InputNotFound("GET", f"/rest/api/3/issue/{key}/comment")
-            if response.status_code != 200:
-                raise _read_error(
-                    "GET", f"/rest/api/3/issue/{key}/comment", response
-                )
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise StepTrackerError(
-                    f"GET /rest/api/3/issue/{key}/comment returned "
-                    "an unexpected body",
-                    method="GET",
-                    path=f"/rest/api/3/issue/{key}/comment",
-                    status_code=200,
-                    failure_class="jira",
-                )
-            batch = payload.get("comments") or []
-            if not isinstance(batch, list):
-                raise StepTrackerError(
-                    f"GET /rest/api/3/issue/{key}/comment returned "
-                    "an unexpected body",
-                    method="GET",
-                    path=f"/rest/api/3/issue/{key}/comment",
-                    status_code=200,
-                    failure_class="jira",
-                )
-            for entry in batch:
-                if isinstance(entry, dict):
-                    found.append(self._comment_from_payload(key, entry))
-            total = payload.get("total")
-            start_at += len(batch)
-            if len(batch) < _PAGE_SIZE:
-                break
-            if isinstance(total, int) and start_at >= total:
-                break
+        path = f"/rest/api/3/issue/{key}/comment"
+        found = collect_pages(
+            lambda start_at: self._read_page(
+                path,
+                "comments",
+                {"startAt": start_at, "maxResults": _PAGE_SIZE},
+                missing=InputNotFound("GET", path),
+            ),
+            lambda entry: self._comment_from_payload(key, entry),
+            paging=OFFSETS,
+            page_size=_PAGE_SIZE,
+        )
         found.sort(key=lambda pair: (pair[0].created_at, pair[0].comment_id))
         return found
 
@@ -878,15 +861,14 @@ class JiraTracker:
         the comment property value. The property is authoritative: a body
         carrying the marker text from another account is never ours.
         """
-        for comment, author_account_id in self._list_raw_comments(number, input_type):
-            if author_account_id != self.account_id:
-                continue
-            value = self._read_marker_property(comment.comment_id)
-            if value is None:
-                continue
-            if _marker_matches(value, marker):
-                return comment
-        return None
+        match = first_match(
+            self._list_raw_comments(number, input_type),
+            lambda pair: pair[1] == self.account_id,
+            lambda pair: _marker_matches(
+                self._read_marker_property(pair[0].comment_id), marker
+            ),
+        )
+        return match[0] if match is not None else None
 
     def delete_comment(self, comment_id: int) -> None:
         """Delete one of the Worker's own comments (§6.2, §16.2).
@@ -905,7 +887,7 @@ class JiraTracker:
             )
         path = f"/rest/api/3/issue/{key}/comment/{comment_id}"
         response = self._request("DELETE", path)
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code not in (200, 204):
             raise _write_error("DELETE", path, response)
@@ -991,7 +973,7 @@ class JiraTracker:
         response = self._request(
             "PUT", path, json={"update": {"labels": [{"remove": label}]}}
         )
-        if response.status_code == 404:
+        if is_idempotent_missing(response.status_code):
             return
         if response.status_code not in (200, 204):
             raise _write_error("PUT", path, response)
