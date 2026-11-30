@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -60,6 +60,58 @@ class EffectContext:
 
     number: int
     input_type: InputType
+
+
+@dataclass(frozen=True)
+class EffectIdentity:
+    """Which effect is driven: the Attempt, step, execution and input."""
+
+    attempt_id: str
+    step_id: str
+    seq: int
+    ordinal: int
+    number: int
+    input_type: InputType
+
+
+@dataclass(frozen=True)
+class EffectPorts:
+    """The effect's recorders: wire ports and the step-effect ledger."""
+
+    inputs: InputPort
+    code_host: CodeHostPort
+    ledger: StepEffectLedger
+
+
+@dataclass(frozen=True)
+class EffectPayload:
+    """What the effect writes: module, target, body and intent."""
+
+    module: EffectModule[Any]
+    target: Any
+    body: str
+    intent_payload: str
+    record_intent: bool
+
+
+@dataclass(frozen=True)
+class EffectGuards:
+    """The factual preconditions gating the write."""
+
+    gate: Callable[[], GateResult] | None = None
+    claim_active: bool = True
+    recheck: Callable[[], str | None] | None = None
+
+
+@dataclass(frozen=True)
+class EffectRetry:
+    """The §14.4 in-place retry bound with its injectable clock."""
+
+    now: Callable[[], float] = field(default_factory=lambda: time.time)
+    sleep: Callable[[float], None] = field(default_factory=lambda: time.sleep)
+    max_attempts: int = MAX_IN_PLACE_ATTEMPTS
+    max_wait_seconds: float = MAX_IN_PLACE_WAIT_SECONDS
+    initial_backoff_seconds: float = INITIAL_BACKOFF_SECONDS
 
 
 @dataclass(frozen=True)
@@ -159,28 +211,11 @@ def _transient_exhaustion_error(
 
 def drive_effect(
     *,
-    inputs: InputPort,
-    code_host: CodeHostPort,
-    ledger: StepEffectLedger,
-    attempt_id: str,
-    step_id: str,
-    seq: int,
-    ordinal: int,
-    number: int,
-    input_type: InputType,
-    module: EffectModule[Any],
-    target: Any,
-    body: str,
-    intent_payload: str,
-    record_intent: bool,
-    gate: Callable[[], GateResult] | None = None,
-    claim_active: bool = True,
-    recheck: Callable[[], str | None] | None = None,
-    now: Callable[[], float] = time.time,
-    sleep: Callable[[float], None] = time.sleep,
-    max_attempts: int = MAX_IN_PLACE_ATTEMPTS,
-    max_wait_seconds: float = MAX_IN_PLACE_WAIT_SECONDS,
-    initial_backoff_seconds: float = INITIAL_BACKOFF_SECONDS,
+    identity: EffectIdentity,
+    ports: EffectPorts,
+    payload: EffectPayload,
+    guards: EffectGuards | None = None,
+    retry: EffectRetry | None = None,
 ) -> EffectOutcome:
     """Run one marker-looked-up effect through its module (§14.1, §14.2, §14.4).
 
@@ -209,6 +244,28 @@ def drive_effect(
     ``recheck`` is the caller's live re-resolution, which the wire ports
     cannot perform.
     """
+    active_guards = guards if guards is not None else EffectGuards()
+    active_retry = retry if retry is not None else EffectRetry()
+    inputs = ports.inputs
+    code_host = ports.code_host
+    ledger = ports.ledger
+    attempt_id = identity.attempt_id
+    step_id = identity.step_id
+    seq = identity.seq
+    ordinal = identity.ordinal
+    module = payload.module
+    target = payload.target
+    body = payload.body
+    intent_payload = payload.intent_payload
+    record_intent = payload.record_intent
+    gate = active_guards.gate
+    claim_active = active_guards.claim_active
+    recheck = active_guards.recheck
+    now = active_retry.now
+    sleep = active_retry.sleep
+    max_attempts = active_retry.max_attempts
+    max_wait_seconds = active_retry.max_wait_seconds
+    initial_backoff_seconds = active_retry.initial_backoff_seconds
     if record_intent:
         ledger.record_step_effect_intent(
             attempt_id,
@@ -218,7 +275,7 @@ def drive_effect(
             rendered_payload=intent_payload,
             expected_target=module.target_to_dict(target),
         )
-    ctx = EffectContext(number=number, input_type=input_type)
+    ctx = EffectContext(number=identity.number, input_type=identity.input_type)
     marker = AttemptMarker(
         attempt=attempt_id,
         kind=module.marker_kind,

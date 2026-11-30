@@ -189,28 +189,44 @@ def _open_pr(
     with_requires: tuple[tuple[str, str], ...] = (),
     registry: ValidationRegistry | None = None,
 ) -> Any:
+    from coding_agent.runtime.step_publication import (
+        ClaimedRevision as _CR,
+    )
+    from coding_agent.runtime.step_publication import (
+        PublicationContext as _PC,
+    )
+    from coding_agent.runtime.step_publication import (
+        PullRequestBranches as _PRB,
+    )
+
     _seed_document(ledger, ATTEMPT, "Implements the recovery change.")
     return run_open_pull_request(
+        context=_PC(
+            attempt_id=ATTEMPT,
+            workflow_id=WORKFLOW_ID,
+            input_number=732,
+            config_digest=CONFIG_DIGEST,
+            inputs=tracker,
+            code_host=tracker,
+            with_body="process.done.document",
+            with_requires=with_requires,
+            validation_registry=registry,
+            ledger=ledger,
+            step_id="open-pr",
+            seq=1,
+        ),
         git=git,
-        attempt_id=ATTEMPT,
-        workflow_id=WORKFLOW_ID,
-        input_number=732,
         issue_title=ISSUE_TITLE,
-        attempt_branch=CONT_BRANCH,
-        base_branch="main",
-        base_revision=base,
-        config_digest=CONFIG_DIGEST,
-        with_body="process.done.document",
-        with_requires=with_requires,
-        validation_registry=registry,
-        inputs=tracker,
-        code_host=tracker,
-        ledger=ledger,
-        step_id="open-pr",
-        seq=1,
-        claimed_work_commit=claimed_work_commit,
-        claimed_ref=claimed_ref,
-        claimed_base_revision=claimed_base_revision,
+        branches=_PRB(
+            attempt_branch=CONT_BRANCH,
+            base_branch="main",
+            base_revision=base,
+        ),
+        claimed=_CR(
+            claimed_work_commit=claimed_work_commit,
+            claimed_ref=claimed_ref,
+            claimed_base_revision=claimed_base_revision,
+        ),
     )
 
 
@@ -805,27 +821,43 @@ def test_end_to_end_push_then_continuation_pr(
 
     tracker = FakeStepTracker()
     _seed_document(ledger, ATTEMPT, "Implements the recovery change.")
+    from coding_agent.runtime.step_publication import (
+        ClaimedRevision as _CR2,
+    )
+    from coding_agent.runtime.step_publication import (
+        PublicationContext as _PC2,
+    )
+    from coding_agent.runtime.step_publication import (
+        PullRequestBranches as _PRB2,
+    )
+
     opened = run_open_pull_request(
+        context=_PC2(
+            attempt_id=ATTEMPT,
+            workflow_id=WORKFLOW_ID,
+            input_number=732,
+            config_digest=CONFIG_DIGEST,
+            inputs=tracker,
+            code_host=tracker,
+            with_body="process.done.document",
+            with_requires=(("run-validation", "passed"),),
+            validation_registry=_passing_registry(work),
+            ledger=ledger,
+            step_id="open-pr",
+            seq=1,
+        ),
         git=git,
-        attempt_id=ATTEMPT,
-        workflow_id=WORKFLOW_ID,
-        input_number=732,
         issue_title=ISSUE_TITLE,
-        attempt_branch=CONT_BRANCH,
-        base_branch="main",
-        base_revision=base,
-        config_digest=CONFIG_DIGEST,
-        with_body="process.done.document",
-        with_requires=(("run-validation", "passed"),),
-        validation_registry=_passing_registry(work),
-        inputs=tracker,
-        code_host=tracker,
-        ledger=ledger,
-        step_id="open-pr",
-        seq=1,
-        claimed_work_commit=work,
-        claimed_ref=first_branch,
-        claimed_base_revision=base,
+        branches=_PRB2(
+            attempt_branch=CONT_BRANCH,
+            base_branch="main",
+            base_revision=base,
+        ),
+        claimed=_CR2(
+            claimed_work_commit=work,
+            claimed_ref=first_branch,
+            claimed_base_revision=base,
+        ),
     )
     assert opened.result == "opened"
     assert opened.revision == work

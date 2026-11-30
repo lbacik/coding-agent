@@ -38,6 +38,10 @@ from coding_agent.ledger.store import (
     StepEffectRecord,
 )
 from coding_agent.runtime.effects.driver import (
+    EffectGuards,
+    EffectIdentity,
+    EffectPayload,
+    EffectPorts,
     Failed,
     Landed,
     NotPerformed,
@@ -127,22 +131,25 @@ def settle_step_effect(
         return intent.status
     target = module.target_from_dict(dict(intent.expected_target or {}))
     outcome = drive_effect(
-        inputs=inputs, code_host=code_host,
-        ledger=ledger,
-        attempt_id=intent.attempt_id,
-        step_id=intent.step_id,
-        seq=intent.execution_number,
-        ordinal=intent.ordinal,
-        number=number,
-        input_type=input_type,
-        module=module,
-        target=target,
-        body=_intent_body(intent),
-        intent_payload=intent.rendered_payload,
-        record_intent=False,
-        gate=gate,
-        claim_active=claim_active,
-        recheck=verify,
+        identity=EffectIdentity(
+            attempt_id=intent.attempt_id,
+            step_id=intent.step_id,
+            seq=intent.execution_number,
+            ordinal=intent.ordinal,
+            number=number,
+            input_type=input_type,
+        ),
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=module,
+            target=target,
+            body=_intent_body(intent),
+            intent_payload=intent.rendered_payload,
+            record_intent=False,
+        ),
+        guards=EffectGuards(
+            gate=gate, claim_active=claim_active, recheck=verify
+        ),
     )
     if isinstance(outcome, Landed):
         return "receipt"

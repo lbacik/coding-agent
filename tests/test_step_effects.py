@@ -26,7 +26,11 @@ from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputComment, InputType, TrackedInput
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.effects.driver import (
+    EffectIdentity,
     EffectOutcome,
+    EffectPayload,
+    EffectPorts,
+    EffectRetry,
     Failed,
     Landed,
     Performed,
@@ -453,19 +457,22 @@ def test_credential_failure_propagates_from_the_driver(ledger: RunLedger) -> Non
     tracker = _BadTracker(agent_id=1001)
     with pytest.raises(CredentialFailure):
         drive_effect(
-            inputs=tracker, code_host=tracker,
-            ledger=ledger,
-            attempt_id=ATTEMPT,
-            step_id="explain",
-            seq=1,
-            ordinal=0,
-            number=7,
-            input_type="issue",
-            module=POST_COMMENT,
-            target=CommentTarget(input_number=7, input_type="issue"),
-            body="body",
-            intent_payload="post-comment payload",
-            record_intent=True,
+            identity=EffectIdentity(
+                attempt_id=ATTEMPT,
+                step_id="explain",
+                seq=1,
+                ordinal=0,
+                number=7,
+                input_type="issue",
+            ),
+            ports=EffectPorts(inputs=tracker, code_host=tracker, ledger=ledger),
+            payload=EffectPayload(
+                module=POST_COMMENT,
+                target=CommentTarget(input_number=7, input_type="issue"),
+                body="body",
+                intent_payload="post-comment payload",
+                record_intent=True,
+            ),
         )
 
 
@@ -523,20 +530,23 @@ def _drive_post_comment(
 ) -> EffectOutcome:
     """Drive one ``post-comment`` effect through the scripted tracker."""
     return drive_effect(
-        inputs=tracker, code_host=tracker,
-        ledger=ledger,
-        attempt_id=ATTEMPT,
-        step_id="work",
-        seq=1,
-        ordinal=0,
-        number=7,
-        input_type="issue",
-        module=POST_COMMENT,
-        target=CommentTarget(input_number=7, input_type="issue"),
-        body=body,
-        intent_payload="post-comment payload",
-        record_intent=True,
-        sleep=sleep,
+        identity=EffectIdentity(
+            attempt_id=ATTEMPT,
+            step_id="work",
+            seq=1,
+            ordinal=0,
+            number=7,
+            input_type="issue",
+        ),
+        ports=EffectPorts(inputs=tracker, code_host=tracker, ledger=ledger),
+        payload=EffectPayload(
+            module=POST_COMMENT,
+            target=CommentTarget(input_number=7, input_type="issue"),
+            body=body,
+            intent_payload="post-comment payload",
+            record_intent=True,
+        ),
+        retry=EffectRetry(sleep=sleep),
     )
 
 

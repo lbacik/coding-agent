@@ -260,30 +260,58 @@ def _is_full_sha(value: object) -> bool:
     return isinstance(value, str) and _SHA_RE.fullmatch(value) is not None
 
 
+@dataclass(frozen=True)
+class HandoffAttempt:
+    """Which Attempt ended and how: the live round's identity."""
+
+    workflow_id: str
+    issue: int
+    attempt: str
+    outcome: str
+    ending_step: str
+    step_result: str
+
+
+@dataclass(frozen=True)
+class HandoffAnnotation:
+    """The publishing annotation and its resolved note."""
+
+    pickup_label: str | None
+    limit: int | None
+    annotation_kind: str | None
+    note_text: str | None
+
+
+@dataclass(frozen=True)
+class HandoffRevision:
+    """The pushed revision and its remote verification."""
+
+    work_commit: str | None
+    ref: str | None
+    base_revision: str | None
+    push_landed: bool
+    remote_verified: bool
+    landed_revision: str | None = None
+
+
+@dataclass(frozen=True)
+class HandoffSelection:
+    """The authorisation evidence and pickup counter."""
+
+    selection_actor: str | None = None
+    selection_actor_id: int | None = None
+    selection_actor_type: str | None = None
+    selection_actor_at: str | None = None
+    identity_mode: str | None = None
+    used: int = 0
+
+
 def build_live_preparation(
     *,
-    workflow_id: str,
-    issue: int,
-    attempt: str,
-    outcome: str,
-    ending_step: str,
-    step_result: str,
-    pickup_label: str | None,
-    limit: int | None,
-    annotation_kind: str | None,
-    note_text: str | None,
-    work_commit: str | None,
-    ref: str | None,
-    base_revision: str | None,
-    push_landed: bool,
-    remote_verified: bool,
-    landed_revision: str | None = None,
-    selection_actor: str | None = None,
-    selection_actor_id: int | None = None,
-    selection_actor_type: str | None = None,
-    selection_actor_at: str | None = None,
-    identity_mode: str | None = None,
-    used: int = 0,
+    attempt: HandoffAttempt,
+    annotation: HandoffAnnotation,
+    revision: HandoffRevision,
+    selection: HandoffSelection | None = None,
 ) -> HandoffPreparation | None:
     """Assemble the live round's preparation, or ``None`` off the path (§8).
 
@@ -294,34 +322,35 @@ def build_live_preparation(
     note, missing authorisation, an unavailable revision) stays visible:
     it builds the preparation and :func:`decide_handoff` diagnoses it.
     """
-    if outcome != "unfinished":
+    active_selection = selection if selection is not None else HandoffSelection()
+    if attempt.outcome != "unfinished":
         return None
-    if pickup_label is None or limit is None:
+    if annotation.pickup_label is None or annotation.limit is None:
         return None
-    if annotation_kind not in ("ai-assisted", "hard"):
+    if annotation.annotation_kind not in ("ai-assisted", "hard"):
         return None
     return HandoffPreparation(
-        workflow_id=workflow_id,
-        issue=issue,
-        attempt=attempt,
-        outcome=outcome,
-        pickup_label=pickup_label,
-        limit=limit,
-        annotation_kind=annotation_kind,
+        workflow_id=attempt.workflow_id,
+        issue=attempt.issue,
+        attempt=attempt.attempt,
+        outcome=attempt.outcome,
+        pickup_label=annotation.pickup_label,
+        limit=annotation.limit,
+        annotation_kind=annotation.annotation_kind,
         annotation_note=None,
-        note_text=note_text,
-        work_commit=work_commit,
-        ref=ref,
-        base_revision=base_revision,
-        push_landed=push_landed,
-        remote_verified=remote_verified,
-        landed_revision=landed_revision,
-        selection_actor=selection_actor,
-        selection_actor_id=selection_actor_id,
-        selection_actor_type=selection_actor_type,
-        selection_actor_at=selection_actor_at,
-        identity_mode=identity_mode,
-        used=used,
+        note_text=annotation.note_text,
+        work_commit=revision.work_commit,
+        ref=revision.ref,
+        base_revision=revision.base_revision,
+        push_landed=revision.push_landed,
+        remote_verified=revision.remote_verified,
+        landed_revision=revision.landed_revision,
+        selection_actor=active_selection.selection_actor,
+        selection_actor_id=active_selection.selection_actor_id,
+        selection_actor_type=active_selection.selection_actor_type,
+        selection_actor_at=active_selection.selection_actor_at,
+        identity_mode=active_selection.identity_mode,
+        used=active_selection.used,
     )
 
 
@@ -570,28 +599,36 @@ def decide_live_handoff(
         and ancestor
     )
     preparation = build_live_preparation(
-        workflow_id=workflow_id,
-        issue=issue,
-        attempt=attempt,
-        outcome=outcome,
-        ending_step=ending_step,
-        step_result=step_result,
-        pickup_label=pickup_label,
-        limit=limit,
-        annotation_kind=annotation_kind,
-        note_text=note_text,
-        work_commit=work_commit,
-        ref=ref,
-        base_revision=base_revision,
-        push_landed=push_landed,
-        remote_verified=remote_verified,
-        landed_revision=landed_revision,
-        selection_actor=snapshot.selection_actor,
-        selection_actor_id=snapshot.selection_actor_id,
-        selection_actor_type=snapshot.selection_actor_type,
-        selection_actor_at=snapshot.selection_actor_at,
-        identity_mode=snapshot.identity_mode,
-        used=used,
+        attempt=HandoffAttempt(
+            workflow_id=workflow_id,
+            issue=issue,
+            attempt=attempt,
+            outcome=outcome,
+            ending_step=ending_step,
+            step_result=step_result,
+        ),
+        annotation=HandoffAnnotation(
+            pickup_label=pickup_label,
+            limit=limit,
+            annotation_kind=annotation_kind,
+            note_text=note_text,
+        ),
+        revision=HandoffRevision(
+            work_commit=work_commit,
+            ref=ref,
+            base_revision=base_revision,
+            push_landed=push_landed,
+            remote_verified=remote_verified,
+            landed_revision=landed_revision,
+        ),
+        selection=HandoffSelection(
+            selection_actor=snapshot.selection_actor,
+            selection_actor_id=snapshot.selection_actor_id,
+            selection_actor_type=snapshot.selection_actor_type,
+            selection_actor_at=snapshot.selection_actor_at,
+            identity_mode=snapshot.identity_mode,
+            used=used,
+        ),
     )
     if preparation is None:
         return None

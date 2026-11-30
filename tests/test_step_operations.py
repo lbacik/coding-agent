@@ -1358,24 +1358,40 @@ def test_implement_shape_open_pr_after_validated_commit(
         payload={"document": "Implements the greeting."},
     )
     tracker = FakeStepTracker(agent_id=1001)
+    from coding_agent.runtime.step_publication import (
+        ClaimedRevision as _CR,
+    )
+    from coding_agent.runtime.step_publication import (
+        PublicationContext as _PC,
+    )
+    from coding_agent.runtime.step_publication import (
+        PullRequestBranches as _PRB,
+    )
+
     pr = run_open_pull_request(
-        attempt_id="implement#7/1",
-        workflow_id="implement",
-        input_number=7,
-        issue_title="Add a greeting",
-        attempt_branch=branch,
-        base_branch="main",
-        base_revision=base,
-        config_digest="cfg-digest-1",
-        with_body="process.done.document",
-        draft=False,
-        with_requires=(("run-validation", "passed"),),
-        validation_registry=registry,
+        context=_PC(
+            attempt_id="implement#7/1",
+            workflow_id="implement",
+            input_number=7,
+            config_digest="cfg-digest-1",
+            inputs=tracker,
+            code_host=tracker,
+            with_body="process.done.document",
+            with_requires=(("run-validation", "passed"),),
+            validation_registry=registry,
+            ledger=ledger,
+            step_id="open-pr",
+            seq=1,
+        ),
         git=git,
-        inputs=tracker, code_host=tracker,
-        ledger=ledger,
-        step_id="open-pr",
-        seq=1,
+        issue_title="Add a greeting",
+        branches=_PRB(
+            attempt_branch=branch,
+            base_branch="main",
+            base_revision=base,
+        ),
+        claimed=_CR(),
+        draft=False,
     )
     assert pr.result == "opened"
 
@@ -1439,19 +1455,24 @@ def test_pr_shape_publish_review_after_validated_commit(
         result="reviewed",
         payload={"body": "Looks good."},
     )
+    from coding_agent.runtime.step_publication import PublicationContext as _PC2
+
     review = run_publish_review(
+        context=_PC2(
+            attempt_id="review#9/1",
+            workflow_id="review",
+            input_number=31,
+            config_digest="cfg-digest-1",
+            inputs=tracker,
+            code_host=tracker,
+            with_body="review.reviewed.body",
+            with_requires=(("run-validation", "passed"),),
+            validation_registry=registry,
+            ledger=ledger,
+            step_id="publish",
+            seq=1,
+        ),
         workspace=repo,
-        attempt_id="review#9/1",
-        workflow_id="review",
-        input_number=31,
         expected_head=push.revision,
-        config_digest="cfg-digest-1",
-        with_body="review.reviewed.body",
-        with_requires=(("run-validation", "passed"),),
-        validation_registry=registry,
-        inputs=tracker, code_host=tracker,
-        ledger=ledger,
-        step_id="publish",
-        seq=1,
     )
     assert review.result == "published"

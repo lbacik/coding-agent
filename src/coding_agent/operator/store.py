@@ -192,15 +192,19 @@ class OperatorStore:
                 return None
             if not process_started:
                 return None
+            from coding_agent.operator.events import ContractEventScope as _Scope
+
             record = emit_contract_event(
                 self._connection,
                 process_started_at=process_started,
                 event_type=event_type,
                 text=text,
                 registry=registry,
-                check=check,
-                result=result,
-                agent_version=agent_version,
+                scope=_Scope(
+                    check=check,
+                    result=result,
+                    agent_version=agent_version,
+                ),
             )
             self._connection.commit()
             try:
@@ -254,6 +258,7 @@ class OperatorStore:
                 from coding_agent.operator.events import (
                     EVENT_HALTED,
                     LEVEL_ERROR,
+                    ContractEventScope,
                     emit_contract_event,
                     ensure_operator_events_table,
                 )
@@ -277,7 +282,7 @@ class OperatorStore:
                         text=f"halted {reason}: {redacted}",
                         registry=registry,
                         level=LEVEL_ERROR,
-                        reason=reason,
+                        scope=ContractEventScope(reason=reason),
                     )
                 )
             except Exception:
