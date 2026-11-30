@@ -45,6 +45,12 @@ This is a browser-only, human step. There is no API for it.
    - **Issues**: Read and write (comments, labels)
    - **Pull requests**: Read and write (open, close)
    - **Metadata**: Read (mandatory, GitHub adds this automatically)
+
+   Conditional CI Status permissions (only where a declared Workflow uses `read-ci-status` or `input.ci-status`; contract [§10.10](../contract/step-workflow-runtime-contract.md#1010-read-ci-status), [§4.1](../contract/step-workflow-runtime-contract.md#41-startup) and [§18](../contract/step-workflow-runtime-contract.md#18-identity-and-authorization), ADR 0040):
+   - **Actions**: Read (list workflow runs/jobs for the Input Head; fetch failed-job logs)
+   - **Commit statuses**: Read (list commit statuses for the Input Head)
+
+   Leave **Workflows** at `No access` either way.
 5. **Do not grant the "Workflows" permission.** Leave it at "No access". This is the boundary S0b's preflight command asserts by attempting a rejected write — granting it here would make that assertion pass for the wrong reason.
 6. **Expiration**: your choice. The agent does not check it (MVP contract §18), so "No expiration" works too. A finite date is safer, at the cost of the rotation the "when it expires" note below describes.
 7. Generate the token, then immediately store it in a password manager or secret store — never in a file inside this repository, never in shell history. Copying it into an unversioned `.env` that is `.gitignore`d is acceptable for local development; committing it is not.

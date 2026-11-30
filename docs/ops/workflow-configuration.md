@@ -372,6 +372,7 @@ Agent Forge names the external image builder
 | `max-parallel-subagents` | no | How many Sub-agents of one group may run at once: an integer of at least 1, default 2. |
 | `outcomes` | no | End labels per Terminal Outcome: [Terminal Outcomes and end labels](#terminal-outcomes-and-end-labels). |
 | `round-handoff` | no | Round Handoff enablement for an `issue` Workflow: [Round Handoff and Continuation](#round-handoff-and-continuation). Omitted disables publication and automatic pickup. |
+| `ci` | no | CI Status selection for a `pull-request` Workflow: `{exclude: [...]}` (ADR 0040). Shared by the `ci-status` filter and the `read-ci-status` operation. |
 | `start` | yes | The id of the first step. YAML step order means nothing. |
 | `defaults` | no | `max-executions` (default 1) and `routes` for the reserved results `error` and `limit-exceeded` only. There is no `defaults.limits`. |
 | `steps` | yes | A map from step id to step: [Steps](#steps). |
@@ -391,6 +392,8 @@ input:
   skip-open-agent-pr: true     # issue Workflows only
   # relay-label: triaged       # issue Workflows only; opts in to receive Relays
   # drafts: include | exclude  # pull-request Workflows only; default exclude
+  # ci-status: [red]           # pull-request Workflows only; CI Status eligibility (ADR 0040)
+  # ci: {exclude: [codecov/patch]} # pull-request Workflows only; shared CI selection (ADR 0040)
 ```
 
 - **Selection Label.** Every Workflow names its own label; applying it is
@@ -425,6 +428,16 @@ input:
   never authorises anything by itself.
 - **`drafts`** (pull requests only): whether draft pull requests are
   eligible; default `exclude`. A draft change during an Attempt is ignored.
+- **`ci-status`** (pull requests only, ADR 0040): a non-empty list of CI
+  Status results (`red`, `green`, `pending`, `none`). A candidate is
+  eligible only when the CI Status of its Input Head is in the list. A
+  failed read excludes the candidate for that poll; at the Claim read-back
+  a failed read releases the Claim. The filter shares the Workflow's
+  `ci.exclude` with `read-ci-status`, so both judge the same checks.
+- **`ci.exclude`** (pull requests only, ADR 0040): check names excluded
+  from the CI Status judgement, matched exactly against the Actions job
+  name (or `workflow/name`) or the commit-status context. Shared by the
+  `ci-status` filter and the `read-ci-status` operation.
 - **Mandatory guards** apply whatever the filters say: the input is open,
   the Selection Label is present and authorised, the input has no assignee
   and no open native blocker. A pull request must have its head branch in
@@ -925,6 +938,7 @@ catalog; the YAML only routes them (contract
 | `open-pull-request` | `issue` only | Opens a pull request from the pushed revision. Its title is a fixed runtime template over the issue title. | `opened` / `already-open` / `unavailable-revision` | `body` (required), `draft`, `requires` |
 | `enable-auto-merge` | `issue` only | Turns on GitHub native auto-merge for the delivery pull request ([§10.9](../contract/step-workflow-runtime-contract.md#109-enable-auto-merge)). The Worker never merges: GitHub merges once the repository's own gate is satisfied. | `enabled` / `already-enabled` / `unavailable` | `method` (default `squash`), `requires` |
 | `publish-review` | `pull-request` only | Publishes a COMMENT review against the current Input Head. | `published` / `stale-head` | `body` (required), `requires` |
+| `read-ci-status` | `pull-request` only | Reads the CI Status of the current Input Head as data ([§10.10](../contract/step-workflow-runtime-contract.md#1010-read-ci-status)). Never a model call, never a write, never evidence. | `red` / `green` / `pending` / `none` | — (shares the Workflow's `ci.exclude`) |
 | `post-comment` | both | Posts a comment on the input. | `posted` | `body` (required), `requires` |
 
 Every operation can also end `error` and `limit-exceeded`, and any operation

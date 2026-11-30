@@ -169,6 +169,7 @@ Table-driven: one test runs every fixture in `tests/fixtures/workflows/invalid/`
 | CFG-44 | `outcomes.canceled` | Refused: `canceled` is not a Terminal Outcome of the first release | S1 | §3, §15.1 | #288 |
 | CFG-45 | A file with no `worker` block and a Workflow with no `max-parallel-subagents`; the same file with explicit values | Valid; the defaults are a 60 s poll interval, a 30 s shutdown grace and 2 parallel Sub-agents; explicit values are used as given | S1 | §2.1, §2.2 | #288 |
 | CFG-46 | `max-parallel-subagents` of `0`, `-1`, `1.5` and `"2"` | Each refused | S1 | §3 | #288 |
+| CFG-47 | `read-ci-status`, `input.ci-status` and `ci` in an `issue` Workflow; `ci.exclude` with a bad shape; a startup with `read-ci-status` / `ci-status` and a 403 on the Actions or commit-status read | Each refused at `config validate` (issue Workflows: deferred, not defined); the 403 is a Startup Refusal naming `Actions: read` / `Commit statuses: read`; no probe without the surface | S1 | §3, §4.1, §18 | #767 |
 
 ### Workflow Steps (`STEP-`)
 
@@ -248,13 +249,14 @@ Table-driven: one test runs every fixture in `tests/fixtures/workflows/invalid/`
 | INP-12 | Several eligible inputs; `next issue N` | Ordered `(created_at, number)` ascending; the priority command passes the same guards | S6 | §5.4 | #286 |
 | INP-13 | Two Attempts of `implement` and one of `review` on input 42 | Ids `implement#42/1`, `implement#42/2`, `review#42/1`; the Workflow id appears in the marker, the commit trailer and the issue Attempt branch `agent/implement/42/<n>-<slug>` | S6 | §6.3 | #286 |
 | INP-14 | Claim of an issue whose body changes between listing and read-back | The Fingerprint is the read-back's title and body; the workspace is checked out exactly at the Base Revision pinned at Claim | S6 | §7.1 | #286 |
-| INP-15 | The Attempt facts given to a step | Attempt id, Workflow id, input type and number, title and body as data, Base Revision, current revision, and for pull requests base branch, head branch and Input Head; no comments, reviews, labels, author or CI status | S6 | §7.4 | #286 |
+| INP-15 | The Attempt facts given to a step | Attempt id, Workflow id, input type and number, title and body as data, Base Revision, current revision, and for pull requests base branch, head branch and Input Head; no comments, reviews, labels or author; CI Status only as `read-ci-status` facts (INP-22) | S6 | §7.4 | #286 |
 | INP-16 | Trace: *implement / Issue edited mid-run* | `preflight#1=ready, process#1=done`, then `drift`; no writes besides finalisation | S6 | §7.3 | #284 |
 | INP-17 | Trace: *review / Foreign push* | `review#1=reviewed`, then `drift` | S6 | §7.3 | #284 |
 | INP-18 | New commits on the base branch during an Attempt | Not Drift; disclosed only | S6 | §7.3 | #286 |
 | INP-19 | Shared identity (the Agent Identity's id equals the Target Repository owner's): the Selection Label last applied by the Agent Identity, and by a `Bot`-type account | The first is accepted as the owner's authorisation; the second is refused at Claim; the Attempt records the actor, the time and the mode `shared-identity`; no YAML key selects the mode | S6 | §5.1, §18 | #288 |
 | INP-20 | Dedicated identity (the ids differ): the Selection Label last applied by the Agent Identity, by a `Bot`-type account, and by a human | The first two are refused at Claim; the human's is accepted; the actor and time are recorded | S6 | §5.1, §18 | #286, #288 |
 | INP-21 | The Attempt facts given to a pull-request step, and to an issue step | The pull-request facts carry the pinned Base Tip alongside the base branch, head branch and Input Head; the issue facts carry no Base Tip | S6 | §7.4 | #636 |
+| INP-22 | The `ci-status` selection filter and the Claim read-back | A candidate is eligible only when the CI Status of its Input Head is in `input.ci-status`; the filter and `read-ci-status` share `ci.exclude`; a CI change during an Attempt is not Drift; a failed read excludes fail-closed at selection and releases the Claim at the read-back | S6 | §5.3, §6.2, §7.3 | #767 |
 
 ### Runtime Operations (`OP-`)
 
@@ -282,6 +284,8 @@ Table-driven: one test runs every fixture in `tests/fixtures/workflows/invalid/`
 | OP-26 | The change-versus-base reader after the merge commit lands; the Base Revision fact; a `requires: [run-validation: passed]` publication on the merge commit | The reader shows only the pull request's own changes against the Base Tip; the Base Revision fact still reports the Claim-time merge base; the merge commit inherits its tree's validation result through the tree-identity binding, so `requires` holds as before | S7a | §9.4, §10.4 | #636 |
 | OP-27 | `enable-auto-merge` on an `issue` Attempt: a ready delivery pull request; "Allow auto-merge" off; a draft, closed or moved-head delivery pull request; an unknown `with.method`; the operation in a `pull-request` Workflow or with only a draft `open-pull-request` | `enabled` through its own Effect Intent and Receipt; `unavailable` with no Intent where the repository setting is off or the pull request is ineligible; `error` on operational failures; refused at `config validate` outside `issue` Workflows and after a draft-only pull request | S7b | §10.9 | #761 |
 | OP-28 | A crash between the `enable-auto-merge` Intent and its write (the write landed / absent / the head moved); a human-disabled auto-merge with a prior receipt | The landed write records its receipt with nothing written twice; the absent write is performed once; the moved head records `not-performed`; the reversal ends `already-enabled` and is never re-created | S8 | §10.9, §14.2 | #761 |
+| OP-29 | `read-ci-status` classification: every check counts minus `ci.exclude`; only the Input Head; latest per `(workflow, job)` / `context`; `pending` outranks `red`; unknown states fail closed | `red` / `green` / `pending` / `none` plus `error`; an excluded failure is invisible | S7a | §10.10 | #767 |
+| OP-30 | `read-ci-status` facts, caps and archive: per-check facts with tails only for failed Actions jobs (8k per job, 32k total, longest first); full logs in the Attempt Archive pinned by digest; `pending` facts still list failed checks; never evidence, never `requires`; no model call, no write, Gate before the read | Facts ride the opening request; oversized openings end `prefix-too-large` | S7a | §10.10 | #767 |
 
 ### Recording, effects and recovery (`REC-`)
 

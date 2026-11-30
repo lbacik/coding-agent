@@ -237,6 +237,8 @@ workflows:
       label: agent:review
       drafts: exclude
       exclude: [ready-for-human]
+      # ci-status: [red, none]  # optional CI Status eligibility (ADR 0040): claim only when the Input Head is red or has no checks yet
+    # ci: {exclude: [codecov/patch]}  # optional shared CI selection (ADR 0040); judged by the ci-status filter and read-ci-status alike
     limits:
       cost-usd: 6
       effective-tokens: 1500000
@@ -256,6 +258,13 @@ workflows:
 
     steps:
 
+      # CI Status is data, not evidence (ADR 0040). To gate on it, add a first step such as:
+      # ci:
+      #   operation: read-ci-status
+      #   routes: {red: review, green: review, pending: {end: unfinished}, none: review}
+      # and point `start:` at it. An excluded candidate keeps its Selection Label; a `pending`
+      # read at entry ends `unfinished` for a later poll instead of consuming the label. See
+      # docs/ops/workflow-configuration.md and contract §10.10.
       review:
         agent:
           instructions:

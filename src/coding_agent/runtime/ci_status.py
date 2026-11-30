@@ -6,7 +6,7 @@ port. Never calls a model, performs no external write, never satisfies
 CI changes during an Attempt are not Drift; each read is pinned in its
 step's facts and refreshed only by another read (§7.3).
 
-Row ids: OP-27 … OP-31.
+Row ids: OP-29, OP-30 (new rows for #767).
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Protocol
 
 from coding_agent.inputs.ci_status import (
     CiCheck,
@@ -135,22 +135,16 @@ def run_read_ci_status(
     tails: dict[str, str] = {}
     blobs: dict[str, bytes] = {}
     digests: dict[str, str] = {}
+    selected_keys = {
+        str(entry.get("name") or "") for entry in selected_entries
+    } | {
+        f"{str(entry.get('workflow') or '')}/{str(entry.get('name') or '')}"
+        for entry in selected_entries
+        if entry.get("source") == "actions-job"
+    }
     for key, job in failed_jobs.items():
         # Only failed jobs selected for judgement contribute logs; an
         # excluded failure stays invisible (decision 5: one declaration).
-        names = {str(entry.get("name") or "") for entry in selected_entries}
-        keys = {str(entry.get("name") or "") for entry in selected_entries}
-        _ = (names, keys)
-        # Re-derive selection for this job's key.
-        entry_names = [str(entry.get("name") or "") for entry in selected_entries]
-        _ = entry_names
-        selected_keys = {
-            str(entry.get("name") or "") for entry in selected_entries
-        } | {
-            f"{str(entry.get('workflow') or '')}/{str(entry.get('name') or '')}"
-            for entry in selected_entries
-            if entry.get("source") == "actions-job"
-        }
         if key not in selected_keys and job.job_name not in selected_keys:
             continue
         try:
@@ -230,8 +224,6 @@ def read_ci_result(
     Returns ``(result, head_sha)``. A failed read raises, so the caller
     excludes fail-closed (selection) or releases the Claim (read-back).
     """
-    from coding_agent.inputs.ci_status import CiCheck as _CiCheck
-
     jobs = host.list_ci_actions_jobs(head_sha)
     statuses = host.list_ci_commit_statuses(head_sha)
     excluded = set(exclude)

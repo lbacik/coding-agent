@@ -9,7 +9,7 @@ or result holds. No network, no ledger, no clock. The operation runner
 and the selection filter share this module so the filter and the
 operation can never judge different sets of checks.
 
-Row ids: INP-22 … INP-26, OP-27 … OP-31 (new rows for #767).
+Row ids: INP-22, OP-29, OP-30 (new rows for #767).
 """
 
 from __future__ import annotations
@@ -118,12 +118,6 @@ def overall_result(buckets: list[str]) -> str:
     if any(bucket == "failure" for bucket in buckets):
         return "red"
     return "green"
-
-
-def selected_buckets(keys_buckets: list[CiCheck], exclude: tuple[str, ...] = ()) -> list[str]:
-    """Buckets of the selected checks: every check minus ``exclude`` (§10.10)."""
-    excluded = set(exclude)
-    return [check.bucket for check in keys_buckets if check.key not in excluded]
 
 
 def trim_log_tails(tails: dict[str, str]) -> dict[str, str]:
