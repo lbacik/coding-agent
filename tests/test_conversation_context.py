@@ -29,7 +29,12 @@ from coding_agent.runtime.conversation_context import (
     recorded_conversation_context,
 )
 from coding_agent.runtime.graph.agent_model_request import run_model_request
-from coding_agent.runtime.graph.subagent import run_subagent
+from coding_agent.runtime.graph.subagent import (
+    SubagentLimits,
+    SubagentResources,
+    SubagentTask,
+    run_subagent,
+)
 from coding_agent.runtime.step_limits import worst_case_bound
 
 ATTEMPT_ID = "implement#7/1"
@@ -177,7 +182,6 @@ def test_hold_admits_the_compared_measure_plus_output_cap(
 
     monkeypatch.setattr(deps.budgets, "admit_request", _spy)
     result = run_model_request(
-        deps,
         witness,
         "process",
         1,
@@ -185,7 +189,11 @@ def test_hold_admits_the_compared_measure_plus_output_cap(
         messages,
         [],
         context_state=state,
-    )
+    
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
     assert isinstance(result, AIMessage)
     assert captured == [expected.value]
 
@@ -244,11 +252,17 @@ def test_subagent_context_window_ending_carries_compared_context(tmp_path: Path)
     assert window.usable_threshold == 1000
     result = run_subagent(
         ScriptedModel([]),
-        description="huge",
-        instructions="x" * 8000,
-        call_id="spawn-1",
-        workspace=workspace,
-        context_window=window,
+        task=SubagentTask(
+            description="huge",
+            instructions="x" * 8000,
+            call_id="spawn-1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            context_window=window,
+        ),
     )
     assert result.status == "no-report"
     assert result.reason == "context-window"

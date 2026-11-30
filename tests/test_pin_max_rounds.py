@@ -22,7 +22,10 @@ from coding_agent.provider.pinned_model import (
 from coding_agent.runtime.ceilings import OriginCell
 from coding_agent.runtime.graph.advisor import advisor_tool_result_text
 from coding_agent.runtime.graph.subagent import (
+    SubagentLimits,
+    SubagentResources,
     SubagentResult,
+    SubagentTask,
     run_subagent,
     subagent_tool_result_text,
 )
@@ -237,10 +240,14 @@ def test_subagent_default_bound_is_eight(tmp_path: Path) -> None:
 
     result = run_subagent(
         model,
-        description="look",
-        instructions="read the workspace files",
-        call_id="s1",
-        workspace=workspace,
+        task=SubagentTask(
+            description="look",
+            instructions="read the workspace files",
+            call_id="s1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
     )
 
     assert result.status == "no-report"
@@ -264,11 +271,17 @@ def test_subagent_raised_bound_reports_after_eight(tmp_path: Path) -> None:
 
     result = run_subagent(
         model,
-        description="look",
-        instructions="read the workspace files",
-        call_id="s1",
-        workspace=workspace,
-        max_rounds=16,
+        task=SubagentTask(
+            description="look",
+            instructions="read the workspace files",
+            call_id="s1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            max_rounds=16,
+        ),
     )
 
     assert result.status == "reported"
@@ -300,15 +313,21 @@ def test_advisor_raised_bound_reports_after_eight(tmp_path: Path) -> None:
 
     result = run_subagent(
         model,
-        description="advisor",
-        instructions="a question",
-        call_id="advisor-0",
-        workspace=workspace,
-        opening_text="advisor opening",
-        tool_set=tools,
-        shared_record=record,
-        report_tool_name=REPORT_ADVICE_TOOL,
-        max_rounds=16,
+        task=SubagentTask(
+            description="advisor",
+            instructions="a question",
+            call_id="advisor-0",
+            opening_text="advisor opening",
+            report_tool_name=REPORT_ADVICE_TOOL,
+            tool_set=tools,
+            shared_record=record,
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            max_rounds=16,
+        ),
     )
 
     assert result.status == "reported"

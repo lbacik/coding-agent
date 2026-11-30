@@ -589,7 +589,7 @@ def test_expired_grace_leaves_attempt_unfinished(
 
 def test_run_subagent_takes_no_legacy_callbacks() -> None:
     """The four request-lifecycle callbacks are gone from ``run_subagent``."""
-    from coding_agent.runtime.graph.subagent import run_subagent
+    from coding_agent.runtime.graph.subagent import SubagentCallbacks, run_subagent
 
     parameters = inspect.signature(run_subagent).parameters
     for name in (
@@ -597,6 +597,9 @@ def test_run_subagent_takes_no_legacy_callbacks() -> None:
         "on_usage",
         "on_missing_usage",
         "on_unreported_cache_write",
+        "is_stopped",
     ):
         assert name not in parameters
-    assert "is_stopped" in parameters
+    for name in ("task", "resources", "limits", "callbacks", "base"):
+        assert name in parameters
+    assert "is_stopped" in inspect.signature(SubagentCallbacks).parameters

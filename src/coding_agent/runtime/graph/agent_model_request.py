@@ -57,9 +57,12 @@ from coding_agent.runtime.transcript import work_conversation
 if TYPE_CHECKING:
     from coding_agent.ledger.store import RunLedger
     from coding_agent.runtime.graph.agent_step import (
-        AgentStepDeps,
         AgentStepOutcome,
         ExecutionTally,
+        StepAttemptFacts,
+        StepLimits,
+        StepModelAccess,
+        StepRecording,
     )
     from coding_agent.runtime.redaction import Redactable
     from coding_agent.runtime.step_limits import (
@@ -112,7 +115,9 @@ class RequestPin:
         )
 
     @classmethod
-    def from_deps(cls, deps: AgentStepDeps) -> RequestPin:
+    def from_groups(
+        cls, model_access: StepModelAccess, limits: StepLimits
+    ) -> RequestPin:
         """The Attempt's own pin as the requesting pin (main, Sub-agent).
 
         The gateway kind is the Attempt's effective one — either Attempt
@@ -121,11 +126,11 @@ class RequestPin:
         still settles gateway responses at the max rate.
         """
         return cls(
-            pin=deps.pin,
-            prices=deps.prices,
-            output_cap=deps.output_cap,
-            context_window=deps.context_window,
-            is_gateway=_is_gateway_for(deps) or deps.pin.is_gateway,
+            pin=model_access.pin,
+            prices=limits.prices,
+            output_cap=limits.output_cap,
+            context_window=limits.context_window,
+            is_gateway=_is_gateway_for(limits) or model_access.pin.is_gateway,
         )
 
 
@@ -146,19 +151,19 @@ def _measure(
 
 
 def _usable_threshold_for(
-    deps: AgentStepDeps, request_pin: RequestPin | None = None
+    limits: StepLimits, request_pin: RequestPin | None = None
 ) -> int | None:
     """The Usable Threshold in force for this Step Execution, if configured.
 
     The requesting conversation's pin default: ``request_pin``'s context
     window where one is passed, else the Attempt's.
     """
-    window = request_pin.context_window if request_pin is not None else deps.context_window
+    window = request_pin.context_window if request_pin is not None else limits.context_window
     return window.usable_threshold if window is not None else None
 
 
 def _hard_usable_for(
-    step: WorkflowStep, deps: AgentStepDeps, request_pin: RequestPin | None = None
+    step: WorkflowStep, limits: StepLimits, request_pin: RequestPin | None = None
 ) -> int | None:
     """The step's own Hard Usable Threshold, where the step opts in (§3).
 
@@ -172,7 +177,7 @@ def _hard_usable_for(
     from coding_agent.runtime.context_budget import hard_usable_threshold
 
     policy = step.context_thresholds
-    window = request_pin.context_window if request_pin is not None else deps.context_window
+    window = request_pin.context_window if request_pin is not None else limits.context_window
     if policy is None or window is None:
         return None
     return hard_usable_threshold(
@@ -183,7 +188,7 @@ def _hard_usable_for(
 
 
 def _soft_usable_for(
-    step: WorkflowStep, deps: AgentStepDeps, request_pin: RequestPin | None = None
+    step: WorkflowStep, limits: StepLimits, request_pin: RequestPin | None = None
 ) -> int | None:
     """The step's own Soft Usable Threshold, where the step configures it (§3).
 
@@ -199,7 +204,7 @@ def _soft_usable_for(
     from coding_agent.runtime.context_budget import soft_usable_threshold
 
     policy = step.context_thresholds
-    window = request_pin.context_window if request_pin is not None else deps.context_window
+    window = request_pin.context_window if request_pin is not None else limits.context_window
     if policy is None or window is None:
         return None
     if policy.soft_tokens is None:
@@ -212,19 +217,19 @@ def _soft_usable_for(
 
 
 def _prices_for(
-    deps: AgentStepDeps, request_pin: RequestPin | None = None
+    limits: StepLimits, request_pin: RequestPin | None = None
 ) -> TokenPrices:
     if request_pin is not None:
         return request_pin.prices
-    return deps.prices
+    return limits.prices
 
 
 def _output_cap_for(
-    deps: AgentStepDeps, request_pin: RequestPin | None = None
+    limits: StepLimits, request_pin: RequestPin | None = None
 ) -> int:
     if request_pin is not None:
         return request_pin.output_cap
-    return deps.output_cap
+    return limits.output_cap
 
 
 def _flush_snapshot(
@@ -295,7 +300,9 @@ def wire_meter_to_ledger(
     )
 
 
-def _flush_attempt_usage(deps: AgentStepDeps) -> None:
+def _flush_attempt_usage(
+    limits: StepLimits, recording: StepRecording, attempt: StepAttemptFacts
+) -> None:
     """Flush the Attempt meter to the Run Ledger (contract §11, C-LIM-1).
 
     Called after every settled model response and every counted tool call,
@@ -316,28 +323,30 @@ def _flush_attempt_usage(deps: AgentStepDeps) -> None:
     directly now — every hold settles through the Meter's own flush sink —
     and both share the :func:`_flush_snapshot` payload.
     """
-    _flush_snapshot(deps.budgets, deps.ledger, deps.attempt.attempt_id)
+    _flush_snapshot(limits.budgets, recording.ledger, attempt.attempt_id)
 
 
 def _is_gateway_for(
-    deps: AgentStepDeps, request_pin: RequestPin | None = None
+    limits: StepLimits, request_pin: RequestPin | None = None
 ) -> bool:
     """Whether this Step Execution runs behind a Model Gateway (§11.4).
 
     The requesting conversation's pin kind: ``request_pin``'s pin where one
-    is passed, else the deps flag (which carries the Attempt's pin kind; the
+    is passed, else the limits flags (which carry the Attempt's pin kind; the
     budgets flag agrees — the Supervisor builds both from the same pin).
-    Either deps flag suffices, so a caller that threads only one still
+    Either limits flag suffices, so a caller that threads only one still
     settles gateway responses at the max rate.
     """
     if request_pin is not None:
         return request_pin.is_gateway
-    if deps.is_gateway:
+    if limits.is_gateway:
         return True
-    return bool(deps.budgets.is_gateway)
+    return bool(limits.budgets.is_gateway)
 
 
-def _record_unreported_cache_write(deps: AgentStepDeps) -> None:
+def _record_unreported_cache_write(
+    recording: StepRecording, attempt_id: str
+) -> None:
     """Count one gateway response with an unreported cache write (§11.4).
 
     The response keeps its reported token buckets while its uncached
@@ -346,14 +355,12 @@ def _record_unreported_cache_write(deps: AgentStepDeps) -> None:
     ``upper-bound``. Best effort like every other ledger write on this path.
     """
     try:
-        deps.ledger.record_response_with_unreported_cache_write(
-            deps.attempt.attempt_id
-        )
+        recording.ledger.record_response_with_unreported_cache_write(attempt_id)
     except Exception:
         pass
 
 
-def _record_missing_usage(deps: AgentStepDeps) -> None:
+def _record_missing_usage(recording: StepRecording, attempt_id: str) -> None:
     """Count one response that settled at its worst case for the snapshot (§11).
 
     The per-Attempt durable counter marks the Attempt's token and cost
@@ -362,18 +369,18 @@ def _record_missing_usage(deps: AgentStepDeps) -> None:
     measured zero. Best effort like every other ledger write on this path.
     """
     try:
-        deps.ledger.record_response_without_usage(deps.attempt.attempt_id)
+        recording.ledger.record_response_without_usage(attempt_id)
     except Exception:
         pass
 
 
-def _note_activity(deps: AgentStepDeps) -> None:
+def _note_activity(recording: StepRecording) -> None:
     """Record one settled model response on the live view, never failing.
 
     Best-effort like every other live-view report: a missing or raising
     hook never fails the Step Execution it describes.
     """
-    callback = deps.on_activity
+    callback = recording.on_activity
     if callback is None:
         return
     try:
@@ -383,7 +390,8 @@ def _note_activity(deps: AgentStepDeps) -> None:
 
 
 def _settle_response_spend(
-    deps: AgentStepDeps,
+    limits: StepLimits,
+    recording: StepRecording,
     step_id: str,
     hold: AdmissionHold,
     response: BaseMessage,
@@ -405,7 +413,7 @@ def _settle_response_spend(
     flushes Attempt usage internally.
     """
     if isinstance(getattr(response, "usage_metadata", None), dict):
-        delta = response_usage(response, _prices_for(deps, request_pin))
+        delta = response_usage(response, _prices_for(limits, request_pin))
         hold.settle(
             replace(delta, tool_calls=0), step_id, origin=origin, responses=1
         )
@@ -417,11 +425,11 @@ def _settle_response_spend(
             responses=1,
             responses_without_usage=1,
         )
-    _note_activity(deps)
+    _note_activity(recording)
 
 
 def _note_main_used(
-    deps: AgentStepDeps, step_id: str, seq: int, response: BaseMessage
+    limits: StepLimits, step_id: str, seq: int, response: BaseMessage
 ) -> None:
     """Record one settled main-conversation response's context size, if measured.
 
@@ -437,13 +445,13 @@ def _note_main_used(
         metadata = cast(UsageMetadata, raw) if isinstance(raw, dict) else None
         breakdown = usage_breakdown(metadata)
         used = breakdown.input_tokens + breakdown.output_tokens
-    deps.budgets.note_main_context_used(
+    limits.budgets.note_main_context_used(
         used, work_conversation(step_id, seq)
     )
 
 
 def _note_main_cache(
-    deps: AgentStepDeps, step_id: str, seq: int, response: BaseMessage
+    limits: StepLimits, step_id: str, seq: int, response: BaseMessage
 ) -> None:
     """Fold one settled main-conversation response into the cache counters.
 
@@ -461,11 +469,11 @@ def _note_main_cache(
         raw = getattr(response, "usage_metadata", None)
         metadata = cast(UsageMetadata, raw) if isinstance(raw, dict) else None
         breakdown = usage_breakdown(metadata)
-        deps.budgets.note_main_cache_hit(
+        limits.budgets.note_main_cache_hit(
             breakdown.cache_read_tokens, breakdown.input_tokens, conversation
         )
     else:
-        deps.budgets.note_main_cache_missing(conversation)
+        limits.budgets.note_main_cache_missing(conversation)
 
 
 @dataclass(frozen=True)
@@ -553,14 +561,14 @@ def provider_failure_label(exc: BaseException) -> str:
 
 
 def _model_window_for(
-    deps: AgentStepDeps, request_pin: RequestPin | None = None
+    limits: StepLimits, request_pin: RequestPin | None = None
 ) -> int | None:
     """The declared Model Context Window in force, if configured (§9.6).
 
     The requesting conversation's pin window: ``request_pin``'s where one
     is passed, else the Attempt's.
     """
-    window = request_pin.context_window if request_pin is not None else deps.context_window
+    window = request_pin.context_window if request_pin is not None else limits.context_window
     if window is None:
         return None
     return window.threshold_tokens
@@ -709,7 +717,6 @@ def _invoke_with_cap(
 
 
 def run_model_request(
-    deps: AgentStepDeps,
     witness: PinWitness,
     step_id: str,
     seq: int,
@@ -717,6 +724,10 @@ def run_model_request(
     messages: list[BaseMessage],
     tools: Sequence[BaseTool],
     *,
+    model_access: StepModelAccess,
+    limits: StepLimits,
+    attempt: StepAttemptFacts,
+    recording: StepRecording,
     first_hold: AdmissionHold | None = None,
     record_main_context: bool = True,
     on_model_call: Callable[[], None] | None = None,
@@ -763,8 +774,8 @@ def run_model_request(
     reads the Attempt's Pinned Model directly, as before.
     """
     if request_pin is None:
-        request_pin = RequestPin.from_deps(deps)
-    request_cap = _output_cap_for(deps, request_pin)
+        request_pin = RequestPin.from_groups(model_access, limits)
+    request_cap = _output_cap_for(limits, request_pin)
     # The Conversation Context this request is compared with: the caller
     # threads the value its guard already decided on (``premeasured``), so the
     # guard, the Admission hold, the retry admissions and the recorded
@@ -779,10 +790,10 @@ def run_model_request(
     # Sub-agent request, which keeps the pin guard — the requesting pin's
     # default.
     if usable_threshold is None:
-        usable_threshold = _usable_threshold_for(deps, request_pin)
+        usable_threshold = _usable_threshold_for(limits, request_pin)
     anchor_count = len(messages)
     hold: AdmissionHold | None = first_hold
-    if deps.budgets.remaining_wall_seconds(step_id) <= 0:
+    if limits.budgets.remaining_wall_seconds(step_id) <= 0:
         if hold is not None:
             hold.close()
         return ModelRequestEnding(
@@ -791,7 +802,7 @@ def run_model_request(
             detail="the remaining wall-clock time is exhausted",
         )
     if hold is None:
-        admit_fact, hold = deps.budgets.admit_hold(
+        admit_fact, hold = limits.budgets.admit_hold(
             step_id,
             compared.value,
             seq=seq,
@@ -810,8 +821,8 @@ def run_model_request(
                 ),
             )
         assert hold is not None
-    timeout = deps.budgets.model_timeout_for(step_id)
-    started = deps.budgets.clock()
+    timeout = limits.budgets.model_timeout_for(step_id)
+    started = limits.budgets.clock()
     from langchain_core.exceptions import ModelError as _ModelError
 
     response: BaseMessage | None = None
@@ -846,7 +857,7 @@ def run_model_request(
                 if isinstance(exc, _Overflow):
                     setattr(exc, "_overflow_context", compared)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
                     setattr(exc, "_overflow_usable", usable_threshold)  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
-                    setattr(exc, "_overflow_window", _model_window_for(deps, request_pin))  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
+                    setattr(exc, "_overflow_window", _model_window_for(limits, request_pin))  # noqa: B010 -- payload attrs are undeclared on the langchain error; setattr carries them dynamically
                     # A refused request settles at its hold's worst case and
                     # records the Context Overflow fact with the hold it
                     # charged (§11.4, §13.2). The hold settlement above is
@@ -861,7 +872,7 @@ def run_model_request(
                                 if failed_hold is not None
                                 else None
                             ),
-                            model_context_window=_model_window_for(deps, request_pin),
+                            model_context_window=_model_window_for(limits, request_pin),
                         )
                     except Exception:
                         pass
@@ -869,7 +880,7 @@ def run_model_request(
             # The retry reuses the request's one compared value: nothing was
             # appended and no response anchored the state, so a re-measure
             # would read the same value.
-            retry_fact, retry_hold = deps.budgets.admit_hold(
+            retry_fact, retry_hold = limits.budgets.admit_hold(
                 step_id,
                 compared.value,
                 seq=seq,
@@ -893,7 +904,7 @@ def run_model_request(
     assert response is not None
     assert isinstance(response, BaseMessage)
     if timeout != float("inf"):
-        elapsed = deps.budgets.clock() - started
+        elapsed = limits.budgets.clock() - started
         if elapsed >= timeout:
             if pending_charge is not None:
                 pending_charge.charge(origin=origin)
@@ -911,13 +922,13 @@ def run_model_request(
     if check_direct_pin(request_pin.pin, response).violated:
         if pending_charge is not None:
             _settle_response_spend(
-                deps, step_id, pending_charge, response, origin=origin,
+                limits, recording, step_id, pending_charge, response, origin=origin,
                 request_pin=request_pin,
             )
         if request_pin.pin.is_gateway and response_has_unreported_gateway_cache_write(
             response, is_gateway=True
         ):
-            _record_unreported_cache_write(deps)
+            _record_unreported_cache_write(recording, attempt.attempt_id)
         raise witness.violation_from_response(
             response, context=compared, usable_threshold=usable_threshold
         )
@@ -929,7 +940,7 @@ def run_model_request(
     if check_reported_effort(request_pin.pin, response).violated:
         if pending_charge is not None:
             _settle_response_spend(
-                deps, step_id, pending_charge, response, origin=origin,
+                limits, recording, step_id, pending_charge, response, origin=origin,
                 request_pin=request_pin,
             )
         raise witness.violation_from_response(
@@ -945,8 +956,8 @@ def run_model_request(
     cutting_context = is_context_window_cut_short(response)
     if pending_charge is not None:
         if record_main_context:
-            _note_main_used(deps, step_id, seq, response)
-            _note_main_cache(deps, step_id, seq, response)
+            _note_main_used(limits, step_id, seq, response)
+            _note_main_cache(limits, step_id, seq, response)
             if context_state is not None:
                 context_state.note_response(
                     response,
@@ -955,14 +966,14 @@ def run_model_request(
                     f"#response-{witness.response_index}",
                 )
         if response_has_complete_usage(response):
-            gateway = _is_gateway_for(deps, request_pin)
+            gateway = _is_gateway_for(limits, request_pin)
             delta = response_usage(
-                response, _prices_for(deps, request_pin), is_gateway=gateway
+                response, _prices_for(limits, request_pin), is_gateway=gateway
             )
             if gateway and response_has_unreported_gateway_cache_write(
                 response, is_gateway=True
             ):
-                _record_unreported_cache_write(deps)
+                _record_unreported_cache_write(recording, attempt.attempt_id)
             # Tool calls are counted when requested (note_tool_calls
             # below, LIM-9): the provider usage settles tokens and cost
             # only, so one turn is never charged twice (LIM-13).
@@ -970,7 +981,7 @@ def run_model_request(
             pending_charge.settle(
                 meter_delta, step_id, origin=origin, responses=1
             )
-            _note_activity(deps)
+            _note_activity(recording)
         else:
             # A response without usage — or with partial usage — settles
             # at its Admission hold's worst case, whether it succeeded or
@@ -978,8 +989,8 @@ def run_model_request(
             # caller continues and the hold settles as ``charged``. The
             # response did arrive, so it still counts as a turn.
             pending_charge.charge(origin=origin, response_arrived=True)
-            _record_missing_usage(deps)
-            _note_activity(deps)
+            _record_missing_usage(recording, attempt.attempt_id)
+            _note_activity(recording)
         if cutting_context:
             # A response cut short by the window settles with its usage
             # (above) and is a Context Overflow — never bounded correction
@@ -992,7 +1003,7 @@ def run_model_request(
                 usable_threshold=usable_threshold,
                 cut_short="context-window",
             )
-            window = _model_window_for(deps, request_pin)
+            window = _model_window_for(limits, request_pin)
             raise ResponseCutShortByContext(
                 "the response was cut short by the context window",
                 response=response,
@@ -1002,7 +1013,7 @@ def run_model_request(
                 model_context_window=window,
                 context=compared,
             )
-        crossed = deps.budgets.check_after_spend(step_id)
+        crossed = limits.budgets.check_after_spend(step_id)
         if crossed is not None:
             messages.append(response)
             witness.record_success(
@@ -1025,7 +1036,7 @@ def run_model_request(
             usable_threshold=usable_threshold,
             cut_short="context-window",
         )
-        window = _model_window_for(deps, request_pin)
+        window = _model_window_for(limits, request_pin)
         raise ResponseCutShortByContext(
             "the response was cut short by the context window",
             response=response,
@@ -1046,7 +1057,6 @@ def run_model_request(
 
 
 def request_model_response(
-    deps: AgentStepDeps,
     tally: ExecutionTally,
     witness: PinWitness,
     step_id: str,
@@ -1055,6 +1065,10 @@ def request_model_response(
     messages: list[BaseMessage],
     tools: Sequence[BaseTool],
     *,
+    model_access: StepModelAccess,
+    limits: StepLimits,
+    attempt: StepAttemptFacts,
+    recording: StepRecording,
     premeasured: ConversationContext | None = None,
     request_pin: RequestPin | None = None,
 ) -> BaseMessage | AgentStepOutcome:
@@ -1087,20 +1101,23 @@ def request_model_response(
     try:
         from coding_agent.runtime.context_budget import select_usable_threshold
 
-        soft_usable = _soft_usable_for(tally.step, deps, request_pin)
+        soft_usable = _soft_usable_for(tally.step, limits, request_pin)
         hard_usable = (
-            _hard_usable_for(tally.step, deps, request_pin)
+            _hard_usable_for(tally.step, limits, request_pin)
             if soft_usable is None
             else None
         )
         result = run_model_request(
-            deps,
             witness,
             step_id,
             seq,
             bound_model,
             messages,
             tools,
+            model_access=model_access,
+            limits=limits,
+            attempt=attempt,
+            recording=recording,
             record_main_context=True,
             on_model_call=_count_model_call,
             context_state=tally.context_state,
@@ -1119,7 +1136,7 @@ def request_model_response(
         )
     except _ModelError as exc:
         return tally.provider_error(
-            provider_failure_detail(exc, deps.redactions),
+            provider_failure_detail(exc, recording.redactions),
             provider_failure_summary(exc),
         )
     if isinstance(result, ModelRequestEnding):

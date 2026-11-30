@@ -261,7 +261,6 @@ def drive_effect(
     gate = active_guards.gate
     claim_active = active_guards.claim_active
     recheck = active_guards.recheck
-    now = active_retry.now
     sleep = active_retry.sleep
     max_attempts = active_retry.max_attempts
     max_wait_seconds = active_retry.max_wait_seconds

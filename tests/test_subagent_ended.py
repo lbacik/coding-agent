@@ -551,10 +551,10 @@ def test_context_window_before_first_request_is_all_zero_and_unavailable(
         events.append({"kind": kind, "detail": detail, "payload": payload})
 
     member = SubagentMember.admit(
-        deps, step, 1, "s1", "look", instructions, record_event
+        deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, 1, "s1", "look", instructions, record_event
     )
     assert member.early_outcome is None
-    outcome = member.run(deps, step, record_event)
+    outcome = member.run(deps.model_access, deps.limits, deps.workspace_git, deps.recording, step, record_event)
 
     assert outcome.limit_fact is None
     assert outcome.billable_tool_calls == 0

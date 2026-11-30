@@ -227,9 +227,11 @@ def test_success_with_full_usage_settles_actual(tmp_path: Path) -> None:
     )
     deps, tally, witness, messages, bound = _harness(tmp_path, model)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AIMessage)
     assert messages == [messages[0], result]
@@ -252,9 +254,11 @@ def test_missing_usage_charges_worst_case(tmp_path: Path) -> None:
     deps, tally, witness, messages, bound = _harness(tmp_path, model)
     expected = _worst_case(deps, messages)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AIMessage)
     assert messages == [messages[0], result]
@@ -276,9 +280,11 @@ def test_admission_refused_returns_limit_without_model_call(tmp_path: Path) -> N
         tmp_path, model, tokens=5.0, content="hello " * 100
     )
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -328,9 +334,11 @@ def test_retryable_error_then_success_charges_first_hold(tmp_path: Path) -> None
     deps, tally, witness, messages, bound = _harness(tmp_path, model)
     expected_first = _worst_case(deps, messages)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AIMessage)
     assert model.calls == 2
@@ -351,9 +359,11 @@ def test_non_retryable_error_ends_error_and_hold_charged(tmp_path: Path) -> None
     deps, tally, witness, messages, bound = _harness(tmp_path, model)
     expected = _worst_case(deps, messages)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "error"
@@ -382,9 +392,11 @@ def test_per_request_timeout_returns_deadline(tmp_path: Path) -> None:
     )
     expected = _worst_case(deps, messages)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -405,9 +417,11 @@ def test_crossed_attempt_ceiling_records_model_response(tmp_path: Path) -> None:
     )
     deps, tally, witness, messages, bound = _harness(tmp_path, model, tokens=1000.0)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -446,9 +460,11 @@ def test_crossed_step_allowance_records_model_response(tmp_path: Path) -> None:
         tmp_path, model, step_limits={"effective-tokens": 100.0}
     )
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -485,9 +501,11 @@ def test_crossed_limit_gateway_records_identity_fragment(tmp_path: Path) -> None
         tmp_path, model, tokens=1000.0, gateway=True, pin=_gateway_pin()
     )
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -549,9 +567,11 @@ def test_crossed_limit_worst_case_charge_records_model_response(
 
     monkeypatch.setattr(deps.budgets, "check_after_spend", _crossed)
 
-    result = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    result = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(result, AgentStepOutcome)
     assert result.status == "limit-exceeded"
@@ -580,16 +600,20 @@ def test_second_response_crossing_limit_records_both(tmp_path: Path) -> None:
     )
     deps, tally, witness, messages, bound = _harness(tmp_path, model, tokens=1000.0)
 
-    first = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    first = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(first, AIMessage)
     assert [event["kind"] for event in tally.events] == ["model_response"]
 
-    second = request_model_response(
-        deps, tally, witness, "process", 1, bound, messages, []
-    )
+    second = request_model_response(tally, witness, "process", 1, bound, messages, [],
+        model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert isinstance(second, AgentStepOutcome)
     assert second.status == "limit-exceeded"
@@ -627,7 +651,10 @@ def test_identity_pin_violation_raises_and_settles_actual(tmp_path: Path) -> Non
     )
 
     with pytest.raises(PinViolation) as excinfo:
-        request_model_response(deps, tally, witness, "process", 1, bound, messages, [])
+        request_model_response(tally, witness, "process", 1, bound, messages, [], model_access=deps.model_access,
+        limits=deps.limits,
+        attempt=deps.attempt,
+        recording=deps.recording,)
 
     assert excinfo.value.observed == "other-model"
     assert excinfo.value.expected == "test-model"
