@@ -59,6 +59,8 @@ STRUCTURAL_FIXTURES: tuple[str, ...] = (
     "41-canceled-outcome",
     "42-context-thresholds-on-operation",
     "54-soft-threshold-on-operation",
+    "83-ci-resume-missing-max-resumes",
+    "84-ci-resume-non-positive-max-resumes",
 )
 
 # Every other invalid fixture, with a one-line reason why its refusal is not
@@ -126,6 +128,10 @@ NOT_STRUCTURAL: dict[str, str] = {
     "65-soft-handoff-error-to-agent": "graph: the soft receiver fallback stays model-free and never enters an agent step",
     "66-soft-handoff-limit-to-agent": "graph: the soft receiver fallback stays model-free and never enters an agent step",
     "67-soft-handoff-cycle": "graph: soft receiver fallback routes must be acyclic",
+    "82-ci-resume-in-issue-workflow": "input-type pairing: `ci-resume` applies only to pull-request Workflows",
+    "85-ci-resume-entry-not-read-ci-status": "cross-reference: `ci-resume.entry` must name a `read-ci-status` step",
+    "86-ci-resume-without-pending-route-to-unfinished": "graph: an enabled Workflow needs a `read-ci-status` step routing `pending` or `none` directly to `{end: unfinished}`",
+    "87-ci-resume-label-equals-selection": "label disjointness: a Resume Label never equals a Selection Label",
 }
 
 
