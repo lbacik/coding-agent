@@ -171,6 +171,10 @@ def test_custom_leaves_are_pinned() -> None:
         # `input.drafts`: closed `include`/`exclude` membership plus the
         # pull-request-only applicability refusal, in its exact position.
         ("InputDecl", "drafts"),
+        # `input.ci-status`: non-empty-list check plus per-entry membership
+        # (`red`/`green`/`pending`/`none`) and pull-request-only applicability,
+        # in its exact position (ADR 0040).
+        ("InputDecl", "ci-status"),
         # `workflows.<id>.model`: cross-reference into `models` (the unknown-
         # model refusal names the available ids), in its exact position.
         ("Workflow", "model"),
@@ -188,13 +192,13 @@ def test_custom_leaves_are_pinned() -> None:
 
 
 def test_custom_total_is_reported() -> None:
-    """Running custom total after slice 4: 14 of the file's 46 leaves.
+    """Running custom total after slice 4: 15 of the file's 49 leaves.
 
     The #466 tripwire fires past about a quarter; byte-identity (the
     committed schema must stay byte-identical) and the bespoke contract
     fault texts (§2.9 pins every refusal, including the `got`-less
     `reserved` text and the `minLength`-less direct-pin identity) force
-    14/46. Each custom above carries its reason; any growth fails here and
+    15/49. Each custom above carries its reason; any growth fails here and
     in the pinned set — report back on #466 instead of adding more customs.
 
     The 43rd leaf is the ``context-window-tokens`` Model Context Window
@@ -208,11 +212,14 @@ def test_custom_total_is_reported() -> None:
     (``nonempty_str``) Relay opt-in (#716) — generic, so the custom count
     still stays 14. The 48th leaf is the ``command-timeout-seconds``
     worker timeout (``command_timeout``) — generic, so the custom count
-    still stays 14.
+    still stays 14. The 49th leaf is the ``ci-status`` CI Status filter
+    (``custom``) — the pull-request-only eligibility list (ADR 0040) needs
+    the bespoke membership-plus-applicability refusal, so the custom count
+    becomes 15. The ``ci`` Workflow mapping is a container, not a leaf.
     """
     found = _custom_leaves()
-    assert len(found) == 14, f"custom set changed: {sorted(found)}"
-    assert _leaf_total() == 48, f"leaf total changed: {_leaf_total()}"
+    assert len(found) == 15, f"custom set changed: {sorted(found)}"
+    assert _leaf_total() == 49, f"leaf total changed: {_leaf_total()}"
 
 
 def test_containers_are_pinned() -> None:
@@ -251,17 +258,22 @@ def test_containers_are_pinned() -> None:
         # stays hand-written (label disjointness and publishing-Route
         # reachability are proven by `agent config validate`).
         ("Workflow", "round-handoff"),
+        # `workflows.<id>.ci`: the pull-request-only CI Status selection
+        # mapping stays hand-written (`exclude` list shape plus input-type
+        # applicability are proven by `agent config validate`, ADR 0040).
+        ("Workflow", "ci"),
     }
 
 
 def test_custom_share_stays_small() -> None:
     """Custom leaves stay near a quarter of the file's leaves (#466).
 
-    The denominator is the whole file's leaf total (48 after the Round
+    The denominator is the whole file's leaf total (49 after the Round
     Handoff enablement leaves, the ``max-rounds`` pin leaf, the Relay
-    opt-in and the ``command-timeout-seconds`` worker timeout), not a slice
+    opt-in, the ``command-timeout-seconds`` worker timeout and the
+    ``ci-status`` CI Status filter), not a slice
     subtotal. Byte-identity and the bespoke contract fault texts force
-    14/48 — past a strict quarter, so this bound documents the deliberate
+    15/49 — past a strict quarter, so this bound documents the deliberate
     exception rather than the original tripwire: any growth past it fails
     here and in the pinned set above. If that happens, stop and report back
     on #466 instead of adding more customs: the descriptor language may
@@ -269,7 +281,7 @@ def test_custom_share_stays_small() -> None:
     """
     customs = len(_custom_leaves())
     total = _leaf_total()
-    assert total == 48, f"leaf total changed: {total}"
+    assert total == 49, f"leaf total changed: {total}"
     assert customs / total <= 0.35, (
         f"{customs}/{total} leaves are custom: report back on #466"
     )
@@ -355,6 +367,7 @@ def test_derived_vocabulary_matches_literals() -> None:
         "drafts",
         "skip-open-agent-pr",
         "relay-label",
+        "ci-status",
     }
     assert INPUT_FIELDS == section_keys(InputDecl)
     assert INPUT_REQUIRED == {"type", "label"}
@@ -374,6 +387,7 @@ def test_derived_vocabulary_matches_literals() -> None:
         "start",
         "defaults",
         "round-handoff",
+        "ci",
         "steps",
     }
     assert WORKFLOW_FIELDS == section_keys(Workflow)
@@ -457,6 +471,7 @@ def test_described_map_preserves_declaration_order() -> None:
         "drafts",
         "skip-open-agent-pr",
         "relay-label",
+        "ci-status",
     ]
     assert list(described_map(AttemptCeiling)) == [
         "cost-usd",
@@ -473,6 +488,7 @@ def test_described_map_preserves_declaration_order() -> None:
         "start",
         "defaults.max-executions",
         "round-handoff",
+        "ci",
         "steps",
     ]
     assert list(described_map(RoundHandoffConfig)) == [
