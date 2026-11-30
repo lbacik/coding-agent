@@ -9,7 +9,7 @@ withdrawal facts) and §14 (lookups by Effect Intent key, filtered by the
 Agent Identity; a write by another account carrying our marker is never
 ours).
 
-Row ids: INP-1 … INP-20, OP-14 (with S7b), REC-22.
+Row ids: INP-1 … INP-22, OP-14 (with S7b), OP-27 … OP-31, REC-22.
 
 The fake performs nothing remotely: every call is appended to ``calls``
 and acknowledged. ``on_assign`` hooks a race before the Claim read-back.
@@ -29,6 +29,8 @@ from coding_agent.inputs.port import (
     AgentFacts,
     AutoMergeState,
     AutoMergeUnavailable,
+    CiActionsJob,
+    CiCommitStatus,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -66,6 +68,12 @@ class FakeStepTracker:
     _next_pull_number: int = field(default=101, repr=False)
     auto_merge: dict[int, AutoMergeState] = field(default_factory=dict)
     auto_merge_allowed: bool = True
+    ci_jobs: list[CiActionsJob] = field(default_factory=list)
+    """Actions jobs the fake reports for ``list_ci_actions_jobs`` (ADR 0040)."""
+    ci_statuses: list[CiCommitStatus] = field(default_factory=list)
+    """Commit statuses the fake reports for ``list_ci_commit_statuses`` (ADR 0040)."""
+    ci_logs: dict[int, str] = field(default_factory=dict)
+    """Full logs by Actions job id for ``fetch_ci_job_log`` (ADR 0040)."""
     open_pull_requests: list[TrackedInput] = field(default_factory=list)
     _next_comment_id: int = field(default=1, repr=False)
     _next_review_id: int = field(default=101, repr=False)
@@ -454,6 +462,21 @@ class FakeStepTracker:
         )
         self.auto_merge[number] = state
         return state
+
+    def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+        """List fake Actions jobs for the Input Head (ADR 0040, §10.10)."""
+        self._record("list_ci_actions_jobs", head_sha)
+        return [job for job in self.ci_jobs if job.head_sha == head_sha]
+
+    def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
+        """List fake commit statuses for the Input Head (ADR 0040, §10.10)."""
+        self._record("list_ci_commit_statuses", head_sha)
+        return [status for status in self.ci_statuses if status.head_sha == head_sha]
+
+    def fetch_ci_job_log(self, job_id: int) -> str:
+        """Fetch one fake Actions job log as text (ADR 0040, §10.10)."""
+        self._record("fetch_ci_job_log", job_id)
+        return self.ci_logs.get(job_id, "")
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label; absent is success (§15.3)."""

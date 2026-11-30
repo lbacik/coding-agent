@@ -120,6 +120,9 @@ DEFAULT_AUTO_MERGE_METHOD = "squash"
 INPUT_DRAFTS: tuple[str, ...] = ("include", "exclude")
 """Allowed `workflows.<id>.input.drafts` values (pull-request inputs only)."""
 
+CI_RESULTS: tuple[str, ...] = ("red", "green", "pending", "none")
+"""Allowed `workflows.<id>.input.ci-status` values (pull-request inputs only, ADR 0040)."""
+
 ROUND_HANDOFF_KINDS: tuple[str, ...] = ("ai-assisted", "hard")
 """Allowed `round-handoff` annotation kinds on a publishing Route (§8).
 
@@ -208,13 +211,20 @@ OPERATIONS: dict[str, OperationSpec] = {
         input_type=None,
         needs_body=True,
     ),
+    "read-ci-status": OperationSpec(
+        business=("red", "green", "pending", "none"),
+        with_keys=frozenset(),
+        input_type="pull-request",
+        needs_body=False,
+    ),
 }
 """The operation catalog (§10.1).
 
 Closed in the first release; extended by one operation for ``pull-request``
-Workflows only by ADR 0034 (``update-from-base``) and by the native
+Workflows only by ADR 0034 (``update-from-base``), by the native
 auto-merge operation for ``issue`` Workflows by ADR 0039
-(``enable-auto-merge``)."""
+(``enable-auto-merge``), and by the read-only CI Status operation for
+``pull-request`` Workflows by ADR 0040 (``read-ci-status``)."""
 
 REQUIRABLE: frozenset[tuple[str, str]] = frozenset({("run-validation", "passed")})
 """The only requirable evidence in the first release (§10.1)."""
@@ -548,6 +558,18 @@ class InputDecl:
             "no default."
         ),
         label="'input.relay-label'",
+        default=None,
+    )
+    ci_status: tuple[str, ...] | None = described(
+        "ci-status",
+        "custom",
+        required=False,
+        description=(
+            "CI Status eligibility (pull-request inputs only, ADR 0040): "
+            "the candidate is eligible only when the CI Status of its "
+            "Input Head is in this list."
+        ),
+        schema={"type": "array", "minItems": 1, "items": {"type": "string", "enum": sorted(CI_RESULTS)}},
         default=None,
     )
 
@@ -987,6 +1009,17 @@ class Workflow:
             f"limit. Omitted disables both. See {GUIDE}."
         ),
         default=None,
+    )
+    ci_exclude: tuple[str, ...] = described(
+        "ci",
+        "custom",
+        required=False,
+        description=(
+            "CI Status selection shared by the `ci-status` filter and the "
+            "`read-ci-status` operation (pull-request inputs only, ADR 0040): "
+            "check names excluded from the CI Status judgement."
+        ),
+        default=(),
     )
     steps: dict[str, WorkflowStep] = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
         "steps",

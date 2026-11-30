@@ -44,9 +44,10 @@ class PinStore:
                      selection_actor_at, identity_mode, created_at,
                      relay_source_attempt,
                      pickup_source_attempt, pickup_ref, pickup_work_commit,
-                     pickup_used, pickup_limit)
+                     pickup_used, pickup_limit,
+                     ci_status_result, ci_status_sha)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pin.attempt_id,
@@ -73,6 +74,8 @@ class PinStore:
                     pin.pickup_work_commit,
                     pin.pickup_used,
                     pin.pickup_limit,
+                    pin.ci_status_result,
+                    pin.ci_status_sha,
                 ),
             )
             self._ctx.connection.commit()
@@ -91,7 +94,8 @@ class PinStore:
                        selection_actor, selection_actor_id, selection_actor_type,
                        selection_actor_at, identity_mode, relay_source_attempt,
                        pickup_source_attempt, pickup_ref, pickup_work_commit,
-                       pickup_used, pickup_limit
+                       pickup_used, pickup_limit,
+                       ci_status_result, ci_status_sha
                 FROM attempt_pins WHERE attempt_id = ?
                 """,
                 (attempt_id,),
@@ -123,6 +127,8 @@ class PinStore:
             pickup_work_commit=str(row[20]) if row[20] is not None else None,
             pickup_used=int(row[21]) if row[21] is not None else None,
             pickup_limit=int(row[22]) if row[22] is not None else None,
+            ci_status_result=str(row[23]) if len(row) > 23 and row[23] is not None else None,
+            ci_status_sha=str(row[24]) if len(row) > 24 and row[24] is not None else None,
         )
 
     def record_pinned_comments(

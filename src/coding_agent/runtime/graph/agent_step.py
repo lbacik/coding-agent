@@ -320,8 +320,9 @@ class StepAttemptFacts:
 
     Comments reach a step only as declared data: the Trusted Comments
     pinned at Claim (ADR 0035) ride here for steps declaring
-    ``input.comments``; reviews, labels, author and CI status are never
-    supplied.
+    ``input.comments``; reviews, labels and author are never supplied.
+    CI Status reaches only steps that run ``read-ci-status``, as that
+    step's pinned facts (ADR 0040).
     """
 
     attempt_id: str

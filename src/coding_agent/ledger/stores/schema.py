@@ -225,6 +225,8 @@ class SchemaStore:
             ("pickup_work_commit", "TEXT"),
             ("pickup_used", "INTEGER"),
             ("pickup_limit", "INTEGER"),
+            ("ci_status_result", "TEXT"),
+            ("ci_status_sha", "TEXT"),
         ):
             if column not in pin_columns:
                 self._ctx.connection.execute(

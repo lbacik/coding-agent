@@ -330,6 +330,8 @@ def _pin_to_input(pin: AttemptPin) -> PinnedInput:
         pickup_work_commit=pin.pickup_work_commit,
         pickup_used=pin.pickup_used,
         pickup_limit=pin.pickup_limit,
+        ci_status_result=pin.ci_status_result,
+        ci_status_sha=pin.ci_status_sha,
     )
 
 

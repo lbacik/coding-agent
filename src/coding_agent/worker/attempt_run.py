@@ -481,6 +481,8 @@ def run_attempt(
             input_number=claimed.input_number,
             profile_text_override=pinned_override_text,
             budgets=attempt_budgets,
+            code_host=ready.tracker,
+            ci_exclude=tuple(ready.workflow.ci_exclude),
         )
         profile, profile_detail = local_runner.pin_validation_contract()
         if profile is not None:

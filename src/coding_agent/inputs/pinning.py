@@ -70,6 +70,10 @@ class PinnedInput:
     """The pickups the claimed offer's series consumed before its round (§17)."""
     pickup_limit: int | None = None
     """The human-authorised limit the claimed offer's series keeps (§17)."""
+    ci_status_result: str | None = None
+    """The CI Status result the ``ci-status`` filter judged (ADR 0040, §5.3)."""
+    ci_status_sha: str | None = None
+    """The Input Head SHA the ``ci-status`` filter judged (ADR 0040, §5.3)."""
 
 
 def pin_from_readback(
@@ -162,4 +166,6 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         pickup_work_commit=pin.pickup_work_commit,
         pickup_used=pin.pickup_used,
         pickup_limit=pin.pickup_limit,
+        ci_status_result=pin.ci_status_result,
+        ci_status_sha=pin.ci_status_sha,
     )

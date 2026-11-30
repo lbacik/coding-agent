@@ -1,0 +1,896 @@
+"""CI Status as data: classification, operation, selection and startup (ADR 0040).
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §3 (static
+refusals), §5.3 (the ``ci-status`` selection filter), §7.3 (CI changes are
+not Drift), §7.4 (CI Status is supplied only through ``read-ci-status``
+facts), §10.1/§10.10 (the ``read-ci-status`` catalog entry), §4.1/§18 (the
+conditional permission probe).
+
+Row ids: INP-22, OP-29, OP-30, CFG-47 (new rows for #767).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support.fake_step_tracker import FakeStepTracker
+from support.workflow_config import load_config
+
+from coding_agent.identity.startup import StartupCheckFailed
+from coding_agent.inputs.ci_status import (
+    CI_RESULTS,
+    classify_conclusion,
+    classify_status_state,
+    overall_result,
+    trim_log_tails,
+)
+from coding_agent.inputs.claim import ClaimConfig, attempt_claim
+from coding_agent.inputs.github import probe_ci_status_permissions
+from coding_agent.inputs.port import (
+    CiActionsJob,
+    CiCommitStatus,
+    LabeledEvent,
+    TrackedInput,
+)
+from coding_agent.ledger.store import RunLedger
+from coding_agent.profile.toolchain import load_toolchain_matrix
+from coding_agent.runtime.ci_status import (
+    config_uses_ci_status,
+    read_ci_result,
+    run_read_ci_status,
+    workflow_uses_ci_status,
+)
+from coding_agent.runtime.step_operations import LocalOperationRunner
+from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
+from coding_agent.validate.runner import CommandRunner, ExecutedCommand
+from coding_agent.workflow.effective import (
+    effective_ci_exclude,
+    effective_ci_status_filter,
+)
+from coding_agent.workflow.schema import InputDecl
+
+HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+
+
+def _job(
+    name: str,
+    *,
+    conclusion: str | None = None,
+    status: str = "completed",
+    head_sha: str = HEAD,
+    workflow: str = "check",
+    job_id: int = 1,
+) -> CiActionsJob:
+    return CiActionsJob(
+        job_id=job_id,
+        run_id=10,
+        workflow_name=workflow,
+        job_name=name,
+        status=status,
+        conclusion=conclusion,
+        head_sha=head_sha,
+        details_url=f"https://example.test/{name}",
+    )
+
+
+def _status(
+    context: str,
+    state: str,
+    *,
+    head_sha: str = HEAD,
+) -> CiCommitStatus:
+    return CiCommitStatus(
+        context=context,
+        state=state,
+        description=None,
+        target_url=f"https://example.test/{context}",
+        head_sha=head_sha,
+        status_id=None,
+    )
+
+
+# --- Classification (OP-27) ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "expected"),
+    [
+        ("success", "success"),
+        ("neutral", "success"),
+        ("skipped", "success"),
+        ("failure", "failure"),
+        ("cancelled", "failure"),
+        ("timed_out", "failure"),
+        ("action_required", "failure"),
+        ("startup_failure", "failure"),
+        ("stale", "failure"),
+        ("queued", "pending"),
+        ("in_progress", "pending"),
+        ("waiting", "pending"),
+        ("requested", "pending"),
+        ("pending", "pending"),
+        ("SUCCESS", "success"),
+        (" FAILURE ", "failure"),
+    ],
+)
+def test_classify_conclusion_maps_known_conclusions(
+    conclusion: str, expected: str
+) -> None:
+    """§10.10: each Actions conclusion falls in its bucket."""
+    assert classify_conclusion(conclusion) == expected
+
+
+def test_classify_conclusion_missing_conclusion_falls_back_to_status() -> None:
+    """§10.10: an in-flight job without a conclusion is pending."""
+    assert classify_conclusion(None, "in_progress") == "pending"
+    assert classify_conclusion(None, "queued") == "pending"
+    assert classify_conclusion("", "completed") == "failure"
+
+
+def test_classify_conclusion_unknown_is_fail_closed() -> None:
+    """§10.10: an unknown conclusion or state is failure, never success."""
+    assert classify_conclusion("mystery") == "failure"
+    assert classify_conclusion(None, "mystery") == "failure"
+    assert classify_status_state("mystery") == "failure"
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ("success", "success"),
+        ("failure", "failure"),
+        ("error", "failure"),
+        ("pending", "pending"),
+    ],
+)
+def test_classify_status_state_maps_known_states(state: str, expected: str) -> None:
+    """§10.10: each commit-status state falls in its bucket."""
+    assert classify_status_state(state) == expected
+
+
+def test_overall_result_pending_outranks_red() -> None:
+    """§10.10: pending outranks red so a partial red never fixes early."""
+    assert overall_result([]) == "none"
+    assert overall_result(["success"]) == "green"
+    assert overall_result(["success", "failure"]) == "red"
+    assert overall_result(["failure", "pending"]) == "pending"
+    assert overall_result(["success", "pending", "failure"]) == "pending"
+
+
+def test_ci_results_cover_the_four_routes() -> None:
+    """§10.10: the YAML vocabulary and the operation results agree."""
+    assert tuple(sorted(CI_RESULTS)) == ("green", "none", "pending", "red")
+
+
+# --- Log-tail caps (OP-28) ------------------------------------------------------
+
+
+def test_trim_log_tails_caps_per_job_then_total_longest_first() -> None:
+    """§10.10: 8k per job, 32k total, longest first, no job dropped whole."""
+    tails = {
+        "a": "x" * 10_000,
+        "b": "y" * 10_000,
+        "c": "z" * 10_000,
+        "d": "w" * 10_000,
+        "e": "v" * 10_000,
+    }
+    capped = trim_log_tails(tails)
+    assert all(len(text) <= 8000 for text in capped.values())
+    assert sum(len(text) for text in capped.values()) <= 32_000
+    assert set(capped) == set(tails)
+    # The longest tails were trimmed first: every survivor fits the total.
+    assert sum(len(text) for text in capped.values()) == 32_000
+
+
+def test_trim_log_tails_keeps_short_tails_whole() -> None:
+    """§10.10: short tails pass through untouched."""
+    tails = {"a": "short", "b": "x" * 100}
+    assert trim_log_tails(tails) == tails
+
+
+# --- Selection judgement: all-minus-exclude (INP-22) ----------------------------
+
+
+def _host(
+    jobs: list[CiActionsJob] | None = None,
+    statuses: list[CiCommitStatus] | None = None,
+) -> FakeStepTracker:
+    fake = FakeStepTracker()
+    fake.ci_jobs = list(jobs or [])
+    fake.ci_statuses = list(statuses or [])
+    return fake
+
+
+def test_read_ci_result_counts_every_check_by_default() -> None:
+    """§5.3: every check counts; green only when all succeed."""
+    host = _host(jobs=[_job("lint", conclusion="success")], statuses=[_status("cov", "success")])
+    result, sha = read_ci_result(host=host, head_sha=HEAD)
+    assert (result, sha) == ("green", HEAD)
+
+
+def test_read_ci_result_none_without_checks_for_the_head() -> None:
+    """§5.3/§10.10: only the Input Head exactly; no fallback to older SHAs."""
+    host = _host(jobs=[_job("lint", conclusion="success", head_sha=OTHER_HEAD)])
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "none"
+
+
+def test_read_ci_result_exclude_matches_job_name_and_qualified_name() -> None:
+    """§5.3: ``ci.exclude`` matches the job name or ``workflow/name`` exactly."""
+    host = _host(
+        jobs=[
+            _job("lint", conclusion="success", workflow="check", job_id=1),
+            _job("e2e", conclusion="failure", workflow="check", job_id=2),
+        ]
+    )
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("e2e",))[0] == "green"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("check/e2e",))[0] == "green"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("check",))[0] == "red"
+
+
+def test_read_ci_result_status_exclude_matches_context() -> None:
+    """§5.3: commit-status exclusion matches the status context exactly."""
+    host = _host(statuses=[_status("codecov/patch", "failure")])
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "red"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("codecov/patch",))[0] == "none"
+
+
+# --- The read-ci-status operation (OP-29 … OP-31) --------------------------------
+
+
+def test_run_read_ci_status_reports_red_with_failed_job_log_tail() -> None:
+    """§10.10: a failed Actions job contributes its capped tail and digest."""
+    host = _host(jobs=[_job("e2e", conclusion="failure", job_id=7)])
+    host.ci_logs[7] = "boom\n" * 5000
+    outcome = run_read_ci_status(host=host, head_sha=HEAD)
+    assert outcome.result == "red"
+    assert outcome.facts["revision"] == HEAD
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["name"] == "e2e"
+    assert entry["bucket"] == "failure"
+    assert entry["head_sha"] == HEAD
+    tail = entry["log_tail"]
+    assert isinstance(tail, str) and tail.endswith("boom\n")
+    assert len(tail) <= 8000
+    assert "log_digest" in entry
+    assert outcome.blobs
+    assert outcome.payload["result"] == "red"
+
+
+def test_run_read_ci_status_pending_facts_still_list_failed_checks() -> None:
+    """§10.10: pending facts list the checks that already failed."""
+    host = _host(
+        jobs=[
+            _job("fast", conclusion="failure", job_id=1),
+            _job("slow", conclusion=None, status="in_progress", job_id=2),
+        ]
+    )
+    host.ci_logs[1] = "traceback\n"
+    outcome = run_read_ci_status(host=host, head_sha=HEAD)
+    assert outcome.result == "pending"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 2
+    by_name = {str(entry["name"]): entry for entry in checks if isinstance(entry, dict)}
+    assert by_name["fast"]["bucket"] == "failure"
+    assert "log_tail" in by_name["fast"]
+    assert by_name["slow"]["bucket"] == "pending"
+
+
+def test_run_read_ci_status_excluded_failure_stays_invisible() -> None:
+    """§10.10/decision 5: an excluded failure contributes no facts and no logs."""
+    host = _host(jobs=[_job("flaky", conclusion="failure", job_id=3)])
+    host.ci_logs[3] = "noise"
+    outcome = run_read_ci_status(host=host, head_sha=HEAD, exclude=("flaky",))
+    assert outcome.result == "none"
+    assert outcome.facts["checks"] == []
+    assert outcome.blobs == {}
+
+
+def test_run_read_ci_status_stores_full_logs_in_the_archive(tmp_path: Path) -> None:
+    """§10.10: the full log is stored digest-addressed; the model sees the tail."""
+    host = _host(jobs=[_job("e2e", conclusion="failure", job_id=9)])
+    full = "line\n" * 9000
+    host.ci_logs[9] = full
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir()
+    outcome = run_read_ci_status(host=host, head_sha=HEAD, archive_dir=archive_dir)
+    assert outcome.result == "red"
+    assert len(outcome.blobs) == 1
+    digest, raw = next(iter(outcome.blobs.items()))
+    assert raw == full.encode("utf-8")
+    assert (archive_dir / "content" / digest).read_bytes() == raw
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["log_digest"] == digest
+    assert len(str(entry["log_tail"])) <= 8000
+
+
+def test_run_read_ci_status_failed_read_raises_for_fail_closed_callers() -> None:
+    """§5.3: a failed read raises so selection excludes fail-closed."""
+
+    class _Broken:
+        def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+            raise RuntimeError("transport down")
+
+        def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
+            return []
+
+        def fetch_ci_job_log(self, job_id: int) -> str:
+            return ""
+
+    with pytest.raises(RuntimeError):
+        read_ci_result(host=_Broken(), head_sha=HEAD)
+
+
+# --- LocalOperationRunner wiring (OP-30) -----------------------------------------
+
+
+def _git(cmd: str, *, cwd: Path) -> str:
+    completed = subprocess.run(
+        ["git", cmd.split()[0], *cmd.split()[1:]],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", cwd=path)
+    _git("config user.email agent@example.com", cwd=path)
+    _git("config user.name agent", cwd=path)
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    _git("add -A", cwd=path)
+    _git("commit -qm initial", cwd=path)
+    return _git("rev-parse HEAD", cwd=path)
+
+
+class _Probe:
+    def probe(self, host: str, port: int, *, timeout: float) -> bool:
+        return True
+
+
+class _Runner(CommandRunner):
+    def run(
+        self, command: str, *, cwd: Path, timeout_seconds: float | None = None
+    ) -> ExecutedCommand:
+        raise AssertionError("read-ci-status performs no commands")
+
+
+def _operation_runner(
+    tmp_path: Path,
+    *,
+    input_type: str,
+    expected_head: str | None,
+    tracker: FakeStepTracker | None,
+    exclude: tuple[str, ...] = (),
+) -> tuple[LocalOperationRunner, RunLedger]:
+    from coding_agent.runtime.step_operations import ValidationRegistry
+
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir(exist_ok=True)
+    bare = tmp_path / "remote.git"
+    if not bare.exists():
+        subprocess.run(
+            ["git", "init", "-q", "--bare", str(bare)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    runner = LocalOperationRunner(
+        git=AttemptWorkspaceGit(
+            repo, "agent", "1+agent@users.noreply.github.com", BareRepoRemote(repo, bare)
+        ),
+        start_commit=head,
+        matrix=load_toolchain_matrix(
+            {
+                "schema": 2,
+                "toolchains": {
+                    "python": {
+                        "version": "3.13.9",
+                        "package_managers": {"uv": {"version": "0.6.1"}},
+                    },
+                },
+            }
+        ),
+        service_env={},
+        prober=_Probe(),
+        runner=_Runner(),
+        evidence_dir=evidence_dir,
+        attempt_branch="agent/review/9/1-slug",
+        input_type=input_type,
+        expected_head=expected_head,
+        validation_registry=ValidationRegistry(),
+        code_host=tracker,
+        ci_exclude=exclude,
+    )
+    ledger = RunLedger(tmp_path / "ledger.sqlite3")
+    return runner, ledger
+
+
+def _operation_step(operation: str) -> Any:
+    from coding_agent.workflow.schema import WorkflowStep
+
+    return WorkflowStep(id="ci", operation=operation, routes={})
+
+
+def test_local_runner_read_ci_status_needs_pull_request(tmp_path: Path) -> None:
+    """§10.1: ``read-ci-status`` in an issue Workflow ends ``error``."""
+    runner, ledger = _operation_runner(
+        tmp_path, input_type="issue", expected_head=HEAD, tracker=_host()
+    )
+    try:
+        execution = runner.run(_operation_step("read-ci-status"), 1, "implement#7/1", ledger)
+    finally:
+        ledger.close()
+    assert execution.result == "error"
+    assert execution.facts.get("error") == "read-ci-status is available only in pull-request Workflows"
+
+
+def test_local_runner_read_ci_status_needs_a_head(tmp_path: Path) -> None:
+    """§10.10: without an Input Head there is no revision to read."""
+    runner, ledger = _operation_runner(
+        tmp_path, input_type="pull-request", expected_head=None, tracker=_host()
+    )
+    try:
+        execution = runner.run(_operation_step("read-ci-status"), 1, "review#9/1", ledger)
+    finally:
+        ledger.close()
+    assert execution.result == "error"
+
+
+def test_local_runner_read_ci_status_green_and_red(tmp_path: Path) -> None:
+    """§10.10: the runner returns the judgement for the pinned head."""
+    tracker = _host(jobs=[_job("lint", conclusion="success")])
+    runner, ledger = _operation_runner(
+        tmp_path, input_type="pull-request", expected_head=HEAD, tracker=tracker
+    )
+    try:
+        green = runner.run(_operation_step("read-ci-status"), 1, "review#9/1", ledger)
+    finally:
+        ledger.close()
+    assert green.result == "green"
+    assert green.payload["revision"] == HEAD
+
+    tracker2 = _host(jobs=[_job("lint", conclusion="failure", job_id=5)])
+    tracker2.ci_logs[5] = "log"
+    runner2, ledger2 = _operation_runner(
+        tmp_path / "second",
+        input_type="pull-request",
+        expected_head=HEAD,
+        tracker=tracker2,
+    )
+    try:
+        red = runner2.run(_operation_step("read-ci-status"), 1, "review#9/1", ledger2)
+    finally:
+        ledger2.close()
+    assert red.result == "red"
+
+
+# --- Selection filter and Claim read-back (INP-22) --------------------------------
+
+
+def _pull_request(
+    *,
+    number: int = 9,
+    head_sha: str | None = HEAD,
+    labels: tuple[str, ...] = ("agent:review",),
+) -> TrackedInput:
+    return TrackedInput(
+        number=number,
+        input_type="pull-request",
+        title="Fix",
+        body="body",
+        is_open=True,
+        labels=labels,
+        assignees=(),
+        created_at="2026-10-01T00:00:00Z",
+        author_login="human",
+        author_id=7,
+        head_sha=head_sha,
+        base_branch="main",
+        head_branch="fix",
+    )
+
+
+def _pull_request_config(tracker: FakeStepTracker, **overrides: object) -> ClaimConfig:
+    fields: dict[str, object] = {
+        "workflow_id": "review",
+        "input_type": "pull-request",
+        "selection_label": "agent:review",
+        "base_branch": "main",
+        "agent_login": tracker.agent_login,
+        "agent_id": tracker.agent_id,
+        "effective_configuration": {"workflow": "review"},
+    }
+    fields.update(overrides)
+    return ClaimConfig(**fields)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def pr_ledger(tmp_path: Path) -> Iterator[RunLedger]:
+    handle = RunLedger(tmp_path / "ledger.db")
+    try:
+        yield handle
+    finally:
+        handle.close()
+
+
+def _seed_open_pr(tracker: FakeStepTracker, candidate: TrackedInput) -> None:
+    tracker.inputs[candidate.number] = candidate
+    tracker.labeled_events[(candidate.number, "agent:review")] = LabeledEvent(
+        label="agent:review",
+        actor_login="human",
+        actor_id=7,
+        actor_type="User",
+        created_at="2026-10-01T00:00:00Z",
+    )
+
+
+def test_claim_guard_accepts_matching_ci_status(pr_ledger: RunLedger) -> None:
+    """§5.3: a candidate whose CI Status is listed stays eligible."""
+    tracker = _host(jobs=[_job("lint", conclusion="failure", job_id=1)])
+    tracker.ci_logs[1] = "log"
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    from coding_agent.inputs.claim import _guard_reason
+
+    reason = _guard_reason(
+        tracker,
+        tracker,
+        pr_ledger,
+        _pull_request_config(tracker, ci_status=("red",)),
+        candidate,
+        identity_mode="dedicated",
+    )
+    assert reason is None
+
+
+def test_claim_guard_excludes_other_ci_status(pr_ledger: RunLedger) -> None:
+    """§5.3: a candidate whose CI Status is not listed is excluded."""
+    _ = pr_ledger
+    tracker = _host(jobs=[_job("lint", conclusion="success")])
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    from coding_agent.inputs.claim import _guard_reason
+
+    reason = _guard_reason(
+        tracker,
+        tracker,
+        pr_ledger,
+        _pull_request_config(tracker, ci_status=("red",)),
+        candidate,
+        identity_mode="dedicated",
+    )
+    assert reason == "ci-status"
+
+
+def test_claim_guard_failed_read_excludes_fail_closed(tmp_path: Path) -> None:
+    """§5.3: a failed CI read excludes the candidate for that poll."""
+    tracker = FakeStepTracker()
+    tracker.fail_on = "list_ci_actions_jobs"
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    from coding_agent.inputs.claim import _guard_reason
+
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        reason = _guard_reason(
+            tracker,
+            tracker,
+            ledger,
+            _pull_request_config(tracker, ci_status=("red",)),
+            candidate,
+            identity_mode="dedicated",
+        )
+    finally:
+        ledger.close()
+    assert reason == "ci-status-unavailable"
+
+
+def test_claim_guard_ignores_ci_status_for_issue_candidates(tmp_path: Path) -> None:
+    """§5.3: the filter narrows pull-request candidates only."""
+    tracker = _host(jobs=[_job("lint", conclusion="success")])
+    candidate = TrackedInput(
+        number=7,
+        input_type="issue",
+        title="t",
+        body="b",
+        is_open=True,
+        labels=("agent:implement",),
+        assignees=(),
+        created_at="2026-10-01T00:00:00Z",
+        author_login="human",
+        author_id=7,
+    )
+    from coding_agent.inputs.claim import _guard_reason
+
+    config = _pull_request_config(
+        tracker,
+        workflow_id="implement",
+        input_type="issue",
+        selection_label="agent:implement",
+        ci_status=("red",),
+    )
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        reason = _guard_reason(tracker, tracker, ledger, config, candidate, identity_mode="dedicated")
+    finally:
+        ledger.close()
+    assert reason != "ci-status"
+
+
+def test_claim_missing_head_reads_as_none(tmp_path: Path) -> None:
+    """§10.10: no reported checks for the head is ``none``, not green."""
+    tracker = _host()
+    candidate = _pull_request(head_sha=None)
+    _seed_open_pr(tracker, candidate)
+    from coding_agent.inputs.claim import _guard_reason
+
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        allowed = _guard_reason(
+            tracker,
+            tracker,
+            ledger,
+            _pull_request_config(tracker, ci_status=("none",)),
+            candidate,
+            identity_mode="dedicated",
+        )
+        refused = _guard_reason(
+            tracker,
+            tracker,
+            ledger,
+            _pull_request_config(tracker, ci_status=("green",)),
+            candidate,
+            identity_mode="dedicated",
+        )
+    finally:
+        ledger.close()
+    assert allowed is None
+    assert refused == "ci-status"
+
+
+def test_attempt_claim_pins_ci_result_and_sha(pr_ledger: RunLedger) -> None:
+    """§6.2: the Claim record carries the judged result and SHA."""
+    tracker = _host(jobs=[_job("lint", conclusion="failure", job_id=1)])
+    tracker.ci_logs[1] = "log"
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    claimed = attempt_claim(
+        tracker,
+        tracker,
+        pr_ledger,
+        _pull_request_config(tracker, ci_status=("red",)),
+        candidate,
+        identity_mode="dedicated",
+        merge_base_resolver=lambda head, tip: "m" * 40,
+    )
+    from coding_agent.inputs.claim import ConfirmedClaim
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.pin.ci_status_result == "red"
+    assert claimed.pin.ci_status_sha == HEAD
+
+
+def test_attempt_claim_releases_when_ci_status_mismatches(pr_ledger: RunLedger) -> None:
+    """§6.2: a read-back whose CI Status is not listed releases the Claim."""
+    tracker = _host(jobs=[_job("lint", conclusion="success")])
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    claimed = attempt_claim(
+        tracker,
+        tracker,
+        pr_ledger,
+        _pull_request_config(tracker, ci_status=("red",)),
+        candidate,
+        identity_mode="dedicated",
+        merge_base_resolver=lambda head, tip: "m" * 40,
+    )
+    from coding_agent.inputs.claim import ReleasedClaim
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "ci-status"
+
+
+def test_attempt_claim_releases_when_ci_read_fails(pr_ledger: RunLedger) -> None:
+    """§6.2: a failed read at the read-back releases the Claim."""
+    tracker = FakeStepTracker()
+    tracker.fail_on = "list_ci_actions_jobs"
+    candidate = _pull_request()
+    _seed_open_pr(tracker, candidate)
+    claimed = attempt_claim(
+        tracker,
+        tracker,
+        pr_ledger,
+        _pull_request_config(tracker, ci_status=("red",)),
+        candidate,
+        identity_mode="dedicated",
+        merge_base_resolver=lambda head, tip: "m" * 40,
+    )
+    from coding_agent.inputs.claim import ReleasedClaim as _Released
+    assert isinstance(claimed, _Released)
+    assert claimed.reason == "ci-status-unavailable"
+
+
+# --- Validation and effective record (CFG) ---------------------------------------
+
+
+def _pr_config_text(extra_workflow_lines: str = "") -> str:
+    base = """version: 4
+target:
+  kind: github
+  repository: OWNER/REPO
+  base-branch: main
+  token-env: GITHUB_TOKEN
+models:
+  sonnet:
+    provider: anthropic
+    model: claude-sonnet-5
+    endpoint: messages
+    effort: medium
+    api-key-env: ANTHROPIC_API_KEY
+    prices-usd-per-mtok: {input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}
+    context-window-tokens: 1000000
+    context-threshold-tokens: 80000
+    output-cap-tokens: 32000
+workflows:
+  review:
+    model: sonnet
+    input: {type: pull-request, label: agent:review}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: ci
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
+    steps:
+      ci:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}
+"""
+    if extra_workflow_lines:
+        base += extra_workflow_lines + "\n"
+    return base
+
+
+
+def _write_config(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "workflows.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_validate_accepts_ci_exclude_and_ci_status(tmp_path: Path) -> None:
+    """§3: a pull-request Workflow may declare ``ci`` and ``input.ci-status``."""
+    text = _pr_config_text().replace(
+        "    input: {type: pull-request, label: agent:review}",
+        "    input: {type: pull-request, label: agent:review, ci-status: [red]}",
+    ).replace(
+        "    limits:",
+        "    ci: {exclude: [codecov/patch]}\n    limits:",
+    )
+    config, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults == []
+    assert config is not None
+    workflow = config.workflows["review"]
+    assert workflow.ci_exclude == ("codecov/patch",)
+    assert workflow.input.ci_status == ("red",)
+
+
+def test_validate_refuses_ci_in_issue_workflows(tmp_path: Path) -> None:
+    """§3: ``ci``, ``input.ci-status`` and ``read-ci-status`` are pull-request only."""
+    text = _pr_config_text().replace(
+        "    input: {type: pull-request, label: agent:review}",
+        "    input: {type: issue, label: agent:implement, ci-status: [red]}",
+    )
+    _, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults
+    assert any("ci-status" in str(fault) for fault in faults)
+
+
+def test_validate_refuses_read_ci_status_in_issue_workflows(tmp_path: Path) -> None:
+    """§3: ``read-ci-status`` validates only in pull-request Workflows."""
+    text = _pr_config_text().replace(
+        "    input: {type: pull-request, label: agent:review}",
+        "    input: {type: issue, label: agent:implement}",
+    )
+    _, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults
+    assert any("read-ci-status" in str(fault) for fault in faults)
+
+
+def test_validate_refuses_unknown_ci_status_value(tmp_path: Path) -> None:
+    """§3: ``ci-status`` entries are the four operation results."""
+    text = _pr_config_text().replace(
+        "    input: {type: pull-request, label: agent:review}",
+        "    input: {type: pull-request, label: agent:review, ci-status: [blue]}",
+    )
+    _, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults
+
+
+def test_effective_record_pins_ci_selection() -> None:
+    """§2.10: the effective record carries the shared CI selection."""
+    record: dict[str, object] = {
+        "workflow": {"input": {"ci_status": ["red"]}, "ci": {"exclude": ["flaky"]}}
+    }
+    assert effective_ci_status_filter(record) == ("red",)
+    assert effective_ci_exclude(record) == ("flaky",)
+    assert effective_ci_status_filter({"workflow": {"input": {}}}) is None
+    assert effective_ci_exclude({"workflow": {}}) == ()
+
+
+def test_input_decl_ci_status_defaults_to_absent() -> None:
+    """Additive keys: Workflows without CI Status record byte-identical bytes."""
+    assert InputDecl(type="pull-request", label="agent:review").ci_status is None
+
+
+# --- Startup probe (§4.1, §18) ----------------------------------------------------
+
+
+def test_config_uses_ci_status_detects_operation_and_filter(tmp_path: Path) -> None:
+    """§4.1: the probe runs only when a declared Workflow uses the surface."""
+    text = _pr_config_text()
+    config, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults == []
+    assert config is not None
+    assert config_uses_ci_status(config)
+    assert workflow_uses_ci_status(config.workflows["review"])
+
+
+def test_config_without_ci_status_needs_no_probe(tmp_path: Path) -> None:
+    """§4.1: a configuration without CI Status skips the permission probe."""
+    text = _pr_config_text().replace(
+        "        operation: read-ci-status",
+        "        operation: run-validation",
+    ).replace(
+        "        routes: {red: {end: failed}, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}",
+        "        routes: {passed: {end: completed}, failed: {end: failed}}",
+    )
+    config, faults = load_config(_write_config(tmp_path, text), "review")
+    assert faults == []
+    assert config is not None
+    assert not config_uses_ci_status(config)
+
+
+def test_probe_ci_status_403_names_the_missing_permission(
+    requests_mock: Any,
+) -> None:
+    """§18: a 403 names ``Actions: read``; a commit-status 403 names its own."""
+    requests_mock.get(
+        "https://api.github.com/repos/o/r/actions/runs",
+        status_code=403,
+        json={"message": "refused"},
+    )
+    with pytest.raises(StartupCheckFailed, match="Actions: read"):
+        probe_ci_status_permissions(owner="o", repo="r", token="t", base_branch="main")
+
+
+def test_probe_ci_status_second_403_names_commit_statuses(
+    requests_mock: Any,
+) -> None:
+    """§18: the second read guards ``Commit statuses: read``."""
+    requests_mock.get(
+        "https://api.github.com/repos/o/r/actions/runs",
+        status_code=200,
+        json={"workflow_runs": []},
+    )
+    requests_mock.get(
+        "https://api.github.com/repos/o/r/commits/main/status",
+        status_code=403,
+        json={"message": "refused"},
+    )
+    with pytest.raises(StartupCheckFailed, match="Commit statuses: read"):
+        probe_ci_status_permissions(owner="o", repo="r", token="t", base_branch="main")

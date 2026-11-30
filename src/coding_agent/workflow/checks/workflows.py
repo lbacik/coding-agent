@@ -254,6 +254,40 @@ def validate_workflow(
         if typed is not None:
             typed_steps[str(step_id)] = typed
 
+    ci_exclude: tuple[str, ...] = ()
+    if "ci" in mapping:
+        raw_ci = mapping.get("ci")
+        if not isinstance(raw_ci, dict):
+            problems.add(
+                f"{workflow_where}.ci",
+                "`ci` is a mapping with an optional `exclude` list of check names",
+            )
+        else:
+            allowed = {"exclude"}
+            for key in raw_ci:
+                if key not in allowed:
+                    problems.add(
+                        f"{workflow_where}.ci.{key}",
+                        f"unknown `ci` key {key!r} (only `exclude`)",
+                    )
+            raw_exclude = raw_ci.get("exclude", [])
+            if raw_exclude is None:
+                raw_exclude = []
+            if not isinstance(raw_exclude, list) or not all(
+                isinstance(entry, str) and entry for entry in raw_exclude
+            ):
+                problems.add(
+                    f"{workflow_where}.ci.exclude",
+                    "`ci.exclude` is a list of non-empty check names",
+                )
+            elif input_type is not None and input_type != "pull-request":
+                problems.add(
+                    f"{workflow_where}.ci",
+                    "`ci` applies only to pull-request Workflows",
+                )
+            else:
+                ci_exclude = tuple(raw_exclude)
+
     if input_decl is None or ceiling is None:
         return None
     round_handoff: RoundHandoffConfig | None = None
@@ -279,6 +313,7 @@ def validate_workflow(
         ),
         defaults_routes=defaults_routes,
         round_handoff=round_handoff,
+        ci_exclude=ci_exclude,
         steps=typed_steps,
     )
 

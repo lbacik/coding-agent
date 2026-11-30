@@ -196,6 +196,39 @@ class AutoMergeState:
     merged: bool = False
 
 
+@dataclass(frozen=True)
+class CiActionsJob:
+    """One GitHub Actions job as the code host reports it (ADR 0040, §10.10).
+
+    ``workflow_name`` and ``job_name`` identify the check as
+    ``(workflow name, job name)``; ``status`` is the job status
+    (``queued``/``in_progress``/``completed`` …) and ``conclusion`` its
+    conclusion where completed (``success``/``failure``/… or ``None``
+    while in flight).
+    """
+
+    job_id: int
+    run_id: int
+    workflow_name: str
+    job_name: str
+    status: str
+    conclusion: str | None
+    head_sha: str
+    details_url: str
+
+
+@dataclass(frozen=True)
+class CiCommitStatus:
+    """One commit status as the code host reports it (ADR 0040, §10.10)."""
+
+    context: str
+    state: str
+    description: str | None
+    target_url: str
+    head_sha: str
+    status_id: int | None = None
+
+
 class AutoMergeUnavailable(Exception):
     """Enabling auto-merge is refused without an operational failure (§10.9).
 
@@ -498,12 +531,39 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         any other failure is an operational error.
         """
         ...
+
+    def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+        """List Actions jobs for the Input Head (ADR 0040, §10.10).
+
+        Read-only: every Actions job whose run is for ``head_sha``,
+        latest per ``(workflow name, job name)``. A failed read excludes
+        the candidate at selection (fail-closed) and ends the operation
+        ``error``.
+        """
+        ...
+
+    def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
+        """List commit statuses for the Input Head (ADR 0040, §10.10).
+
+        Read-only: the combined status entries for ``head_sha``.
+        """
+        ...
+
+    def fetch_ci_job_log(self, job_id: int) -> str:
+        """Fetch one Actions job log as text (ADR 0040, §10.10).
+
+        Read-only: the full log for a failed job; the operation caps the
+        model-visible tail and stores the full text in the Attempt Archive.
+        """
+        ...
 __all__ = [
     "AgentFacts",
     "AgentIdentityPort",
     "AttemptMarker",
     "AutoMergeState",
     "AutoMergeUnavailable",
+    "CiActionsJob",
+    "CiCommitStatus",
     "CodeHostPort",
     "InputComment",
     "InputPort",

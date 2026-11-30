@@ -114,9 +114,12 @@ CODE_HOST_PORT_OPS = frozenset(
         "find_delivery_pull_request",
         "fetch_auto_merge",
         "enable_auto_merge",
+        "list_ci_actions_jobs",
+        "list_ci_commit_statuses",
+        "fetch_ci_job_log",
     }
 )
-"""``IssueTrackerPort`` plus the repository-host delivery operations (INP-15 … INP-18, OP-14, REC-22)."""
+"""``IssueTrackerPort`` plus the repository-host delivery operations (INP-15 … INP-18, INP-22, OP-14, OP-27 … OP-31, REC-22)."""
 
 FORBIDDEN_PORT_OPS = frozenset(
     {
@@ -168,7 +171,7 @@ def test_issue_tracker_port_adds_only_the_delivery_reference() -> None:
 
 
 def test_code_host_port_adds_only_the_repository_operations() -> None:
-    """INP-15 … INP-18, OP-14, REC-22: ``CodeHostPort`` is the tracker port plus delivery."""
+    """INP-15 … INP-18, INP-22, OP-14, OP-27 … OP-31, REC-22: ``CodeHostPort`` is the tracker port plus delivery."""
     assert _port_ops(CodeHostPort) == CODE_HOST_PORT_OPS
     assert IssueTrackerPort in CodeHostPort.__mro__
 
@@ -194,7 +197,7 @@ def _assert_serves_all_ports(servant: object) -> None:
 
 
 def test_fake_serves_every_port() -> None:
-    """The fake implements every operation of every port (INP-1 … INP-20, OP-14)."""
+    """The fake implements every operation of every port (INP-1 … INP-22, OP-14, OP-27 … OP-31)."""
     fake = FakeStepTracker()
     _assert_serves_all_ports(fake)
     assert _port_ops(type(fake)).isdisjoint(FORBIDDEN_PORT_OPS)

@@ -214,6 +214,10 @@ class ClaimConfig:
         default_factory=dict
     )
     profile_text: str | None = None
+    ci_status: tuple[str, ...] | None = None
+    """The pinned ``input.ci-status`` filter, if any (ADR 0040, §5.3)."""
+    ci_exclude: tuple[str, ...] = ()
+    """Check names excluded from the CI Status judgement (ADR 0040)."""
     comments_declared: bool = False
     """Whether an agent step of the Workflow declares ``input.comments`` (§7.4).
 
@@ -460,7 +464,7 @@ def _guard_reason(
             )
             is not None
         )
-    return exclusion_reason(
+    reason = exclusion_reason(
         candidate,
         selection_label=config.selection_label,
         label_authorised=authorised,
@@ -473,6 +477,30 @@ def _guard_reason(
         exclude=config.exclude,
         drafts=config.drafts,
     )
+    if reason is not None:
+        return reason
+    if (
+        config.input_type == "pull-request"
+        and candidate.input_type == "pull-request"
+        and config.ci_status is not None
+    ):
+        from coding_agent.runtime.ci_status import read_ci_result
+
+        head_sha = candidate.head_sha
+        if not head_sha:
+            result = "none"
+        else:
+            try:
+                result, _ = read_ci_result(
+                    host=code_host,
+                    head_sha=head_sha,
+                    exclude=tuple(config.ci_exclude),
+                )
+            except Exception:
+                return "ci-status-unavailable"
+        if result not in config.ci_status:
+            return "ci-status"
+    return None
 
 
 def check_eligibility(
@@ -1011,13 +1039,29 @@ def attempt_claim(
         readback: TrackedInput, event: LabeledEvent | None, base_tip: str
     ) -> PinnedInput:
         merge_base: str | None = None
+        ci_result: str | None = None
+        ci_sha: str | None = None
         if readback.input_type == "pull-request":
             if readback.head_sha is None:
                 raise _ClaimPinFailure("head-missing")
             if merge_base_resolver is None:
                 raise ValueError("a pull-request Claim needs a merge-base resolver")
             merge_base = merge_base_resolver(readback.head_sha, base_tip)
-        return pin_from_readback(
+            if config.ci_status is not None:
+                from coding_agent.runtime.ci_status import read_ci_result
+
+                ci_sha = readback.head_sha
+                try:
+                    ci_result, _ = read_ci_result(
+                        host=code_host,
+                        head_sha=readback.head_sha,
+                        exclude=tuple(config.ci_exclude),
+                    )
+                except Exception as exc:
+                    raise _ClaimPinFailure("ci-status-unavailable") from exc
+                if ci_result not in config.ci_status:
+                    raise _ClaimPinFailure("ci-status")
+        pin = pin_from_readback(
             readback,
             workflow_id=config.workflow_id,
             base_tip=base_tip,
@@ -1028,6 +1072,11 @@ def attempt_claim(
             selection_actor_at=event.created_at if event is not None else None,
             identity_mode=identity_mode,
         )
+        if ci_result is not None:
+            from dataclasses import replace
+
+            pin = replace(pin, ci_status_result=ci_result, ci_status_sha=ci_sha)
+        return pin
 
     return execute_claim(
         inputs,
@@ -1134,6 +1183,27 @@ def _readback_failure(
     )
     if guard is not None:
         return (guard, event)
+    if (
+        config.input_type == "pull-request"
+        and readback.input_type == "pull-request"
+        and config.ci_status is not None
+    ):
+        from coding_agent.runtime.ci_status import read_ci_result
+
+        head_sha = readback.head_sha
+        if not head_sha:
+            ci_result: str | None = "none"
+        else:
+            try:
+                ci_result, _ = read_ci_result(
+                    host=code_host,
+                    head_sha=head_sha,
+                    exclude=tuple(config.ci_exclude),
+                )
+            except Exception:
+                return ("ci-status-unavailable", event)
+        if ci_result not in config.ci_status:
+            return ("ci-status", event)
     _ = attempt
     return (None, event)
 

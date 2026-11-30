@@ -47,6 +47,8 @@ from coding_agent.inputs.port import (
     AgentFacts,
     AutoMergeState,
     AutoMergeUnavailable,
+    CiActionsJob,
+    CiCommitStatus,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -1085,6 +1087,171 @@ class GitHubStepTracker:
             response,
         )
 
+    def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+        """List Actions jobs for the Input Head (ADR 0040, §10.10)."""
+        runs: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = self._request(
+                "GET",
+                f"/repos/{self.owner}/{self.repo}/actions/runs",
+                params={"head_sha": head_sha, "per_page": 100, "page": page},
+            )
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET /repos/{self.owner}/{self.repo}/actions/runs returned "
+                    f"{response.status_code}: {response.text}"
+                )
+            payload = response.json()
+            batch = payload.get("workflow_runs") if isinstance(payload, dict) else None
+            if not isinstance(batch, list):
+                raise StepTrackerError(
+                    f"GET /repos/{self.owner}/{self.repo}/actions/runs returned "
+                    "an unexpected body"
+                )
+            for entry in batch:
+                if isinstance(entry, dict):
+                    runs.append(entry)
+            if len(batch) < 100:
+                break
+            page += 1
+            if page > 10:
+                break
+        latest: dict[tuple[str, str], CiActionsJob] = {}
+        latest_run: dict[tuple[str, str], int] = {}
+        for run in runs:
+            run_id = run.get("id")
+            workflow_name = str(run.get("name") or run.get("workflow_id") or "")
+            run_head = str(run.get("head_sha") or "")
+            if not isinstance(run_id, int):
+                continue
+            if run_head != head_sha:
+                continue
+            jobs_page = 1
+            while True:
+                jobs_response = self._request(
+                    "GET",
+                    f"/repos/{self.owner}/{self.repo}/actions/runs/{run_id}/jobs",
+                    params={"per_page": 100, "page": jobs_page},
+                )
+                if jobs_response.status_code != 200:
+                    raise StepTrackerError(
+                        "GET /repos/"
+                        f"{self.owner}/{self.repo}/actions/runs/{run_id}/jobs returned "
+                        f"{jobs_response.status_code}: {jobs_response.text}"
+                    )
+                jobs_payload = jobs_response.json()
+                jobs_batch = (
+                    jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+                )
+                if not isinstance(jobs_batch, list):
+                    raise StepTrackerError(
+                        "GET /repos/"
+                        f"{self.owner}/{self.repo}/actions/runs/{run_id}/jobs returned "
+                        "an unexpected body"
+                    )
+                for job in jobs_batch:
+                    if not isinstance(job, dict):
+                        continue
+                    job_id = job.get("id")
+                    job_name = str(job.get("name") or "")
+                    if not isinstance(job_id, int) or not job_name:
+                        continue
+                    key = (workflow_name, job_name)
+                    # Latest run wins: higher run id supersedes the earlier run
+                    # of the same (workflow name, job name) check.
+                    if key in latest_run and run_id <= latest_run[key]:
+                        continue
+                    status = str(job.get("status") or "")
+                    conclusion = job.get("conclusion")
+                    latest[key] = CiActionsJob(
+                        job_id=job_id,
+                        run_id=run_id,
+                        workflow_name=workflow_name,
+                        job_name=job_name,
+                        status=status,
+                        conclusion=str(conclusion) if isinstance(conclusion, str) else None,
+                        head_sha=head_sha,
+                        details_url=str(job.get("html_url") or ""),
+                    )
+                    latest_run[key] = run_id
+                if len(jobs_batch) < 100:
+                    break
+                jobs_page += 1
+                if jobs_page > 10:
+                    break
+        return list(latest.values())
+
+    def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
+        """List commit statuses for the Input Head (ADR 0040, §10.10)."""
+        statuses: list[CiCommitStatus] = []
+        page = 1
+        while True:
+            response = self._request(
+                "GET",
+                f"/repos/{self.owner}/{self.repo}/commits/{head_sha}/statuses",
+                params={"per_page": 100, "page": page},
+            )
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET /repos/{self.owner}/{self.repo}/commits/{head_sha}/statuses "
+                    f"returned {response.status_code}: {response.text}"
+                )
+            batch = response.json()
+            if not isinstance(batch, list):
+                raise StepTrackerError(
+                    f"GET /repos/{self.owner}/{self.repo}/commits/{head_sha}/statuses "
+                    "returned an unexpected body"
+                )
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    continue
+                context = entry.get("context")
+                state = entry.get("state")
+                if not isinstance(context, str) or not context:
+                    continue
+                if not isinstance(state, str) or not state:
+                    continue
+                raw_id = entry.get("id")
+                description = entry.get("description")
+                statuses.append(
+                    CiCommitStatus(
+                        context=context,
+                        state=state,
+                        description=str(description) if isinstance(description, str) else None,
+                        target_url=str(entry.get("target_url") or ""),
+                        head_sha=head_sha,
+                        status_id=raw_id if isinstance(raw_id, int) else None,
+                    )
+                )
+            if len(batch) < 100:
+                break
+            page += 1
+            if page > 10:
+                break
+        # Latest per context wins: the statuses API returns newest first,
+        # so keep the first entry per context.
+        seen: set[str] = set()
+        deduped: list[CiCommitStatus] = []
+        for entry in statuses:
+            if entry.context in seen:
+                continue
+            seen.add(entry.context)
+            deduped.append(entry)
+        return deduped
+
+    def fetch_ci_job_log(self, job_id: int) -> str:
+        """Fetch one Actions job log as text (ADR 0040, §10.10)."""
+        response = self._request(
+            "GET", f"/repos/{self.owner}/{self.repo}/actions/jobs/{job_id}/logs"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET /repos/{self.owner}/{self.repo}/actions/jobs/{job_id}/logs "
+                f"returned {response.status_code}: {response.text}"
+            )
+        return response.text or ""
+
     def add_labels(
         self, number: int, input_type: InputType, labels: tuple[str, ...]
     ) -> None:
@@ -1125,6 +1292,62 @@ def make_step_tracker(
         agent_login=agent_login,
         agent_id=agent_id,
     )
+
+
+def probe_ci_status_permissions(
+    *,
+    owner: str,
+    repo: str,
+    token: str,
+    base_branch: str = "main",
+) -> None:
+    """Probe the two conditional CI Status permissions (ADR 0040, §4.1, §18).
+
+    When any declared Workflow uses ``read-ci-status`` or ``input.ci-status``,
+    startup makes one read with each permission: an Actions read and a
+    commit-statuses read. A 403 is a Startup Refusal naming the missing
+    permission. This is the first startup check depending on which
+    operations the Workflows use.
+    """
+    from coding_agent.github.errors import PermissionRefusal
+    from coding_agent.identity.startup import StartupCheckFailed
+
+    client = GitHubClient(token)
+    try:
+        response = client.get(
+            f"/repos/{owner}/{repo}/actions/runs", params={"per_page": 1, "page": 1}
+        )
+    except PermissionRefusal as exc:
+        raise StartupCheckFailed(
+            "GET /repos/{owner}/{repo}/actions/runs returned 403: "
+            "the token needs `Actions: read` for `read-ci-status`/`ci-status`"
+        ) from exc
+    except Exception:
+        # Any other transport outcome is not a permission refusal: the
+        # operation itself will surface it fail-closed at selection.
+        response = None
+    if response is not None and response.status_code == 403:
+        raise StartupCheckFailed(
+            "GET /repos/{owner}/{repo}/actions/runs returned 403: "
+            "the token needs `Actions: read` for `read-ci-status`/`ci-status`"
+        )
+    try:
+        status_response = client.get(
+            f"/repos/{owner}/{repo}/commits/{base_branch}/status",
+            params={"per_page": 1},
+        )
+    except PermissionRefusal as exc:
+        raise StartupCheckFailed(
+            "GET /repos/{owner}/{repo}/commits/{ref}/status returned 403: "
+            "the token needs `Commit statuses: read` for `read-ci-status`/`ci-status`"
+        ) from exc
+    except Exception:
+        return
+    if status_response is not None and status_response.status_code == 403:
+        raise StartupCheckFailed(
+            "GET /repos/{owner}/{repo}/commits/{ref}/status returned 403: "
+            "the token needs `Commit statuses: read` for `read-ci-status`/`ci-status`"
+        )
 
 
 def run_startup_checks(
