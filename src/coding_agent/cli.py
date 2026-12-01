@@ -405,6 +405,56 @@ def build_parser() -> argparse.ArgumentParser:
         "Configuration file to stdout. Offline; an editor aid only, never a "
         "second validator.",
     )
+    config_graph = config_subparsers.add_parser(
+        "graph",
+        help="Render a Workflow Configuration as Mermaid flowchart text "
+        "offline: static, no network, no Attempt. The default Route view "
+        "shows every effective Route; --source langgraph shows the compiled "
+        "topology (one edge per source/target pair, so some result names "
+        "are hidden — not a complete picture of the Routes).",
+    )
+    config_graph.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        metavar="FILE",
+        help="Path to the Workflow Configuration YAML file.",
+    )
+    config_graph.add_argument(
+        "--workflow",
+        action="append",
+        default=None,
+        metavar="ID",
+        help="Render only this Workflow id; repeat to render several. "
+        "The whole file is always validated. An unknown id lists the "
+        "available ids. Without it, every Workflow is rendered.",
+    )
+    config_graph.add_argument(
+        "--source",
+        choices=("routes", "langgraph"),
+        default="routes",
+        help="routes (default) renders every effective Route from "
+        "Workflow.effective_routes with distinct edge styles for own, "
+        "inherited and conversation-inheriting Routes. langgraph prints "
+        "build_workflow_graph(workflow).get_graph().draw_mermaid(): the "
+        "compiled topology, which keeps one edge per (source, target) pair "
+        "and draws every conditional edge the same way, so result names "
+        "that share a target disappear. It confirms the topology; it is "
+        "not a complete picture of the Routes.",
+    )
+    config_graph.add_argument(
+        "--hide-defaults",
+        action="store_true",
+        help="Omit the Routes inherited from defaults.routes. Applies only "
+        "to --source routes (ignored for --source langgraph).",
+    )
+    config_graph.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Wrap each chart in a ## <workflow-id> heading and a "
+        "```mermaid fence so the output renders on GitHub and in editor "
+        "previews.",
+    )
 
     return parser
 
@@ -849,6 +899,86 @@ def run_config_schema_command() -> int:
     return 0
 
 
+def run_config_graph_command(
+    config: Path,
+    workflows: Sequence[str] | None = None,
+    *,
+    source: str = "routes",
+    hide_defaults: bool = False,
+    markdown: bool = False,
+) -> int:
+    """Render a Workflow Configuration as Mermaid flowchart text (offline).
+
+    Static and offline: the file is loaded with
+    ``load_workflow_configuration``, the same way ``config validate`` loads
+    it — only the YAML file, the prompt files it names and the
+    ``target.profile`` file it names are read. No environment variable value
+    is read, no credential is required, no Attempt is opened, and no network
+    call is made. An invalid file prints the same faults as
+    ``config validate`` and exits non-zero. ``--source langgraph`` prints
+    ``build_workflow_graph(workflow).get_graph().draw_mermaid()`` with
+    ``start_step`` left at default, which needs only the validated Workflow
+    and works offline; ``draw_mermaid_png()`` is never used, so the remote
+    mermaid.ink API is never called.
+
+    The Route view (``--source routes``) is built from
+    :meth:`Workflow.effective_routes`: every effective Route appears, and
+    every result name is visible. The LangGraph view confirms the compiled
+    topology but is not a complete picture of the Routes: LangGraph keeps
+    one edge per (source, target) pair and keeps only one of the labels, so
+    other result names that lead to the same target disappear, and every
+    conditional edge is drawn the same way.
+    """
+    try:
+        loaded, faults = load_workflow_configuration(config)
+    except UnicodeDecodeError as exc:
+        print(
+            f"config graph: FAILED: {config}: cannot validate the "
+            f"workflow configuration: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception as exc:
+        print(
+            f"config graph: FAILED: {config}: cannot validate the "
+            f"workflow configuration: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if loaded is None:
+        for fault in faults:
+            print(f"config graph: FAILED: {fault}", file=sys.stderr)
+        return 1
+    cfg = loaded.config
+    if workflows:
+        unknown = [wid for wid in workflows if wid not in cfg.workflows]
+        if unknown:
+            print(
+                "config graph: FAILED: workflows: unknown workflow "
+                f"{unknown[0]!r}: available: {', '.join(sorted(cfg.workflows))}",
+                file=sys.stderr,
+            )
+            return 1
+        selected = list(workflows)
+    else:
+        selected = list(cfg.workflows)
+    for wid in selected:
+        workflow = cfg.workflows[wid]
+        if source == "langgraph":
+            from coding_agent.runtime.graph.workflow_graph import build_workflow_graph
+
+            chart = build_workflow_graph(workflow).get_graph().draw_mermaid()
+        else:
+            from coding_agent.workflow.mermaid import render_workflow_routes_mermaid
+
+            chart = render_workflow_routes_mermaid(workflow, hide_defaults=hide_defaults)
+        if markdown:
+            print(f"## {wid}\n\n```mermaid\n{chart}\n```\n")
+        else:
+            print(f"%% workflow: {wid}\n{chart}\n")
+    return 0
+
+
 def run_config_validate_command(config: Path, workflow: str | None = None) -> int:
     """Validate a Workflow Configuration file offline (contract §2.9).
 
@@ -1028,6 +1158,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_config_validate_command(args.config, args.workflow)
         if args.config_command == "schema":
             return run_config_schema_command()
+        if args.config_command == "graph":
+            return run_config_graph_command(
+                args.config,
+                args.workflow,
+                source=args.source,
+                hide_defaults=args.hide_defaults,
+                markdown=args.markdown,
+            )
         parser.error(f"unknown config subcommand {args.config_command!r}")
         raise AssertionError("unreachable")
     if args.command == "provider-check":
