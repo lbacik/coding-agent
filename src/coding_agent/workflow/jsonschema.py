@@ -832,8 +832,8 @@ def build_workflow_json_schema() -> dict[str, Any]:
                             "type": "string",
                             "pattern": ID_PATTERN,
                             "description": (
-                                "The id of the issue Workflow that receives "
-                                "the Target Issue through its Relay Label "
+                                "The id of the Workflow that receives "
+                                "the target through its Relay Label "
                                 "(only on completed, blocked, unfinished and "
                                 "failed)."
                             ),

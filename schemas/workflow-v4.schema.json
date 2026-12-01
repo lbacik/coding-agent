@@ -542,7 +542,7 @@
                 "type": "string"
               },
               "relay-label": {
-                "description": "The Relay Label: opts the Workflow in to receive Relays from other issue Workflows of the file (issue inputs only). It has no default.",
+                "description": "The Relay Label: opts the Workflow in to receive Relays from other Workflows of the file (issue or pull-request inputs; only an issue Workflow sends). It has no default.",
                 "minLength": 1,
                 "type": "string"
               },
@@ -637,7 +637,7 @@
                   "type": "array"
                 },
                 "relay": {
-                  "description": "The id of the issue Workflow that receives the Target Issue through its Relay Label (only on completed, blocked, unfinished and failed).",
+                  "description": "The id of the Workflow that receives the target through its Relay Label (only on completed, blocked, unfinished and failed).",
                   "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
                   "type": "string"
                 }

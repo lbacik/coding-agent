@@ -2,13 +2,15 @@
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §22 (an issue
 Workflow whose Attempt ends with a Terminal Outcome that declares ``relay``
-passes the Target Issue to another Workflow of the same Workflow
-Configuration through the receiver's Relay Label) and §15 (the terminal
-comment).
+passes the Target Issue — or its delivery pull request — to another Workflow
+of the same Workflow Configuration through the receiver's Relay Label)
+and §15 (the terminal comment).
 
 The sender's single terminal comment carries one Relay record in a fenced
 block: the source Attempt, the source and target Workflow, the Target
-Issue, the Terminal Outcome, the receiver's Relay Label and the
+Issue (the source issue plus the delivery pull request for a
+pull-request receiver), the Terminal Outcome, the receiver's Relay Label
+and the
 **originating human authorisation** (the actor and time of the Selection
 Label that started the chain, carried forward unchanged through every
 Relay). The receiving Worker trusts the record only after the checks of
@@ -56,6 +58,10 @@ RELAY_MISSING_AUTHORISATION = "missing-authorisation"
 """The reason a sender records no Relay: its Attempt pinned no human
 authorisation to carry forward (§22)."""
 
+RELAY_MISSING_DELIVERY_PR = "missing-delivery-pr"
+"""The reason an issue sender with a pull-request Relay target records no
+Relay: the Attempt opened no delivery pull request to hand over (§22)."""
+
 
 @dataclass(frozen=True)
 class OriginAuthorisation:
@@ -77,7 +83,10 @@ class RelayRecord:
 
     ``origin`` is the originating human authorisation carried forward
     unchanged through every Relay; ``identity_mode`` is the mode the
-    chain's first Claim checked it under.
+    chain's first Claim checked it under. ``issue`` is the source issue
+    for a pull-request Relay (with ``pull_request`` naming the delivery
+    pull request) and the Target Issue itself for an issue Relay
+    (with ``pull_request`` ``None``).
     """
 
     source_attempt: str
@@ -88,6 +97,7 @@ class RelayRecord:
     relay_label: str
     origin: OriginAuthorisation
     identity_mode: str = ""
+    pull_request: int | None = None
 
 
 def render_relay_block(record: RelayRecord) -> str:
@@ -102,6 +112,8 @@ def render_relay_block(record: RelayRecord) -> str:
         f"origin_actor: {record.origin.actor}",
         f"origin_actor_id: {record.origin.actor_id}",
     ]
+    if record.pull_request is not None:
+        fields.append(f"pull_request: {record.pull_request}")
     if record.origin.actor_type:
         fields.append(f"origin_actor_type: {record.origin.actor_type}")
     if record.origin.actor_at:
@@ -113,13 +125,22 @@ def render_relay_block(record: RelayRecord) -> str:
 
 def render_relay_section(record: RelayRecord) -> str:
     """Render the operator-visible section plus the machine record (§22)."""
+    if record.pull_request is not None:
+        headline = (
+            f"Relay: {record.source_attempt} passes pull request "
+            f"#{record.pull_request} (from issue #{record.issue}) to "
+            f"workflow {record.target_workflow} under "
+            f"{record.relay_label} ({record.outcome})"
+        )
+    else:
+        headline = (
+            f"Relay: {record.source_attempt} passes #{record.issue} to "
+            f"workflow {record.target_workflow} under "
+            f"{record.relay_label} ({record.outcome})"
+        )
     return "\n".join(
         [
-            (
-                f"Relay: {record.source_attempt} passes #{record.issue} to "
-                f"workflow {record.target_workflow} under "
-                f"{record.relay_label} ({record.outcome})"
-            ),
+            headline,
             (
                 f"Originating authorisation: {record.origin.actor} "
                 f"(id {record.origin.actor_id})"
@@ -171,6 +192,12 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         origin_actor = fields["origin_actor"]
     except (KeyError, ValueError):
         return None
+    pull_request: int | None = None
+    if "pull_request" in fields:
+        try:
+            pull_request = int(fields["pull_request"])
+        except ValueError:
+            return None
     if (
         not source_attempt
         or not source_workflow
@@ -180,6 +207,7 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         or not relay_label
         or not origin_actor
         or origin_actor_id < 1
+        or (pull_request is not None and pull_request < 1)
     ):
         return None
     return RelayRecord(
@@ -196,4 +224,5 @@ def parse_relay_block(body: str) -> RelayRecord | None:
             actor_at=fields.get("origin_actor_at", ""),
         ),
         identity_mode=fields.get("identity_mode", ""),
+        pull_request=pull_request,
     )

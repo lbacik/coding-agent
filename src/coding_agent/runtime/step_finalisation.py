@@ -74,6 +74,7 @@ from coding_agent.runtime.effects.modules import TerminalCommentTarget
 from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.runtime.relay import (
     RELAY_MISSING_AUTHORISATION,
+    RELAY_MISSING_DELIVERY_PR,
     OriginAuthorisation,
     RelayRecord,
     parse_relay_block,
@@ -92,6 +93,7 @@ from coding_agent.workflow.effective import (
     effective_end_labels_for_all,
     effective_relay_label,
     effective_relay_target,
+    effective_relay_target_entry,
     effective_selection_label,
     effective_workflow_id,
     is_full_effective_configuration,
@@ -388,28 +390,40 @@ def _prepare_relay(
     *,
     attempt_id: str,
     outcome: str,
-) -> tuple[str, str | None]:
-    """The Relay section and the receiver's Relay Label for ``outcome`` (§22).
+    delivery_pull: int | None = None,
+) -> tuple[str, str | None, RelayRecord | None]:
+    """The Relay section, the issue Relay Label and the pull-request Relay (§22).
 
     Reads the Attempt's pinned Effective Configuration passed down from the
     path's single ledger load, never the loaded file: the outcome's declared
-    Relay target with its Relay Label. The record carries the originating
-    human authorisation pinned at the chain's first Claim; an Attempt that
-    pinned none records no Relay, only the ``missing-authorisation``
-    diagnostic, because a Relay never creates an authorisation. ``("", None)``
-    where the outcome declares no Relay or the Attempt pins no full-shape
-    record. A ``None`` pin reads the same as a pin without authorisation.
+    Relay target with its Relay Label and the receiver's input type. The
+    record carries the originating human authorisation pinned at the chain's
+    first Claim; an Attempt that pinned none records no Relay, only the
+    ``missing-authorisation`` diagnostic, because a Relay never creates an
+    authorisation. ``("", None, None)`` where the outcome declares no Relay
+    or the Attempt pins no full-shape record. A ``None`` pin reads the same
+    as a pin without authorisation.
+
+    For an ``issue`` receiver the Relay Label rides the existing
+    add-end-labels write (the third return is ``None``). For a
+    ``pull-request`` receiver the Relay Label belongs on the delivery pull
+    request, never on the issue: the issue section still carries the record
+    for audit, the issue label is ``None`` and the third return is the
+    pull-request record the caller hands to the delivery pull request. An
+    Attempt with a pull-request Relay target but no delivery pull request
+    records no Relay, only a ``missing-delivery-pr`` diagnostic.
     """
     if record is None:
-        return "", None
+        return "", None, None
     try:
-        declared = effective_relay_target(record, outcome)
+        entry = effective_relay_target_entry(record, outcome)
         source_workflow = effective_workflow_id(record)
     except Exception:
-        return "", None
-    if declared is None:
-        return "", None
-    target_workflow, relay_label = declared
+        return "", None, None
+    if entry is None:
+        return "", None, None
+    target_workflow, relay_label = entry.workflow, entry.label
+    target_is_pr = entry.input_type == "pull-request"
     if (
         pin is None
         or not pin.selection_actor
@@ -421,6 +435,17 @@ def _prepare_relay(
                 f"{attempt_id} pinned no human authorisation to carry to "
                 f"workflow {target_workflow}; no Relay Label is applied",
             ),
+            None,
+            None,
+        )
+    if target_is_pr and delivery_pull is None:
+        return (
+            render_relay_diagnostic(
+                RELAY_MISSING_DELIVERY_PR,
+                f"{attempt_id} opened no delivery pull request to hand to "
+                f"workflow {target_workflow}; no Relay Label is applied",
+            ),
+            None,
             None,
         )
     relay = RelayRecord(
@@ -437,8 +462,11 @@ def _prepare_relay(
             actor_at=pin.selection_actor_at or "",
         ),
         identity_mode=pin.identity_mode or "",
+        pull_request=delivery_pull if target_is_pr else None,
     )
-    return render_relay_section(relay), relay_label
+    if target_is_pr:
+        return render_relay_section(relay), None, relay
+    return render_relay_section(relay), relay_label, None
 
 
 def _replay_relay_label(stored_comment: str) -> str | None:
@@ -446,10 +474,129 @@ def _replay_relay_label(stored_comment: str) -> str | None:
 
     Recovery re-applies the label of the record the comment already holds,
     so a Relay finishes unchanged after a crash between the comment and the
-    label write. A forged or truncated block reads as absent.
+    label write. A forged or truncated block reads as absent. A
+    pull-request Relay never replays onto the issue: its label belongs on
+    the delivery pull request and is replayed by the pull-request write.
     """
     record = parse_relay_block(stored_comment)
-    return record.relay_label if record is not None else None
+    if record is None or record.pull_request is not None:
+        return None
+    return record.relay_label
+
+
+def _stored_pr_relay(stored_comment: str) -> RelayRecord | None:
+    """The pull-request Relay a stored terminal comment carries, if any (§22).
+
+    The audit copy of an ``issue`` -> ``pull-request`` Relay lives on the
+    issue comment; recovery replays its pull-request writes from this
+    record. ``None`` where the comment carries no valid pull-request Relay.
+    """
+    record = parse_relay_block(stored_comment)
+    if record is None or record.pull_request is None:
+        return None
+    return record
+
+
+def _delivery_pull_number_from_ledger(ledger: object, attempt_id: str) -> int | None:
+    """The delivery pull-request number the Attempt opened, if any (§10.5).
+
+    Read from the latest ``open-pull-request`` receipt, like the
+    publication executor's own lookup. ``None`` where no pull request was
+    ever opened or the ledger surface has no history to read.
+    """
+    list_effects = getattr(ledger, "list_step_effects", None)
+    if not callable(list_effects):
+        return None
+    try:
+        effects = list_effects(attempt_id)
+    except Exception:
+        return None
+    latest: tuple[int, str | None] | None = None
+    for effect in effects:
+        target = getattr(effect, "expected_target", None)
+        if not isinstance(target, dict) or target.get("operation") != "open-pull-request":
+            continue
+        status = getattr(effect, "status", None)
+        if status != "receipt":
+            continue
+        execution = getattr(effect, "execution_number", 0)
+        remote = getattr(effect, "remote_id", None)
+        if latest is None or execution >= latest[0]:
+            latest = (execution if isinstance(execution, int) else 0, remote if isinstance(remote, str) else None)
+    if latest is None:
+        return None
+    try:
+        return int(latest[1]) if latest[1] is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _pr_relay_comment_body(record: RelayRecord, marker_text: str) -> str:
+    """The body of the Relay comment posted on the delivery pull request (§22).
+
+    The operator-visible Relay section plus the canonical terminal marker
+    of the source Attempt, so the receiver's trust check
+    (``newest_terminal_pr_relay``) finds both the record and its marker.
+    """
+    return render_relay_section(record) + "\n\n" + marker_text + "\n"
+
+
+def ensure_pr_relay_writes(
+    *,
+    inputs: InputPort,
+    attempt_id: str,
+    record: RelayRecord,
+) -> None:
+    """Apply a pull-request Relay to its delivery pull request, once (§22).
+
+    Idempotent: the Relay Label is added only where absent, and the Relay
+    comment is posted only where no trusted Relay comment for this source
+    Attempt already names this pull request. Recovery replays through the
+    same entry point, so a crash between the issue writes and the
+    pull-request writes still hands over exactly once.
+    """
+    from coding_agent.inputs.claim import terminal_marker_for
+    from coding_agent.inputs.relay import newest_terminal_pr_relay
+
+    pull = record.pull_request
+    if pull is None:
+        return
+    try:
+        readback = inputs.fetch_input(pull, "pull-request")
+    except Exception:
+        readback = None
+    if readback is not None and record.relay_label not in readback.labels:
+        inputs.add_labels(pull, "pull-request", (record.relay_label,))
+    try:
+        agent_id = inputs.agent_id
+    except Exception:
+        agent_id = None
+    try:
+        comments = inputs.list_comments(pull, "pull-request")
+    except Exception:
+        comments = []
+    try:
+        marker_text = inputs.format_marker(terminal_marker_for(attempt_id))
+    except Exception:
+        from coding_agent.inputs.marker import format_attempt_marker as _fmt
+
+        marker_text = _fmt(terminal_marker_for(attempt_id))
+    found = newest_terminal_pr_relay(
+        comments,
+        agent_id=agent_id,
+        workflow_id=record.target_workflow,
+        relay_label=record.relay_label,
+        pull_number=pull,
+        source_issue=record.issue,
+        format_marker=inputs.format_marker,
+    )
+    if found is not None and found[0] == record:
+        return
+    try:
+        marker = terminal_marker_for(attempt_id)
+    except Exception:
+        return
+    inputs.post_comment(pull, "pull-request", _pr_relay_comment_body(record, marker_text), marker)
 
 
 def _replay_resume_label(stored_comment: str) -> str | None:
@@ -1343,6 +1490,14 @@ def finish_attempt(
             writes=stored.writes,
             also_remove_labels=replay_consumed,
         )
+        pr_relay = _stored_pr_relay(stored.terminal_comment_body)
+        if pr_relay is not None:
+            try:
+                ensure_pr_relay_writes(
+                    inputs=inputs, attempt_id=attempt_id, record=pr_relay
+                )
+            except Exception:
+                pass
         ledger.set_attempt_state(attempt_id, "finished")
         return FinalisedAttempt(
             attempt_id=attempt_id,
@@ -1371,8 +1526,17 @@ def finish_attempt(
                 )
     live_record = _pinned_full_record(ledger, attempt_id)
     live_pin = ledger.get_attempt_pin(attempt_id) if live_record is not None else None
-    relay_section, _ = _prepare_relay(
-        live_record, live_pin, attempt_id=attempt_id, outcome=resolved.outcome
+    live_delivery_pull: int | None = None
+    try:
+        live_delivery_pull = _delivery_pull_number_from_ledger(ledger, attempt_id)
+    except Exception:
+        live_delivery_pull = None
+    relay_section, _, live_pr_relay = _prepare_relay(
+        live_record,
+        live_pin,
+        attempt_id=attempt_id,
+        outcome=resolved.outcome,
+        delivery_pull=live_delivery_pull,
     )
     resume_section = ""
     if resolved.outcome == "unfinished":
@@ -1445,6 +1609,13 @@ def finish_attempt(
         writes=recorded.writes,
         also_remove_labels=live_consumed,
     )
+    if live_pr_relay is not None:
+        try:
+            ensure_pr_relay_writes(
+                inputs=inputs, attempt_id=attempt_id, record=live_pr_relay
+            )
+        except Exception:
+            pass
     ledger.set_attempt_state(attempt_id, "finished")
     return FinalisedAttempt(
         attempt_id=attempt_id,

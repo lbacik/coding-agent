@@ -108,10 +108,14 @@ def validate_input(
         )
         skip = None
     relay_label = check_leaf(problems, mapping, input_where, descs["relay-label"])
-    if relay_label is not None and input_type is not None and input_type != "issue":
+    if (
+        relay_label is not None
+        and input_type is not None
+        and input_type not in ("issue", "pull-request")
+    ):
         problems.add(
             f"{workflow_where}.input.relay-label",
-            "`relay-label` applies only to issue inputs",
+            "`relay-label` applies only to issue or pull-request inputs",
         )
         relay_label = None
     if relay_label is not None and label is not None:

@@ -264,8 +264,11 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
     """Prove the Relay declarations of one file (§3, §22).
 
     Per declaration: the target exists, is not the sender, declares
-    ``input.relay-label``; both ends are ``issue`` Workflows;
-    ``relay`` on ``unfinished`` is refused under Round Handoff. Per file:
+    ``input.relay-label``; the sender is an ``issue`` Workflow and the
+    receiver is an ``issue`` or ``pull-request`` Workflow (the only new
+    cross-input edge is ``issue`` -> ``pull-request``; ``pull-request``
+    senders are refused); ``relay`` on ``unfinished`` is refused under
+    Round Handoff. Per file:
     the Relay graph is acyclic and every Relay Label is distinct from every
     Selection Label, end label, Pickup Label, other Relay Label and the
     receiver's own filters.
@@ -285,10 +288,10 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
                 continue
             if workflow.input.type != "issue":
                 problems.add(where, "`relay` applies only to issue Workflows (sender)")
-            if receiver.input.type != "issue":
+            if receiver.input.type not in ("issue", "pull-request"):
                 problems.add(
                     where,
-                    f"relay target {target!r} is not an issue Workflow",
+                    f"relay target {target!r} is not an issue or pull-request Workflow",
                 )
             if receiver.input.relay_label is None:
                 problems.add(
