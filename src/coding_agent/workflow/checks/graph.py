@@ -117,10 +117,12 @@ def check_enable_auto_merge_placement(
 ) -> None:
     """Refuse `enable-auto-merge` without a ready pull request to act on (§10.9).
 
-    GitHub rejects auto-merge on drafts, so an `enable-auto-merge` step is
-    refused at `config validate` where the Workflow holds no non-draft
-    `open-pull-request` step: a draft-only (or PR-less) Workflow can never
-    enable auto-merge. The runtime re-checks draft state live before the
+    GitHub rejects auto-merge on drafts, so an `issue` Workflow
+    `enable-auto-merge` step is refused at `config validate` where the
+    Workflow holds no non-draft `open-pull-request` step: a draft-only (or
+    PR-less) Workflow can never enable auto-merge. A `pull-request`
+    Workflow acts on its Input pull request, so no `open-pull-request`
+    step is needed. The runtime re-checks draft state live before the
     write and reports `unavailable` there instead.
     """
     enabling = sorted(
@@ -129,6 +131,8 @@ def check_enable_auto_merge_placement(
         if step.operation == "enable-auto-merge"
     )
     if not enabling:
+        return
+    if workflow.input.type == "pull-request":
         return
     ready = any(
         step.operation == "open-pull-request" and step.with_draft is not True

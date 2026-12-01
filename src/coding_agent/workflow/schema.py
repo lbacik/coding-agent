@@ -196,7 +196,7 @@ OPERATIONS: dict[str, OperationSpec] = {
     "enable-auto-merge": OperationSpec(
         business=("enabled", "already-enabled", "unavailable"),
         with_keys=frozenset({"method", "requires"}),
-        input_type="issue",
+        input_type=None,
         needs_body=False,
     ),
     "publish-review": OperationSpec(
@@ -223,8 +223,10 @@ OPERATIONS: dict[str, OperationSpec] = {
 Closed in the first release; extended by one operation for ``pull-request``
 Workflows only by ADR 0034 (``update-from-base``), by the native
 auto-merge operation for ``issue`` Workflows by ADR 0039
-(``enable-auto-merge``), and by the read-only CI Status operation for
-``pull-request`` Workflows by ADR 0040 (``read-ci-status``)."""
+(``enable-auto-merge``), by the read-only CI Status operation for
+``pull-request`` Workflows by ADR 0040 (``read-ci-status``), and by the
+pull-request Input auto-merge extension by ADR 0042
+(``enable-auto-merge`` on the Input pull request)."""
 
 REQUIRABLE: frozenset[tuple[str, str]] = frozenset({("run-validation", "passed")})
 """The only requirable evidence in the first release (§10.1)."""

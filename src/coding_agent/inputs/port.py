@@ -532,6 +532,18 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         """
         ...
 
+    def auto_merge_disabled_by_other(self, number: int) -> bool:
+        """Whether a non-Agent actor disabled auto-merge on the pull request (§10.9).
+
+        Reads the pull request timeline for ``AUTO_MERGE_DISABLED_EVENT``
+        entries whose actor is not the Agent Identity. ``True`` means a
+        human disabled auto-merge: a reversal that is never re-created —
+        the caller ends ``already-enabled`` without a write. A disable by
+        the Agent Identity itself, or by GitHub with no human actor, is
+        not a reversal. ``False`` where the timeline holds no such event.
+        """
+        ...
+
     def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
         """List Actions jobs for the Input Head (ADR 0040, §10.10).
 
