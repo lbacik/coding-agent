@@ -1,19 +1,26 @@
-"""Relay intake: claim a relayed Target Issue ahead of the Selection Label (§22).
+"""Relay intake: claim a relayed target ahead of the Selection Label (§22).
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §22 (one issue
-Workflow passes a Target Issue to another Workflow of the same Workflow
-Configuration through the receiver's Relay Label), §5.2/§6 (the lane order
-and the Claim sequence: intent, assignment, Claim Comment, read-back, pin).
+Workflow passes a Target Issue — or its delivery pull request — to another
+Workflow of the same Workflow Configuration through the receiver's Relay
+Label), §5.2/§6 (the lane order and the Claim sequence: intent, assignment,
+Claim Comment, read-back, pin).
 
-The lane order is Pickup Label, then Relay Label, then Selection Label. An
-issue carrying the receiving Workflow's Relay Label is claimed as a Relay
-only when the sender's Relay record is trusted: authored by the Agent
-Identity's numeric id, carrying the canonical terminal marker of its exact
-source Attempt, naming its source Workflow, this receiving Workflow and this
-Target Issue, being the **newest terminal comment of any Workflow** on the
-issue, and declared by the receiver's own pinned Effective Configuration.
-A human cannot forge it: only the Agent Identity's numeric author id
-verifies. The Relay Label alone never authorises anything.
+The lane order is Pickup Label, then Relay Label, then CI Resume, then
+Selection Label (Resume runs after Relay, so a pull-request Worker tries
+Relay, then Resume, then Selection). An issue carrying the receiving
+Workflow's Relay Label is claimed as a Relay only when the sender's Relay
+record is trusted: authored by the Agent Identity's numeric id, carrying
+the canonical terminal marker of its exact source Attempt, naming its
+source Workflow, this receiving Workflow and this Target Issue, being the
+**newest terminal comment of any Workflow** on the issue, and declared by
+the receiver's own pinned Effective Configuration. A pull request carrying
+the receiving Workflow's Relay Label is claimed only where the same trust
+holds for the delivery pull request — the record names the source issue
+and this pull request, and the receiver's ``input.ci-status`` (where
+declared) admits the Input Head — with the same newest-terminal rule on
+the pull request. A human cannot forge it: only the Agent Identity's
+numeric author id verifies. The Relay Label alone never authorises anything.
 
 Authorisation note: the §5.1 ``labeled``-event actor test does not apply to
 this lane. The Relay Label is applied by the runtime's own terminal writes,
@@ -70,6 +77,7 @@ __all__ = [
     "RELAY_REASONS",
     "RelayConfig",
     "attempt_relay_claim",
+    "newest_terminal_pr_relay",
     "newest_terminal_relay",
     "relay_exclusion_reason",
     "sweep_relay",
@@ -90,6 +98,8 @@ RelayExclusionReason = Literal[
     "require-all",
     "require-any",
     "exclude",
+    "ci-status",
+    "ci-status-unavailable",
 ]
 """Every reason ``relay_exclusion_reason`` can return (§22).
 
@@ -220,6 +230,70 @@ def newest_terminal_relay(
             best = (record, comment)
     if best is None or best[0] is None:
         return None
+    # An issue Relay never carries a delivery pull request.
+    if best[0].pull_request is not None:
+        return None
+    return (best[0], best[1])
+
+
+def newest_terminal_pr_relay(
+    comments: Sequence[InputComment],
+    *,
+    agent_id: int | None,
+    workflow_id: str,
+    relay_label: str,
+    pull_number: int,
+    source_issue: int | None = None,
+    format_marker: Callable[[AttemptMarker], str] | None = None,
+) -> tuple[RelayRecord, InputComment] | None:
+    """The newest trusted terminal comment's pull-request Relay record (§22).
+
+    Scans trusted terminal comments of **any** Workflow on the pull
+    request — authored by the Agent Identity's numeric id and carrying the
+    canonical terminal marker for their exact source Attempt id (an issue
+    Attempt, whose input number is the source issue). The newest such
+    comment wins, so any later terminal supersedes an earlier Relay.
+    ``None`` where no trusted terminal exists, the numeric identity is
+    unknown, or the newest one carries no valid pull-request record naming
+    its own source Attempt and Workflow, this receiving Workflow, this
+    Relay Label, this pull request (and, where ``source_issue`` is given,
+    the source issue the marker already names). A forged author, a
+    malformed marker, a mismatched record or a newer writer's version all
+    read as absent.
+    """
+    if format_marker is None:
+        format_marker = format_attempt_marker
+    if agent_id is None:
+        return None
+    best_id: int | None = None
+    best: tuple[RelayRecord | None, InputComment] | None = None
+    for comment in comments:
+        if comment.author_id != agent_id:
+            continue
+        parsed = parse_attempt_marker(comment.body)
+        if parsed is None:
+            continue
+        raw_attempt = str(parsed)
+        if format_marker(terminal_marker_for(raw_attempt)) not in comment.body:
+            continue
+        record = parse_relay_block(comment.body)
+        if record is not None and (
+            record.source_attempt != raw_attempt
+            or record.source_workflow != parsed.workflow
+            or record.target_workflow != workflow_id
+            or record.relay_label != relay_label
+            or record.pull_request != pull_number
+            or record.pull_request is None
+            or (source_issue is not None and record.issue != source_issue)
+            or (source_issue is not None and parsed.input_number != source_issue)
+            or (source_issue is None and parsed.input_number != record.issue)
+        ):
+            record = None
+        if best_id is None or comment.comment_id > best_id:
+            best_id = comment.comment_id
+            best = (record, comment)
+    if best is None or best[0] is None:
+        return None
     return (best[0], best[1])
 
 
@@ -235,6 +309,9 @@ def relay_exclusion_reason(
     require_all: Sequence[str] = (),
     require_any: Sequence[str] = (),
     exclude: Sequence[str] = (),
+    ci_result: str | None = None,
+    ci_unavailable: bool = False,
+    ci_allowed: Sequence[str] | None = None,
 ) -> RelayExclusionReason | None:
     """The reason ``candidate`` is ineligible for a Relay, or ``None`` (§22).
 
@@ -242,7 +319,12 @@ def relay_exclusion_reason(
     comes first (a missing label is ``relay-label``), then the record's
     currency (absent, invalid, mismatched or superseded is
     ``relay-replaced``), then the receiver's own declaration
-    (``relay-undeclared``), then the shared guards.
+    (``relay-undeclared``), then the shared guards. For a pull-request
+    receiver the caller also passes the CI Status read with the receiver's
+    ``input.ci-status`` allow-list: an unreadable CI is
+    ``ci-status-unavailable`` and an unlisted result is ``ci-status``, so a
+    relayed delivery pull request waits until its head settles on a listed
+    result. Issue receivers pass no CI read and are never gated here.
     """
     if not candidate.is_open:
         return "closed"
@@ -260,6 +342,11 @@ def relay_exclusion_reason(
         return "claim"
     if agent_pr_open:
         return "agent-pr"
+    if ci_allowed is not None:
+        if ci_unavailable:
+            return "ci-status-unavailable"
+        if ci_result is None or ci_result not in tuple(ci_allowed):
+            return "ci-status"
     labels = set(candidate.labels)
     if any(required not in labels for required in require_all):
         return "require-all"
@@ -278,6 +365,36 @@ def _declared(relay: RelayConfig, record: RelayRecord | None) -> bool:
     )
 
 
+def _relay_ci_read(
+    code_host: CodeHostPort,
+    claim_config: ClaimConfig,
+    readback: TrackedInput,
+) -> tuple[str | None, bool, Sequence[str] | None]:
+    """The CI read for a pull-request Relay guard (§22, ADR 0040).
+
+    Returns ``(result, unavailable, allowed)``: ``allowed`` is the
+    receiver's ``input.ci-status`` allow-list, ``None`` where the lane is
+    not CI-gated (an issue receiver, or a pull-request receiver without the
+    filter). ``unavailable`` where the CI read failed; the caller turns it
+    into ``ci-status-unavailable``.
+    """
+    if claim_config.input_type != "pull-request" or claim_config.ci_status is None:
+        return None, False, None
+    allowed = claim_config.ci_status
+    head_sha = readback.head_sha
+    if not head_sha:
+        return "none", False, allowed
+    try:
+        from coding_agent.runtime.ci_status import read_ci_result
+
+        result, _ = read_ci_result(
+            host=code_host, head_sha=head_sha, exclude=tuple(claim_config.ci_exclude)
+        )
+    except Exception:
+        return None, True, allowed
+    return result, False, allowed
+
+
 def _relay_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -294,7 +411,10 @@ def _relay_guard_reason(
 
     The intake sweep passes the listed candidate; the Claim read-back
     passes the accepted read-back, so the receiving Workflow's filters
-    never describe a different observation from the pin.
+    never describe a different observation from the pin. A pull-request
+    receiver additionally gates on its ``input.ci-status`` allow-list, so
+    a freshly relayed delivery pull request waits until CI settles on a
+    listed result.
     """
     comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
@@ -316,6 +436,9 @@ def _relay_guard_reason(
             )
             is not None
         )
+    ci_result, ci_unavailable, ci_allowed = _relay_ci_read(
+        code_host, claim_config, readback
+    )
     effective = replace(
         readback,
         assignees=tuple(
@@ -333,6 +456,9 @@ def _relay_guard_reason(
         require_all=claim_config.require_all,
         require_any=claim_config.require_any,
         exclude=claim_config.exclude,
+        ci_result=ci_result,
+        ci_unavailable=ci_unavailable,
+        ci_allowed=ci_allowed,
     )
 
 
@@ -360,14 +486,25 @@ def _relay_readback_failure(
     def validate_source(
         comments: Sequence[InputComment], source_agent_id: int | None
     ) -> str | None:
-        current = newest_terminal_relay(
-            comments,
-            agent_id=source_agent_id,
-            workflow_id=relay.workflow_id,
-            relay_label=relay.relay_label,
-            issue_number=readback.number,
-            format_marker=inputs.format_marker,
-        )
+        if readback.input_type == "pull-request":
+            current = newest_terminal_pr_relay(
+                comments,
+                agent_id=source_agent_id,
+                workflow_id=relay.workflow_id,
+                relay_label=relay.relay_label,
+                pull_number=readback.number,
+                source_issue=record.issue,
+                format_marker=inputs.format_marker,
+            )
+        else:
+            current = newest_terminal_relay(
+                comments,
+                agent_id=source_agent_id,
+                workflow_id=relay.workflow_id,
+                relay_label=relay.relay_label,
+                issue_number=readback.number,
+                format_marker=inputs.format_marker,
+            )
         if (
             current is None
             or current[0] != record
@@ -407,6 +544,8 @@ def _relay_readback_failure(
             "require-all",
             "require-any",
             "exclude",
+            "ci-status",
+            "ci-status-unavailable",
         ),
     )
     return (failure, None)
@@ -425,6 +564,7 @@ def attempt_relay_claim(
     source_comment: InputComment,
     known_branches: Iterable[str] = (),
     known_markers: Iterable[str] = (),
+    merge_base_resolver: Callable[[str, str], str] | None = None,
     priority_request_id: str | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Claim one relayed candidate: intent, assign, comment, revalidate, pin (§22, §6.2).
@@ -433,7 +573,9 @@ def attempt_relay_claim(
     the lane supplies the source-comment revalidation and the pin finish
     (the record's originating human authorisation as the selection actor,
     the source Attempt id as the relay source); the core owns the ordered
-    ledger-plus-tracker sequence.
+    ledger-plus-tracker sequence. A pull-request Relay resolves the merge
+    base and pins the CI Status like Selection, so the relayed Attempt
+    records the head it claimed.
     """
     claim_agent_id = (
         relay.agent_id if relay.agent_id is not None else inputs.agent_id
@@ -458,17 +600,44 @@ def attempt_relay_claim(
     def finish_pin(
         readback: TrackedInput, _event: LabeledEvent | None, base_tip: str
     ) -> PinnedInput:
+        from coding_agent.inputs.claim import _ClaimPinFailure as _PinFailure
+
+        merge_base: str | None = None
+        ci_result: str | None = None
+        ci_sha: str | None = None
+        if readback.input_type == "pull-request":
+            if readback.head_sha is None:
+                raise _PinFailure("head-missing")
+            if merge_base_resolver is None:
+                raise ValueError("a pull-request Claim needs a merge-base resolver")
+            merge_base = merge_base_resolver(readback.head_sha, base_tip)
+            if claim_config.ci_status is not None:
+                from coding_agent.runtime.ci_status import read_ci_result
+
+                ci_sha = readback.head_sha
+                try:
+                    ci_result, _ = read_ci_result(
+                        host=code_host,
+                        head_sha=readback.head_sha,
+                        exclude=tuple(claim_config.ci_exclude),
+                    )
+                except Exception as exc:
+                    raise _PinFailure("ci-status-unavailable") from exc
+                if ci_result not in claim_config.ci_status:
+                    raise _PinFailure("ci-status")
         pin = pin_from_readback(
             readback,
             workflow_id=relay.workflow_id,
             base_tip=base_tip,
-            merge_base=None,
+            merge_base=merge_base,
             selection_actor=record.origin.actor,
             selection_actor_id=record.origin.actor_id,
             selection_actor_type=record.origin.actor_type or None,
             selection_actor_at=record.origin.actor_at or None,
             identity_mode=identity_mode,
         )
+        if ci_result is not None:
+            pin = replace(pin, ci_status_result=ci_result, ci_status_sha=ci_sha)
         return replace(pin, relay_source_attempt=record.source_attempt)
 
     return execute_claim(
@@ -501,26 +670,86 @@ def sweep_relay(
     priority: CommandRecord | int | None = None,
     known_branches: Iterable[str] = (),
     known_markers: Iterable[str] = (),
+    merge_base_resolver: Callable[[str, str], str] | None = None,
     diagnose: RelayDiagnostic | None = None,
-) -> ConfirmedClaim | ReleasedClaim | None:
+) -> ConfirmedClaim | None:
     """Run one Relay sweep: the first eligible Relay wins (§22).
 
-    Issue candidates carrying the Relay Label are tried in contract §5.4
-    order under the Relay-lane guards; the first eligible Relay is claimed
-    and confirmed. ``None`` where nothing is Relay-eligible — the caller
-    falls through to the Selection Label sweep. An invalid signal
-    (``relay-replaced``, ``relay-undeclared``) is reported through
+    Issue candidates (for an ``issue`` receiver) or pull-request candidates
+    (for a ``pull-request`` receiver) carrying the Relay Label are tried in
+    contract §5.4 order under the Relay-lane guards; the first eligible
+    Relay is claimed and confirmed. ``None`` where nothing is
+    Relay-eligible — the caller falls through to the next lane. A released
+    Claim (a source superseded between sweep and read-back) is retried on
+    the next candidate like the issue lane, so one stale handover never
+    blocks another. An invalid
+    signal (``relay-replaced``, ``relay-undeclared``) is reported through
     ``diagnose`` before any model work, with no Claim and no write; the
-    label stays untouched.
+    label stays untouched. A pull-request candidate whose CI has not
+    settled on the receiver's ``input.ci-status`` list is skipped silently,
+    like Selection.
     """
     if not _valid_relay_config(relay):
         return None
-    if claim_config.input_type != "issue":
+    if claim_config.input_type not in ("issue", "pull-request"):
         return None
     claim_agent_id = (
         relay.agent_id if relay.agent_id is not None else inputs.agent_id
     )
     priority_issue, priority_request_id = priority_issue_and_request(priority)
+    if claim_config.input_type == "pull-request":
+        try:
+            raw_candidates = inputs.list_pull_request_candidates(relay.relay_label)
+        except Exception:
+            return None
+        for candidate in sort_inputs(raw_candidates):
+            comments = inputs.list_comments(candidate.number, candidate.input_type)
+            found = newest_terminal_pr_relay(
+                comments,
+                agent_id=claim_agent_id,
+                workflow_id=relay.workflow_id,
+                relay_label=relay.relay_label,
+                pull_number=candidate.number,
+                format_marker=inputs.format_marker,
+            )
+            record = found[0] if found is not None else None
+            guard = _relay_guard_reason(
+                inputs,
+                code_host,
+                ledger,
+                claim_config,
+                relay,
+                candidate,
+                record,
+                agent_id=claim_agent_id,
+            )
+            if guard is not None:
+                if diagnose is not None and guard in ("relay-replaced", "relay-undeclared"):
+                    diagnose(candidate.number, guard)
+                continue
+            assert found is not None
+            claimed = attempt_relay_claim(
+                inputs,
+                code_host,
+                ledger,
+                claim_config,
+                relay,
+                candidate,
+                identity_mode=identity_mode,
+                record=found[0],
+                source_comment=found[1],
+                known_branches=known_branches,
+                known_markers=known_markers,
+                merge_base_resolver=merge_base_resolver,
+                priority_request_id=(
+                    priority_request_id if candidate.number == priority_issue else None
+                ),
+            )
+            if isinstance(claimed, ConfirmedClaim):
+                return claimed
+            if claimed is None:
+                return None
+        return None
     for candidate in sort_inputs(inputs.list_issue_candidates(relay.relay_label)):
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_terminal_relay(

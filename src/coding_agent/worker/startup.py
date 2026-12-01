@@ -1459,11 +1459,16 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
             activation_components=state.run_inputs.contents,
             profile_text=state.loaded.profile_text,
         )
-    # The Relay lane runs after pickup and ahead of selection only for
-    # issue Workflows that declare a Relay Label (§22). The pinned
-    # record vouches for the Relays the Workflow receives.
+    # The Relay lane runs after pickup and ahead of selection (and ahead
+    # of CI Resume, §22-§23) for Workflows that declare a Relay Label. The
+    # pinned record vouches for the Relays the Workflow receives. An issue
+    # Workflow sends to an issue or pull-request Workflow; a pull-request
+    # Workflow only receives.
     state.relay_config = None
-    if state.selected.input.relay_label is not None and state.selected.input.type == "issue":
+    if state.selected.input.relay_label is not None and state.selected.input.type in (
+        "issue",
+        "pull-request",
+    ):
         state.relay_config = RelayConfig(
             workflow_id=state.selected.id,
             relay_label=state.selected.input.relay_label,

@@ -1315,6 +1315,7 @@ def sweep_and_claim(
             priority=priority,
             known_branches=known_branches,
             known_markers=known_markers,
+            merge_base_resolver=merge_base_resolver,
             diagnose=relay_diagnose,
         )
         if relayed is not None:

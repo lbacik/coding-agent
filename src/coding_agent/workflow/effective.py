@@ -337,12 +337,15 @@ def _workflow_record(
     if workflow.relays and config is not None and all(
         target in config.workflows for target in workflow.relays.values()
     ):
-        # Each entry names the receiving Workflow and its Relay Label, so the
-        # terminal writes apply the receiver's label from the pinned record.
+        # Each entry names the receiving Workflow, its Relay Label and its
+        # input type, so the terminal writes apply the receiver's label
+        # from the pinned record and route a pull-request Relay to the
+        # delivery pull request.
         record["relays"] = {
             outcome: {
                 "workflow": target,
                 "label": config.workflows[target].input.relay_label,
+                "input_type": config.workflows[target].input.type,
             }
             for outcome, target in sorted(workflow.relays.items())
         }
@@ -1281,11 +1284,14 @@ class RelayEntry:
     """One declared Relay target: the receiving Workflow and its Relay Label (§22).
 
     The typed view of a ``relays`` mapping entry after defensive validation;
-    the serialised record keeps the plain ``{workflow, label}`` mapping shape.
+    the serialised record keeps the plain ``{workflow, label, input_type}``
+    mapping shape (``input_type`` absent on legacy records reads as
+    ``"issue"``).
     """
 
     workflow: str
     label: str
+    input_type: str = "issue"
 
 
 def effective_relay_label(record: Mapping[str, Any]) -> str | None:
@@ -1320,7 +1326,11 @@ def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
             continue
         if not isinstance(label, str) or not label:
             continue
-        found[outcome] = RelayEntry(workflow=workflow, label=label)
+        raw_type = entry.get("input_type", "issue")
+        input_type = raw_type if raw_type in ("issue", "pull-request") else "issue"
+        found[outcome] = RelayEntry(
+            workflow=workflow, label=label, input_type=input_type
+        )
     return found
 
 
@@ -1336,6 +1346,18 @@ def effective_relay_target(
     if entry is None:
         return None
     return entry.workflow, entry.label
+
+
+def effective_relay_target_entry(
+    record: Mapping[str, Any], outcome: str
+) -> RelayEntry | None:
+    """The declared Relay entry a Terminal Outcome relays to (§22).
+
+    The full entry including the receiver's input type; ``None`` where the
+    outcome declares no Relay or the entry is malformed. Legacy records
+    without ``input_type`` read as ``"issue"``.
+    """
+    return effective_relay_entries(record).get(outcome)
 
 
 def effective_relay_declared(

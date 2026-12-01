@@ -390,7 +390,7 @@ input:
   require-any: [...]
   exclude: [ready-for-human, wontfix]
   skip-open-agent-pr: true     # issue Workflows only
-  # relay-label: triaged       # issue Workflows only; opts in to receive Relays
+  # relay-label: triaged       # issue or pull-request Workflows; opts in to receive Relays
   # drafts: include | exclude  # pull-request Workflows only; default exclude
   # ci-status: [red]           # pull-request Workflows only; CI Status eligibility (ADR 0040)
   # ci: {exclude: [codecov/patch]} # pull-request Workflows only; shared CI selection (ADR 0040)
@@ -422,9 +422,9 @@ input:
   Attempt Marker of this Workflow for that issue. A pull request from
   another Workflow's Attempt (for example a `triage` draft) does not
   skip the issue.
-- **`relay-label`** (issues only, optional, no default): opts the Workflow
-  in to receive a [Relay](#relay-from-one-workflow-to-another) from another
-  Workflow of the same file. It is distinct from the Selection Label and
+- **`relay-label`** (issues and pull requests, optional, no default): opts the Workflow
+  in to receive a [Relay](#relay-from-one-workflow-to-another) from an
+  `issue` Workflow of the same file. It is distinct from the Selection Label and
   never authorises anything by itself.
 - **`drafts`** (pull requests only): whether draft pull requests are
   eligible; default `exclude`. A draft change during an Attempt is ignored.
@@ -560,11 +560,14 @@ Attempt and a new series.
 A **Relay** passes a Target Issue from one `issue` Workflow to another
 Workflow of the *same* file when an Attempt ends, so that no human has to
 relabel it in between: a `triage` Workflow can hand an issue to `implement`.
-(The word *handoff* is already taken by Round Handoff, the Hard/Soft
-Handoff, the AI-assisted Handoff and the Operator Handoff, so a Relay is
-never called one.) A Relay carries the human authorisation that started the
-chain; it never creates one, and the Worker still never applies a Selection
-Label (contract
+The receiving Workflow may also be a `pull-request` Workflow: then the
+sender hands over its delivery pull request instead — the pull request its
+Attempt opened or found — so an `implement` Workflow can hand its delivery
+to a `merge` Workflow with no human relabelling. (The word *handoff* is
+already taken by Round Handoff, the Hard/Soft Handoff, the AI-assisted
+Handoff and the Operator Handoff, so a Relay is never called one.) A Relay
+carries the human authorisation that started the chain; it never creates
+one, and the Worker still never applies a Selection Label (contract
 [§22](../contract/step-workflow-runtime-contract.md#22-relay)).
 
 Two keys configure it:
@@ -594,14 +597,26 @@ workflows:
 its terminal comment carries a versioned Relay record (the source Attempt,
 the source and target Workflow, the issue, the outcome, the Relay Label and
 the originating human authorisation), and the receiver's Relay Label is
-applied together with the configured end labels. The receiving Worker
-claims the issue with no human action, but only when the record is trusted:
+applied together with the configured end labels. Where the receiver is a
+`pull-request` Workflow, the Relay Label and the Relay comment (the record,
+which also names the delivery pull request, plus the source terminal marker)
+land on the delivery pull request instead — never on the issue — while the
+issue terminal comment keeps an audit copy of the same record; an Attempt
+that opened no delivery pull request records no Relay, only a
+`missing-delivery-pr` diagnostic. The receiving Worker
+claims the issue — or the delivery pull request — with no human action, but only when the record is trusted:
 authored by the Agent Identity's numeric id, carrying the canonical terminal
 marker of its exact source Attempt, naming the source Workflow, this
-Workflow and this issue, being the newest terminal comment of any Workflow
-on the issue, and declared by the receiver's own configuration. It works the
-same under a shared and a dedicated identity. The receiver's lane order is
-Pickup Label, then Relay Label, then Selection Label; where an issue carries
+Workflow and the handed-over target (the issue, or the delivery pull
+request), being the newest terminal comment of any Workflow
+on that target, and declared by the receiver's own configuration. A
+pull-request receiver additionally gates the handover on its `input.ci-status`:
+a head that has not settled on a listed result waits silently until it
+does. It works the
+same under a shared and a dedicated identity. The lane order is
+Pickup Label, then Relay Label, then Selection Label on an `issue` Worker,
+and Relay Label, then CI Resume Label, then Selection Label on a
+`pull-request` Worker; where an input carries
 both the Relay Label and the Selection Label, a valid record wins. When the
 relayed Attempt ends, the Worker removes the Relay Label like the Selection
 Label. The relayed Attempt records the source Attempt and the originating
@@ -612,12 +627,12 @@ applied it), a forged or foreign-author record, a record a later terminal
 comment superseded, or a Relay the receiver's configuration no longer
 declares is diagnosed before any model work (`relay-replaced` or
 `relay-undeclared`; the Worker prints `run: relay: #<issue> ... not
-authorised`), with no Claim and no write. The label stays on the issue: a
+authorised`), with no Claim and no write. The label stays on the input: a
 human removes it, or applies the Selection Label for an ordinary Attempt.
 
 **Validation** refuses, naming the key: a `relay` on a runtime-only outcome;
 a target that does not exist, is the sender itself or declares no
-`input.relay-label`; a `pull-request` Workflow at either end; a cycle of
+`input.relay-label`; a `pull-request` Workflow as the sender; a cycle of
 Relays (a self-Relay included; the message names the cycle); a Relay Label
 equal to any Selection Label, end label, Pickup Label or other Relay Label
 in the file or to the receiver's own filters; an end label equal to any

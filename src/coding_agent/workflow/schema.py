@@ -554,8 +554,8 @@ class InputDecl:
         required=False,
         description=(
             "The Relay Label: opts the Workflow in to receive Relays from "
-            "other issue Workflows of the file (issue inputs only). It has "
-            "no default."
+            "other Workflows of the file (issue or pull-request inputs; "
+            "only an issue Workflow sends). It has no default."
         ),
         label="'input.relay-label'",
         default=None,
