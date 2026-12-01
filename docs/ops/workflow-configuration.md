@@ -1304,6 +1304,49 @@ statically, without opening an Attempt or writing to GitHub: `--workflow`
 only selects which Workflow runs and never narrows validation or bundle
 membership. CI runs the same validator over `examples/workflows.yaml`.
 
+## Workflow graph (Mermaid)
+
+`agent config graph --config <file> [--workflow <id>]... [--source routes|langgraph]
+[--hide-defaults] [--markdown]` renders the Workflows as Mermaid `flowchart`
+text on stdout, one chart per selected Workflow (or every Workflow when
+`--workflow` is not given; repeat `--workflow` to render several). Like
+`config validate` it is static and offline: it loads the file with the same
+loader, opens no Attempt, reads no secret and makes no network call. An
+invalid file prints the same faults as `config validate` and exits non-zero;
+an unknown `--workflow` id lists the available ids.
+
+The default `--source routes` view is built from `Workflow.effective_routes`,
+the single implementation the validator and the graph builder share, so
+every effective Route appears and every result name is visible: one node per
+step (agent steps and operation steps get different shapes, with the
+operation name or `agent` under the step id), one node per used Workflow End
+category, a `START` edge to `start` (plus a distinct `RESUME` entry edge when
+`ci-resume.entry` differs from `start`), and one labelled edge per result.
+Results that share a target and edge style merge into one label
+(`opened / already-open`). Edge styles distinguish `-->` a step's own Route,
+`-.->` a Route inherited from `defaults.routes`, and `==>` a Route with
+`inherit-conversation: true`; a Round Handoff annotation rides its result
+(`pushed ⇢ handoff:ai-assisted`). `--hide-defaults` drops the inherited
+Routes, which dominate larger Workflows.
+
+`--source langgraph` instead prints
+`build_workflow_graph(workflow).get_graph().draw_mermaid()` with `start_step`
+left at default: exactly the `StateGraph` the runtime runs, including the
+`~end.<category>` nodes and `__start__` / `__end__`. It works offline and
+never calls the remote `draw_mermaid_png()` API. Caveat: LangGraph keeps one
+edge per (source, target) pair and keeps only one of the labels, so other
+result names that lead to the same target disappear, and every conditional
+edge is drawn the same way — own, inherited and conversation-inheriting
+Routes look identical. This view confirms the compiled topology; it is not a
+complete picture of the Routes, so `routes` stays the default.
+
+Render the output with `--markdown` (each chart under a `## <workflow-id>`
+heading in a ```` ```mermaid ```` fence) so it displays directly on GitHub
+and in editor previews, or paste a plain chart into any Mermaid renderer
+(the [Mermaid live editor](https://mermaid.live), the `mmdc` CLI). Node ids
+are prefixed (`s_<step>`, `end_<category>`) so any valid step id — including
+`end` — renders safely; edge labels are quoted with `"` escaped.
+
 ## Editor setup (JSON Schema)
 
 `agent config schema` prints a JSON Schema (draft 2020-12) for the

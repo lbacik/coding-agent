@@ -2,6 +2,12 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Added `agent config graph --config <file>`: a static, offline Mermaid
+  renderer next to `config validate`/`config schema`. The default Route
+  view shows every effective Route with distinct edge styles for own,
+  inherited and conversation-inheriting Routes; `--source langgraph`
+  prints the compiled `StateGraph` topology. See
+  `docs/ops/workflow-configuration.md`.
 - Trimmed the reusable base image: a plain default build no longer ships
   the `curl`, `gpg` or `unzip` executables. The NodeSource repository key
   is fingerprint-verified in a transient build-only stage that exposes
