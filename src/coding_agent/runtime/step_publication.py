@@ -503,6 +503,26 @@ def _delivery_pull_number(
         return None
 
 
+def _is_agent_authored(
+    *, author_login: str, author_id: int | None, inputs: InputPort
+) -> bool:
+    """Whether a pull request author is the Agent Identity (§10.9, ADR 0042)."""
+    agent_id = inputs.agent_id
+    if agent_id is not None:
+        return author_id == agent_id
+    return author_login == inputs.agent_login
+
+
+def _auto_merge_disabled_by_other(
+    *, code_host: CodeHostPort, number: int
+) -> bool:
+    """Whether the timeline holds a non-Agent disable event (§10.9, ADR 0042)."""
+    probe = getattr(code_host, "auto_merge_disabled_by_other", None)
+    if not callable(probe):
+        return False
+    return bool(probe(number))
+
+
 def run_enable_auto_merge(
     *,
     git: AttemptWorkspaceGit,
@@ -522,25 +542,35 @@ def run_enable_auto_merge(
     ledger: PublicationLedger | None = None,
     step_id: str = "enable-auto-merge",
     seq: int = 1,
+    input_type: str | None = None,
+    expected_head: str | None = None,
 ) -> EnableAutoMergeOutcome:
-    """Turn on GitHub native auto-merge for the delivery pull request (§10.9).
+    """Turn on GitHub native auto-merge for the delivery or Input pull request (§10.9).
 
     The Worker never merges anything itself: GitHub merges once branch
-    protection or rulesets (required checks, reviews) are satisfied. The
-    operation targets the Attempt's own delivery pull request — the open
-    pull request from ``attempt_branch`` — and ends ``unavailable`` where
-    there is none, where it is a draft or closed, where the repository has
-    "Allow auto-merge" off, or where the pull request head no longer equals
-    the pushed revision. An already-enabled (or already-merged) pull
-    request ends ``already-enabled``. A human-disabled auto-merge is a
-    reversal and is never re-created: a prior receipt ends
+    protection or rulesets (required checks, reviews) are satisfied. In an
+    ``issue`` Workflow the operation targets the Attempt's own delivery pull
+    request — the open pull request from ``attempt_branch`` — and ends
+    ``unavailable`` where there is none, where it is a draft or closed, where
+    the repository has "Allow auto-merge" off, or where the pull request head
+    no longer equals the pushed revision. In a ``pull-request`` Workflow
+    (ADR 0042) it targets the Input pull request instead: only a pull request
+    authored by the Agent Identity is eligible (any other ends
+    ``unavailable`` with no Effect Intent), the head must still equal the
+    Attempt's last published head — ``expected_head`` where supplied, else the
+    Input Head when nothing was pushed — and a timeline
+    ``AUTO_MERGE_DISABLED_EVENT`` by a non-Agent actor is a reversal that ends
+    ``already-enabled`` without a new write. An already-enabled (or
+    already-merged) pull request ends ``already-enabled``. A human-disabled
+    auto-merge is a reversal and is never re-created: a prior receipt ends
     ``already-enabled`` without a new write. ``requires`` is checked for
     the revision being published before any write; the Gate runs before the
     write and Drift or withdrawal raises :class:`GateFailed`. Every
     attempted write records its Effect Intent before the write and its
     Receipt — or its ``not-performed`` settlement — after it (§14.1).
     """
-    _ = (workflow_id, input_number, config_digest)
+    _ = (workflow_id, config_digest)
+    resolved_input: str = input_type if input_type in ("issue", "pull-request") else "issue"
     tree = tree_id if tree_id is not None else tree_identity(git.workspace)
     registry = validation_registry if validation_registry is not None else ValidationRegistry()
     if with_requires and not registry.holds(with_requires, tree):
@@ -579,6 +609,24 @@ def run_enable_auto_merge(
             merge_method=method,
             facts={"tree_id": tree},
             detail=f"error: could not read HEAD: {exc!r}",
+        )
+
+    if resolved_input == "pull-request":
+        return _run_enable_auto_merge_on_input(
+            git_workspace_head=revision,
+            attempt_id=attempt_id,
+            input_number=input_number,
+            attempt_branch=attempt_branch,
+            method=method,
+            with_requires=with_requires,
+            registry=registry,
+            tree=tree,
+            inputs=inputs,
+            code_host=code_host,
+            ledger=ledger,
+            step_id=step_id,
+            seq=seq,
+            expected_head=expected_head,
         )
 
     if _prior_effect_receipt(ledger, attempt_id, "enable-auto-merge") is not None:
@@ -705,6 +753,267 @@ def run_enable_auto_merge(
             record_intent=True,
         ),
         guards=EffectGuards(recheck=_recheck),
+    )
+    if isinstance(outcome, (Landed, Performed)):
+        pull: InputPullRequest | None = outcome.effect
+        number = pull.number if isinstance(pull, InputPullRequest) else pull_number
+        url = pull.url if isinstance(pull, InputPullRequest) else None
+        facts: dict[str, object] = {
+            "tree_id": tree,
+            "revision": revision,
+            "pull_number": number,
+            "merge_method": method,
+        }
+        if url:
+            facts["pull_url"] = url
+        if isinstance(outcome, Landed):
+            return EnableAutoMergeOutcome(
+                result="already-enabled",
+                pull_number=number,
+                merge_method=method,
+                facts=facts,
+                detail=f"already-enabled: pull request #{number} already has auto-merge enabled",
+            )
+        return EnableAutoMergeOutcome(
+            result="enabled",
+            pull_number=number,
+            merge_method=method,
+            facts=facts,
+            detail=f"enabled: auto-merge ({method}) on pull request #{number}",
+        )
+    if isinstance(outcome, Failed):
+        if isinstance(outcome.error, AutoMergeUnavailable):
+            reason = f"unavailable: {outcome.error}"
+            ledger.record_step_effect_not_performed(
+                attempt_id, step_id, seq, 0, reason=reason
+            )
+            return EnableAutoMergeOutcome(
+                result="unavailable",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision},
+                detail=reason,
+            )
+        reason = f"error: {outcome.error}"
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=reason,
+        )
+    assert isinstance(outcome, NotPerformed)
+    if outcome.reason.startswith("unavailable"):
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=outcome.reason,
+        )
+    if outcome.reason.startswith("requirement-unmet"):
+        return EnableAutoMergeOutcome(
+            result="requirement-unmet",
+            pull_number=None,
+            merge_method=method,
+            facts={"tree_id": tree, "requires": [list(pair) for pair in with_requires]},
+            detail=outcome.reason,
+        )
+    return EnableAutoMergeOutcome(
+        result="error",
+        pull_number=pull_number,
+        merge_method=method,
+        facts={"tree_id": tree, "revision": revision},
+        detail=f"error: {outcome.reason}",
+    )
+
+
+def _run_enable_auto_merge_on_input(
+    *,
+    git_workspace_head: str,
+    attempt_id: str,
+    input_number: int,
+    attempt_branch: str,
+    method: str,
+    with_requires: tuple[tuple[str, str], ...],
+    registry: ValidationRegistry,
+    tree: str,
+    inputs: InputPort,
+    code_host: CodeHostPort,
+    ledger: PublicationLedger,
+    step_id: str,
+    seq: int,
+    expected_head: str | None,
+) -> EnableAutoMergeOutcome:
+    """Turn on auto-merge for the Input pull request (§10.9, ADR 0042)."""
+    _ = attempt_branch
+    if _prior_effect_receipt(ledger, attempt_id, "enable-auto-merge") is not None:
+        return EnableAutoMergeOutcome(
+            result="already-enabled",
+            pull_number=input_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head, "reversal": True},
+            detail="already-enabled: auto-merge was already enabled for this Attempt; "
+            "a human-disabled auto-merge is a reversal and is never re-created",
+        )
+    try:
+        current = code_host.fetch_pull_request(input_number)
+    except CredentialFailure:
+        raise
+    except Exception as exc:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=None,
+            merge_method=method,
+            facts={"tree_id": tree, "input_number": input_number},
+            detail=f"error: could not read the Input pull request: {exc!r}",
+        )
+    if current is None:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=input_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head},
+            detail=f"unavailable: pull request #{input_number} no longer exists",
+        )
+    pull_number = current.number
+    if not _is_agent_authored(
+        author_login=current.author_login,
+        author_id=current.author_id,
+        inputs=inputs,
+    ):
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head},
+            detail=f"unavailable: pull request #{pull_number} is not authored "
+            "by the Agent Identity",
+        )
+    if current.merged:
+        return EnableAutoMergeOutcome(
+            result="already-enabled",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head},
+            detail=f"already-enabled: pull request #{pull_number} is already merged",
+        )
+    if current.state == "closed":
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head},
+            detail=f"unavailable: pull request #{pull_number} is closed",
+        )
+    if current.draft:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": git_workspace_head},
+            detail=f"unavailable: pull request #{pull_number} is a draft",
+        )
+    try:
+        tracked = inputs.fetch_input(input_number, "pull-request")
+        input_head = tracked.head_sha
+    except CredentialFailure:
+        raise
+    except Exception as exc:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "input_number": input_number},
+            detail=f"error: could not read the Input pull request: {exc!r}",
+        )
+    pin = expected_head if expected_head is not None else input_head
+    if pin is None:
+        pin = git_workspace_head
+    live_head = current.head_sha
+    if live_head is not None and live_head != pin:
+        return EnableAutoMergeOutcome(
+            result="unavailable",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": pin, "pull_head": live_head},
+            detail=f"unavailable: pull request #{pull_number} head "
+            f"{live_head!r} is not the Attempt's last published head {pin!r}",
+        )
+    revision = pin
+    try:
+        if _auto_merge_disabled_by_other(code_host=code_host, number=pull_number):
+            return EnableAutoMergeOutcome(
+                result="already-enabled",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision, "reversal": True},
+                detail="already-enabled: auto-merge was disabled by a non-Agent actor; "
+                "a human-disabled auto-merge is a reversal and is never re-created",
+            )
+    except CredentialFailure:
+        raise
+    except Exception as exc:
+        return EnableAutoMergeOutcome(
+            result="error",
+            pull_number=pull_number,
+            merge_method=method,
+            facts={"tree_id": tree, "revision": revision},
+            detail=f"error: could not read the auto-merge timeline: {exc!r}",
+        )
+    head_branch = current.head_branch or attempt_branch
+    def _recheck_input() -> str | None:
+        """Re-verify the Input pull request immediately before each write (§10.9)."""
+        if with_requires and not registry.holds(with_requires, tree):
+            return "requirement-unmet: no passed run-validation is bound to this tree"
+        live = code_host.fetch_pull_request(pull_number)
+        if live is None:
+            return f"unavailable: pull request #{pull_number} no longer exists"
+        if live.merged:
+            return None
+        if live.state == "closed":
+            return f"unavailable: pull request #{pull_number} is closed"
+        if live.draft:
+            return f"unavailable: pull request #{pull_number} is a draft"
+        if live.head_sha is not None and live.head_sha != revision:
+            return (
+                f"unavailable: pull request #{pull_number} head "
+                f"{live.head_sha!r} is not the Attempt's last published head {revision!r}"
+            )
+        return None
+
+    outcome = drive_effect(
+        identity=EffectIdentity(
+            attempt_id=attempt_id,
+            step_id=step_id,
+            seq=seq,
+            ordinal=0,
+            number=input_number,
+            input_type="pull-request",
+        ),
+        ports=EffectPorts(inputs=inputs, code_host=code_host, ledger=ledger),
+        payload=EffectPayload(
+            module=ENABLE_AUTO_MERGE,
+            target=AutoMergeTarget(
+                pull_number=pull_number,
+                merge_method=method,
+                revision=revision,
+                head_branch=head_branch,
+            ),
+            body=(
+                f"enable-auto-merge {attempt_id}: {method} "
+                f"on pull request #{pull_number}"
+            ),
+            intent_payload=(
+                f"enable-auto-merge {attempt_id}: {method} "
+                f"on pull request #{pull_number} at {revision}"
+            ),
+            record_intent=True,
+        ),
+        guards=EffectGuards(recheck=_recheck_input),
     )
     if isinstance(outcome, (Landed, Performed)):
         pull: InputPullRequest | None = outcome.effect
@@ -1806,6 +2115,8 @@ class PublishingOperationRunner:
             ledger=ledger,
             step_id=step.id,
             seq=seq,
+            input_type=self.local.input_type,
+            expected_head=self.local.expected_head,
         )
         auto_merge_payload: dict[str, object] = {"result": auto_merge_outcome.result}
         if auto_merge_outcome.pull_number is not None:

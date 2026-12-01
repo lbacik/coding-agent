@@ -68,6 +68,8 @@ class FakeStepTracker:
     _next_pull_number: int = field(default=101, repr=False)
     auto_merge: dict[int, AutoMergeState] = field(default_factory=dict)
     auto_merge_allowed: bool = True
+    auto_merge_disabled_by_human: set[int] = field(default_factory=set)
+    """Pull requests whose timeline holds a non-Agent disable event (§10.9)."""
     ci_jobs: list[CiActionsJob] = field(default_factory=list)
     """Actions jobs the fake reports for ``list_ci_actions_jobs`` (ADR 0040)."""
     ci_statuses: list[CiCommitStatus] = field(default_factory=list)
@@ -462,6 +464,11 @@ class FakeStepTracker:
         )
         self.auto_merge[number] = state
         return state
+
+    def auto_merge_disabled_by_other(self, number: int) -> bool:
+        """Whether the fake timeline holds a non-Agent disable event."""
+        self._record("auto_merge_disabled_by_other", number)
+        return number in self.auto_merge_disabled_by_human
 
     def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
         """List fake Actions jobs for the Input Head (ADR 0040, §10.10)."""

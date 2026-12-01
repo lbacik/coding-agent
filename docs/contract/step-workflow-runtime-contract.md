@@ -587,7 +587,7 @@ A Runtime Operation is deterministic code with no model call. Its results are ru
 
 ### 10.1 Catalog and preconditions
 
-The first-release catalog is closed (#285 point 7), extended by one operation for `pull-request` Workflows only by [ADR 0034](../adr/0034-a-pull-request-takes-its-base-only-through-a-runtime-merge-of-the-base-tip.md), by the native auto-merge operation for `issue` Workflows by [ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md), and by the read-only CI Status operation for `pull-request` Workflows by [ADR 0040](../adr/0040-a-pull-request-workflow-reads-ci-status-as-data-without-waiting.md):
+The first-release catalog is closed (#285 point 7), extended by one operation for `pull-request` Workflows only by [ADR 0034](../adr/0034-a-pull-request-takes-its-base-only-through-a-runtime-merge-of-the-base-tip.md), by the native auto-merge operation for `issue` Workflows by [ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md), by the read-only CI Status operation for `pull-request` Workflows by [ADR 0040](../adr/0040-a-pull-request-workflow-reads-ci-status-as-data-without-waiting.md), and by the Input pull-request auto-merge extension by [ADR 0042](../adr/0042-enable-auto-merge-on-the-input-pull-request.md):
 
 | Operation | Input type | Purpose | Results |
 | --- | --- | --- | --- |
@@ -596,7 +596,7 @@ The first-release catalog is closed (#285 point 7), extended by one operation fo
 | `commit-and-push` | both | Persist the workspace as a commit and push it | `pushed` / `no-changes`, and `stale-head` in a `pull-request` Workflow; with `with.report-inherited-work: true`, also `no-changes-with-handoff` / `unavailable-revision` on a claimed Continuation with a clean tree |
 | `update-from-base` | `pull-request` | Merge the pinned Base Tip into the workspace without committing | `merged` / `conflicted` / `up-to-date` |
 | `open-pull-request` | `issue` | Open a pull request from the pushed revision | `opened` / `already-open` / `unavailable-revision` |
-| `enable-auto-merge` | `issue` | Turn on GitHub native auto-merge for the delivery pull request (§10.9) | `enabled` / `already-enabled` / `unavailable` |
+| `enable-auto-merge` | both | Turn on GitHub native auto-merge for the delivery pull request (`issue`) or the Input pull request (`pull-request`, ADR 0042) (§10.9) | `enabled` / `already-enabled` / `unavailable` |
 | `publish-review` | `pull-request` | Publish a review against the Input Head | `published` / `stale-head` |
 | `post-comment` | both | Post a comment on the input | `posted` |
 | `read-ci-status` | `pull-request` | Read the CI Status of the current Input Head as data (§10.10) | `red` / `green` / `pending` / `none` |
@@ -676,33 +676,42 @@ It posts one comment on the input issue or pull request, with the named `documen
 
 ### 10.9 `enable-auto-merge`
 
-`issue` Workflows only ([ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md)). It turns on
-GitHub's native auto-merge for the Attempt's own delivery pull request — the open pull request from the Attempt
-branch — so GitHub merges once the repository's own gate (branch protection or rulesets: required checks, reviews)
-is satisfied. The Worker never merges anything itself; a direct merge and an approval stay out of the catalog.
+Both Workflow types ([ADR 0039](../adr/0039-github-native-auto-merge-after-open-pull-request.md) for `issue`,
+[ADR 0042](../adr/0042-enable-auto-merge-on-the-input-pull-request.md) for `pull-request`). It turns on
+GitHub's native auto-merge — for the Attempt's own delivery pull request in an `issue` Workflow (the open pull
+request from the Attempt branch), or for the Input pull request in a `pull-request` Workflow — so GitHub merges
+once the repository's own gate (branch protection or rulesets: required checks, reviews) is satisfied. The Worker
+never merges anything itself; a direct merge and an approval stay out of the catalog.
 
 - **`with.method`** is `merge` / `squash` / `rebase`, default `squash`: how GitHub merges once the gate is
   satisfied.
 - **`requires`** is supported like every other publishing operation: the evidence must hold for the pushed revision
   being published, else the step ends `requirement-unmet` with no write.
-- **Static refusal:** `config validate` refuses the operation where the Workflow holds no non-draft
-  `open-pull-request` step, because GitHub rejects auto-merge on drafts. The runtime re-checks draft state live
+- **Static refusal:** `config validate` refuses an `issue` Workflow operation where the Workflow holds no
+  non-draft `open-pull-request` step, because GitHub rejects auto-merge on drafts. A `pull-request` Workflow acts
+  on its Input pull request, so no `open-pull-request` step is needed. The runtime re-checks draft state live
   before the write.
-- **Preconditions before the write** (after the Gate: active Claim, no withdrawal or Drift): the delivery pull
-  request exists, is open and ready, and its head still equals the pushed revision. Any miss ends **`unavailable`**
-  with no Effect Intent. "Allow auto-merge" being off in the repository, or an ineligible pull request, is likewise
-  `unavailable` — a repository setting, never an operational error. Operational failures end `error`.
-- **`enabled`:** auto-merge was turned on for the delivery pull request, through its own Effect Intent and Receipt.
+- **Preconditions before the write** (after the Gate: active Claim, no withdrawal or Drift): the target pull
+  request exists, is open and ready, and its head still equals the pinned revision — the pushed revision for a
+  delivery pull request, the Attempt's last published head (`expected_head`, or the Input Head when nothing was
+  pushed) for an Input pull request. A `pull-request` Workflow additionally requires the Input pull request to be
+  authored by the Agent Identity; any other author ends `unavailable` with no Effect Intent. Any miss ends
+  **`unavailable`** with no Effect Intent. "Allow auto-merge" being off in the repository, or an ineligible pull
+  request, is likewise `unavailable` — a repository setting, never an operational error. Operational failures end
+  `error`.
+- **`enabled`:** auto-merge was turned on for the target pull request, through its own Effect Intent and Receipt.
 - **`already-enabled`:** the pull request already has auto-merge enabled, or is already merged — including the
-  reversal case: a human-disabled auto-merge is never re-created, so a prior `enable-auto-merge` receipt for the
-  Attempt ends `already-enabled` without a new write (§14.2, §14.3).
-- **`unavailable`:** no delivery pull request, a draft or closed one, a moved head, or the repository setting off.
-  Nothing was written and no Intent exists, so a later retry re-checks from scratch.
+  reversal cases: a human-disabled auto-merge is never re-created, so a prior `enable-auto-merge` receipt for the
+  Attempt ends `already-enabled` without a new write (§14.2, §14.3), and in a `pull-request` Workflow a timeline
+  `AUTO_MERGE_DISABLED_EVENT` by a non-Agent actor ends `already-enabled` without a write (ADR 0042).
+- **`unavailable`:** no target pull request, a draft or closed one, a moved head, a human-authored Input pull
+  request, or the repository setting off. Nothing was written and no Intent exists, so a later retry re-checks
+  from scratch.
 - The operation crosses the code-host port like every other publication (§14.1); the auto-merge receipt adds no
   operator-contract projection field — `delivery.pull_request` (§19) still comes only from the `open-pull-request`
-  receipt.
+  receipt, and an Input pull-request receipt adds none either.
 
-**Rows:** OP-27, OP-28.
+**Rows:** OP-27, OP-28, OP-32, OP-33.
 
 ### 10.10 `read-ci-status`
 
@@ -864,7 +873,7 @@ For an intent without a receipt:
 3. if it is absent, check the operation's factual preconditions again (active Claim, no withdrawal, revision or head compare-and-swap);
 4. if they hold, perform the write once; otherwise record it **`not-performed`** with its reason.
 
-- **Reversal is not absence.** A human-closed own pull request is never re-created ([ADR 0003](../adr/0003-delivery-intent.md)'s rule, retained). A human-disabled auto-merge is likewise a reversal: settlement that finds no `autoMergeRequest` on the pull request but a prior `enable-auto-merge` receipt for the Attempt ends `already-enabled` and never re-creates the request (§10.9).
+- **Reversal is not absence.** A human-closed own pull request is never re-created ([ADR 0003](../adr/0003-delivery-intent.md)'s rule, retained). A human-disabled auto-merge is likewise a reversal: settlement that finds no `autoMergeRequest` on the pull request but a prior `enable-auto-merge` receipt for the Attempt ends `already-enabled` and never re-creates the request (§10.9). In a `pull-request` Workflow the forward path additionally treats a timeline `AUTO_MERGE_DISABLED_EVENT` by a non-Agent actor as the same reversal (ADR 0042).
 - **A compare-and-swap push to a pull-request head:** a remote head equal to the intended commit means landed; equal to the expected head means absent; anything else is foreign and yields `stale-head` or Drift, never a forced push.
 - **Lookups filter by the Agent Identity's numeric id** and the marker; a write by another account carrying our marker is not our receipt. Comment lookups read the full, paginated list.
 

@@ -21,7 +21,7 @@ from support.workflow_config import load_config
 
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
-from coding_agent.inputs.port import AutoMergeState, InputPullRequest
+from coding_agent.inputs.port import AutoMergeState, InputPullRequest, TrackedInput
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.effects.modules import AutoMergeTarget
 from coding_agent.runtime.effects.registry import module_for_intent
@@ -226,10 +226,10 @@ def test_valid_enable_auto_merge_config_passes(
     assert step.with_method == "squash"
 
 
-def test_enable_auto_merge_refused_in_pull_request_workflows(
+def test_enable_auto_merge_allowed_in_pull_request_workflows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`enable-auto-merge` is an `issue`-Workflow operation only."""
+    """`enable-auto-merge` acts on the Input pull request in `pull-request` Workflows (ADR 0042)."""
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     steps = """\
@@ -244,11 +244,13 @@ def test_enable_auto_merge_refused_in_pull_request_workflows(
         with: {method: squash}
         routes: {enabled: {end: completed}, already-enabled: {end: completed}, unavailable: {end: completed}}
 """
-    _, faults = load_config(
+    cfg, faults = load_config(
         _write_config(tmp_path, _config_text(steps, input_type="pull-request"))
     )
-    assert faults
-    assert any("available only in `issue` Workflows" in str(f) for f in faults)
+    assert not faults
+    assert cfg is not None
+    step = cfg.workflows["implement"].steps["auto-merge"]
+    assert step.operation == "enable-auto-merge"
 
 
 def test_enable_auto_merge_refused_after_draft_only_open_pr(
@@ -791,3 +793,220 @@ def test_closed_match_is_refetched_for_its_merged_flag() -> None:
     assert found is not None
     assert found.number == 101
     assert found.merged is True
+
+
+# --- Pull-request Input -------------------------------------------------------
+
+PR_NUMBER = 7
+
+
+def _seed_input_pr(
+    tracker: FakeStepTracker,
+    head_sha: str,
+    *,
+    author_login: str | None = None,
+    author_id: int | None = None,
+    draft: bool = False,
+    state: str = "open",
+    merged: bool = False,
+) -> InputPullRequest:
+    """Seed the Input pull request on the fake tracker (ADR 0042)."""
+    login = author_login if author_login is not None else tracker.agent_login
+    aid = author_id if author_id is not None else tracker.agent_id
+    pr = InputPullRequest(
+        number=PR_NUMBER,
+        url=f"https://github.test/octocat/sandbox/pull/{PR_NUMBER}",
+        title="Fix the bug",
+        head_branch="fix-branch",
+        base_branch="main",
+        body="Fixes the bug.",
+        state=state,
+        author_login=login,
+        author_id=aid,
+        marker_present=False,
+        draft=draft,
+        head_sha=head_sha,
+        merged=merged,
+        node_id=f"PR_node_{PR_NUMBER}",
+    )
+    tracker.opened_pull_requests.append(pr)
+    tracker.inputs[PR_NUMBER] = TrackedInput(
+        number=PR_NUMBER,
+        input_type="pull-request",
+        title="Fix the bug",
+        body="Fixes the bug.",
+        is_open=(state == "open" and not merged),
+        labels=(),
+        assignees=(),
+        created_at="2026-10-01T00:00:00Z",
+        author_login=login,
+        author_id=aid,
+        draft=draft,
+        merged=merged,
+        head_sha=head_sha,
+        head_branch="fix-branch",
+        base_branch="main",
+    )
+    return pr
+
+
+def _pr_kwargs(
+    repo: Path,
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    *,
+    expected_head: str | None = None,
+    method: str | None = None,
+) -> dict[str, object]:
+    base = _auto_kwargs(repo, tracker, ledger, method=method)
+    base["input_type"] = "pull-request"
+    base["expected_head"] = expected_head
+    return base
+
+
+def test_pr_input_enabled_for_agent_authored_head(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """ADR 0042: an agent-authored Input PR at the published head gets auto-merge."""
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_input_pr(tracker, head)
+    outcome = run_enable_auto_merge(
+        **_pr_kwargs(repo, tracker, ledger, expected_head=head)  # type: ignore[arg-type]
+    )
+    assert outcome.result == "enabled"
+    assert outcome.pull_number == PR_NUMBER
+    assert _enable_calls(tracker) == 1
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None
+    assert record.status == "receipt"
+    assert record.expected_target is not None
+    assert record.expected_target.get("pull_number") == PR_NUMBER
+
+
+def test_pr_input_unavailable_for_human_authored_pr(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """ADR 0042 author guard: a human's own PR is never set to auto-merge."""
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_input_pr(tracker, head, author_login="human", author_id=424242)
+    outcome = run_enable_auto_merge(
+        **_pr_kwargs(repo, tracker, ledger, expected_head=head)  # type: ignore[arg-type]
+    )
+    assert outcome.result == "unavailable"
+    assert outcome.pull_number == PR_NUMBER
+    assert _enable_calls(tracker) == 0
+    assert ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0) is None
+
+
+def test_pr_input_reversal_from_timeline_is_already_enabled(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """ADR 0042 reversal guard: a timeline disable by a non-Agent ends already-enabled."""
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_input_pr(tracker, head)
+    tracker.auto_merge_disabled_by_human.add(PR_NUMBER)
+    outcome = run_enable_auto_merge(
+        **_pr_kwargs(repo, tracker, ledger, expected_head=head)  # type: ignore[arg-type]
+    )
+    assert outcome.result == "already-enabled"
+    assert outcome.pull_number == PR_NUMBER
+    assert _enable_calls(tracker) == 0
+
+
+def test_pr_input_moved_head_is_unavailable(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """ADR 0042 head pinning: a moved head never arms auto-merge."""
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_input_pr(tracker, "f" * 40)
+    outcome = run_enable_auto_merge(
+        **_pr_kwargs(repo, tracker, ledger, expected_head=head)  # type: ignore[arg-type]
+    )
+    assert outcome.result == "unavailable"
+    assert _enable_calls(tracker) == 0
+
+
+def test_pr_input_merged_is_already_enabled(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """An already-merged Input PR ends already-enabled like the delivery PR."""
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_input_pr(tracker, head, state="closed", merged=True)
+    outcome = run_enable_auto_merge(
+        **_pr_kwargs(repo, tracker, ledger, expected_head=head)  # type: ignore[arg-type]
+    )
+    assert outcome.result == "already-enabled"
+    assert _enable_calls(tracker) == 0
+
+
+def test_pr_input_settlement_performs_absent_write_once(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """OP-33: a crash between the Input intent and its write settles once."""
+    del tmp_path
+    tracker = FakeStepTracker(agent_id=1001)
+    head = "b" * 40
+    _seed_input_pr(tracker, head)
+    _crash_intent(ledger, PR_NUMBER, head)
+    intent = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert intent is not None
+    assert (
+        settle_step_effect(
+            inputs=tracker,
+            code_host=tracker,
+            ledger=ledger,
+            intent=intent,
+            number=PR_NUMBER,
+            input_type="pull-request",
+        )
+        == "performed"
+    )
+    assert _enable_calls(tracker) == 1
+
+
+def test_auto_merge_disabled_by_other_reads_timeline() -> None:
+    """ADR 0042: the timeline distinguishes a human disable from our own."""
+    from unittest.mock import patch
+
+    from coding_agent.github.client import GitHubClient
+    from coding_agent.inputs.github import GitHubStepTracker
+
+    human_nodes = [{"actor": {"login": "human", "id": 424242}}]
+    with patch.object(
+        GitHubStepTracker,
+        "_graphql",
+        return_value={"repository": {"pullRequest": {"timelineItems": {"nodes": human_nodes}}}},
+    ):
+        tracker = GitHubStepTracker(
+            owner="octocat",
+            repo="sandbox",
+            client=GitHubClient(
+                "github_pat_testtoken", base_url="https://api.github.test"
+            ),
+            agent_login="coding-agent",
+            agent_id=1001,
+        )
+        assert tracker.auto_merge_disabled_by_other(7) is True
+    own_nodes = [{"actor": {"login": "coding-agent", "id": 1001}}]
+    with patch.object(
+        GitHubStepTracker,
+        "_graphql",
+        return_value={"repository": {"pullRequest": {"timelineItems": {"nodes": own_nodes}}}},
+    ):
+        assert tracker.auto_merge_disabled_by_other(7) is False
+    with patch.object(
+        GitHubStepTracker,
+        "_graphql",
+        return_value={"repository": {"pullRequest": {"timelineItems": {"nodes": []}}}},
+    ):
+        assert tracker.auto_merge_disabled_by_other(7) is False

@@ -1066,6 +1066,58 @@ class GitHubStepTracker:
             )
         return AutoMergeState(enabled=True, merge_method=method, merged=False)
 
+    def auto_merge_disabled_by_other(self, number: int) -> bool:
+        """Whether a non-Agent actor disabled auto-merge (§10.9, ADR 0042).
+
+        Reads the pull-request timeline for ``AUTO_MERGE_DISABLED_EVENT``
+        entries and reports whether any entry's actor is not the Agent
+        Identity. A disable by the Agent Identity itself, or an entry with
+        no human actor (GitHub itself), is not a reversal.
+        """
+        data = self._graphql(
+            "query($owner:String!,$repo:String!,$number:Int!){"
+            "repository(owner:$owner,name:$repo){"
+            "pullRequest(number:$number){"
+            "timelineItems(itemTypes:[AUTO_MERGE_DISABLED_EVENT],first:100){"
+            "nodes{__typename ... on AutoMergeDisabledEvent{"
+            "actor{login __typename ... on User{id} ... on Bot{id}}"
+            "reasonCode}}}}}}",
+            {"owner": self.owner, "repo": self.repo, "number": number},
+        )
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            return False
+        pull = repository.get("pullRequest")
+        if not isinstance(pull, dict):
+            return False
+        timeline = pull.get("timelineItems")
+        nodes: list[object] = []
+        if isinstance(timeline, dict):
+            raw_nodes = timeline.get("nodes")
+            if isinstance(raw_nodes, list):
+                nodes = raw_nodes
+        for entry in nodes:
+            if not isinstance(entry, dict):
+                continue
+            actor = entry.get("actor")
+            if not isinstance(actor, dict):
+                continue
+            login = actor.get("login")
+            actor_id = actor.get("id")
+            login_str = str(login) if isinstance(login, str) else ""
+            id_int = int(actor_id) if isinstance(actor_id, int) else None
+            if self.agent_id is not None:
+                if id_int is not None:
+                    if id_int != self.agent_id:
+                        return True
+                    continue
+                if login_str and login_str != self.agent_login:
+                    return True
+                continue
+            if login_str and login_str != self.agent_login:
+                return True
+        return False
+
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label from the input (§15.3).
 
