@@ -92,7 +92,6 @@ from coding_agent.workflow.effective import (
     effective_ci_resume,
     effective_end_labels_for_all,
     effective_relay_label,
-    effective_relay_target,
     effective_relay_target_entry,
     effective_selection_label,
     effective_workflow_id,

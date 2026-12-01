@@ -414,6 +414,8 @@ def test_relay_reason_spellings_are_unchanged() -> None:
         "require-all",
         "require-any",
         "exclude",
+        "ci-status",
+        "ci-status-unavailable",
     }
     assert set(RelayReason.__args__) == {  # type: ignore[attr-defined]
         "relay-label",

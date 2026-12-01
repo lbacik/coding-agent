@@ -672,14 +672,17 @@ def sweep_relay(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     diagnose: RelayDiagnostic | None = None,
-) -> ConfirmedClaim | ReleasedClaim | None:
+) -> ConfirmedClaim | None:
     """Run one Relay sweep: the first eligible Relay wins (§22).
 
     Issue candidates (for an ``issue`` receiver) or pull-request candidates
     (for a ``pull-request`` receiver) carrying the Relay Label are tried in
     contract §5.4 order under the Relay-lane guards; the first eligible
     Relay is claimed and confirmed. ``None`` where nothing is
-    Relay-eligible — the caller falls through to the next lane. An invalid
+    Relay-eligible — the caller falls through to the next lane. A released
+    Claim (a source superseded between sweep and read-back) is retried on
+    the next candidate like the issue lane, so one stale handover never
+    blocks another. An invalid
     signal (``relay-replaced``, ``relay-undeclared``) is reported through
     ``diagnose`` before any model work, with no Claim and no write; the
     label stays untouched. A pull-request candidate whose CI has not
@@ -699,15 +702,7 @@ def sweep_relay(
             raw_candidates = inputs.list_pull_request_candidates(relay.relay_label)
         except Exception:
             return None
-        try:
-            from coding_agent.inputs.resume import _sort_key as _pr_sort_key
-        except Exception:
-            _pr_sort_key = None  # type: ignore[assignment]
-        if _pr_sort_key is not None:
-            ordered = sorted(raw_candidates, key=_pr_sort_key)
-        else:
-            ordered = sorted(raw_candidates, key=lambda c: (c.created_at, c.number))
-        for candidate in ordered:
+        for candidate in sort_inputs(raw_candidates):
             comments = inputs.list_comments(candidate.number, candidate.input_type)
             found = newest_terminal_pr_relay(
                 comments,
@@ -750,7 +745,7 @@ def sweep_relay(
                     priority_request_id if candidate.number == priority_issue else None
                 ),
             )
-            if isinstance(claimed, (ConfirmedClaim, ReleasedClaim)):
+            if isinstance(claimed, ConfirmedClaim):
                 return claimed
             if claimed is None:
                 return None

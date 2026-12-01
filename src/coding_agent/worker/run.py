@@ -300,7 +300,8 @@ def _print_relay_diagnostic(issue: int, reason: str) -> None:
     """Say why a Relay Label on ``issue`` authorises nothing (§22).
 
     Diagnosed before model work: no Claim and no write; the label stays on
-    the issue and a human removes it.
+    the input (the issue, or the delivery pull request) and a human removes
+    it.
     """
     print(
         f"run: relay: #{issue} carries the Relay Label but is not "
