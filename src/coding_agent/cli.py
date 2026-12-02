@@ -899,6 +899,26 @@ def run_config_schema_command() -> int:
     return 0
 
 
+def _format_plain_graph_output(workflow_id: str, chart: str) -> str:
+    """Format one plain (non-markdown) chart with its workflow comment.
+
+    Charts without a YAML frontmatter block keep the ``%% workflow: <id>``
+    comment on the first line. Charts that start with a frontmatter block
+    (``---`` ... ``---``, as LangGraph's ``draw_mermaid()`` emits) keep the
+    ``---`` opener on the first line -- Mermaid only accepts frontmatter
+    there -- and the comment follows the closing ``---``.
+    """
+    comment = f"%% workflow: {workflow_id}"
+    lines = chart.splitlines()
+    if len(lines) >= 2 and lines[0].strip() == "---":
+        for closing in range(1, len(lines)):
+            if lines[closing].strip() == "---":
+                head = lines[: closing + 1]
+                tail = lines[closing + 1 :]
+                return "\n".join([*head, comment, *tail])
+    return f"{comment}\n{chart}"
+
+
 def run_config_graph_command(
     config: Path,
     workflows: Sequence[str] | None = None,
@@ -975,7 +995,7 @@ def run_config_graph_command(
         if markdown:
             print(f"## {wid}\n\n```mermaid\n{chart}\n```\n")
         else:
-            print(f"%% workflow: {wid}\n{chart}\n")
+            print(f"{_format_plain_graph_output(wid, chart)}\n")
     return 0
 
 

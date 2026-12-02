@@ -407,7 +407,14 @@ def test_langgraph_source_matches_draw_mermaid(
          "--source", "langgraph"]
     ) == 0
     out = capture.readouterr().out
-    assert out.split("%% workflow: pr-demo\n", 1)[1].strip() == expected
+    lines = out.strip().splitlines()
+    assert lines[0] == "---"
+    closing = lines.index("---", 1)
+    assert lines[closing + 1] == "%% workflow: pr-demo"
+    without_comment = "\n".join(
+        line for line in lines if line != "%% workflow: pr-demo"
+    )
+    assert without_comment == expected
 
 
 def test_langgraph_ignores_hide_defaults(
@@ -433,3 +440,39 @@ def test_markdown_wraps_each_chart_in_a_fence(
     assert "## demo" in out
     assert "```mermaid" in out
     assert GOLDEN_CHART in out
+
+
+def test_langgraph_plain_output_keeps_frontmatter_first(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    capture = capsys
+    path = _write(tmp_path / "workflows.yaml", GOLDEN_BODY)
+    assert cli.main(
+        ["config", "graph", "--config", str(path), "--workflow", "demo",
+         "--source", "langgraph"]
+    ) == 0
+    out = capture.readouterr().out
+    lines = out.strip().splitlines()
+    assert lines[0] == "---"
+    closing = lines.index("---", 1)
+    assert lines[closing + 1] == "%% workflow: demo"
+    workflow = _load_workflows(path)["demo"]
+    expected = (
+        build_workflow_graph(workflow).get_graph().draw_mermaid().strip().splitlines()
+    )
+    without_comment = [line for line in lines if line != "%% workflow: demo"]
+    assert without_comment == expected
+
+
+def test_routes_plain_output_keeps_comment_first(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    capture = capsys
+    path = _write(tmp_path / "workflows.yaml", GOLDEN_BODY)
+    assert cli.main(
+        ["config", "graph", "--config", str(path), "--workflow", "demo"]
+    ) == 0
+    out = capture.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "%% workflow: demo"
+    assert lines[1] == "flowchart TD"
