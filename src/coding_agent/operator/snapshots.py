@@ -949,8 +949,12 @@ _MAIN_CACHE_NO_USAGE_REASON = (
 def _cache_hit_rate_figure_from_cell(cell: Any) -> dict[str, Any]:
     """The main-conversation cache-hit rate, derived from the ``main`` cell.
 
-    ``cache_read_tokens`` over ``input_tokens`` of the ``main`` Usage Origin
-    only (contract §9.2, §16); Sub-agent spend never contributes.
+    ``cache_read_tokens`` over the provider input of the ``main`` Usage Origin
+    only (contract §9.2, §16); Sub-agent spend never contributes. Under
+    contract ``v1.2.1`` the ``by_origin`` ``input_tokens`` is the uncached
+    remainder, so the rate's denominator is the contract sum
+    ``input + cache_read + cache_write`` — which equals the provider input
+    with cache included whenever the provider counts stay within it.
     Unknown is never zero: a missing cell, a zero input total, or any main
     response without ``usage_metadata`` each read ``unavailable`` with a
     reason — a ratio over partial data is never ``measured``.
@@ -966,12 +970,14 @@ def _cache_hit_rate_figure_from_cell(cell: Any) -> dict[str, Any]:
             f"usage metadata missing for {missing} response(s)",
         )
     read = _as_cell_count(cell.get("cache_read_tokens"))
-    total = _as_cell_count(cell.get("input_tokens"))
-    if read is None or total is None:
+    write = _as_cell_count(cell.get("cache_write_tokens"))
+    projected, _clamped = _projected_uncached_input(cell)
+    if read is None or write is None or projected is None:
         return figure(None, "ratio", "unavailable", _NOT_RECORDED_REASON)
-    if total <= 0:
+    denominator = projected + read + write
+    if denominator <= 0:
         return figure(None, "ratio", "unavailable", _MAIN_CACHE_NO_USAGE_REASON)
-    ratio = read / total
+    ratio = read / denominator
     if 0 <= ratio <= 1:
         return figure(ratio, "ratio", "measured")
     return figure(
@@ -1170,6 +1176,20 @@ old spend to an origin: every per-origin figure reads ``unavailable`` with
 this reason, never zero.
 """
 
+_UNCACHED_CLAMP_REASON = (
+    "cache read and write exceeded the reported input; input_tokens clamped to 0"
+)
+"""The ``input_tokens`` reason where cache counts exceed the provider input.
+
+Contract ``v1.2.1`` reports ``budget.by_origin`` ``input_tokens`` as the
+uncached remainder (provider input minus cache read minus cache write).
+A provider that reports cache counts larger than its input would project a
+negative remainder, so the projection clamps to ``0`` with basis
+``estimated`` and this reason instead. ``cache_read_tokens``,
+``cache_write_tokens`` and ``output_tokens`` stay as recorded; the Run
+Ledger itself keeps the provider-reported input unchanged.
+"""
+
 
 def _as_cell_count(value: Any) -> int | None:
     """One readable cell count, or ``None`` where the cell lacks it."""
@@ -1191,14 +1211,43 @@ def _as_cell_dollars(value: Any) -> float | None:
     return None
 
 
+def _projected_uncached_input(cell: Mapping[str, Any]) -> tuple[int | None, bool]:
+    """The contract ``v1.2.1`` ``input_tokens`` for one ``by_origin`` cell.
+
+    The Run Ledger stores the provider-reported input with the cache
+    included; the contract reports the four buckets separately, so the
+    projection returns ``input - cache_read - cache_write``. ``None`` where
+    any of the three buckets is missing — a missing key is never read as
+    zero. The second item is ``True`` where the provider reported cache
+    counts larger than its input and the remainder clamped to ``0``.
+    """
+    input_raw = _as_cell_count(cell.get("input_tokens"))
+    read = _as_cell_count(cell.get("cache_read_tokens"))
+    write = _as_cell_count(cell.get("cache_write_tokens"))
+    if input_raw is None or read is None or write is None:
+        return (None, False)
+    uncached = input_raw - read - write
+    if uncached < 0:
+        return (0, True)
+    return (uncached, False)
+
+
 def _origin_figures(cell: Any) -> dict[str, Any]:
     """One Usage Origin's spend as the six 1.1 contract figures (§11.1).
 
-    Token figures and the effective figure read ``measured`` where the cell
-    is recorded — ``estimated`` with the worst-case reason where the cell's
-    own ``responses_without_usage`` is positive — and ``unavailable`` with
-    the not-recorded reason where the cell itself was never recorded. Cost
-    is always ``estimated`` (prices are estimates), with the worst-case
+    Contract ``v1.2.1`` reports ``input_tokens`` as the uncached remainder
+    (provider input minus cache read minus cache write) while
+    ``cache_read_tokens``, ``cache_write_tokens`` and ``output_tokens``
+    stay as recorded; ``budget.raw_tokens`` stays the provider
+    ``input + output`` total, so the four projected buckets sum to it
+    whenever every figure is known and no clamp applied. Token figures and
+    the effective figure read ``measured`` where the cell is recorded —
+    ``estimated`` with the worst-case reason where the cell's own
+    ``responses_without_usage`` is positive — and ``unavailable`` with
+    the not-recorded reason where the cell itself was never recorded. A
+    clamped ``input_tokens`` (cache counts exceeding the provider input)
+    reads ``estimated`` with the clamp reason instead of a negative value.
+    Cost is always ``estimated`` (prices are estimates), with the worst-case
     reason where the cell carries a worst-case charge. A missing key is
     never read as zero.
     """
@@ -1234,6 +1283,21 @@ def _origin_figures(cell: Any) -> dict[str, Any]:
             return figure(value, "tokens", "estimated", estimated_reason)
         return figure(value, "tokens", "measured")
 
+    def _input_figure() -> dict[str, Any]:
+        assert isinstance(cell, Mapping)
+        projected, clamped = _projected_uncached_input(cell)
+        if projected is None:
+            return figure(None, "tokens", "unavailable", _NOT_RECORDED_REASON)
+        if clamped:
+            if estimated_reason is not None:
+                reason = f"{_UNCACHED_CLAMP_REASON}; {estimated_reason}"
+            else:
+                reason = _UNCACHED_CLAMP_REASON
+            return figure(projected, "tokens", "estimated", reason)
+        if estimated_reason is not None:
+            return figure(projected, "tokens", "estimated", estimated_reason)
+        return figure(projected, "tokens", "measured")
+
     cost_parts = [
         _as_cell_dollars(cell.get("cost_input_usd")),
         _as_cell_dollars(cell.get("cost_output_usd")),
@@ -1249,7 +1313,7 @@ def _origin_figures(cell: Any) -> dict[str, Any]:
     else:
         cost_fig = figure(None, "usd", "unavailable", _NOT_RECORDED_REASON)
     return {
-        "input_tokens": _token_figure("input_tokens"),
+        "input_tokens": _input_figure(),
         "cache_read_tokens": _token_figure("cache_read_tokens"),
         "cache_write_tokens": _token_figure("cache_write_tokens"),
         "output_tokens": _token_figure("output_tokens"),
@@ -1269,6 +1333,10 @@ def _by_origin_for_attempt(source: Any) -> dict[str, Any]:
     ``spend_from_executions`` ``by_origin``; ``None`` (or a cell missing
     for an origin) reads ``unavailable`` per origin with the not-recorded
     reason, never zero. The legacy ``handoff`` cell is not reported.
+
+    Contract ``v1.2.1`` reports each cell's ``input_tokens`` as the
+    uncached remainder (provider input minus cache read minus cache
+    write); the other three buckets stay as recorded.
     """
     from coding_agent.runtime.ceilings import ORIGINS
 

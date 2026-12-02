@@ -479,7 +479,11 @@ def test_legacy_flush_without_context_is_unavailable(tmp_path: Path) -> None:
 
 
 def test_by_origin_with_estimated_origin(tmp_path: Path) -> None:
-    """An origin with a worst-case charge reads estimated with the bound reason."""
+    """An origin with a worst-case charge reads estimated with the bound reason.
+
+    Contract ``v1.2.1`` reports ``input_tokens`` uncached: the 800/200/0
+    cell projects to 600 with the worst-case reason preserved.
+    """
     from coding_agent.runtime.ceilings import ORIGINS, OriginCell
 
     cells = {origin: OriginCell() for origin in ORIGINS}
@@ -536,7 +540,7 @@ def test_by_origin_with_estimated_origin(tmp_path: Path) -> None:
         "token and cost figures are upper bounds"
     )
     assert main["input_tokens"] == {
-        "value": 800,
+        "value": 600,
         "unit": "tokens",
         "basis": "estimated",
         "reason": bound_reason,
