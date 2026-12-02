@@ -32,9 +32,11 @@ CONTRACT_VERSION: str = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"
 SUPPORTED_MAJORS: list[int] = [1]
 
 # Capabilities coding-agent advertises in major 1. Core operations need no
-# entry; ``pool`` is never advertised. ``stop-after`` (#251) and
+# entry. ``pool`` (#787) is declaration-only: the producer coordinates its
+# Claims with other Managed Instances of the same Backend on its Target
+# Repository, so there is no pool operation. ``stop-after`` (#251) and
 # ``next-issue`` (#252) are both served by the control listener.
-ADVERTISED_CAPABILITIES: frozenset[str] = frozenset({"next-issue", "stop-after"})
+ADVERTISED_CAPABILITIES: frozenset[str] = frozenset({"next-issue", "pool", "stop-after"})
 
 STOP_AFTER_MIN = 1
 STOP_AFTER_MAX = 999

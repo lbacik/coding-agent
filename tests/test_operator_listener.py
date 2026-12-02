@@ -323,7 +323,7 @@ def test_identity_from_running_worker(
         assert "process_started_at" in result
         assert result["process_started_at"] is not None
         assert str(result["process_started_at"]).endswith("Z")
-        assert result["capabilities"] == ["next-issue", "stop-after"]
+        assert result["capabilities"] == ["next-issue", "pool", "stop-after"]
         # No network, git or provider call at the fakes. The Worker's own
         # Intake loop keeps polling in the background and
         # may sweep at any moment during the call, so its polling is not

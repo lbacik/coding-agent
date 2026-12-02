@@ -524,12 +524,15 @@ def capabilities_for(input_type: str | None) -> list[str]:
 
     ``next-issue`` is advertised only by ``issue`` Workers (the default —
     the MVP shape every existing test pins); a ``pull-request`` Worker
-    answers ``unsupported``. ``handoff now`` stays ``unsupported`` on both:
-    it is never advertised, so it needs no entry here.
+    answers ``unsupported``. ``pool`` is advertised by every Worker: the
+    producer coordinates its Claims with other Managed Instances of the
+    same Backend on its Target Repository (#787). ``handoff now`` stays
+    ``unsupported`` on both: it is never advertised, so it needs no entry
+    here.
     """
     if input_type == "pull-request":
-        return ["stop-after"]
-    return ["next-issue", "stop-after"]
+        return ["pool", "stop-after"]
+    return ["next-issue", "pool", "stop-after"]
 
 
 _NATIVE_PHASE_RE = re.compile(r".+#[0-9]+")

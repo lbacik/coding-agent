@@ -181,7 +181,7 @@ def _valid_identity_envelope() -> dict[str, Any]:
             "repository": "example-owner/example-repo",
             "mode": "online",
             "process_started_at": "2026-11-07T00:00:00Z",
-            "capabilities": ["next-issue", "stop-after"],
+            "capabilities": ["next-issue", "pool", "stop-after"],
         },
     }
 

@@ -202,10 +202,10 @@ def test_capability_gating_comes_before_argument_validation(
     assert parse_envelope(out2)["error"]["code"] == "invalid_argument"
 
 
-def test_stop_after_and_next_issue_unsupported_pool_never_advertised(
+def test_stop_after_next_issue_and_pool_advertised(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert "pool" not in agentctl.ADVERTISED_CAPABILITIES
+    assert "pool" in agentctl.ADVERTISED_CAPABILITIES
     assert "stop-after" in agentctl.ADVERTISED_CAPABILITIES
     assert "next-issue" in agentctl.ADVERTISED_CAPABILITIES
 
