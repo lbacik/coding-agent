@@ -370,7 +370,12 @@ def test_archived_flush_without_by_origin_reads_unavailable() -> None:
 
 
 def test_recorded_cells_read_measured_per_origin() -> None:
-    """Status shows per-origin cells where the flush recorded them (§13.2)."""
+    """Status shows per-origin cells where the flush recorded them (§13.2).
+
+    Contract ``v1.2.1`` reports ``input_tokens`` uncached (provider input
+    minus cache read minus cache write): the ``main`` 1000/200/100 cell
+    projects to 700 while the other buckets stay recorded.
+    """
     budgets = _budgets()
     budgets.add_spend(STEP_ID, _main_delta(), origin="main", responses=1)
     budgets.add_spend(STEP_ID, _subagent_delta(), origin="subagent", responses=1)
@@ -380,7 +385,7 @@ def test_recorded_cells_read_measured_per_origin() -> None:
 
     figures = _by_origin_for_attempt(source)
     assert figures["main"]["input_tokens"] == {
-        "value": 1000,
+        "value": 700,
         "unit": "tokens",
         "basis": "measured",
     }
