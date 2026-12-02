@@ -1,5 +1,7 @@
 import argparse
 import os
+import tomllib
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -499,6 +501,32 @@ def test_main_dispatches_to_validate(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_main_requires_a_command() -> None:
     with pytest.raises(SystemExit):
         cli.main([])
+
+
+def test_agent_version_flag_reports_installed_distribution_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``agent --version`` prints ``agent <version>`` and exits 0 (issue #789)."""
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    pyproject_version = str(pyproject["project"]["version"])
+    installed_version = metadata.version("coding-agent")
+    assert installed_version == pyproject_version
+
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["--version"])
+
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert out.strip() == f"agent {pyproject_version}"
+
+
+def test_agent_help_lists_version_flag() -> None:
+    """``agent --help`` lists ``--version`` (issue #789)."""
+    parser = cli.build_parser()
+
+    assert "--version" in parser.format_help()
 
 
 def test_build_parser_accepts_app_env_file_before_the_subcommand() -> None:

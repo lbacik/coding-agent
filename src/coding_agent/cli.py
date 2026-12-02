@@ -22,6 +22,7 @@ import argparse
 import os
 import sys
 from collections.abc import Sequence
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -83,8 +84,22 @@ def resolve_state_dir(value: str) -> Path:
     return Path(value).absolute()
 
 
+def _agent_version() -> str:
+    """The installed ``coding-agent`` distribution version (issue #789)."""
+    try:
+        return metadata.version("coding-agent")
+    except metadata.PackageNotFoundError:
+        return "0.0.0+unknown"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"agent {_agent_version()}",
+        help="Print the installed agent version and exit.",
+    )
     parser.add_argument(
         "--app-env-file",
         type=Path,
