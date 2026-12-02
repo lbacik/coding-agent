@@ -467,9 +467,9 @@ def test_budget_projects_the_four_meters() -> None:
 
 def test_capabilities_follow_the_input_type() -> None:
     """OPC-6: only an ``issue`` Worker advertises ``next-issue``."""
-    assert projection.capabilities_for("issue") == ["next-issue", "stop-after"]
-    assert projection.capabilities_for(None) == ["next-issue", "stop-after"]
-    assert projection.capabilities_for("pull-request") == ["stop-after"]
+    assert projection.capabilities_for("issue") == ["next-issue", "pool", "stop-after"]
+    assert projection.capabilities_for(None) == ["next-issue", "pool", "stop-after"]
+    assert projection.capabilities_for("pull-request") == ["pool", "stop-after"]
 
 
 def test_identity_capabilities_follow_the_input_type(tmp_path: Path) -> None:
@@ -479,10 +479,10 @@ def test_identity_capabilities_follow_the_input_type(tmp_path: Path) -> None:
         live = _live()
         assert operator_listener.build_identity_result(
             ledger.path, live
-        )["capabilities"] == ["next-issue", "stop-after"]
+        )["capabilities"] == ["next-issue", "pool", "stop-after"]
         assert operator_listener.build_identity_result(
             ledger.path, live, input_type="pull-request"
-        )["capabilities"] == ["stop-after"]
+        )["capabilities"] == ["pool", "stop-after"]
     finally:
         ledger.close()
 
