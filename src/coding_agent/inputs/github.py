@@ -47,6 +47,7 @@ from coding_agent.inputs.port import (
     AgentFacts,
     AutoMergeState,
     AutoMergeUnavailable,
+    BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
     InputComment,
@@ -926,6 +927,25 @@ class GitHubStepTracker:
                 "returned an unexpected body"
             )
         return self._pull_request_from_payload(payload)
+
+    def fetch_base_conflict(self, number: int) -> BaseConflictState:
+        payload = self._pull_payload(number)
+        raw_mergeable = payload.get("mergeable")
+        mergeable: bool | None = None
+        if isinstance(raw_mergeable, bool):
+            mergeable = raw_mergeable
+        raw_state = payload.get("mergeable_state")
+        mergeable_state = str(raw_state) if isinstance(raw_state, str) and raw_state else "unknown"
+        head = payload.get("head") or {}
+        base = payload.get("base") or {}
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        base_sha = base.get("sha") if isinstance(base, dict) else None
+        return BaseConflictState(
+            mergeable=mergeable,
+            mergeable_state=mergeable_state,
+            head_sha=str(head_sha) if isinstance(head_sha, str) and head_sha else None,
+            base_sha=str(base_sha) if isinstance(base_sha, str) and base_sha else None,
+        )
 
     def find_delivery_pull_request(
         self, head_branch: str

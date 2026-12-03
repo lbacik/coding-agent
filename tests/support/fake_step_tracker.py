@@ -29,6 +29,7 @@ from coding_agent.inputs.port import (
     AgentFacts,
     AutoMergeState,
     AutoMergeUnavailable,
+    BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
     InputComment,
@@ -76,6 +77,8 @@ class FakeStepTracker:
     """Commit statuses the fake reports for ``list_ci_commit_statuses`` (ADR 0040)."""
     ci_logs: dict[int, str] = field(default_factory=dict)
     """Full logs by Actions job id for ``fetch_ci_job_log`` (ADR 0040)."""
+    base_conflicts: dict[int, BaseConflictState] = field(default_factory=dict)
+    """Mergeability the fake reports for ``fetch_base_conflict`` (ADR 0043)."""
     open_pull_requests: list[TrackedInput] = field(default_factory=list)
     _next_comment_id: int = field(default=1, repr=False)
     _next_review_id: int = field(default=101, repr=False)
@@ -484,6 +487,21 @@ class FakeStepTracker:
         """Fetch one fake Actions job log as text (ADR 0040, §10.10)."""
         self._record("fetch_ci_job_log", job_id)
         return self.ci_logs.get(job_id, "")
+
+    def fetch_base_conflict(self, number: int) -> BaseConflictState:
+        """Read one fake pull request mergeability (ADR 0043, §10.11)."""
+        self._record("fetch_base_conflict", number)
+        state = self.base_conflicts.get(number)
+        if state is not None:
+            return state
+        held = self.inputs.get(number)
+        head = held.head_sha if held is not None else None
+        return BaseConflictState(
+            mergeable=True,
+            mergeable_state="clean",
+            head_sha=head,
+            base_sha=self.base_tip,
+        )
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label; absent is success (§15.3)."""

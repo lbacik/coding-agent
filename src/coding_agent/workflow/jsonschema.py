@@ -652,7 +652,8 @@ def _ci_resume_schema() -> dict[str, Any]:
 
     ``max-resumes`` is the required positive Automatic CI Resume Limit;
     ``label`` is the required Resume Label (no default); ``entry`` names
-    the ``read-ci-status`` step a CI Resume starts at. Cross-label
+    the ``read-ci-status`` or ``read-base-conflict`` step a CI Resume
+    starts at (ADR 0043). Cross-label
     disjointness and offer-Route reachability stay with
     ``agent config validate``.
     """

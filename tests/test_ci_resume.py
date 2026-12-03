@@ -3,8 +3,8 @@
 A pull-request Attempt that ends ``unfinished`` directly from a
 ``read-ci-status`` ``pending``/``none`` read on the Input Head its series
 published offers a Resume Offer; another Worker claims it once CI on that
-head settles to ``red``/``green``. Rows: CFG-48 (fixtures), INP-23, INP-24,
-INP-25, REC-28.
+head settles to ``red``/``green`` or the head has a Base Conflict (ADR 0043).
+Rows: CFG-48 (fixtures), CFG-49, INP-23, INP-24, INP-25, INP-26, REC-28.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from coding_agent.inputs.claim import (
     sweep_and_claim,
 )
 from coding_agent.inputs.port import (
+    BaseConflictState,
     CiActionsJob,
     InputComment,
     LabeledEvent,
@@ -553,6 +554,46 @@ def test_valid_ci_resume_opt_in_loads(tmp_path: Path) -> None:
     assert config.workflows["review"].ci_resume.entry == "ci"
 
 
+def test_ci_resume_entry_may_be_a_read_base_conflict_step(tmp_path: Path) -> None:
+    text = (
+        "version: 4\n"
+        "target: {kind: github, repository: OWNER/REPO, base-branch: main, token-env: GITHUB_TOKEN}\n"
+        "models:\n"
+        "  sonnet: {provider: anthropic, model: claude-sonnet-5, endpoint: messages, effort: medium, api-key-env: ANTHROPIC_API_KEY,\n"
+        "           prices-usd-per-mtok: {input: 2.0, output: 10.0, cache-read: 0.2, cache-write: 0.5}, context-window-tokens: 1000000,\n"
+        "           context-threshold-tokens: 80000, output-cap-tokens: 32000}\n"
+        "workflows:\n"
+        "  review:\n"
+        "    model: sonnet\n"
+        "    input: {type: pull-request, label: agent:review}\n"
+        "    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}\n"
+        "    outcomes: {unfinished: {labels: [ready-for-human]}, completed: {labels: []}, failed: {labels: [ready-for-human]}}\n"
+        "    ci-resume: {max-resumes: 2, label: resume:review, entry: sync}\n"
+        "    start: sync\n"
+        "    defaults:\n"
+        "      max-executions: 1\n"
+        "      routes: {error: {end: failed}, limit-exceeded: {end: failed}}\n"
+        "    steps:\n"
+        "      sync:\n"
+        "        operation: read-base-conflict\n"
+        "        routes: {conflicting: ci, clear: ci, unknown: ci}\n"
+        "      ci:\n"
+        "        operation: read-ci-status\n"
+        "        routes: {red: {end: failed}, green: work, pending: {end: unfinished}, none: {end: unfinished}}\n"
+        "      work:\n"
+        "        operation: check-readiness\n"
+        "        routes: {ready: {end: completed}, not-ready: {end: blocked}}\n"
+    )
+    path = tmp_path / "workflows.yaml"
+    path.write_text(text, encoding="utf-8")
+    config, faults = load_config(path)
+
+    assert faults == []
+    assert config is not None
+    assert config.workflows["review"].ci_resume is not None
+    assert config.workflows["review"].ci_resume.entry == "sync"
+
+
 # --- INP-23/REC-28: finalisation -------------------------------------------------
 
 
@@ -751,3 +792,136 @@ def test_build_graph_refuses_an_unknown_start_step() -> None:
 
     with pytest.raises(ValueError, match="unknown start"):
         build_workflow_graph(workflow, start_step="nope")
+
+
+# --- ADR 0043: a Base Conflict settles a waiting offer ---------------------------
+
+
+def _conflict(
+    head_sha: str = HEAD, state: str = "dirty", mergeable: bool | None = False
+) -> BaseConflictState:
+    return BaseConflictState(
+        mergeable=mergeable, mergeable_state=state, head_sha=head_sha, base_sha=TIP
+    )
+
+
+def test_conflicting_head_with_unsettled_ci_is_claimed_with_base_conflict_reason(
+    tmp_path: Path,
+) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_pending_job()]
+    tracker.base_conflicts[NUMBER] = _conflict()
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, diagnostics = _sweep(tracker, ledger)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert diagnostics == []
+    assert claimed.pin.resume_reason == "base-conflict"
+
+
+def test_settled_green_claim_carries_ci_settled_reason(tmp_path: Path) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, diagnostics = _sweep(tracker, ledger)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert diagnostics == []
+    assert claimed.pin.resume_reason == "ci-settled"
+
+
+def test_base_conflict_reason_wins_when_ci_also_settled(tmp_path: Path) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    tracker.base_conflicts[NUMBER] = _conflict()
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, diagnostics = _sweep(tracker, ledger)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert diagnostics == []
+    assert claimed.pin.resume_reason == "base-conflict"
+
+
+def test_unknown_mergeability_with_pending_ci_is_skipped_untouched(
+    tmp_path: Path,
+) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_pending_job()]
+    tracker.base_conflicts[NUMBER] = _conflict(state="unknown", mergeable=None)
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, diagnostics = _sweep(tracker, ledger)
+
+    assert claimed is None
+    assert diagnostics == []
+    writes = {
+        "assign_input",
+        "post_claim_comment",
+        "post_comment",
+        "add_labels",
+        "remove_label",
+        "unassign_input",
+        "delete_comment",
+    }
+    assert not writes & set(tracker.call_names())
+
+
+def test_unavailable_base_conflict_with_pending_ci_is_skipped_untouched(
+    tmp_path: Path,
+) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_pending_job()]
+    tracker.fail_on = "fetch_base_conflict"
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, diagnostics = _sweep(tracker, ledger)
+
+    assert claimed is None
+    assert diagnostics == []
+    writes = {
+        "assign_input",
+        "post_claim_comment",
+        "post_comment",
+        "add_labels",
+        "remove_label",
+        "unassign_input",
+        "delete_comment",
+    }
+    assert not writes & set(tracker.call_names())
+
+
+def test_claimed_resume_reason_survives_the_ledger_round_trip(
+    tmp_path: Path,
+) -> None:
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_pending_job()]
+    tracker.base_conflicts[NUMBER] = _conflict()
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed, _ = _sweep(tracker, ledger)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    stored = ledger.get_attempt_pin(claimed.attempt_id)
+    assert stored is not None
+    assert stored.resume_reason == "base-conflict"

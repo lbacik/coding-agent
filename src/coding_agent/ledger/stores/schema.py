@@ -231,6 +231,7 @@ class SchemaStore:
             ("resume_head_sha", "TEXT"),
             ("resume_used", "INTEGER"),
             ("resume_limit", "INTEGER"),
+            ("resume_reason", "TEXT"),
         ):
             if column not in pin_columns:
                 self._ctx.connection.execute(

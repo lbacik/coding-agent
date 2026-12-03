@@ -309,6 +309,7 @@ class AttemptPin:
     resume_head_sha: str | None = None
     resume_used: int | None = None
     resume_limit: int | None = None
+    resume_reason: str | None = None
 
 
 @dataclass(frozen=True)
