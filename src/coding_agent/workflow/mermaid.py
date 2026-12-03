@@ -20,11 +20,11 @@ from collections import defaultdict
 from coding_agent.workflow.schema import Workflow
 
 END_NODE_STYLES: dict[str, str] = {
-    "completed": "fill:#d4edda,stroke:#28a745",
-    "blocked": "fill:#fff3cd,stroke:#d39e00",
-    "unfinished": "fill:#d1ecf1,stroke:#17a2b8",
-    "failed": "fill:#f8d7da,stroke:#dc3545",
-    "internal-failure": "fill:#f8d7da,stroke:#dc3545",
+    "completed": "fill:#d4edda,stroke:#28a745,color:#1f2328",
+    "blocked": "fill:#fff3cd,stroke:#d39e00,color:#1f2328",
+    "unfinished": "fill:#d1ecf1,stroke:#17a2b8,color:#1f2328",
+    "failed": "fill:#f8d7da,stroke:#dc3545,color:#1f2328",
+    "internal-failure": "fill:#f8d7da,stroke:#dc3545,color:#1f2328",
 }
 """Fill/stroke per Workflow End category; unknown categories get no style."""
 
