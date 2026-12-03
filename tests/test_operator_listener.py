@@ -309,12 +309,12 @@ def test_identity_from_running_worker(
         calls_before = _calls_besides_intake_polling(tracker)
         code, envelope = _call_agentctl(["--contract", "1", "identity"], capsys)
         assert code == 0
-        assert envelope["contract"] == "1.2"
+        assert envelope["contract"] == "1.3"
         assert envelope["ok"] is True
         result = envelope["result"]
         assert result["backend"] == "coding-agent"
         assert result.get("agent_version") or result.get("version")
-        assert result["contract"] == {"major": 1, "minor": 2}
+        assert result["contract"] == {"major": 1, "minor": 3}
         assert (
             result.get("repository") == "example-owner/example-repo"
             or result.get("target_repository") == "example-owner/example-repo"
@@ -323,7 +323,7 @@ def test_identity_from_running_worker(
         assert "process_started_at" in result
         assert result["process_started_at"] is not None
         assert str(result["process_started_at"]).endswith("Z")
-        assert result["capabilities"] == ["next-issue", "pool", "stop-after"]
+        assert result["capabilities"] == ["next-issue", "pool", "queue", "stop-after"]
         # No network, git or provider call at the fakes. The Worker's own
         # Intake loop keeps polling in the background and
         # may sweep at any moment during the call, so its polling is not
@@ -373,7 +373,7 @@ def test_status_idle_with_no_attempt(
         assert str(result["generated_at"]).endswith("Z")
         assert "process_started_at" in result["identity"]
         assert result["identity"]["mode"] == "online"
-        assert result["identity"]["contract"] == {"major": 1, "minor": 2}
+        assert result["identity"]["contract"] == {"major": 1, "minor": 3}
         assert "identity" in result
         assert "observed_at" in result["instance"]
         assert str(result["instance"]["observed_at"]).endswith("Z")

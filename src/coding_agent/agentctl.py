@@ -1,6 +1,6 @@
 """The ``agentctl`` contract CLI: one JSON envelope on stdout, distinct exit codes.
 
-Contract: agent-operator-contract major 1 at ``06ee46c``
+Contract: agent-operator-contract major 1 at ``v1.3.0``
 (``docs/spec.md`` §4, §4.1, §5, §6), ``examples/agentctl/`` fixtures at
 that revision as reference shapes. There is no legacy grammar: without
 ``--contract`` as the first argument the call answers ``usage``.
@@ -8,7 +8,8 @@ that revision as reference shapes. There is no legacy grammar: without
 One module owns the envelope, the error codes, the exit codes and the
 fixed check order of §4.1 (contract → grammar → capability → values →
 repository → idempotency → state). Capability gating comes before
-argument validation. ``identity``, ``status``, ``stop``, ``resume`` and ``command`` are served by
+argument validation. ``identity``, ``status``, ``stop``, ``resume``,
+``command`` and ``queue list`` are served by
 the in-process control listener over the operator Unix socket (adoption
 step 4, #248, #249); every other operation that needs an engine still
 answers ``agent_unreachable`` until its ticket lands.
@@ -27,7 +28,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from coding_agent.operator import sources as _sources
 
 CONTRACT_MAJOR: int = 1
-CONTRACT_MINOR: int = 2
+CONTRACT_MINOR: int = 3
 CONTRACT_VERSION: str = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"
 SUPPORTED_MAJORS: list[int] = [1]
 
@@ -36,7 +37,11 @@ SUPPORTED_MAJORS: list[int] = [1]
 # Claims with other Managed Instances of the same Backend on its Target
 # Repository, so there is no pool operation. ``stop-after`` (#251) and
 # ``next-issue`` (#252) are both served by the control listener.
-ADVERTISED_CAPABILITIES: frozenset[str] = frozenset({"next-issue", "pool", "stop-after"})
+# ``queue`` (#799) is served online by the control listener; the Offline
+# Read identity does not advertise it yet (the Probe follows separately).
+ADVERTISED_CAPABILITIES: frozenset[str] = frozenset(
+    {"next-issue", "pool", "queue", "stop-after"}
+)
 
 STOP_AFTER_MIN = 1
 STOP_AFTER_MAX = 999
@@ -52,6 +57,7 @@ ErrorCode = Literal[
     "not_found",
     "agent_unreachable",
     "internal",
+    "unavailable",
 ]
 
 EXIT_FOR_CODE: dict[ErrorCode, int] = {
@@ -65,6 +71,7 @@ EXIT_FOR_CODE: dict[ErrorCode, int] = {
     "not_found": 5,
     "agent_unreachable": 6,
     "internal": 7,
+    "unavailable": 8,
 }
 
 RETRYABLE_FOR_CODE: dict[ErrorCode, bool] = {
@@ -78,6 +85,7 @@ RETRYABLE_FOR_CODE: dict[ErrorCode, bool] = {
     "not_found": False,
     "agent_unreachable": True,
     "internal": True,
+    "unavailable": True,
 }
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")

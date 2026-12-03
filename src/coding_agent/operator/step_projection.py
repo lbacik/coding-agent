@@ -526,13 +526,15 @@ def capabilities_for(input_type: str | None) -> list[str]:
     the MVP shape every existing test pins); a ``pull-request`` Worker
     answers ``unsupported``. ``pool`` is advertised by every Worker: the
     producer coordinates its Claims with other Managed Instances of the
-    same Backend on its Target Repository (#787). ``handoff now`` stays
+    same Backend on its Target Repository (#787). ``queue`` (#799) is
+    advertised by every Worker: ``queue list`` reads the Queue Count and
+    the tracker items behind it (§7.7). ``handoff now`` stays
     ``unsupported`` on both: it is never advertised, so it needs no entry
     here.
     """
     if input_type == "pull-request":
-        return ["pool", "stop-after"]
-    return ["next-issue", "pool", "stop-after"]
+        return ["pool", "queue", "stop-after"]
+    return ["next-issue", "pool", "queue", "stop-after"]
 
 
 _NATIVE_PHASE_RE = re.compile(r".+#[0-9]+")
