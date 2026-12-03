@@ -5,21 +5,22 @@ at the pinned contract tag, runs against the built coding-agent image
 in CI so drift from the contract fails the build.
 
 **Pin.** `contract-pin.txt` holds the pinned `agent-operator-contract`
-revision (`06ee46c`, contract major 1). The upstream `v1.0.0` tag that
-adoption-plan step 1 was meant to publish — and with it the canonical
-harness API and the published JSON Schemas — does not exist yet, so
-this directory tracks the pinned revision instead:
+tag (`v1.2.0`, contract 1.2) with its tag object and commit. The same
+tag is pinned in four places, which must agree
+(`tests/test_conformance_pin.py` checks them): this file, the
+repository-root `contract-pin.txt`, the `agent-operator-contract`
+dependency in `pyproject.toml` / `uv.lock`, and `CONTRACT_PIN` in
+`src/coding_agent/conformance/__init__.py`.
 
-- `schemas/*.schema.json` are that revision's `examples/agentctl/`
-  fixture shapes written as JSON Schema (draft 2020-12). Every reply
-  shape the in-process `agentctl` tests produce validates against
-  them (`tests/test_conformance_schemas.py`). When `v1.0.0` lands,
-  these files are replaced by the published documents; the file names
-  and the loader (`src/coding_agent/conformance/schemas.py`) stay.
+- The JSON Schemas are the published documents of the pinned tag,
+  loaded from the installed package (`agent_operator_contract.documents`)
+  by `src/coding_agent/conformance/schemas.py`; no schema is copied into
+  this repository. Every reply shape the in-process `agentctl` tests
+  produce validates against them (`tests/test_conformance_schemas.py`).
 - `src/coding_agent/conformance/harness.py` implements the five
   harness API operations the issue names over the existing fake
   provider (`tests/support/scripted_model.py`) and fake GitHub
-  (`tests/support/fake_tracker.py`): make an issue eligible, hold an
+  (`tests/support/fake_step_tracker.py`): make an issue eligible, hold an
   Attempt at a phase, finish an Attempt with a given outcome, crash
   the process, stop the container.
 
@@ -43,7 +44,7 @@ daemon) runs them all. The in-repo tests never need Docker.
 ## Running it
 
 ```sh
-uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py
+uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py tests/test_conformance_pin.py
 ./conformance/producer-suite.sh --image coding-agent:base
 ./conformance/check-drift.sh
 ```

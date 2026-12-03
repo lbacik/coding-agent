@@ -32,7 +32,7 @@ skip() { echo "[SKIP] $1"; }
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 
 echo "=== schema gate (no Docker needed) ==="
-if uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py; then
+if uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py tests/test_conformance_pin.py; then
   pass "in-repo conformance suites are green"
 else
   fail "in-repo conformance suites failed"
