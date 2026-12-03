@@ -60,7 +60,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.selection import open_agent_pr_for_issue
-from coding_agent.ledger.protocols import ClaimLedger
+from coding_agent.ledger.protocols import AttemptLookup, ClaimLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
 
@@ -303,7 +303,7 @@ def pickup_exclusion_reason(
 def _pickup_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     readback: TrackedInput,

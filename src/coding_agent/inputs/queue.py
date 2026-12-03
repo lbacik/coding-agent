@@ -74,7 +74,7 @@ from coding_agent.inputs.resume import (
     newest_terminal_resume,
 )
 from coding_agent.inputs.selection import sort_inputs
-from coding_agent.ledger.protocols import ClaimLedger
+from coding_agent.ledger.protocols import AttemptLookup
 from coding_agent.runtime.ci_resume import CiResumeRecord
 from coding_agent.runtime.relay import RelayRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer
@@ -255,7 +255,7 @@ def _resolve_identity_mode(
 def iter_pickup_eligible(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     claim_config: ClaimConfig,
     pickup: PickupConfig,
     *,
@@ -325,7 +325,7 @@ def iter_pickup_eligible(
 def iter_relay_eligible(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     claim_config: ClaimConfig,
     relay: RelayConfig,
     *,
@@ -419,7 +419,7 @@ def iter_relay_eligible(
 def iter_resume_eligible(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     claim_config: ClaimConfig,
     resume: ResumeConfig,
     *,
@@ -498,7 +498,7 @@ def iter_resume_eligible(
 def iter_selection_eligible(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     config: ClaimConfig,
     *,
     identity_mode: IdentityMode,
@@ -575,7 +575,7 @@ def dedupe_queue_entries(
 def list_eligible_inputs(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     config: ClaimConfig,
     *,
     pickup: PickupConfig | None = None,

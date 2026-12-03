@@ -12,7 +12,11 @@ argument validation. ``identity``, ``status``, ``stop``, ``resume``,
 ``command`` and ``queue list`` are served by
 the in-process control listener over the operator Unix socket (adoption
 step 4, #248, #249); every other operation that needs an engine still
-answers ``agent_unreachable`` until its ticket lands.
+answers ``agent_unreachable`` until its ticket lands. ``--offline``
+serves a stopped Worker from the ledger copy without the engine (#257);
+``--probe`` answers a stopped Worker's ``queue list`` with the same
+shape, deriving the Workflow Configuration and Target Repository from
+the original command arguments after ``--`` (#800).
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ SUPPORTED_MAJORS: list[int] = [1]
 # Repository, so there is no pool operation. ``stop-after`` (#251) and
 # ``next-issue`` (#252) are both served by the control listener.
 # ``queue`` (#799) is served online by the control listener; the Offline
-# Read identity does not advertise it yet (the Probe follows separately).
+# Read identity advertises it too, so a consumer may probe it (#800).
 ADVERTISED_CAPABILITIES: frozenset[str] = frozenset(
     {"next-issue", "pool", "queue", "stop-after"}
 )
@@ -244,11 +248,24 @@ def _run(argv: list[str]) -> int:
         return EXIT_FOR_CODE["contract_mismatch"]
     rest = argv[2:]
 
-    # Global ``--offline`` immediately after the contract version.
+    # Global ``--probe`` or ``--offline`` immediately after the contract
+    # version; the two exclude each other (``usage``, since 1.3). Under
+    # ``--probe`` the first ``--`` where an option would stand ends the
+    # contract argv: everything after it is the Worker's original command
+    # arguments, never validated by the contract.
+    probe = False
     offline = False
-    if rest and rest[0] == "--offline":
+    if rest and rest[0] == "--probe":
+        probe = True
+        rest = rest[1:]
+    elif rest and rest[0] == "--offline":
         offline = True
         rest = rest[1:]
+    if (probe or offline) and rest and rest[0] in ("--probe", "--offline"):
+        _emit_error("usage", "--probe and --offline exclude each other")
+        return EXIT_FOR_CODE["usage"]
+    if probe:
+        return _run_probe(rest)
     if not rest:
         _emit_error("usage", "expected an operation")
         return EXIT_FOR_CODE["usage"]
@@ -299,6 +316,104 @@ def _run(argv: list[str]) -> int:
         return _run_errors_reset(rest[1:], offline)
     _emit_error("usage", f"unknown operation {op!r}")
     return EXIT_FOR_CODE["usage"]
+
+
+def _run_probe(tokens: list[str]) -> int:
+    """Serve ``--probe ... -- <original args>`` (contract 1.3 §3.4, §12.2).
+
+    Check order (§4.1 for the Probe): contract major (done in ``_run``),
+    then argv (``usage``), then mode (any operation but ``queue list``
+    answers ``unsupported`` with ``details.mode: "probe"``), then
+    capability, then ``--limit`` (``invalid_argument``), then state (a
+    live holder of the volume lock answers ``rejected`` with
+    ``details.reason: "instance_running"``), then the tracker read
+    (``unavailable``). A Probe never serves ``identity``.
+    """
+    from coding_agent.operator import probe as probe_module
+
+    try:
+        contract, original = probe_module.split_probe_argv(tokens)
+    except probe_module.MissingSeparator:
+        _emit_error("usage", "expected '--' before the original command arguments")
+        return EXIT_FOR_CODE["usage"]
+    if not original:
+        _emit_error("usage", "expected original command arguments after '--'")
+        return EXIT_FOR_CODE["usage"]
+    request_id = _request_id_of(contract)
+    if not contract or contract[0] != "queue":
+        _emit_error(
+            "unsupported",
+            "this operation is not available in probe mode",
+            request_id,
+            {"mode": "probe"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
+    # ``queue`` without ``list`` is malformed argv (``usage``), as online.
+    if len(contract) < 2 or contract[1] != "list":
+        _emit_error("usage", "expected 'queue list'")
+        return EXIT_FOR_CODE["usage"]
+    flags, usage = _parse_mutation_flags(contract[2:])
+    if usage is not None:
+        _emit_error("usage", usage)
+        return EXIT_FOR_CODE["usage"]
+    assert flags is not None
+    if any(key not in ("limit",) for key in flags):
+        _emit_error("usage", "unexpected argument for 'queue list'")
+        return EXIT_FOR_CODE["usage"]
+    if "queue" not in ADVERTISED_CAPABILITIES:
+        _emit_error(
+            "unsupported",
+            "this instance does not advertise queue",
+            None,
+            {"capability": "queue"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
+    limit = 100
+    if "limit" in flags:
+        raw = flags["limit"]
+        try:
+            limit = int(raw)
+        except ValueError:
+            _emit_error(
+                "invalid_argument", f"argument --limit: invalid value {raw!r}"
+            )
+            return EXIT_FOR_CODE["invalid_argument"]
+        if limit < 1 or limit > 100:
+            _emit_error(
+                "invalid_argument", f"argument --limit: invalid value {raw!r}"
+            )
+            return EXIT_FOR_CODE["invalid_argument"]
+    if _offline_is_running():
+        _emit_rejected_instance_running(request_id)
+        return EXIT_FOR_CODE["rejected"]
+    return _serve_probe_queue_list(limit, original)
+
+
+def _serve_probe_queue_list(limit: int, original_args: list[str]) -> int:
+    """Serve a Probe ``queue list`` read with no engine, lock or writes."""
+    from coding_agent.operator import probe as probe_module
+
+    try:
+        reply = probe_module.serve_probe_queue(limit, original_args)
+    except Exception:
+        _emit_error("internal", "internal error")
+        return EXIT_FOR_CODE["internal"]
+    if "queue" in reply:
+        result = reply["queue"]
+        if not _valid_queue_list(result):
+            _emit_error("internal", "internal error")
+            return EXIT_FOR_CODE["internal"]
+        _emit({"contract": CONTRACT_VERSION, "ok": True, "result": result})
+        return 0
+    if reply.get("error_code") == "unavailable":
+        reason = reply.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "tracker_unreachable"
+        message = _QUEUE_UNAVAILABLE_MESSAGES.get(reason, "the tracker could not be read")
+        _emit_error("unavailable", message, None, {"reason": reason})
+        return EXIT_FOR_CODE["unavailable"]
+    _emit_error("internal", "internal error")
+    return EXIT_FOR_CODE["internal"]
 
 
 def _run_attempts(tokens: list[str], offline: bool) -> int:

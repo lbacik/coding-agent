@@ -505,7 +505,8 @@ def test_queue_list_result_validates(
     assert validate_result("queue-list", reply["queue"]) == []
     assert upstream.validate_queue_list(reply["queue"]) == []
 
-    # Online identity advertises queue; the Offline Read identity does not yet.
+    # Online and Offline Read identities both advertise queue: a consumer
+    # may probe the stopped instance's ``queue list`` (#800).
 
     online_caps = reply is not None
     assert online_caps
@@ -513,4 +514,4 @@ def test_queue_list_result_validates(
     _, offline_identity = _run(["--contract", "1", "--offline", "identity"], capsys)
     assert offline_identity["ok"] is True
     assert validate_reply("identity", offline_identity) == []
-    assert "queue" not in offline_identity["result"]["capabilities"]
+    assert "queue" in offline_identity["result"]["capabilities"]

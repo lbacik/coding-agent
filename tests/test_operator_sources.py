@@ -108,12 +108,8 @@ def _scrub_identity(identity: dict[str, Any]) -> dict[str, Any]:
     scrubbed = copy.deepcopy(identity)
     scrubbed["mode"] = "*"
     scrubbed["process_started_at"] = "*"
-    # #799: the Offline Read identity does not advertise ``queue`` yet (the
-    # Probe follow-up adds it); the live identity does. Normalise so parity
-    # covers everything else.
-    capabilities = scrubbed.get("capabilities")
-    if isinstance(capabilities, list) and "queue" in capabilities:
-        scrubbed["capabilities"] = [cap for cap in capabilities if cap != "queue"]
+    # #800: the Offline Read identity advertises ``queue`` like the live
+    # identity, so parity covers capabilities as they are.
     return scrubbed
 
 
@@ -123,10 +119,7 @@ def _scrub_status(status: dict[str, Any]) -> dict[str, Any]:
     identity = dict(scrubbed.get("identity") or {})
     identity["mode"] = "*"
     identity["process_started_at"] = "*"
-    # #799: offline omits ``queue`` until the Probe follow-up.
-    capabilities = identity.get("capabilities")
-    if isinstance(capabilities, list) and "queue" in capabilities:
-        identity["capabilities"] = [cap for cap in capabilities if cap != "queue"]
+    # #800: offline advertises ``queue`` like the live identity.
     scrubbed["identity"] = identity
     instance = dict(scrubbed.get("instance") or {})
     instance["state"] = "*"

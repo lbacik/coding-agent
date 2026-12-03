@@ -55,7 +55,7 @@ from coding_agent.inputs.port import (
     LabeledEvent,
     TrackedInput,
 )
-from coding_agent.ledger.protocols import ClaimLedger
+from coding_agent.ledger.protocols import AttemptLookup, ClaimLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.ci_resume import CiResumeRecord, parse_ci_resume_block
 from coding_agent.workflow.effective import effective_ci_resume
@@ -331,7 +331,7 @@ def _resume_claim_reason(
 def _resume_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     claim_config: ClaimConfig,
     resume: ResumeConfig,
     readback: TrackedInput,

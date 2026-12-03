@@ -36,7 +36,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 PROBE_QUEUE_TIMEOUT_SECONDS = 20.0
 """Bound for one Probe ``queue list`` read: the §3.3 producer budget."""
@@ -200,17 +200,9 @@ class ProbeContext:
 
 def _tracker_error_reason(exc: BaseException) -> str:
     """The ``unavailable`` reason for a Probe tracker failure (as online)."""
-    from coding_agent.inputs.errors import CredentialFailure, RateLimitExhausted
     from coding_agent.inputs.queue import tracker_error_reason
 
-    try:
-        return tracker_error_reason(exc)
-    except Exception:
-        if isinstance(exc, CredentialFailure):
-            return "credentials_missing"
-        if isinstance(exc, RateLimitExhausted):
-            return "rate_limited"
-        return "tracker_unreachable"
+    return tracker_error_reason(exc)
 
 
 def load_probe_context(original_args: list[str]) -> ProbeContext:
@@ -320,18 +312,20 @@ def _resolve_probe_identity(token: str) -> Any:
     write-permission checks (e.g. push permission) are not required for
     a Probe. Raises :class:`ProbeUnavailable` with the mapped reason.
     """
-    from coding_agent.github.client import GitHubClient
     from coding_agent.identity.startup import resolve_identity
     from coding_agent.identity.token import TokenRejected, assert_fine_grained_token
     from coding_agent.inputs.errors import CredentialFailure, RateLimitExhausted
+    from coding_agent.inputs.github import make_probe_transport
 
     try:
         assert_fine_grained_token(token)
     except TokenRejected as exc:
         raise ProbeUnavailable("credentials_missing") from exc
-    client = GitHubClient(token)
+    # The adapter owns the concrete client: the Probe programs against
+    # its structural HTTP surface and never names the client type.
+    transport = make_probe_transport(token)
     try:
-        identity, _response = resolve_identity(client)
+        identity, _response = resolve_identity(transport)
     except TokenRejected as exc:
         raise ProbeUnavailable("credentials_missing") from exc
     except CredentialFailure as exc:
@@ -514,7 +508,7 @@ def enumerate_probe_queue(context: ProbeContext, *, limit: int) -> dict[str, Any
                         box["enumeration"] = list_eligible_inputs(
                             tracker,
                             tracker,
-                            cast(Any, ledger),
+                            ledger,
                             context.claim_config,
                             pickup=context.pickup,
                             relay=context.relay,
@@ -577,10 +571,10 @@ def enumerate_probe_queue(context: ProbeContext, *, limit: int) -> dict[str, Any
 
 
 __all__ = [
-    "MissingSeparator",
     "PROBE_QUEUE_LIMIT_DEFAULT",
     "PROBE_QUEUE_LIMIT_MAX",
     "PROBE_QUEUE_TIMEOUT_SECONDS",
+    "MissingSeparator",
     "ProbeConfigError",
     "ProbeContext",
     "ProbeOriginal",
