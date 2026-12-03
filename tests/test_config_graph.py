@@ -18,10 +18,22 @@ from coding_agent import cli
 from coding_agent.runtime.graph.workflow_graph import build_workflow_graph
 from coding_agent.workflow.configuration import load_workflow_configuration
 from coding_agent.workflow.mermaid import (
+    END_NODE_STYLES,
     escape_edge_label,
     render_workflow_routes_mermaid,
 )
 from coding_agent.workflow.schema import Workflow
+
+LANGGRAPH_NODE_COLORS = {
+    "default": "fill:#f2f0ff,stroke:#7c6fd6,color:#1f2328,line-height:1.2",
+    "first": "fill:#ffffff,stroke:#7c6fd6,color:#1f2328",
+    "last": "fill:#bfb6fc,stroke:#7c6fd6,color:#1f2328",
+}
+"""Expected ``classDef`` bodies for the ``--source langgraph`` view.
+
+Every light fill carries an explicit dark text colour so the nodes stay
+readable in both the light and dark Mermaid themes.
+"""
 
 BASE = """\
 version: 4
@@ -76,9 +88,9 @@ flowchart TD
   s_second -.->|"error / limit-exceeded"| end_failed
   s_second -->|"done"| end_completed
   end_completed([completed])
-  style end_completed fill:#d4edda,stroke:#28a745
+  style end_completed fill:#d4edda,stroke:#28a745,color:#1f2328
   end_failed([failed])
-  style end_failed fill:#f8d7da,stroke:#dc3545"""
+  style end_failed fill:#f8d7da,stroke:#dc3545,color:#1f2328"""
 
 RICH_BODY = """\
 workflows:
@@ -398,10 +410,22 @@ workflows:
 def test_langgraph_source_matches_draw_mermaid(
     tmp_path: Path, capsys: CaptureFixture[str]
 ) -> None:
+    from langchain_core.runnables.graph import NodeStyles
+
     capture = capsys
     path = _write(tmp_path / "workflows.yaml", RICH_BODY)
     workflow = _load_workflows(path)["pr-demo"]
-    expected = build_workflow_graph(workflow).get_graph().draw_mermaid().strip()
+    node_colors = NodeStyles(
+        default=LANGGRAPH_NODE_COLORS["default"],
+        first=LANGGRAPH_NODE_COLORS["first"],
+        last=LANGGRAPH_NODE_COLORS["last"],
+    )
+    expected = (
+        build_workflow_graph(workflow)
+        .get_graph()
+        .draw_mermaid(node_colors=node_colors)
+        .strip()
+    )
     assert cli.main(
         ["config", "graph", "--config", str(path), "--workflow", "pr-demo",
          "--source", "langgraph"]
@@ -415,6 +439,21 @@ def test_langgraph_source_matches_draw_mermaid(
         line for line in lines if line != "%% workflow: pr-demo"
     )
     assert without_comment == expected
+    assert (
+        f"\tclassDef default {LANGGRAPH_NODE_COLORS['default']}" in out
+    )
+    assert f"\tclassDef first {LANGGRAPH_NODE_COLORS['first']}" in out
+    assert f"\tclassDef last {LANGGRAPH_NODE_COLORS['last']}" in out
+
+
+def test_end_node_styles_carry_explicit_dark_text_colour() -> None:
+    assert END_NODE_STYLES == {
+        "completed": "fill:#d4edda,stroke:#28a745,color:#1f2328",
+        "blocked": "fill:#fff3cd,stroke:#d39e00,color:#1f2328",
+        "unfinished": "fill:#d1ecf1,stroke:#17a2b8,color:#1f2328",
+        "failed": "fill:#f8d7da,stroke:#dc3545,color:#1f2328",
+        "internal-failure": "fill:#f8d7da,stroke:#dc3545,color:#1f2328",
+    }
 
 
 def test_langgraph_ignores_hide_defaults(
@@ -445,6 +484,8 @@ def test_markdown_wraps_each_chart_in_a_fence(
 def test_langgraph_plain_output_keeps_frontmatter_first(
     tmp_path: Path, capsys: CaptureFixture[str]
 ) -> None:
+    from langchain_core.runnables.graph import NodeStyles
+
     capture = capsys
     path = _write(tmp_path / "workflows.yaml", GOLDEN_BODY)
     assert cli.main(
@@ -457,8 +498,17 @@ def test_langgraph_plain_output_keeps_frontmatter_first(
     closing = lines.index("---", 1)
     assert lines[closing + 1] == "%% workflow: demo"
     workflow = _load_workflows(path)["demo"]
+    node_colors = NodeStyles(
+        default=LANGGRAPH_NODE_COLORS["default"],
+        first=LANGGRAPH_NODE_COLORS["first"],
+        last=LANGGRAPH_NODE_COLORS["last"],
+    )
     expected = (
-        build_workflow_graph(workflow).get_graph().draw_mermaid().strip().splitlines()
+        build_workflow_graph(workflow)
+        .get_graph()
+        .draw_mermaid(node_colors=node_colors)
+        .strip()
+        .splitlines()
     )
     without_comment = [line for line in lines if line != "%% workflow: demo"]
     assert without_comment == expected

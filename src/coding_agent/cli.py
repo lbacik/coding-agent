@@ -1000,9 +1000,20 @@ def run_config_graph_command(
     for wid in selected:
         workflow = cfg.workflows[wid]
         if source == "langgraph":
+            from langchain_core.runnables.graph import NodeStyles
+
             from coding_agent.runtime.graph.workflow_graph import build_workflow_graph
 
-            chart = build_workflow_graph(workflow).get_graph().draw_mermaid()
+            node_colors = NodeStyles(
+                default="fill:#f2f0ff,stroke:#7c6fd6,color:#1f2328,line-height:1.2",
+                first="fill:#ffffff,stroke:#7c6fd6,color:#1f2328",
+                last="fill:#bfb6fc,stroke:#7c6fd6,color:#1f2328",
+            )
+            chart = (
+                build_workflow_graph(workflow)
+                .get_graph()
+                .draw_mermaid(node_colors=node_colors)
+            )
         else:
             from coding_agent.workflow.mermaid import render_workflow_routes_mermaid
 
