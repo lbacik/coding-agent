@@ -1,6 +1,6 @@
 """The ``agentctl`` contract CLI: one JSON envelope on stdout, distinct exit codes.
 
-Contract: agent-operator-contract major 1 at ``06ee46c``
+Contract: agent-operator-contract major 1 at ``v1.3.0``
 (``docs/spec.md`` §4, §4.1, §5, §6), ``examples/agentctl/`` fixtures at
 that revision as reference shapes. There is no legacy grammar: without
 ``--contract`` as the first argument the call answers ``usage``.
@@ -8,7 +8,8 @@ that revision as reference shapes. There is no legacy grammar: without
 One module owns the envelope, the error codes, the exit codes and the
 fixed check order of §4.1 (contract → grammar → capability → values →
 repository → idempotency → state). Capability gating comes before
-argument validation. ``identity``, ``status``, ``stop``, ``resume`` and ``command`` are served by
+argument validation. ``identity``, ``status``, ``stop``, ``resume``,
+``command`` and ``queue list`` are served by
 the in-process control listener over the operator Unix socket (adoption
 step 4, #248, #249); every other operation that needs an engine still
 answers ``agent_unreachable`` until its ticket lands.
@@ -27,7 +28,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from coding_agent.operator import sources as _sources
 
 CONTRACT_MAJOR: int = 1
-CONTRACT_MINOR: int = 2
+CONTRACT_MINOR: int = 3
 CONTRACT_VERSION: str = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"
 SUPPORTED_MAJORS: list[int] = [1]
 
@@ -36,7 +37,11 @@ SUPPORTED_MAJORS: list[int] = [1]
 # Claims with other Managed Instances of the same Backend on its Target
 # Repository, so there is no pool operation. ``stop-after`` (#251) and
 # ``next-issue`` (#252) are both served by the control listener.
-ADVERTISED_CAPABILITIES: frozenset[str] = frozenset({"next-issue", "pool", "stop-after"})
+# ``queue`` (#799) is served online by the control listener; the Offline
+# Read identity does not advertise it yet (the Probe follows separately).
+ADVERTISED_CAPABILITIES: frozenset[str] = frozenset(
+    {"next-issue", "pool", "queue", "stop-after"}
+)
 
 STOP_AFTER_MIN = 1
 STOP_AFTER_MAX = 999
@@ -52,6 +57,7 @@ ErrorCode = Literal[
     "not_found",
     "agent_unreachable",
     "internal",
+    "unavailable",
 ]
 
 EXIT_FOR_CODE: dict[ErrorCode, int] = {
@@ -65,6 +71,7 @@ EXIT_FOR_CODE: dict[ErrorCode, int] = {
     "not_found": 5,
     "agent_unreachable": 6,
     "internal": 7,
+    "unavailable": 8,
 }
 
 RETRYABLE_FOR_CODE: dict[ErrorCode, bool] = {
@@ -78,6 +85,7 @@ RETRYABLE_FOR_CODE: dict[ErrorCode, bool] = {
     "not_found": False,
     "agent_unreachable": True,
     "internal": True,
+    "unavailable": True,
 }
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -281,6 +289,8 @@ def _run(argv: list[str]) -> int:
         return _run_resume(rest[1:], offline)
     if op == "next":
         return _run_next(rest[1:], offline)
+    if op == "queue":
+        return _run_queue(rest[1:], offline)
     if op == "handoff":
         return _run_handoff(rest[1:], offline)
     if op == "recovery":
@@ -561,6 +571,57 @@ def _run_next(tokens: list[str], offline: bool) -> int:
         )
         return EXIT_FOR_CODE["unsupported"]
     return _serve_next(request_id, expect_repo, issue_number)
+
+
+def _run_queue(tokens: list[str], offline: bool) -> int:
+    """Serve ``queue list [--limit N]``: the Queue Count read (§7.7, since 1.3).
+
+    Check order (§4.1 for reads): argv grammar (``usage``) first, then the
+    capability gate — or ``--offline`` (``unsupported``) — then the
+    ``--limit`` value (``invalid_argument``), and only then the tracker
+    read (``unavailable``). ``--limit`` caps ``items`` only, never
+    ``count``; ``status`` keeps its no-network rule and ``queue list
+    --offline`` answers ``unsupported`` without touching the tracker.
+    """
+    if len(tokens) < 1 or tokens[0] != "list":
+        _emit_error("usage", "expected 'queue list'")
+        return EXIT_FOR_CODE["usage"]
+    flags, usage = _parse_mutation_flags(tokens[1:])
+    if usage is not None:
+        _emit_error("usage", usage)
+        return EXIT_FOR_CODE["usage"]
+    assert flags is not None
+    if any(key not in ("limit",) for key in flags):
+        _emit_error("usage", "unexpected argument for 'queue list'")
+        return EXIT_FOR_CODE["usage"]
+    if offline:
+        _emit_error(
+            "unsupported",
+            "operation 'queue-list' is not available offline",
+            None,
+            {"mode": "offline"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
+    if "queue" not in ADVERTISED_CAPABILITIES:
+        _emit_error(
+            "unsupported",
+            "this instance does not advertise queue",
+            None,
+            {"capability": "queue"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
+    limit = 100
+    if "limit" in flags:
+        raw = flags["limit"]
+        try:
+            limit = int(raw)
+        except ValueError:
+            _emit_error("invalid_argument", f"argument --limit: invalid value {raw!r}")
+            return EXIT_FOR_CODE["invalid_argument"]
+        if limit < 1 or limit > 100:
+            _emit_error("invalid_argument", f"argument --limit: invalid value {raw!r}")
+            return EXIT_FOR_CODE["invalid_argument"]
+    return _serve_queue_list(limit)
 
 
 def _run_handoff(tokens: list[str], offline: bool = False) -> int:
@@ -995,6 +1056,111 @@ def _serve_status(source: _sources.ReadSource) -> int:
         return EXIT_FOR_CODE["internal"]
     _emit({"contract": CONTRACT_VERSION, "ok": True, "result": result})
     return 0
+
+
+_QUEUE_UNAVAILABLE_MESSAGES: dict[str, str] = {
+    "tracker_unreachable": "the tracker did not answer",
+    "credentials_missing": "the producer has no credentials to read the tracker",
+    "rate_limited": "the tracker refused the read for its rate limit",
+}
+"""The ``unavailable`` message per ``details.reason`` (§4, since 1.3)."""
+
+
+def _valid_queue_list(result: object) -> bool:
+    """Whether the engine's ``queue`` payload has the QueueList shape (§7.7)."""
+    if not isinstance(result, dict):
+        return False
+    items = result.get("items")
+    count = result.get("count")
+    complete = result.get("complete")
+    observed_at = result.get("observed_at")
+    if not isinstance(items, list) or len(items) > 100:
+        return False
+    for entry in items:
+        if not isinstance(entry, dict):
+            return False
+        repository = entry.get("repository")
+        kind = entry.get("kind")
+        number = entry.get("number")
+        lane = entry.get("lane")
+        if not isinstance(repository, str) or "/" not in repository:
+            return False
+        if kind not in ("issue", "pull_request"):
+            return False
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            return False
+        if not isinstance(lane, str) or not lane:
+            return False
+    if not isinstance(count, dict):
+        return False
+    value = count.get("value")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or count.get("unit") != "count"
+        or count.get("basis") != "measured"
+    ):
+        return False
+    return isinstance(complete, bool) and isinstance(observed_at, str)
+
+
+def _serve_queue_list(limit: int) -> int:
+    """Serve ``queue list`` through the running Worker (§7.7, since 1.3).
+
+    Exit 0 carries the QueueList (``items`` capped by ``limit``, ``count``
+    every Eligible Input, ``complete``, ``observed_at``); the engine's
+    ``unavailable`` (with its ``details.reason``) exits 8 and is
+    retryable, ``unsupported`` exits 3, ``internal`` exits 7. A zero
+    ``count`` is never an answer for an unknown Queue Count: the engine
+    answers ``unavailable`` instead.
+    """
+    try:
+        reply = _query_engine({"op": "queue", "limit": limit})
+    except _EngineUnreachable:
+        _emit_error("agent_unreachable", "cannot reach the agent process")
+        return EXIT_FOR_CODE["agent_unreachable"]
+    except _EngineMalformed:
+        _emit_error("internal", "internal error")
+        return EXIT_FOR_CODE["internal"]
+    if "queue" in reply:
+        result = reply["queue"]
+        if not _valid_queue_list(result):
+            _emit_error("internal", "internal error")
+            return EXIT_FOR_CODE["internal"]
+        _emit({"contract": CONTRACT_VERSION, "ok": True, "result": result})
+        return 0
+    code = reply.get("error_code")
+    if code == "unsupported":
+        details = reply.get("details")
+        contracted: dict[str, object] = (
+            dict(details) if isinstance(details, dict) else {}
+        )
+        if contracted.get("capability") == "queue":
+            _emit_error(
+                "unsupported",
+                "this instance does not advertise queue",
+                None,
+                {"capability": "queue"},
+            )
+            return EXIT_FOR_CODE["unsupported"]
+        _emit_error("unsupported", "operation is not available", None, contracted or None)
+        return EXIT_FOR_CODE["unsupported"]
+    if code == "unavailable":
+        reason = reply.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "tracker_unreachable"
+        message = _QUEUE_UNAVAILABLE_MESSAGES.get(reason, "the tracker could not be read")
+        _emit_error("unavailable", message, None, {"reason": reason})
+        return EXIT_FOR_CODE["unavailable"]
+    if code == "invalid_argument":
+        _emit_error("invalid_argument", "argument --limit: invalid value")
+        return EXIT_FOR_CODE["invalid_argument"]
+    if code == "internal":
+        _emit_error("internal", "internal error")
+        return EXIT_FOR_CODE["internal"]
+    _emit_error("internal", "internal error")
+    return EXIT_FOR_CODE["internal"]
 
 
 def _serve_command_offline(request_id: str) -> int:

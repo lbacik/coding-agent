@@ -33,6 +33,7 @@ import os
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,7 +44,10 @@ from coding_agent.operator.live import LiveView
 if TYPE_CHECKING:
     from coding_agent.inputs.authorisation import IdentityMode
     from coding_agent.inputs.claim import ClaimConfig
+    from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.port import CodeHostPort
+    from coding_agent.inputs.relay import RelayConfig
+    from coding_agent.inputs.resume import ResumeConfig
     from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import snapshots as _snapshots
 from coding_agent.operator.contract import utc_now_z
@@ -271,6 +275,31 @@ def _serve_mutation(
         return {"error_code": "internal", "stored": False}
     finally:
         connection.close()
+
+
+_QUEUE_READ_TIMEOUT_SECONDS = 20.0
+"""Bound for one ``queue list`` read: the §3.3 producer budget (#799).
+
+The enumeration runs on a daemon thread with its own tracker instance —
+never the Worker thread's — and the read answers with what was seen
+(``complete: false``) where it exceeds this budget.
+"""
+
+
+_QUEUE_LIMIT_DEFAULT = 100
+"""The ``queue list --limit`` items default (§6.1, since 1.3)."""
+
+
+_QUEUE_LIMIT_MAX = 100
+"""The largest ``queue list --limit`` and so the most ``items`` (§6.1)."""
+
+
+_UNAVAILABLE_MESSAGES: dict[str, str] = {
+    "tracker_unreachable": "the tracker did not answer",
+    "credentials_missing": "the producer has no credentials to read the tracker",
+    "rate_limited": "the tracker refused the read for its rate limit",
+}
+"""The ``unavailable`` message per ``details.reason`` (§4, since 1.3)."""
 
 
 _NEXT_ELIGIBILITY_TIMEOUT_SECONDS = 5.0
@@ -532,6 +561,135 @@ def _serve_command_lookup(
         connection.close()
 
 
+def _serve_queue_list(
+    *,
+    ledger_path: Path,
+    request: dict[str, Any],
+    claim_config: ClaimConfig | None = None,
+    pickup: PickupConfig | None = None,
+    relay: RelayConfig | None = None,
+    resume: ResumeConfig | None = None,
+    tracker_factory: Callable[[], CodeHostPort] | None = None,
+    ledger: RunLedger | None = None,
+    identity_mode: IdentityMode | None = None,
+    queue_timeout_seconds: float = _QUEUE_READ_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Answer ``queue list``: the Queue Count and the items behind it (#799).
+
+    A read-only enumeration over the issue-tracker and code-host ports,
+    lane by lane in Claim order, shared with the Claim path: ``queue
+    list``'s first item is what the sweep would claim. The read runs on a
+    daemon thread with its own tracker instance from
+    ``tracker_factory`` (never the Worker's), with no engine lock, no
+    ledger write and no Claim. ``limit`` caps ``items`` only, never
+    ``count``. A tracker that cannot be read answers ``unavailable``
+    with its reason, never a zero count. Where the read exceeds its
+    budget it answers what was seen with ``complete: false`` and a lower
+    bound count. ``None`` where the request line itself is malformed.
+    """
+    from coding_agent.inputs.queue import (
+        QueueProgress,
+        TrackerUnavailable,
+        dedupe_queue_entries,
+        list_eligible_inputs,
+    )
+
+    if (
+        claim_config is None
+        or tracker_factory is None
+        or ledger is None
+        or identity_mode is None
+    ):
+        return {"error_code": "unsupported", "details": {"capability": "queue"}}
+    raw_limit = request.get("limit", _QUEUE_LIMIT_DEFAULT)
+    if (
+        isinstance(raw_limit, bool)
+        or not isinstance(raw_limit, int)
+        or raw_limit < 1
+        or raw_limit > _QUEUE_LIMIT_MAX
+    ):
+        return {"error_code": "invalid_argument"}
+    limit = raw_limit
+    from coding_agent.operator import commands as operator_commands
+
+    try:
+        connection = operator_commands.open_ledger_connection(
+            ledger_path, timeout_seconds=2.0
+        )
+    except sqlite3.Error:
+        return {"error_code": "internal"}
+    try:
+        try:
+            target_repository = operator_commands.read_target_repository(connection)
+        except sqlite3.Error:
+            return {"error_code": "internal"}
+    finally:
+        connection.close()
+    if not target_repository:
+        return {"error_code": "internal"}
+    progress = QueueProgress()
+    deadline = time.monotonic() + queue_timeout_seconds
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            tracker = tracker_factory()
+            box["enumeration"] = list_eligible_inputs(
+                tracker,
+                tracker,
+                ledger,
+                claim_config,
+                pickup=pickup,
+                relay=relay,
+                resume=resume,
+                identity_mode=identity_mode,
+                deadline=deadline,
+                progress=progress,
+            )
+        except TrackerUnavailable as exc:
+            box["unavailable"] = exc.reason
+        except Exception as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=_run, name="queue-list", daemon=True)
+    worker.start()
+    worker.join(queue_timeout_seconds)
+    if "unavailable" in box:
+        reason = box["unavailable"]
+        if not isinstance(reason, str) or not reason:
+            reason = "tracker_unreachable"
+        return {"error_code": "unavailable", "reason": reason}
+    if "error" in box:
+        return {"error_code": "internal"}
+    if worker.is_alive():
+        progress.note_incomplete("the producer budget ran out")
+    published, whole, progress_reason = progress.snapshot()
+    entries = dedupe_queue_entries(published)
+    count: dict[str, Any] = {
+        "value": len(entries),
+        "unit": "count",
+        "basis": "measured",
+    }
+    if not whole and progress_reason is not None:
+        count["reason"] = progress_reason
+    return {
+        "queue": {
+            "items": [
+                {
+                    "repository": target_repository,
+                    "kind": entry.kind,
+                    "number": entry.number,
+                    "lane": entry.lane,
+                }
+                for entry in entries[:limit]
+            ],
+            "count": count,
+            "complete": whole,
+            "observed_at": utc_now_z(),
+        }
+    }
+
+
 def _handle_one(
     raw: bytes,
     *,
@@ -544,6 +702,10 @@ def _handle_one(
     identity_mode: IdentityMode | None = None,
     eligibility_timeout_seconds: float = _NEXT_ELIGIBILITY_TIMEOUT_SECONDS,
     input_type: str = "issue",
+    pickup: PickupConfig | None = None,
+    relay: RelayConfig | None = None,
+    resume: ResumeConfig | None = None,
+    queue_timeout_seconds: float = _QUEUE_READ_TIMEOUT_SECONDS,
 ) -> dict[str, Any] | None:
     """Answer one request line; ``None`` where the line itself is malformed."""
     try:
@@ -586,6 +748,19 @@ def _handle_one(
         )
     if op == "command":
         return _serve_command_lookup(ledger_path=ledger_path, request=request)
+    if op == "queue":
+        return _serve_queue_list(
+            ledger_path=ledger_path,
+            request=request,
+            claim_config=claim_config,
+            pickup=pickup,
+            relay=relay,
+            resume=resume,
+            tracker_factory=tracker_factory,
+            ledger=ledger,
+            identity_mode=identity_mode,
+            queue_timeout_seconds=queue_timeout_seconds,
+        )
     return None
 
 
@@ -644,6 +819,19 @@ class OperatorListener:
             else None
         )
         self._eligibility_timeout_seconds = eligibility_timeout_seconds
+        self._queue_timeout_seconds = _QUEUE_READ_TIMEOUT_SECONDS
+        self._queue_source: (
+            tuple[
+                ClaimConfig,
+                PickupConfig | None,
+                RelayConfig | None,
+                ResumeConfig | None,
+                Callable[[], CodeHostPort],
+                RunLedger,
+                IdentityMode,
+            ]
+            | None
+        ) = None
         self._stop = threading.Event()
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -670,6 +858,34 @@ class OperatorListener:
         """
         self._next_issue_source = (
             claim_config,
+            tracker_factory,
+            ledger,
+            identity_mode,
+        )
+
+    def configure_queue(
+        self,
+        claim_config: ClaimConfig,
+        tracker_factory: Callable[[], CodeHostPort],
+        ledger: RunLedger,
+        identity_mode: IdentityMode,
+        pickup: PickupConfig | None = None,
+        relay: RelayConfig | None = None,
+        resume: ResumeConfig | None = None,
+    ) -> None:
+        """Provide the Queue Read source once startup knows the Workflow.
+
+        The factory builds a fresh tracker per read — never the Worker's
+        instance — and the lane configs select which lanes the read
+        enumerates. One atomic attribute store publishes the whole tuple,
+        so connections served mid-startup see either the full source or
+        no source (and answer ``unsupported`` for the capability).
+        """
+        self._queue_source = (
+            claim_config,
+            pickup,
+            relay,
+            resume,
             tracker_factory,
             ledger,
             identity_mode,
@@ -791,17 +1007,42 @@ class OperatorListener:
             if not line:
                 return
             source = self._next_issue_source
+            queue_source = self._queue_source
+            # The queue read carries its own source and falls back to it
+            # for the shared parameters where the priority source is not
+            # configured yet; the lane configs always come from the queue
+            # source.
             answer = _handle_one(
                 line,
                 ledger_path=self._ledger_path,
                 live=self._live,
                 registry=self._registry,
-                claim_config=source[0] if source is not None else None,
-                tracker_factory=source[1] if source is not None else None,
-                ledger=source[2] if source is not None else None,
-                identity_mode=source[3] if source is not None else None,
+                claim_config=(
+                    source[0]
+                    if source is not None
+                    else (queue_source[0] if queue_source is not None else None)
+                ),
+                tracker_factory=(
+                    source[1]
+                    if source is not None
+                    else (queue_source[4] if queue_source is not None else None)
+                ),
+                ledger=(
+                    source[2]
+                    if source is not None
+                    else (queue_source[5] if queue_source is not None else None)
+                ),
+                identity_mode=(
+                    source[3]
+                    if source is not None
+                    else (queue_source[6] if queue_source is not None else None)
+                ),
                 eligibility_timeout_seconds=self._eligibility_timeout_seconds,
                 input_type=self._input_type,
+                pickup=queue_source[1] if queue_source is not None else None,
+                relay=queue_source[2] if queue_source is not None else None,
+                resume=queue_source[3] if queue_source is not None else None,
+                queue_timeout_seconds=self._queue_timeout_seconds,
             )
             if answer is None:
                 # Malformed op: still answer with JSON so the client can

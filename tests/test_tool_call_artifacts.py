@@ -622,14 +622,14 @@ def test_concurrent_subagent_writers_stay_consistent(tmp_path: Path) -> None:
         assert isinstance(json.loads(line), dict)
 
 
-def test_producer_advertises_contract_1_2() -> None:
-    """Every advertised version moved to contract minor 1.2."""
+def test_producer_advertises_contract_1_3() -> None:
+    """Every advertised version moved to contract minor 1.3."""
     assert operator_contract.CONTRACT_MAJOR == 1
-    assert operator_contract.CONTRACT_MINOR == 2
-    assert operator_contract.CONTRACT_VERSION == "1.2"
-    assert agentctl.CONTRACT_VERSION == "1.2"
-    assert CONTRACT_VERSION == "1.2"
-    assert CONTRACT_PIN == "v1.2.0"
+    assert operator_contract.CONTRACT_MINOR == 3
+    assert operator_contract.CONTRACT_VERSION == "1.3"
+    assert agentctl.CONTRACT_VERSION == "1.3"
+    assert CONTRACT_VERSION == "1.3"
+    assert CONTRACT_PIN == "v1.3.0"
     kinds: tuple[str, ...] = ("tool_call", "tool_result", "model_output")
     for kind in kinds:
         assert kind in get_args(archive_mod.ManifestKind)
@@ -691,7 +691,7 @@ def test_show_attempt_lists_artifacts_live_and_sealed(tmp_path: Path) -> None:
         document = attempt_archives.export_manifest_document(
             attempt=sealed["attempt"], files=sealed["manifest"]
         )
-        assert document["contract"] == "1.2"
+        assert document["contract"] == "1.3"
         assert contract_documents.validate_export_manifest(document) == []
     finally:
         store.close()

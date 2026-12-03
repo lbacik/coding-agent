@@ -1,6 +1,6 @@
 """Producer conformance: every ``agentctl`` reply validates (issue #359).
 
-Contract: ``agent-operator-contract`` pinned at tag ``v1.2.0``. Schemas
+Contract: ``agent-operator-contract`` pinned at tag ``v1.3.0``. Schemas
 load from the installed package (no copied schemas); validation uses a
 full Draft 2020-12 validator. Each test takes one reply shape the
 in-process ``agentctl`` tests produce — success results and every error
@@ -181,7 +181,7 @@ def _valid_identity_envelope() -> dict[str, Any]:
             "repository": "example-owner/example-repo",
             "mode": "online",
             "process_started_at": "2026-11-07T00:00:00Z",
-            "capabilities": ["next-issue", "pool", "stop-after"],
+            "capabilities": ["next-issue", "pool", "queue", "stop-after"],
         },
     }
 
@@ -236,7 +236,7 @@ def test_status_states_and_attempts_pages_validate(
         problems = validate_result("status", status)
         assert problems == [], f"{where}: {problems}"
         _assert_no_plus_offset(status)
-        assert status["identity"]["contract"] == {"major": 1, "minor": 2}
+        assert status["identity"]["contract"] == {"major": 1, "minor": 3}
         return status
 
     # Idle with nothing pending.
@@ -428,3 +428,89 @@ def test_status_states_and_attempts_pages_validate(
     code, missing = _run(["--contract", "1", "attempts", "show", "#9/9"], capsys)
     assert code == 5
     assert validate_envelope(missing) == []
+
+
+def test_queue_list_result_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A listener QueueList validates as ``queue-list`` plus documents checks."""
+    from datetime import datetime
+
+    from agent_operator_contract import documents as upstream
+    from support.fake_step_tracker import FakeStepTracker
+
+    from coding_agent.inputs.claim import ClaimConfig
+    from coding_agent.inputs.port import LabeledEvent, TrackedInput
+    from coding_agent.operator import listener as operator_listener
+    from coding_agent.operator.live import LiveView
+    from coding_agent.operator.store import OperatorStore
+
+    ledger_path = tmp_path / "run-ledger.sqlite3"
+    store = OperatorStore(ledger_path)
+    started = datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
+    store.write_instance_metadata(
+        target_repository="example-owner/example-repo", process_started_at=started
+    )
+    tracker = FakeStepTracker(agent_login="coding-agent", agent_id=999)
+    label = "agent:implement"
+    for number, created in ((40, "2026-10-01T00:00:00Z"), (41, "2026-10-02T00:00:00Z")):
+        tracker.inputs[number] = TrackedInput(
+            number=number,
+            input_type="issue",
+            title="Add a greeting",
+            body="body",
+            is_open=True,
+            labels=(label,),
+            assignees=(),
+            created_at=created,
+            author_login="human",
+            author_id=7,
+        )
+        tracker.labeled_events[(number, label)] = LabeledEvent(
+            label=label,
+            actor_login="human",
+            actor_id=7,
+            actor_type="User",
+            created_at=created,
+        )
+    live = LiveView(process_started_at=started)
+    live.set_ready()
+    try:
+        from coding_agent.ledger.store import RunLedger
+
+        ledger = RunLedger(ledger_path)
+        try:
+            reply = operator_listener._handle_one(
+                (json.dumps({"op": "queue"}) + "\n").encode(),
+                ledger_path=ledger_path,
+                live=live,
+                claim_config=ClaimConfig(
+                    workflow_id="implement",
+                    input_type="issue",
+                    selection_label=label,
+                    base_branch="main",
+                    agent_login="coding-agent",
+                    agent_id=999,
+                    effective_configuration={"workflow": "implement"},
+                ),
+                tracker_factory=lambda: tracker,
+                ledger=ledger,
+                identity_mode="dedicated",
+            )
+        finally:
+            ledger.close()
+    finally:
+        store.close()
+    assert reply is not None and "queue" in reply
+    assert validate_result("queue-list", reply["queue"]) == []
+    assert upstream.validate_queue_list(reply["queue"]) == []
+
+    # Online identity advertises queue; the Offline Read identity does not yet.
+
+    online_caps = reply is not None
+    assert online_caps
+    monkeypatch.setenv(STATE_DIR_ENV_VAR, str(tmp_path))
+    _, offline_identity = _run(["--contract", "1", "--offline", "identity"], capsys)
+    assert offline_identity["ok"] is True
+    assert validate_reply("identity", offline_identity) == []
+    assert "queue" not in offline_identity["result"]["capabilities"]

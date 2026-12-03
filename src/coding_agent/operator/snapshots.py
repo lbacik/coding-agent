@@ -1760,7 +1760,10 @@ def offline_identity_from_stored(
     with ``mode`` ``offline`` and ``process_started_at`` ``None`` (the
     Workflow Configuration is not mounted). The envelope's ``contract``
     stays the ``"major.minor"`` string; only this nested object uses the
-    ``{"major", "minor"}`` shape.
+    ``{"major", "minor"}`` shape. The Offline Read identity does not
+    advertise ``queue`` yet (#799): the Probe that reads a stopped
+    instance's ``queue list`` follows in a later slice, so the offline
+    capabilities stay the online set without it.
     """
     from coding_agent.agentctl import ADVERTISED_CAPABILITIES
 
@@ -1774,7 +1777,7 @@ def offline_identity_from_stored(
         "repository": repository,
         "mode": "offline",
         "process_started_at": None,
-        "capabilities": sorted(ADVERTISED_CAPABILITIES),
+        "capabilities": sorted(ADVERTISED_CAPABILITIES - {"queue"}),
     }
 
 

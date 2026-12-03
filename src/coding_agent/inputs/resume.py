@@ -339,6 +339,7 @@ def _resume_guard_reason(
     *,
     agent_id: int | None,
     exclude_comment_id: int | None = None,
+    open_pull_requests: Sequence[TrackedInput] | None = None,
 ) -> str | None:
     """The Resume-lane guard reason for ``readback``, read fresh (§23, ADR 0043)."""
     comments = inputs.list_comments(readback.number, readback.input_type)
@@ -568,47 +569,23 @@ def sweep_resume(
         return None
     if claim_config.input_type != "pull-request":
         return None
-    claim_agent_id = (
-        resume.agent_id if resume.agent_id is not None else inputs.agent_id
-    )
+    from coding_agent.inputs.queue import iter_resume_eligible
+
     priority_issue, priority_request_id = priority_issue_and_request(priority)
     try:
-        candidates = inputs.list_pull_request_candidates(resume.resume_label)
-    except Exception:
-        return None
-    for candidate in sorted(candidates, key=_sort_key):
-        comments = inputs.list_comments(candidate.number, candidate.input_type)
-        found = newest_terminal_resume(
-            comments,
-            agent_id=claim_agent_id,
-            workflow_id=resume.workflow_id,
-            resume_label=resume.resume_label,
-            pull_number=candidate.number,
-            format_marker=inputs.format_marker,
-        )
-        record = found[0] if found is not None else None
-        guard = _resume_guard_reason(
+        eligible = iter_resume_eligible(
             inputs,
             code_host,
             ledger,
             claim_config,
             resume,
-            candidate,
-            record,
-            agent_id=claim_agent_id,
+            identity_mode=identity_mode,
+            on_ineligible=diagnose,
         )
-        if guard is not None:
-            # Unsettled CI is not yet eligible: left untouched with no
-            # write; the poll records a diagnostic event (§23 decision 6).
-            if diagnose is not None and guard in (
-                "resume-replaced",
-                "resume-undeclared",
-                "resume-exhausted",
-            ):
-                diagnose(candidate.number, guard)
-            continue
-        if found is None:
-            continue
+    except Exception:
+        # The sweep skips a listing failure with no Claim and no write.
+        return None
+    for candidate, record, source_comment in eligible:
         claimed = attempt_resume_claim(
             inputs,
             code_host,
@@ -617,8 +594,8 @@ def sweep_resume(
             resume,
             candidate,
             identity_mode=identity_mode,
-            record=found[0],
-            source_comment=found[1],
+            record=record,
+            source_comment=source_comment,
             known_branches=known_branches,
             known_markers=known_markers,
             merge_base_resolver=merge_base_resolver,
@@ -631,3 +608,4 @@ def sweep_resume(
         if claimed is None:
             return None
     return None
+

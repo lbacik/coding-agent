@@ -426,6 +426,7 @@ def _guard_reason(
     candidate: TrackedInput,
     *,
     identity_mode: IdentityMode,
+    open_pull_requests: Sequence[TrackedInput] | None = None,
 ) -> str | None:
     """The reason ``candidate`` is excluded, or ``None`` where selectable.
 
@@ -459,7 +460,9 @@ def _guard_reason(
     if config.input_type == "issue" and config.skip_open_agent_pr:
         agent_pr_open = (
             open_agent_pr_for_issue(
-                code_host.list_open_pull_requests(),
+                open_pull_requests
+                if open_pull_requests is not None
+                else code_host.list_open_pull_requests(),
                 candidate.number,
                 workflow_id=config.workflow_id,
                 agent_login=config.agent_login,
@@ -1414,13 +1417,17 @@ def sweep_and_claim(
                         for other in ordered
                         if other.number != priority_issue
                     ]
-    for candidate in ordered:
-        if (
-            _guard_reason(
-                inputs, code_host, ledger, config, candidate, identity_mode=identity_mode
-            )
-            is not None
-        ):
+    from coding_agent.inputs.queue import iter_selection_eligible
+
+    eligible = iter_selection_eligible(
+        inputs,
+        code_host,
+        ledger,
+        config,
+        identity_mode=identity_mode,
+    )
+    for candidate in eligible:
+        if priority_issue is not None and candidate.number == priority_issue:
             continue
         claimed = attempt_claim(
             inputs,

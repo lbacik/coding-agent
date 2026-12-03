@@ -1,6 +1,6 @@
 """Conformance validation against the published operator contract (issue #359).
 
-Contract: ``agent-operator-contract`` pinned at tag ``v1.2.0`` (see
+Contract: ``agent-operator-contract`` pinned at tag ``v1.3.0`` (see
 ``contract-pin.txt`` and the ``agent-operator-contract`` dev dependency in
 ``pyproject.toml``). The upstream schema documents are the source of
 truth; this module loads them from the installed package
@@ -26,6 +26,7 @@ _OPERATIONS_TO_SCHEMA: dict[str, str] = {
     "next-issue": "mutation-result",
     "attempts-list": "attempts-list",
     "attempts-show": "attempts-show",
+    "queue-list": "queue-list",
     "envelope": "envelope",
 }
 """Agentctl operation name to upstream schema document name."""

@@ -37,7 +37,7 @@ def test_without_contract_answers_usage(capsys: pytest.CaptureFixture[str]) -> N
         code, out = run_call(list(argv), capsys)
         assert code == 2
         envelope = parse_envelope(out)
-        assert envelope["contract"] == "1.2"
+        assert envelope["contract"] == "1.3"
         assert envelope["ok"] is False
         assert envelope["error"]["code"] == "usage"
 
@@ -46,7 +46,7 @@ def test_contract_mismatch_executes_nothing(capsys: pytest.CaptureFixture[str]) 
     code, out = run_call(["--contract", "2", "status"], capsys)
     assert code == 4
     assert out == (
-        '{"contract":"1.2","error":{"code":"contract_mismatch",'
+        '{"contract":"1.3","error":{"code":"contract_mismatch",'
         '"details":{"supported":[1]},'
         '"message":"this instance speaks contract major 1",'
         '"retryable":false},"ok":false}\n'
@@ -61,7 +61,7 @@ def test_usage_fixture_shape(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run_call(["--contract", "1", "stop", "--after"], capsys)
     assert code == 2
     assert out == (
-        '{"contract":"1.2","error":{"code":"usage",'
+        '{"contract":"1.3","error":{"code":"usage",'
         '"message":"argument --after: expected one argument",'
         '"retryable":false},"ok":false}\n'
     )
@@ -81,7 +81,7 @@ def test_unsupported_fixture_shape(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run_call(argv, capsys)
     assert code == 3
     assert out == (
-        '{"contract":"1.2","error":{"code":"unsupported",'
+        '{"contract":"1.3","error":{"code":"unsupported",'
         '"details":{"capability":"operator-handoff"},'
         '"message":"this instance does not advertise operator-handoff",'
         '"request_id":"req-5e6f7a8b9c0d","retryable":false},"ok":false}\n'
@@ -101,7 +101,7 @@ def test_agent_unreachable_fixture_shape(capsys: pytest.CaptureFixture[str]) -> 
     code, out = run_call(argv, capsys)
     assert code == 6
     assert out == (
-        '{"contract":"1.2","error":{"code":"agent_unreachable",'
+        '{"contract":"1.3","error":{"code":"agent_unreachable",'
         '"message":"cannot reach the agent process; the outcome is unknown, '
         'retry with the same request ID",'
         '"request_id":"req-1a2b3c4d5e6f","retryable":true},"ok":false}\n'
@@ -119,8 +119,10 @@ def test_exit_codes_are_distinct_per_outcome() -> None:
     assert agentctl.EXIT_FOR_CODE["not_found"] == 5
     assert agentctl.EXIT_FOR_CODE["agent_unreachable"] == 6
     assert agentctl.EXIT_FOR_CODE["internal"] == 7
+    assert agentctl.EXIT_FOR_CODE["unavailable"] == 8
+    assert agentctl.RETRYABLE_FOR_CODE["unavailable"] is True
     codes = set(agentctl.EXIT_FOR_CODE.values())
-    assert codes == {1, 2, 3, 4, 5, 6, 7}
+    assert codes == {1, 2, 3, 4, 5, 6, 7, 8}
 
 
 @pytest.mark.parametrize(
@@ -208,6 +210,7 @@ def test_stop_after_next_issue_and_pool_advertised(
     assert "pool" in agentctl.ADVERTISED_CAPABILITIES
     assert "stop-after" in agentctl.ADVERTISED_CAPABILITIES
     assert "next-issue" in agentctl.ADVERTISED_CAPABILITIES
+    assert "queue" in agentctl.ADVERTISED_CAPABILITIES
 
     # ``stop --after`` is advertised: without an engine it reaches the
     # unreachable-engine path, not ``unsupported``.
@@ -331,3 +334,123 @@ def test_image_carries_no_discovery_label() -> None:
         assert not line.strip().startswith("LABEL")
     assert "io.github.lbacik.agent-operator" not in dockerfile
     assert "io.github.lbacik.simple-coding-agent.role" not in dockerfile
+
+
+# --- queue list (contract 1.3 §4.1, §6.1, §7.7) -------------------------------
+#
+# ``agentctl --contract 1 queue list [--limit N]`` follows the read check
+# order: contract major, then argv grammar (usage), then capability or
+# ``--offline`` (unsupported), then ``--limit`` (invalid_argument), and
+# only then the tracker read (unavailable). ``status`` keeps its
+# no-network rule.
+
+
+def _queue_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    engine_reply: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    if engine_reply is not None:
+        monkeypatch.setattr(
+            agentctl, "_query_engine", lambda _body: dict(engine_reply)
+        )
+    code = agentctl.main(argv)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    return code, json.loads(captured.out)
+
+
+def test_queue_list_offline_is_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``queue list --offline`` answers ``unsupported`` without a tracker."""
+    from coding_agent.operator.paths import STATE_DIR_ENV_VAR
+
+    monkeypatch.setenv(STATE_DIR_ENV_VAR, str(tmp_path))
+
+    def _boom(_body: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("offline queue must not reach the engine")
+
+    monkeypatch.setattr(agentctl, "_query_engine", _boom)
+    code, out = run_call(["--contract", "1", "--offline", "queue", "list"], capsys)
+    assert code == 3
+    envelope = parse_envelope(out)
+    assert envelope["error"]["code"] == "unsupported"
+    assert envelope["error"]["details"] == {"mode": "offline"}
+
+
+def test_queue_list_usage_beats_capability(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Grammar comes first: a missing ``list`` is usage, not unsupported."""
+    code, out = run_call(["--contract", "1", "queue"], capsys)
+    assert code == 2
+    assert parse_envelope(out)["error"]["code"] == "usage"
+
+
+def test_queue_list_rejects_bad_limit_before_engine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Limits outside 1–100 answer ``invalid_argument`` without an engine call."""
+    called: list[str] = []
+
+    def _boom(_body: dict[str, Any]) -> dict[str, Any]:
+        called.append("engine")
+        raise AssertionError("engine must not be reached")
+
+    monkeypatch.setattr(agentctl, "_query_engine", _boom)
+    for raw in ("0", "101"):
+        code, envelope = _queue_envelope(
+            monkeypatch, capsys, ["--contract", "1", "queue", "list", "--limit", raw]
+        )
+        assert code == 1
+        assert envelope["error"]["code"] == "invalid_argument"
+    assert called == []
+
+
+def test_queue_list_unavailable_is_retryable_exit_8(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each ``unavailable`` reason exits 8 with ``retryable: true``."""
+    for reason in ("tracker_unreachable", "credentials_missing", "rate_limited"):
+        code, envelope = _queue_envelope(
+            monkeypatch,
+            capsys,
+            ["--contract", "1", "queue", "list"],
+            {"error_code": "unavailable", "reason": reason},
+        )
+        assert code == 8
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == "unavailable"
+        assert envelope["error"]["retryable"] is True
+        assert envelope["error"]["details"] == {"reason": reason}
+
+
+def test_queue_list_success_emits_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A QueueList from the engine is emitted verbatim with contract 1.3."""
+    result = {
+        "items": [
+            {
+                "repository": "o/r",
+                "kind": "issue",
+                "number": 40,
+                "lane": "selection",
+            }
+        ],
+        "count": {"value": 1, "unit": "count", "basis": "measured"},
+        "complete": True,
+        "observed_at": "2026-11-06T08:00:00Z",
+    }
+    code, envelope = _queue_envelope(
+        monkeypatch,
+        capsys,
+        ["--contract", "1", "queue", "list"],
+        {"queue": result},
+    )
+    assert code == 0
+    assert envelope["contract"] == "1.3"
+    assert envelope["ok"] is True
+    assert envelope["result"] == result

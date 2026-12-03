@@ -1,3 +1,3 @@
-v1.2.0
-tag-object: daae213
-commit: 951910a8d99d20699b13c6b19ee86d144ba67fdd
+v1.3.0
+tag-object: 4c94fe9
+commit: adbc20869ade222e2108fec008f7882acb8d1451
