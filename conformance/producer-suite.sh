@@ -115,6 +115,46 @@ else
 fi
 rm -f /tmp/producer-run.log
 
+echo "--- probe mode over a read-only volume ---"
+# A Probe answers the stopped Worker's ``queue list`` with no lock, no
+# writes, no credentials and no engine. A bare volume holds no Workflow
+# Configuration, so ``queue list`` answers internal (exit 7): the ``--``
+# separator parsed and the producer path was reached without an engine.
+if docker run --rm --read-only --tmpfs /tmp --user 1000:1000 \
+    -v "$VOLUME_NAME:/var/lib/coding-agent" \
+    "$IMAGE_TAG" agentctl --contract 1 --probe queue list -- agent run \
+    --config /var/lib/coding-agent/workflows.yaml --workflow implement \
+    >/tmp/producer-probe.log 2>&1; then
+  fail "bare probe queue list unexpectedly succeeded: $(cat /tmp/producer-probe.log)"
+else
+  code=$?
+  if [ "$code" -eq 7 ]; then
+    pass "probe queue list reaches the producer past the separator (internal, no volume state)"
+  else
+    fail "probe queue list exited $code, want 7: $(cat /tmp/producer-probe.log)"
+  fi
+fi
+rm -f /tmp/producer-probe.log
+
+echo "--- probe mode rejects other operations without a volume ---"
+# Mode precedes state and the tracker: ``--probe status`` answers
+# unsupported (exit 3) with ``details.mode: "probe"`` even where the
+# volume holds nothing.
+if docker run --rm --read-only --tmpfs /tmp --user 1000:1000 \
+    -v "$VOLUME_NAME:/var/lib/coding-agent" \
+    "$IMAGE_TAG" agentctl --contract 1 --probe status -- agent run \
+    >/tmp/producer-probe-mode.log 2>&1; then
+  fail "probe status unexpectedly succeeded: $(cat /tmp/producer-probe-mode.log)"
+else
+  code=$?
+  if [ "$code" -eq 3 ] && grep -q '"mode":"probe"' /tmp/producer-probe-mode.log; then
+    pass "probe status answers unsupported with details.mode probe"
+  else
+    fail "probe status exited $code without mode probe: $(cat /tmp/producer-probe-mode.log)"
+  fi
+fi
+rm -f /tmp/producer-probe-mode.log
+
 echo "--- labels: deployment only, never the image ---"
 if docker image inspect "$IMAGE_TAG" | grep -q "io.github.lbacik.agent-operator"; then
   fail "image carries discovery labels; they belong on the compose worker service"

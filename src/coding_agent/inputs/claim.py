@@ -297,6 +297,10 @@ def attempt_finished_in_ledger(ledger: AttemptLookup, raw_attempt_id: str) -> bo
         record = ledger.get_attempt(raw_attempt_id)
     except AssertionError:
         return False
+    if record is None:
+        # The read-only ledger returns ``None`` where the writable ledger
+        # asserts: an unknown id stays in force either way (§6.4, §16.5).
+        return False
     if record.state in ("finished", "released"):
         return True
     return ledger.get_outcome(raw_attempt_id) is not None
@@ -304,7 +308,7 @@ def attempt_finished_in_ledger(ledger: AttemptLookup, raw_attempt_id: str) -> bo
 
 def in_force_claim_comments(
     comments: Sequence[InputComment],
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     agent_id: int | None = None,
     format_marker: Callable[[AttemptMarker], str] | None = None,
 ) -> list[InputComment]:
@@ -341,7 +345,7 @@ def in_force_claim_comments(
 
 def winning_claim(
     comments: Sequence[InputComment],
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     agent_id: int | None = None,
     format_marker: Callable[[AttemptMarker], str] | None = None,
 ) -> InputComment | None:
@@ -370,7 +374,7 @@ Receives the own-Claim-comment exclusion; returns the guard reason or ``None``.
 
 def lane_readback_failure(
     inputs: InputPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     readback: TrackedInput,
     *,
     lane_label: str,
@@ -421,7 +425,7 @@ def lane_readback_failure(
 def _guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
-    ledger: ClaimLedger,
+    ledger: AttemptLookup,
     config: ClaimConfig,
     candidate: TrackedInput,
     *,

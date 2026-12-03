@@ -289,7 +289,7 @@ class StepEffectLedger(Protocol):
 class AttemptLookup(Protocol):
     """The ledger surface a finished-attempt read-back needs."""
 
-    def get_attempt(self, attempt_id: str) -> AttemptRecord:
+    def get_attempt(self, attempt_id: str) -> AttemptRecord | None:
         ...
 
     def get_outcome(self, attempt_id: str) -> OutcomeRecord | None:
