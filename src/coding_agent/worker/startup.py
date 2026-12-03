@@ -1521,6 +1521,15 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
     state.operator_listener.configure_next_issue(
         state.claim_config, _listener_tracker, state.ledger, state.identity_mode
     )
+    state.operator_listener.configure_queue(
+        state.claim_config,
+        _listener_tracker,
+        state.ledger,
+        state.identity_mode,
+        pickup=state.pickup_config,
+        relay=state.relay_config,
+        resume=state.resume_config,
+    )
     state.operator_listener.configure_input_type(state.selected.input.type)
     state.startup_elapsed = time.monotonic() - state.startup_started
     print(

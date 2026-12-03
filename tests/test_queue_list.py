@@ -23,10 +23,31 @@ from pathlib import Path
 import pytest
 from support.fake_step_tracker import FakeStepTracker
 
-from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
-from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
-from coding_agent.inputs.queue import TrackerUnavailable, list_eligible_inputs
+from coding_agent.inputs.claim import (
+    ClaimConfig,
+    ConfirmedClaim,
+    attempt_claim,
+    sweep_and_claim,
+)
+from coding_agent.inputs.pickup import PickupConfig
+from coding_agent.inputs.port import (
+    CiActionsJob,
+    InputComment,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
+from coding_agent.inputs.queue import (
+    EligibleInput,
+    TrackerUnavailable,
+    list_eligible_inputs,
+)
+from coding_agent.inputs.relay import RelayConfig
+from coding_agent.inputs.resume import ResumeConfig
 from coding_agent.ledger.store import RunLedger
+from coding_agent.runtime.ci_resume import CiResumeRecord, ResumeOriginAuthorisation
+from coding_agent.runtime.relay import OriginAuthorisation, RelayRecord
+from coding_agent.runtime.round_handoff import RoundHandoffOffer
 
 LABEL = "agent:implement"
 REPO = "octocat/sandbox"
@@ -141,6 +162,577 @@ def test_queue_first_entry_is_what_the_sweep_would_claim(
 
     assert isinstance(claimed, ConfirmedClaim)
     assert [(entry.number, entry.kind) for entry in enumeration.entries][0] == (
-        claimed.candidate.number,
-        claimed.candidate.input_type,
+        claimed.input_number,
+        claimed.pin.input_type,
     )
+
+
+# --- Lane fixtures -----------------------------------------------------------
+#
+# An issue worker reaches Claims through Pickup, Relay and Selection; a
+# pull-request worker through Relay, CI Resume and Selection. The seeds
+# below mirror the intake tests' trusted records so the enumeration reads
+# exactly what the sweep would claim.
+
+PICKUP_LABEL = "round-finished"
+RELAY_LABEL = "triaged"
+RESUME_LABEL = "resume:review"
+WORK = "a" * 40
+BASE = "b" * 40
+TIP = "c" * 40
+HEAD = "d" * 40
+
+
+def _pickup_offer(number: int, attempt: str) -> RoundHandoffOffer:
+    return RoundHandoffOffer(
+        workflow_id="implement",
+        issue=number,
+        attempt=attempt,
+        work_commit=WORK,
+        ref=f"agent/implement-{number}-1-work",
+        base_revision=BASE,
+        note_kind="hard",
+        note="did the thing",
+        pickup_label=PICKUP_LABEL,
+        used=0,
+        limit=2,
+        selection_actor="human",
+        selection_actor_id=7,
+        selection_actor_type="User",
+        selection_actor_at="2026-11-01T00:00:00Z",
+    )
+
+
+def _post_pickup_offer(
+    tracker: FakeStepTracker, number: int, attempt: str
+) -> InputComment:
+    from coding_agent.runtime.round_handoff import render_handoff_section
+    from coding_agent.runtime.step_finalisation import render_terminal_comment
+    from support.markers import terminal_marker_text
+
+    offer = _pickup_offer(number, attempt)
+    comment = InputComment(
+        comment_id=tracker._next_comment_id,
+        body=render_terminal_comment(
+            attempt_id=attempt,
+            outcome="unfinished",
+            marker_text=terminal_marker_text(attempt),
+            ending_step="publish",
+            step_result="pushed",
+            workflow_end="unfinished",
+            handoff_section=render_handoff_section(offer),
+        ),
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
+    )
+    tracker._next_comment_id += 1
+    tracker.comments.append(comment)
+    return comment
+
+
+def _pickup_config(tracker: FakeStepTracker) -> PickupConfig:
+    effective: Mapping[str, object] = {"workflow": "implement"}
+    return PickupConfig(
+        workflow_id="implement",
+        pickup_label=PICKUP_LABEL,
+        limit=2,
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        base_branch="main",
+        effective_configuration=effective,
+    )
+
+
+def _relay_effective() -> Mapping[str, object]:
+    return {
+        "workflow": {
+            "id": "implement",
+            "input": {"relay_label": RELAY_LABEL},
+            "relay_sources": {"triage": ["completed"]},
+        }
+    }
+
+
+def _relay_record(number: int, attempt: str) -> RelayRecord:
+    return RelayRecord(
+        source_attempt=attempt,
+        source_workflow="triage",
+        target_workflow="implement",
+        issue=number,
+        outcome="completed",
+        relay_label=RELAY_LABEL,
+        origin=OriginAuthorisation(
+            actor="alice",
+            actor_id=42,
+            actor_type="User",
+            actor_at="2026-11-01T00:00:00Z",
+        ),
+        identity_mode="dedicated",
+    )
+
+
+def _post_relay_record(
+    tracker: FakeStepTracker, number: int, attempt: str
+) -> InputComment:
+    from coding_agent.runtime.relay import render_relay_section
+    from coding_agent.runtime.step_finalisation import render_terminal_comment
+    from support.markers import terminal_marker_text
+
+    record = _relay_record(number, attempt)
+    comment = InputComment(
+        comment_id=tracker._next_comment_id,
+        body=render_terminal_comment(
+            attempt_id=attempt,
+            outcome="completed",
+            marker_text=terminal_marker_text(attempt),
+            ending_step="work",
+            step_result="done",
+            workflow_end="completed",
+            handoff_section=render_relay_section(record),
+        ),
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
+    )
+    tracker._next_comment_id += 1
+    tracker.comments.append(comment)
+    return comment
+
+
+def _relay_config(
+    tracker: FakeStepTracker,
+    effective: Mapping[str, object] | None = None,
+) -> RelayConfig:
+    return RelayConfig(
+        workflow_id="implement",
+        relay_label=RELAY_LABEL,
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        base_branch="main",
+        effective_configuration=dict(effective if effective is not None else _relay_effective()),
+    )
+
+
+def _issue_tracker() -> FakeStepTracker:
+    """One tracker with a pickup, a relay and a selection candidate."""
+    tracker = FakeStepTracker()
+    tracker.inputs[9] = _issue(
+        number=9,
+        labels=(LABEL, PICKUP_LABEL),
+        created_at="2026-11-02T00:00:00Z",
+    )
+    tracker.labeled_events[(9, LABEL)] = _human_event(9)
+    _post_pickup_offer(tracker, 9, "implement#9/1")
+    tracker.inputs[10] = _issue(
+        number=10,
+        labels=(RELAY_LABEL,),
+        created_at="2026-11-03T00:00:00Z",
+    )
+    _post_relay_record(tracker, 10, "triage#10/1")
+    tracker.inputs[12] = _issue(
+        number=12,
+        created_at="2026-11-04T00:00:00Z",
+    )
+    tracker.labeled_events[(12, LABEL)] = _human_event(12)
+    return tracker
+
+
+def test_queue_lists_pickup_relay_and_selection_in_claim_order(
+    ledger: RunLedger,
+) -> None:
+    """Pickup, Relay and Selection list lane by lane in Claim order."""
+    tracker = _issue_tracker()
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=_pickup_config(tracker),
+        relay=_relay_config(tracker),
+    )
+
+    assert [(entry.number, entry.kind, entry.lane) for entry in enumeration.entries] == [
+        (9, "issue", "pickup"),
+        (10, "issue", "relay"),
+        (12, "issue", "selection"),
+    ]
+    assert enumeration.count == 3
+    assert enumeration.complete is True
+
+
+def test_queue_pickup_wins_over_selection_on_the_same_issue(
+    ledger: RunLedger,
+) -> None:
+    """An input eligible in two lanes lists once, under the first lane."""
+    tracker = _issue_tracker()
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=_pickup_config(tracker),
+        relay=_relay_config(tracker),
+    )
+
+    assert [entry.number for entry in enumeration.entries].count(9) == 1
+    assert enumeration.entries[0].lane == "pickup"
+    assert enumeration.count == len(enumeration.entries)
+
+
+def test_queue_pickup_skips_remote_verification(
+    ledger: RunLedger,
+) -> None:
+    """The enumeration never fetches the target mirror (§7.7)."""
+    tracker = _issue_tracker()
+    calls: list[RoundHandoffOffer] = []
+    config = _pickup_config(tracker)
+    object.__setattr__(
+        config,
+        "verify_remote",
+        lambda offer: calls.append(offer) or True,
+    )
+
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=config,
+        relay=_relay_config(tracker),
+    )
+
+    assert calls == []
+    assert enumeration.entries[0] == EligibleInput(number=9, kind="issue", lane="pickup")
+
+
+def test_queue_first_entry_is_what_the_pickup_sweep_would_claim(
+    ledger: RunLedger,
+) -> None:
+    """With lanes configured, the sweep claims the enumeration's head."""
+    tracker = _issue_tracker()
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=_pickup_config(tracker),
+        relay=_relay_config(tracker),
+    )
+    claimed = sweep_and_claim(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=_pickup_config(tracker),
+        relay=_relay_config(tracker),
+    )
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.input_number == enumeration.entries[0].number == 9
+
+
+# --- CI Resume lane (pull-request worker) ------------------------------------
+
+
+def _resume_effective() -> Mapping[str, object]:
+    return {
+        "workflow": {
+            "id": "review",
+            "input": {"label": "agent:review"},
+            "ci_resume": {"label": RESUME_LABEL, "max_resumes": 2, "entry": "ci"},
+        }
+    }
+
+
+def _resume_record(number: int, attempt: str) -> CiResumeRecord:
+    return CiResumeRecord(
+        source_attempt=attempt,
+        workflow="review",
+        pull_request=number,
+        head_sha=HEAD,
+        resume_label=RESUME_LABEL,
+        origin=ResumeOriginAuthorisation(
+            actor="alice",
+            actor_id=42,
+            actor_type="User",
+            actor_at="2026-11-01T00:00:00Z",
+        ),
+        used=0,
+        limit=2,
+        identity_mode="dedicated",
+    )
+
+
+def _post_resume_record(
+    tracker: FakeStepTracker, number: int, attempt: str
+) -> InputComment:
+    from coding_agent.runtime.ci_resume import render_ci_resume_section
+    from coding_agent.runtime.step_finalisation import render_terminal_comment
+    from support.markers import terminal_marker_text
+
+    record = _resume_record(number, attempt)
+    comment = InputComment(
+        comment_id=tracker._next_comment_id,
+        body=render_terminal_comment(
+            attempt_id=attempt,
+            outcome="unfinished",
+            marker_text=terminal_marker_text(attempt),
+            ending_step="ci",
+            step_result="pending",
+            workflow_end="unfinished",
+            handoff_section=render_ci_resume_section(record),
+        ),
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
+    )
+    tracker._next_comment_id += 1
+    tracker.comments.append(comment)
+    return comment
+
+
+def _resume_config(
+    tracker: FakeStepTracker,
+    effective: Mapping[str, object] | None = None,
+) -> ResumeConfig:
+    return ResumeConfig(
+        workflow_id="review",
+        resume_label=RESUME_LABEL,
+        entry="ci",
+        limit=2,
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        base_branch="main",
+        effective_configuration=dict(
+            effective if effective is not None else _resume_effective()
+        ),
+    )
+
+
+def _pull_request(
+    *,
+    number: int,
+    labels: tuple[str, ...] = (),
+    head_sha: str = HEAD,
+    created_at: str = "2026-11-02T00:00:00Z",
+) -> TrackedInput:
+    return TrackedInput(
+        number=number,
+        input_type="pull-request",
+        title="Fix the bug",
+        body="a body",
+        is_open=True,
+        labels=labels,
+        assignees=(),
+        created_at=created_at,
+        author_login="human",
+        author_id=7,
+        head_sha=head_sha,
+        head_branch="fix-branch",
+        base_branch="main",
+    )
+
+
+def _review_config(tracker: FakeStepTracker) -> ClaimConfig:
+    effective: Mapping[str, object] = dict(_resume_effective())
+    return ClaimConfig(
+        workflow_id="review",
+        input_type="pull-request",
+        selection_label="agent:review",
+        base_branch="main",
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        effective_configuration=effective,
+    )
+
+
+def _review_tracker() -> FakeStepTracker:
+    """One tracker with a CI Resume and a selection pull request."""
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[11] = _pull_request(number=11, labels=(RESUME_LABEL,))
+    tracker.ci_jobs = [
+        CiActionsJob(
+            job_id=1,
+            run_id=11,
+            workflow_name="ci",
+            job_name="test",
+            status="completed",
+            conclusion="success",
+            head_sha=HEAD,
+            details_url="https://example.test/run/11",
+        )
+    ]
+    _post_resume_record(tracker, 11, "review#11/1")
+    tracker.inputs[13] = _pull_request(
+        number=13, labels=("agent:review",), created_at="2026-11-04T00:00:00Z"
+    )
+    tracker.labeled_events[(13, "agent:review")] = LabeledEvent(
+        label="agent:review",
+        actor_login="human",
+        actor_id=7,
+        actor_type="User",
+        created_at="2026-11-04T00:00:00Z",
+    )
+    return tracker
+
+
+def test_queue_lists_resume_before_selection_for_pull_requests(
+    ledger: RunLedger,
+) -> None:
+    """A pull-request worker lists resume candidates before selection."""
+    tracker = _review_tracker()
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _review_config(tracker),
+        resume=_resume_config(tracker),
+    )
+
+    assert [(entry.number, entry.kind, entry.lane) for entry in enumeration.entries] == [
+        (11, "pull_request", "resume"),
+        (13, "pull_request", "selection"),
+    ]
+    assert enumeration.count == 2
+    assert enumeration.complete is True
+
+
+def test_queue_first_entry_is_what_the_resume_sweep_would_claim(
+    ledger: RunLedger,
+) -> None:
+    """The resume sweep claims the enumeration's head."""
+    tracker = _review_tracker()
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _review_config(tracker),
+        resume=_resume_config(tracker),
+    )
+    claimed = sweep_and_claim(
+        tracker,
+        tracker,
+        ledger,
+        _review_config(tracker),
+        merge_base_resolver=lambda _head, _tip: TIP,
+        resume=_resume_config(tracker),
+    )
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.input_number == enumeration.entries[0].number == 11
+
+
+# --- What the count ignores ---------------------------------------------------
+#
+# The count looks only at each item's own eligibility (§7.7): Intake closed,
+# an unfinished Attempt and a pending ``next issue`` change nothing, while
+# an item held by a Claim in force is excluded.
+
+
+def _commit(
+    ledger: RunLedger,
+    *,
+    request_id: str,
+    kind: str,
+    issue: int | None = None,
+) -> None:
+    from coding_agent.operator import commands as operator_commands
+
+    connection = operator_commands.open_ledger_connection(
+        ledger.path, timeout_seconds=2.0
+    )
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            if kind == "next":
+                assert issue is not None
+                record, _replayed, error = operator_commands.commit_next(
+                    connection,
+                    request_id=request_id,
+                    expect_repo=REPO,
+                    target_repository=REPO,
+                    issue_number=issue,
+                )
+            elif kind == "stop":
+                record, _replayed, error = operator_commands.commit_stop(
+                    connection,
+                    request_id=request_id,
+                    expect_repo=REPO,
+                    target_repository=REPO,
+                )
+            else:
+                raise AssertionError(f"unknown command kind {kind!r}")
+            assert error is None
+            assert record is not None
+            connection.commit()
+            try:
+                from coding_agent.operator.runlog import flush_pending_events
+
+                flush_pending_events(connection)
+            except Exception:
+                pass
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            raise
+    finally:
+        connection.close()
+
+
+def _count(
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    config: ClaimConfig | None = None,
+    **lanes: object,
+) -> int:
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        config if config is not None else _config(tracker),
+        **lanes,  # type: ignore[arg-type]
+    )
+    return enumeration.count
+
+
+def test_queue_count_ignores_closed_intake_unfinished_attempt_and_next_issue(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """Intake state, Attempts and priorities never change the count."""
+    before = _count(tracker, ledger)
+    assert before == 2
+
+    _commit(ledger, request_id="req-stop-1", kind="stop")
+    assert ledger.intake_is_open() is False
+    assert _count(tracker, ledger) == before
+
+    ledger.open_attempt(
+        "implement#42/1", effective_configuration={"workflow": "implement"}
+    )
+    assert ledger.has_unfinished_attempt() is True
+    assert _count(tracker, ledger) == before
+
+    _commit(ledger, request_id="req-next-1", kind="next", issue=41)
+    assert ledger.pending_next_command() is not None
+    assert _count(tracker, ledger) == before
+    # Nothing was settled by the read.
+    assert ledger.pending_next_command() is not None
+
+
+def test_queue_excludes_the_item_a_claim_holds(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """An item held by a Claim in force is not an Eligible Input."""
+    claimed = attempt_claim(
+        tracker, tracker, ledger, _config(tracker), tracker.inputs[40],
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+
+    enumeration = list_eligible_inputs(tracker, tracker, ledger, _config(tracker))
+
+    # The fake tracker lists every input's comments together, so the one
+    # in-force Claim Comment reads as holding every candidate here; a real
+    # tracker scopes comments per input and only the held item is excluded.
+    assert 40 not in [entry.number for entry in enumeration.entries]

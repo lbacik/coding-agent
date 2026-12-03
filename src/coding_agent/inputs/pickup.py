@@ -59,7 +59,7 @@ from coding_agent.inputs.port import (
     LabeledEvent,
     TrackedInput,
 )
-from coding_agent.inputs.selection import open_agent_pr_for_issue, sort_inputs
+from coding_agent.inputs.selection import open_agent_pr_for_issue
 from coding_agent.ledger.protocols import ClaimLedger
 from coding_agent.operator.commands import CommandRecord
 from coding_agent.runtime.round_handoff import RoundHandoffOffer, parse_handoff_block
@@ -311,6 +311,7 @@ def _pickup_guard_reason(
     *,
     agent_id: int | None,
     exclude_comment_id: int | None = None,
+    open_pull_requests: Sequence[TrackedInput] | None = None,
 ) -> str | None:
     """The pickup-lane guard reason for ``readback``, read fresh (§8).
 
@@ -332,7 +333,9 @@ def _pickup_guard_reason(
     if claim_config.input_type == "issue" and claim_config.skip_open_agent_pr:
         agent_pr_open = (
             open_agent_pr_for_issue(
-                code_host.list_open_pull_requests(),
+                open_pull_requests
+                if open_pull_requests is not None
+                else code_host.list_open_pull_requests(),
                 readback.number,
                 workflow_id=claim_config.workflow_id,
                 agent_login=claim_config.agent_login,
@@ -579,42 +582,25 @@ def sweep_pickup(
         return None
     if claim_config.input_type != "issue":
         return None
-    claim_agent_id = (
-        pickup.agent_id if pickup.agent_id is not None else inputs.agent_id
-    )
-    listed = inputs.list_issue_candidates(pickup.pickup_label)
-    ordered = sort_inputs(listed)
+    from coding_agent.inputs.queue import iter_pickup_eligible
+
     priority_issue, priority_request_id = priority_issue_and_request(priority)
-    for candidate in ordered:
-        comments = inputs.list_comments(candidate.number, candidate.input_type)
-        found = newest_pickup_offer(
-            comments,
-            agent_id=claim_agent_id,
-            workflow_id=pickup.workflow_id,
-            issue_number=candidate.number,
-            format_marker=inputs.format_marker,
-        )
-        offer = found[0] if found is not None else None
-        guard = _pickup_guard_reason(
-            inputs,
-            code_host,
-            ledger,
-            claim_config,
-            pickup,
-            candidate,
-            offer,
-            agent_id=claim_agent_id,
-        )
-        if guard is not None:
-            continue
+    eligible = iter_pickup_eligible(
+        inputs,
+        code_host,
+        ledger,
+        claim_config,
+        pickup,
+        identity_mode=identity_mode,
+    )
+    for candidate, offer, source_comment in eligible:
         # Intake refuses a previously advertised revision the remote can no
         # longer serve: a missing or moved ref, or an unavailable work commit
-        # or Base Revision, leaves the signal untouched with no Claim.
-        if found is not None and offer is not None and not _remote_available(
-            pickup, offer
-        ):
+        # or Base Revision, leaves the signal untouched with no Claim. The
+        # enumeration skips this verification so a Queue Read writes nothing
+        # to the volume; the claiming sweep applies it here.
+        if not _remote_available(pickup, offer):
             continue
-        assert found is not None and offer is not None
         claimed = attempt_pickup_claim(
             inputs,
             code_host,
@@ -624,7 +610,7 @@ def sweep_pickup(
             candidate,
             identity_mode=identity_mode,
             offer=offer,
-            source_comment=found[1],
+            source_comment=source_comment,
             known_branches=known_branches,
             known_markers=known_markers,
             priority_request_id=(

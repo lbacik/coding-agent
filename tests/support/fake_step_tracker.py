@@ -59,6 +59,13 @@ class FakeStepTracker:
     calls: list[tuple[str, tuple[object, ...]]] = field(default_factory=list)
     fail_on: str | None = None
     fail_with: BaseException | None = None
+    queue_pagination_truncated: bool = False
+    """Simulate a cut tracker pagination for the Queue Read (#799).
+
+    Where true, :mod:`coding_agent.inputs.queue` marks the enumeration
+    partial (``complete: false``) while still returning what was seen.
+    Real trackers read every page; only doubles set this.
+    """
     inputs: dict[int, TrackedInput] = field(default_factory=dict)
     labeled_events: dict[tuple[int, str], LabeledEvent] = field(default_factory=dict)
     blockers_open: dict[int, bool] = field(default_factory=dict)

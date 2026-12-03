@@ -165,21 +165,28 @@ class QueueProgress:
         self._lock = threading.Lock()
         self._entries: list[EligibleInput] = []
         self._complete = True
+        self._reason: str | None = None
 
     def publish(self, entry: EligibleInput) -> None:
         """Record one Eligible Input, in Claim order."""
         with self._lock:
             self._entries.append(entry)
 
-    def note_incomplete(self) -> None:
-        """Mark the read partial: pagination cut or budget ran out."""
+    def note_incomplete(self, reason: str | None = None) -> None:
+        """Mark the read partial: pagination cut or budget ran out.
+
+        The first reason wins: a read cut short twice still reports why
+        it first stopped seeing the whole tracker.
+        """
         with self._lock:
             self._complete = False
+            if self._reason is None:
+                self._reason = reason
 
-    def snapshot(self) -> tuple[list[EligibleInput], bool]:
-        """The entries published so far and whether the read is whole."""
+    def snapshot(self) -> tuple[list[EligibleInput], bool, str | None]:
+        """The entries, whether the read is whole, and why not."""
         with self._lock:
-            return (list(self._entries), self._complete)
+            return (list(self._entries), self._complete, self._reason)
 
 
 def _kind_of(candidate: TrackedInput) -> QueueKind:
@@ -270,16 +277,16 @@ def iter_pickup_eligible(
     agent_id = _claim_agent_id(pickup.agent_id, inputs)
     if _expired(deadline):
         if progress is not None:
-            progress.note_incomplete()
+            progress.note_incomplete("the producer budget ran out")
         return []
     listed = inputs.list_issue_candidates(pickup.pickup_label)
     if _pagination_cut(inputs) and progress is not None:
-        progress.note_incomplete()
+        progress.note_incomplete("tracker pagination was cut")
     found_items: list[tuple[TrackedInput, RoundHandoffOffer, InputComment]] = []
     for candidate in sort_inputs(listed):
         if _expired(deadline):
             if progress is not None:
-                progress.note_incomplete()
+                progress.note_incomplete("the producer budget ran out")
             break
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_pickup_offer(
@@ -343,19 +350,19 @@ def iter_relay_eligible(
     agent_id = _claim_agent_id(relay.agent_id, inputs)
     if _expired(deadline):
         if progress is not None:
-            progress.note_incomplete()
+            progress.note_incomplete("the producer budget ran out")
         return []
     if claim_config.input_type == "pull-request":
         listed = inputs.list_pull_request_candidates(relay.relay_label)
     else:
         listed = inputs.list_issue_candidates(relay.relay_label)
     if _pagination_cut(inputs) and progress is not None:
-        progress.note_incomplete()
+        progress.note_incomplete("tracker pagination was cut")
     found_items: list[tuple[TrackedInput, RelayRecord, InputComment]] = []
     for candidate in sort_inputs(listed):
         if _expired(deadline):
             if progress is not None:
-                progress.note_incomplete()
+                progress.note_incomplete("the producer budget ran out")
             break
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         if claim_config.input_type == "pull-request":
@@ -434,16 +441,16 @@ def iter_resume_eligible(
     agent_id = _claim_agent_id(resume.agent_id, inputs)
     if _expired(deadline):
         if progress is not None:
-            progress.note_incomplete()
+            progress.note_incomplete("the producer budget ran out")
         return []
     listed = inputs.list_pull_request_candidates(resume.resume_label)
     if _pagination_cut(inputs) and progress is not None:
-        progress.note_incomplete()
+        progress.note_incomplete("tracker pagination was cut")
     found_items: list[tuple[TrackedInput, CiResumeRecord, InputComment]] = []
     for candidate in sorted(listed, key=lambda held: (held.created_at, held.number)):
         if _expired(deadline):
             if progress is not None:
-                progress.note_incomplete()
+                progress.note_incomplete("the producer budget ran out")
             break
         comments = inputs.list_comments(candidate.number, candidate.input_type)
         found = newest_terminal_resume(
@@ -507,19 +514,19 @@ def iter_selection_eligible(
     """
     if _expired(deadline):
         if progress is not None:
-            progress.note_incomplete()
+            progress.note_incomplete("the producer budget ran out")
         return []
     if config.input_type == "issue":
         listed = inputs.list_issue_candidates(config.selection_label)
     else:
         listed = inputs.list_pull_request_candidates(config.selection_label)
     if _pagination_cut(inputs) and progress is not None:
-        progress.note_incomplete()
+        progress.note_incomplete("tracker pagination was cut")
     eligible: list[TrackedInput] = []
     for candidate in sort_inputs(listed):
         if _expired(deadline):
             if progress is not None:
-                progress.note_incomplete()
+                progress.note_incomplete("the producer budget ran out")
             break
         guard = _guard_reason(
             inputs,
@@ -542,6 +549,27 @@ def iter_selection_eligible(
                 )
             )
     return eligible
+
+
+def dedupe_queue_entries(
+    entries: Sequence[EligibleInput],
+) -> tuple[EligibleInput, ...]:
+    """Every Eligible Input once, first lane wins, in Claim order.
+
+    An input eligible in more than one lane lists once, under the lane
+    the sweep would claim first; the sweep and ``queue list`` agree on
+    which lane that is because both enumerate lane by lane in Claim
+    order.
+    """
+    deduped: list[EligibleInput] = []
+    seen: set[tuple[str, int]] = set()
+    for entry in entries:
+        key = (entry.kind, entry.number)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    return tuple(deduped)
 
 
 def list_eligible_inputs(
@@ -631,15 +659,6 @@ def list_eligible_inputs(
         raise TrackerUnavailable(tracker_error_reason(exc)) from exc
     except Exception as exc:
         raise TrackerUnavailable("tracker_unreachable") from exc
-    published, whole = own_progress.snapshot()
-    deduped: list[EligibleInput] = []
-    seen: set[tuple[str, int]] = set()
-    for entry in published:
-        key = (entry.kind, entry.number)
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(entry)
-    return QueueEnumeration(
-        entries=tuple(deduped), count=len(deduped), complete=whole
-    )
+    published, whole, _ = own_progress.snapshot()
+    deduped = dedupe_queue_entries(published)
+    return QueueEnumeration(entries=deduped, count=len(deduped), complete=whole)
