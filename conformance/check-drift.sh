@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Drift gate (issue #359): proves the schema suite catches a deliberate
-# contract deviation against the published v1.0.4 schemas. Corrupts the
-# identity `contract` back to the pre-v1.0.4 string shape and asserts the
-# validator rejects it. Exits 0 where the deviation fails as required,
+# contract deviation against the schemas of the pinned contract tag
+# (contract-pin.txt). Corrupts the identity `contract` back to the
+# pre-v1.0.4 string shape and asserts the validator rejects it. Exits 0 where the deviation fails as required,
 # non-zero where the suite would let drift through.
 set -euo pipefail
 
