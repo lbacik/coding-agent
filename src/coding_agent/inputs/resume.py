@@ -3,7 +3,8 @@
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §23 (a
 pull-request Attempt that ended ``unfinished`` on a ``pending``/``none``
 ``read-ci-status`` read offers a Resume Offer; another Worker claims it
-once CI on the published head settles to ``red``/``green``) and §5.2/§6
+once CI on the published head settles to ``red``/``green`` or the pull
+request has a Base Conflict, ADR 0043) and §5.2/§6
 (the lane order and the Claim sequence).
 
 The lane order for a pull-request Worker with ``ci-resume`` is Resume
@@ -14,8 +15,9 @@ its exact source Attempt, naming this Workflow, this pull request, the
 published head SHA and this Resume Label, being the **newest terminal
 comment of any Workflow** on the pull request, and declared by the
 receiver's own pinned Effective Configuration. Eligibility additionally
-needs the Input Head to equal the recorded SHA and CI on that head to be
-``red`` or ``green`` (code-owned, never YAML). A human cannot forge it.
+needs the Input Head to equal the recorded SHA and (CI on that head to be
+``red`` or ``green`` or the pull request to have a Base Conflict)
+(code-owned, never YAML). A human cannot forge it.
 
 The §5.1 ``labeled``-event actor test does not apply to this lane. The
 record's originating human authorisation is pinned unchanged as the
@@ -66,6 +68,7 @@ ResumeExclusionReason = Literal[
     "resume-exhausted",
     "resume-not-settled",
     "ci-status-unavailable",
+    "base-conflict-unavailable",
     "assigned",
     "blocker",
     "claim",
@@ -202,11 +205,13 @@ def resume_exclusion_reason(
     claim_in_force: bool,
     ci_result: str | None = None,
     ci_unavailable: bool = False,
+    base_conflict: bool = False,
+    base_unavailable: bool = False,
     require_all: Sequence[str] = (),
     require_any: Sequence[str] = (),
     exclude: Sequence[str] = (),
 ) -> ResumeExclusionReason | None:
-    """The reason ``candidate`` is ineligible for a CI Resume, or ``None`` (§23)."""
+    """The reason ``candidate`` is ineligible for a CI Resume, or ``None`` (§23, ADR 0043)."""
     if not candidate.is_open:
         return "closed"
     if resume_label not in candidate.labels:
@@ -227,7 +232,10 @@ def resume_exclusion_reason(
         return "resume-replaced"
     if ci_unavailable:
         return "ci-status-unavailable"
-    if ci_result is None or ci_result not in ("red", "green"):
+    if base_unavailable:
+        return "base-conflict-unavailable"
+    settled = ci_result is not None and ci_result in ("red", "green")
+    if not settled and not base_conflict:
         return "resume-not-settled"
     labels = set(candidate.labels)
     if any(required not in labels for required in require_all):
@@ -270,6 +278,33 @@ def _resume_ci_result(
         return None, True
 
 
+def _resume_base_conflict(
+    code_host: CodeHostPort,
+    number: int,
+    head_sha: str | None,
+) -> tuple[bool, bool]:
+    """The Base Conflict for the Resume lane (ADR 0043, §23).
+
+    Returns ``(conflicting, unavailable)``: ``conflicting`` only where the
+    host reports ``mergeable_state == "dirty"``; ``unknown`` counts as no
+    conflict; a failed read or a judged head that differs from ``head_sha``
+    is ``unavailable`` (fail-closed, excluded for this poll).
+    """
+    if not head_sha:
+        return False, False
+    try:
+        from coding_agent.runtime.base_conflict import read_base_conflict_result
+
+        conflicting, unavailable, _, _ = read_base_conflict_result(
+            host=code_host, number=number, expected_head=head_sha
+        )
+        if unavailable:
+            return False, True
+        return bool(conflicting), False
+    except Exception:
+        return False, True
+
+
 def _resume_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -282,7 +317,7 @@ def _resume_guard_reason(
     agent_id: int | None,
     exclude_comment_id: int | None = None,
 ) -> str | None:
-    """The Resume-lane guard reason for ``readback``, read fresh (§23)."""
+    """The Resume-lane guard reason for ``readback``, read fresh (§23, ADR 0043)."""
     comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
         comment
@@ -293,9 +328,14 @@ def _resume_guard_reason(
     ]
     ci_result: str | None = None
     ci_unavailable = False
+    base_conflict = False
+    base_unavailable = False
     if record is not None and readback.head_sha == record.head_sha:
         ci_result, ci_unavailable = _resume_ci_result(
             code_host, readback.head_sha, tuple(claim_config.ci_exclude)
+        )
+        base_conflict, base_unavailable = _resume_base_conflict(
+            code_host, readback.number, readback.head_sha
         )
     return resume_exclusion_reason(
         readback,
@@ -306,6 +346,8 @@ def _resume_guard_reason(
         claim_in_force=bool(in_force),
         ci_result=ci_result,
         ci_unavailable=ci_unavailable,
+        base_conflict=base_conflict,
+        base_unavailable=base_unavailable,
         require_all=claim_config.require_all,
         require_any=claim_config.require_any,
         exclude=claim_config.exclude,
@@ -377,6 +419,7 @@ def _resume_readback_failure(
             "exclude",
             "resume-not-settled",
             "ci-status-unavailable",
+            "base-conflict-unavailable",
             "resume-replaced",
             "resume-undeclared",
             "resume-exhausted",

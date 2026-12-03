@@ -229,6 +229,16 @@ class CiCommitStatus:
     status_id: int | None = None
 
 
+@dataclass(frozen=True)
+class BaseConflictState:
+    """One pull request mergeability as the code host reports it (ADR 0043)."""
+
+    mergeable: bool | None
+    mergeable_state: str
+    head_sha: str | None = None
+    base_sha: str | None = None
+
+
 class AutoMergeUnavailable(Exception):
     """Enabling auto-merge is refused without an operational failure (§10.9).
 
@@ -561,6 +571,10 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         """
         ...
 
+    def fetch_base_conflict(self, number: int) -> "BaseConflictState":
+        """Read one pull request mergeability at this moment (ADR 0043)."""
+        ...
+
     def fetch_ci_job_log(self, job_id: int) -> str:
         """Fetch one Actions job log as text (ADR 0040, §10.10).
 
@@ -574,6 +588,7 @@ __all__ = [
     "AttemptMarker",
     "AutoMergeState",
     "AutoMergeUnavailable",
+    "BaseConflictState",
     "CiActionsJob",
     "CiCommitStatus",
     "CodeHostPort",

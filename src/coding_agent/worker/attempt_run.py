@@ -579,16 +579,20 @@ def run_attempt(
             operation_runner=operation_runner,
         )
         # A CI Resume enters the graph at its ``ci-resume.entry``
-        # ``read-ci-status`` step, never at ``start`` (§23): entering at
-        # ``start`` would run the Workflow's work again. The entry comes
-        # from the running Workflow's own ``ci-resume`` enablement; an
-        # unknown step or a non-``read-ci-status`` entry starts at
-        # ``start`` rather than failing the Attempt before any model work.
+        # ``read-ci-status`` or ``read-base-conflict`` step, never at
+        # ``start`` (§23, ADR 0043): entering at ``start`` would run the
+        # Workflow's work again. The entry comes from the running Workflow's
+        # own ``ci-resume`` enablement; an unknown step or a non-entry
+        # operation starts at ``start`` rather than failing the Attempt
+        # before any model work.
         start_step: str | None = None
         if claimed.resume_offer is not None and ready.workflow.ci_resume is not None:
             entry = ready.workflow.ci_resume.entry
             entry_step = ready.workflow.steps.get(entry)
-            if entry_step is not None and entry_step.operation == "read-ci-status":
+            if entry_step is not None and entry_step.operation in (
+                "read-ci-status",
+                "read-base-conflict",
+            ):
                 start_step = entry
         result = workflow_runner(
             workflow=ready.workflow,

@@ -1708,9 +1708,10 @@ LOCAL_OPERATIONS = frozenset(
         "commit-and-push",
         "update-from-base",
         "read-ci-status",
+        "read-base-conflict",
     }
 )
-"""The local operations this slice executes for real (§10.2–§10.4, §10.8)."""
+"""The local operations this slice executes for real (§10.2–§10.4, §10.8, §10.10–§10.11)."""
 
 
 @dataclass
@@ -1999,6 +2000,56 @@ class LocalOperationRunner:
                 result=outcome_ci.result,
                 payload=dict(outcome_ci.payload),
                 facts={**outcome_ci.facts, "detail": outcome_ci.detail},
+            )
+        if step.operation == "read-base-conflict":
+            from coding_agent.runtime.base_conflict import run_read_base_conflict
+
+            if self.input_type != "pull-request":
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error"},
+                    facts={"error": "read-base-conflict is available only in pull-request Workflows"},
+                )
+            if self.gate is not None:
+                verdict = self.gate()
+                if verdict.status != "ok":
+                    raise GateFailed(verdict.status, verdict.reason or verdict.status)
+            head_sha = self.expected_head
+            if not head_sha:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error"},
+                    facts={"error": "no Input Head to read Base Conflict for"},
+                )
+            if self.code_host is None:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error", "revision": head_sha},
+                    facts={"error": "no Code Host for read-base-conflict", "revision": head_sha},
+                )
+            try:
+                outcome_conflict = run_read_base_conflict(
+                    host=self.code_host,  # type: ignore[arg-type]
+                    number=self.input_number,
+                    expected_head=head_sha,
+                    pinned_base_tip=self.base_tip,
+                )
+            except GateFailed:
+                raise
+            except Exception as exc:
+                return OperationExecution(
+                    result="error",
+                    payload={"result": "error", "revision": head_sha},
+                    facts={
+                        "revision": head_sha,
+                        "result": "error",
+                        "error": f"error: {exc}",
+                    },
+                )
+            return OperationExecution(
+                result=outcome_conflict.result,
+                payload=dict(outcome_conflict.payload),
+                facts={**outcome_conflict.facts, "detail": outcome_conflict.detail},
             )
         assert step.operation == "commit-and-push"
         branch = self.head_branch if self.input_type == "pull-request" else self.attempt_branch

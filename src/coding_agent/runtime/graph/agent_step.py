@@ -322,7 +322,9 @@ class StepAttemptFacts:
     pinned at Claim (ADR 0035) ride here for steps declaring
     ``input.comments``; reviews, labels and author are never supplied.
     CI Status reaches only steps that run ``read-ci-status``, as that
-    step's pinned facts (ADR 0040).
+    step's pinned facts (ADR 0040); a Base Conflict reaches only steps
+    that run ``read-base-conflict``, as that step's pinned facts
+    (ADR 0043, §7.4).
     """
 
     attempt_id: str

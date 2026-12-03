@@ -1920,6 +1920,7 @@ class PublishingOperationRunner:
             "commit-and-push",
             "update-from-base",
             "read-ci-status",
+            "read-base-conflict",
         ):
             return self.local.run(step, seq, attempt_id, ledger)
         assert step.operation in PUBLISHING_OPERATIONS, (

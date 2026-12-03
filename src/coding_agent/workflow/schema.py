@@ -217,6 +217,12 @@ OPERATIONS: dict[str, OperationSpec] = {
         input_type="pull-request",
         needs_body=False,
     ),
+    "read-base-conflict": OperationSpec(
+        business=("conflicting", "clear", "unknown"),
+        with_keys=frozenset(),
+        input_type="pull-request",
+        needs_body=False,
+    ),
 }
 """The operation catalog (§10.1).
 
@@ -224,9 +230,11 @@ Closed in the first release; extended by one operation for ``pull-request``
 Workflows only by ADR 0034 (``update-from-base``), by the native
 auto-merge operation for ``issue`` Workflows by ADR 0039
 (``enable-auto-merge``), by the read-only CI Status operation for
-``pull-request`` Workflows by ADR 0040 (``read-ci-status``), and by the
+``pull-request`` Workflows by ADR 0040 (``read-ci-status``), by the
 pull-request Input auto-merge extension by ADR 0042
-(``enable-auto-merge`` on the Input pull request)."""
+(``enable-auto-merge`` on the Input pull request), and by the read-only
+Base Conflict operation for ``pull-request`` Workflows by ADR 0043
+(``read-base-conflict``)."""
 
 REQUIRABLE: frozenset[tuple[str, str]] = frozenset({("run-validation", "passed")})
 """The only requirable evidence in the first release (§10.1)."""
@@ -947,7 +955,7 @@ class CiResumeConfig:
     its own push. ``max_resumes`` is the Automatic CI Resume Limit fixed
     by the human-authorised Attempt for the series; ``label`` is the
     Resume Label (no default); ``entry`` is the id of the ``read-ci-status``
-    step a CI Resume starts at.
+    or ``read-base-conflict`` step a CI Resume starts at (ADR 0043).
     """
 
     max_resumes: int = described(
@@ -975,8 +983,8 @@ class CiResumeConfig:
         "custom",
         required=True,
         description=(
-            "The id of the `read-ci-status` step a CI Resume starts at. "
-            f"See {GUIDE}."
+            "The id of the `read-ci-status` or `read-base-conflict` step "
+            f"a CI Resume starts at. See {GUIDE}."
         ),
         label="'ci-resume.entry'",
         schema={"type": "string", "pattern": ID_PATTERN},

@@ -606,7 +606,7 @@ def build_workflow_graph(
     One node per Workflow Step with exactly one conditional edge whose keys
     are the step's results after defaults; one end node per used category;
     the only plain edge is ``START -> start`` (or ``START -> start_step``
-    where a CI Resume enters at its ``ci-resume.entry`` step, §23);
+    where a CI Resume enters at its ``ci-resume.entry`` step, §23, ADR 0043);
     ``checkpointer=None``.
     Static validation (§3) guarantees coverage, so every router key the
     nodes can yield is present in its path map.
@@ -665,7 +665,8 @@ def run_workflow(
     ``is_stopped`` is the stop-signal source the step node observes;
     ``None`` resolves to the process-wide SIGTERM flag. ``start_step``
     overrides the graph's ``START`` edge: a CI Resume enters at its
-    ``ci-resume.entry`` ``read-ci-status`` step, never at ``start`` (§23);
+    ``ci-resume.entry`` ``read-ci-status`` or ``read-base-conflict`` step,
+    never at ``start`` (§23, ADR 0043);
     ``None`` starts at the Workflow's ``start`` step.
     """
     if not ledger.has_attempt(attempt_id):

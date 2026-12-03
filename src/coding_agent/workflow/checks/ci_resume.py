@@ -3,8 +3,9 @@
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §3 (the
 ``ci-resume`` enablement: pull-request Workflows only, required
 ``max-resumes``/``label``/``entry``, entry naming a ``read-ci-status``
-step, at least one ``read-ci-status`` step routing ``pending`` or ``none``
-directly to ``{end: unfinished}``) and §23 (ADR 0041).
+or ``read-base-conflict`` step, at least one ``read-ci-status`` step routing
+``pending`` or ``none`` directly to ``{end: unfinished}``) and §23
+(ADR 0041, ADR 0043).
 """
 
 from __future__ import annotations
@@ -79,9 +80,10 @@ def check_ci_resume_enablement(
     """Prove the ``ci-resume`` entry and offer routes over the typed Workflow (phase 2).
 
     Refuses an ``entry`` that names no step or a step whose operation is
-    not ``read-ci-status``, and an enabled Workflow with no
-    ``read-ci-status`` step routing ``pending`` or ``none`` directly to
-    ``{end: unfinished}`` (dead configuration: no Resume Offer is possible).
+    neither ``read-ci-status`` nor ``read-base-conflict`` (ADR 0043), and
+    an enabled Workflow with no ``read-ci-status`` step routing ``pending``
+    or ``none`` directly to ``{end: unfinished}`` (dead configuration:
+    no Resume Offer is possible).
     """
     if workflow.ci_resume is None:
         return
@@ -92,11 +94,11 @@ def check_ci_resume_enablement(
             f"{workflow_where}.ci-resume.entry",
             f"`entry` {entry!r} names no step of this Workflow",
         )
-    elif step.operation != "read-ci-status":
+    elif step.operation not in ("read-ci-status", "read-base-conflict"):
         problems.add(
             f"{workflow_where}.ci-resume.entry",
-            f"`entry` {entry!r} must name a `read-ci-status` step, "
-            f"not {step.operation!r}",
+            f"`entry` {entry!r} must name a `read-ci-status` or "
+            f"`read-base-conflict` step, not {step.operation!r}",
         )
     # Dead configuration: the offer rides `unfinished` reached directly
     # from a `read-ci-status` pending/none result (§23 decision 12).

@@ -82,6 +82,8 @@ class PinnedInput:
     """The resumes the claimed offer's series consumed including this Claim (§23)."""
     resume_limit: int | None = None
     """The human-authorised limit the claimed offer's series keeps (§23)."""
+    resume_reason: str | None = None
+    """Why this CI Resume was claimed: ``base-conflict`` or ``ci-settled`` (ADR 0043, §23)."""
 
 
 def pin_from_readback(
@@ -180,4 +182,5 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         resume_head_sha=pin.resume_head_sha,
         resume_used=pin.resume_used,
         resume_limit=pin.resume_limit,
+        resume_reason=pin.resume_reason,
     )
