@@ -133,7 +133,12 @@ authorisation and on Round Handoff for the counter.
      (fail-closed). At the read-back it releases the Claim, as for the
      `input.ci-status` filter.
 
+   *Amended by [ADR 0043](0043-a-ci-resume-also-resumes-on-a-base-conflict.md): a Base Conflict also makes an offer eligible.*
+
 7. **A CI Resume enters at `ci-resume.entry`, not at `start`.**
+
+   *Amended by [ADR 0043](0043-a-ci-resume-also-resumes-on-a-base-conflict.md): the entry may also be a `read-base-conflict` step.*
+
    - The entry step must be a `read-ci-status` step of the same Workflow.
    - Entering at `start` would run the Workflow's work again, for example a
      second merge in a `merge` Workflow.
@@ -174,6 +179,9 @@ authorisation and on Round Handoff for the counter.
     as a fresh pull-request Attempt does (§7.2).
 
 11. **No expiry.**
+
+    *Amended by [ADR 0043](0043-a-ci-resume-also-resumes-on-a-base-conflict.md): an offer whose head has a Base Conflict becomes eligible; every other `none` still has no expiry.*
+
     - An offer whose CI never settles (a job stuck in `queued`, or a push
       no CI runs for) stays pending forever. The Resume Label on the pull
       request is the visible signal, and a human removes it.

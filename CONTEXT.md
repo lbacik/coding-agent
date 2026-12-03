@@ -331,7 +331,7 @@ The GitHub label a receiving Workflow names for Relays into it, distinct from it
 _Avoid_: handoff label, chain label
 
 **CI Resume**:
-A new Attempt on the same Target Pull Request, authorised by a Resume Offer, that comes back once the CI Status of the Input Head the offering Attempt published has settled to red or green. It carries the human authorisation that started the series, never creates one, and starts by reading the CI Status.
+A new Attempt on the same Target Pull Request, authorised by a Resume Offer, that comes back once the CI Status of the Input Head the offering Attempt published has settled to red or green, or once the pull request has a Base Conflict. It carries the human authorisation that started the series, never creates one, and starts by reading the CI Status or the Base Conflict.
 _Avoid_: retry, recheck, Continuation, pickup
 
 **Resume Offer**:
@@ -360,7 +360,7 @@ The MVP's last Gate before a pull request is opened, at which the validation res
 _Avoid_: final gate, publish check, release gate
 
 **Drift**:
-A change, detected at a Gate during an Attempt, to what the Fingerprint pins: an edit to the input's title or body or, for a Target Pull Request, a push the Attempt did not make or a change of its base branch. It means the Workflow Input no longer matches the version being worked, and it ends the Attempt. New commits on the base branch are not Drift.
+A change, detected at a Gate during an Attempt, to what the Fingerprint pins: an edit to the input's title or body or, for a Target Pull Request, a push the Attempt did not make or a change of its base branch. It means the Workflow Input no longer matches the version being worked, and it ends the Attempt. New commits on the base branch are not Drift, and neither is the Base Conflict they may cause.
 _Avoid_: staleness, conflict, divergence
 
 ### Clarification
@@ -438,6 +438,10 @@ _Avoid_: test results, CI, report, log, green
 **CI Status**:
 What the Code Host reports about a pull request's Input Head from outside the Worker — its CI jobs and commit statuses, settled to one of red, green, pending or none — as of the moment it is read; a later change is not Drift and reaches the Attempt only through another read. It is data about the revision, never Validation Evidence, and it never satisfies what a publication requires.
 _Avoid_: CI state, checks, CI result, build status
+
+**Base Conflict**:
+What the Code Host reports when a Target Pull Request cannot be merged into the current tip of its base branch without conflicting changes, as of the moment it is read. It follows from base-branch movement, which is only disclosed, so it is not Drift, and it reaches an Attempt only through a read. A pull request with a Base Conflict gets no CI, because the Code Host builds no merge ref for it. It is data, never evidence.
+_Avoid_: merge conflict, mergeability, dirty, conflicted
 
 **Baseline Failure**:
 An individual failure, identified by name, that already occurs at the Attempt's Base Revision. It is excluded from the Publication Gate, because it is not this Attempt's debt. The unit is the failure, never the command that reported it: a command whose failures at the Delivery Snapshot are not all present at the Base Revision has produced a regression, and that blocks. Where a command cannot name its individual failures, no Baseline Failure can be established for it and the Attempt cannot claim to have shown the absence of a regression. It is not part of the MVP: a red baseline is a Readiness refusal before any model call, so no failure is ever excused. Nor is it part of the replacement design's first release, which has no baseline check of its own: a Workflow that wants a green baseline runs validation before its first change, and evidence from the base tree never satisfies what a publication requires.
