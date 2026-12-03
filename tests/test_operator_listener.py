@@ -898,3 +898,147 @@ def test_next_issue_rejects_unreadable_commit_time_read(tmp_path: Path) -> None:
     finally:
         store.close()
         ledger.close()
+
+
+# --- queue list (contract 1.3 §7.7) -------------------------------------------
+#
+# The running Worker answers ``queue list`` from the same enumeration the
+# sweep claims from. These tests drive ``_handle_one`` with the fake
+# tracker, so ``items`` order, ``count`` and ``complete`` stay pinned
+# without a live Worker.
+
+
+def _queue_request(limit: object = None) -> bytes:
+    body: dict[str, Any] = {"op": "queue"}
+    if limit is not None:
+        body["limit"] = limit
+    return (json.dumps(body) + "\n").encode("utf-8")
+
+
+def _queue_handle(
+    tmp_path: Path, tracker: FakeStepTracker, raw: bytes, **overrides: Any
+) -> dict[str, Any] | None:
+    from coding_agent.operator.live import LiveView
+
+    ledger, store = _ledger_with_instance(tmp_path)
+    try:
+        live = LiveView(process_started_at=_started_at())
+        live.set_ready()
+        kwargs: dict[str, Any] = {
+            "ledger_path": ledger.path,
+            "live": live,
+            "claim_config": _claim_config(),
+            "tracker_factory": _tracker_factory_for(tracker),
+            "ledger": ledger,
+            "identity_mode": "dedicated",
+        }
+        kwargs.update(overrides)
+        return operator_listener._handle_one(raw, **kwargs)
+    finally:
+        store.close()
+        ledger.close()
+
+
+def test_queue_list_returns_items_count_complete(tmp_path: Path) -> None:
+    """``queue list`` answers every Eligible Input in Claim order."""
+    tracker = _tracker_with_two_inputs()
+    reply = _queue_handle(tmp_path, tracker, _queue_request())
+    assert reply is not None
+    assert "queue" in reply
+    result = reply["queue"]
+    assert [(item["number"], item["kind"], item["lane"]) for item in result["items"]] == [
+        (40, "issue", "selection"),
+        (41, "issue", "selection"),
+    ]
+    assert result["count"] == {
+        "value": 2,
+        "unit": "count",
+        "basis": "measured",
+    }
+    assert result["complete"] is True
+    assert isinstance(result["observed_at"], str) and result["observed_at"].endswith("Z")
+    for item in result["items"]:
+        assert item["repository"] == "example-owner/example-repo"
+
+
+def test_queue_list_result_validates_upstream(tmp_path: Path) -> None:
+    """The listener QueueList validates against the contract schema."""
+    from coding_agent.conformance.schemas import validate_result
+
+    tracker = _tracker_with_two_inputs()
+    reply = _queue_handle(tmp_path, tracker, _queue_request())
+    assert reply is not None and "queue" in reply
+    assert validate_result("queue-list", reply["queue"]) == []
+    try:
+        from agent_operator_contract import documents as upstream
+
+        assert upstream.validate_queue_list(reply["queue"]) == []
+    except ImportError:
+        pytest.skip("agent-operator-contract documents not installed")
+
+
+def test_queue_list_limit_caps_items_not_count(tmp_path: Path) -> None:
+    """``--limit 1`` caps ``items`` while ``count`` still counts every input."""
+    tracker = _tracker_with_two_inputs()
+    reply = _queue_handle(tmp_path, tracker, _queue_request(1))
+    assert reply is not None and "queue" in reply
+    assert len(reply["queue"]["items"]) == 1
+    assert reply["queue"]["items"][0]["number"] == 40
+    assert reply["queue"]["count"]["value"] == 2
+
+
+def test_queue_list_rejects_bad_limit(tmp_path: Path) -> None:
+    """Limits outside 1–100 answer ``invalid_argument``."""
+    tracker = _tracker_with_two_inputs()
+    for bad in (0, 101, "many", True):
+        reply = _queue_handle(tmp_path, tracker, _queue_request(bad))
+        assert reply is not None
+        assert reply.get("error_code") == "invalid_argument"
+
+
+def test_queue_list_capability_before_limit(tmp_path: Path) -> None:
+    """Without a Queue Read source, capability beats an invalid limit."""
+    tracker = _tracker_with_two_inputs()
+    reply = _queue_handle(
+        tmp_path, tracker, _queue_request(0), claim_config=None
+    )
+    assert reply is not None
+    assert reply.get("error_code") == "unsupported"
+    assert reply.get("details") == {"capability": "queue"}
+
+
+def test_queue_list_unavailable_maps_tracker_reasons(tmp_path: Path) -> None:
+    """Unreachable, credential and rate-limit trackers answer ``unavailable``."""
+    from coding_agent.inputs.errors import CredentialFailure, RateLimitExhausted
+
+    cases = [
+        ("list_issue_candidates", RuntimeError("boom"), "tracker_unreachable"),
+        (
+            "list_issue_candidates",
+            CredentialFailure("GET", "/user"),
+            "credentials_missing",
+        ),
+        (
+            "list_issue_candidates",
+            RateLimitExhausted("GET", "/user", 429, attempts=3, waited_seconds=1.0),
+            "rate_limited",
+        ),
+    ]
+    for fail_on, fail_with, reason in cases:
+        tracker = _tracker_with_two_inputs()
+        tracker.fail_on = fail_on
+        tracker.fail_with = fail_with
+        reply = _queue_handle(tmp_path, tracker, _queue_request())
+        assert reply is not None
+        assert reply.get("error_code") == "unavailable"
+        assert reply.get("reason") == reason
+
+
+def test_queue_list_incomplete_on_truncated_pagination(tmp_path: Path) -> None:
+    """A cut pagination answers ``complete: false`` with a lower-bound count."""
+    tracker = _tracker_with_two_inputs()
+    tracker.queue_pagination_truncated = True
+    reply = _queue_handle(tmp_path, tracker, _queue_request())
+    assert reply is not None and "queue" in reply
+    assert reply["queue"]["complete"] is False
+    assert reply["queue"]["count"]["value"] == 2

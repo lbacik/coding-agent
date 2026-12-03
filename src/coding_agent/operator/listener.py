@@ -594,6 +594,13 @@ def _serve_queue_list(
         list_eligible_inputs,
     )
 
+    if (
+        claim_config is None
+        or tracker_factory is None
+        or ledger is None
+        or identity_mode is None
+    ):
+        return {"error_code": "unsupported", "details": {"capability": "queue"}}
     raw_limit = request.get("limit", _QUEUE_LIMIT_DEFAULT)
     if (
         isinstance(raw_limit, bool)
@@ -603,13 +610,6 @@ def _serve_queue_list(
     ):
         return {"error_code": "invalid_argument"}
     limit = raw_limit
-    if (
-        claim_config is None
-        or tracker_factory is None
-        or ledger is None
-        or identity_mode is None
-    ):
-        return {"error_code": "unsupported", "details": {"capability": "queue"}}
     from coding_agent.operator import commands as operator_commands
 
     try:

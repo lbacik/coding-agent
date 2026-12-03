@@ -119,8 +119,10 @@ def test_exit_codes_are_distinct_per_outcome() -> None:
     assert agentctl.EXIT_FOR_CODE["not_found"] == 5
     assert agentctl.EXIT_FOR_CODE["agent_unreachable"] == 6
     assert agentctl.EXIT_FOR_CODE["internal"] == 7
+    assert agentctl.EXIT_FOR_CODE["unavailable"] == 8
+    assert agentctl.RETRYABLE_FOR_CODE["unavailable"] is True
     codes = set(agentctl.EXIT_FOR_CODE.values())
-    assert codes == {1, 2, 3, 4, 5, 6, 7}
+    assert codes == {1, 2, 3, 4, 5, 6, 7, 8}
 
 
 @pytest.mark.parametrize(
@@ -332,3 +334,123 @@ def test_image_carries_no_discovery_label() -> None:
         assert not line.strip().startswith("LABEL")
     assert "io.github.lbacik.agent-operator" not in dockerfile
     assert "io.github.lbacik.simple-coding-agent.role" not in dockerfile
+
+
+# --- queue list (contract 1.3 §4.1, §6.1, §7.7) -------------------------------
+#
+# ``agentctl --contract 1 queue list [--limit N]`` follows the read check
+# order: contract major, then argv grammar (usage), then capability or
+# ``--offline`` (unsupported), then ``--limit`` (invalid_argument), and
+# only then the tracker read (unavailable). ``status`` keeps its
+# no-network rule.
+
+
+def _queue_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    engine_reply: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    if engine_reply is not None:
+        monkeypatch.setattr(
+            agentctl, "_query_engine", lambda _body: dict(engine_reply)
+        )
+    code = agentctl.main(argv)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    return code, json.loads(captured.out)
+
+
+def test_queue_list_offline_is_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``queue list --offline`` answers ``unsupported`` without a tracker."""
+    from coding_agent.operator.paths import STATE_DIR_ENV_VAR
+
+    monkeypatch.setenv(STATE_DIR_ENV_VAR, str(tmp_path))
+
+    def _boom(_body: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("offline queue must not reach the engine")
+
+    monkeypatch.setattr(agentctl, "_query_engine", _boom)
+    code, out = run_call(["--contract", "1", "--offline", "queue", "list"], capsys)
+    assert code == 3
+    envelope = parse_envelope(out)
+    assert envelope["error"]["code"] == "unsupported"
+    assert envelope["error"]["details"] == {"mode": "offline"}
+
+
+def test_queue_list_usage_beats_capability(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Grammar comes first: a missing ``list`` is usage, not unsupported."""
+    code, out = run_call(["--contract", "1", "queue"], capsys)
+    assert code == 2
+    assert parse_envelope(out)["error"]["code"] == "usage"
+
+
+def test_queue_list_rejects_bad_limit_before_engine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Limits outside 1–100 answer ``invalid_argument`` without an engine call."""
+    called: list[str] = []
+
+    def _boom(_body: dict[str, Any]) -> dict[str, Any]:
+        called.append("engine")
+        raise AssertionError("engine must not be reached")
+
+    monkeypatch.setattr(agentctl, "_query_engine", _boom)
+    for raw in ("0", "101"):
+        code, envelope = _queue_envelope(
+            monkeypatch, capsys, ["--contract", "1", "queue", "list", "--limit", raw]
+        )
+        assert code == 1
+        assert envelope["error"]["code"] == "invalid_argument"
+    assert called == []
+
+
+def test_queue_list_unavailable_is_retryable_exit_8(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each ``unavailable`` reason exits 8 with ``retryable: true``."""
+    for reason in ("tracker_unreachable", "credentials_missing", "rate_limited"):
+        code, envelope = _queue_envelope(
+            monkeypatch,
+            capsys,
+            ["--contract", "1", "queue", "list"],
+            {"error_code": "unavailable", "reason": reason},
+        )
+        assert code == 8
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == "unavailable"
+        assert envelope["error"]["retryable"] is True
+        assert envelope["error"]["details"] == {"reason": reason}
+
+
+def test_queue_list_success_emits_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A QueueList from the engine is emitted verbatim with contract 1.3."""
+    result = {
+        "items": [
+            {
+                "repository": "o/r",
+                "kind": "issue",
+                "number": 40,
+                "lane": "selection",
+            }
+        ],
+        "count": {"value": 1, "unit": "count", "basis": "measured"},
+        "complete": True,
+        "observed_at": "2026-11-06T08:00:00Z",
+    }
+    code, envelope = _queue_envelope(
+        monkeypatch,
+        capsys,
+        ["--contract", "1", "queue", "list"],
+        {"queue": result},
+    )
+    assert code == 0
+    assert envelope["contract"] == "1.3"
+    assert envelope["ok"] is True
+    assert envelope["result"] == result

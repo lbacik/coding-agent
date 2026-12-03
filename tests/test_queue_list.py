@@ -161,7 +161,8 @@ def test_queue_first_entry_is_what_the_sweep_would_claim(
     claimed = sweep_and_claim(tracker, tracker, ledger, _config(tracker))
 
     assert isinstance(claimed, ConfirmedClaim)
-    assert [(entry.number, entry.kind) for entry in enumeration.entries][0] == (
+    head = next((entry.number, entry.kind) for entry in enumeration.entries)
+    assert head == (
         claimed.input_number,
         claimed.pin.input_type,
     )
@@ -206,9 +207,10 @@ def _pickup_offer(number: int, attempt: str) -> RoundHandoffOffer:
 def _post_pickup_offer(
     tracker: FakeStepTracker, number: int, attempt: str
 ) -> InputComment:
+    from support.markers import terminal_marker_text
+
     from coding_agent.runtime.round_handoff import render_handoff_section
     from coding_agent.runtime.step_finalisation import render_terminal_comment
-    from support.markers import terminal_marker_text
 
     offer = _pickup_offer(number, attempt)
     comment = InputComment(
@@ -274,9 +276,10 @@ def _relay_record(number: int, attempt: str) -> RelayRecord:
 def _post_relay_record(
     tracker: FakeStepTracker, number: int, attempt: str
 ) -> InputComment:
+    from support.markers import terminal_marker_text
+
     from coding_agent.runtime.relay import render_relay_section
     from coding_agent.runtime.step_finalisation import render_terminal_comment
-    from support.markers import terminal_marker_text
 
     record = _relay_record(number, attempt)
     comment = InputComment(
@@ -385,11 +388,11 @@ def test_queue_pickup_skips_remote_verification(
     tracker = _issue_tracker()
     calls: list[RoundHandoffOffer] = []
     config = _pickup_config(tracker)
-    object.__setattr__(
-        config,
-        "verify_remote",
-        lambda offer: calls.append(offer) or True,
-    )
+    def _record_verify(offer: RoundHandoffOffer) -> bool:
+        calls.append(offer)
+        return True
+
+    object.__setattr__(config, "verify_remote", _record_verify)
 
     enumeration = list_eligible_inputs(
         tracker,
@@ -465,9 +468,10 @@ def _resume_record(number: int, attempt: str) -> CiResumeRecord:
 def _post_resume_record(
     tracker: FakeStepTracker, number: int, attempt: str
 ) -> InputComment:
+    from support.markers import terminal_marker_text
+
     from coding_agent.runtime.ci_resume import render_ci_resume_section
     from coding_agent.runtime.step_finalisation import render_terminal_comment
-    from support.markers import terminal_marker_text
 
     record = _resume_record(number, attempt)
     comment = InputComment(
@@ -736,3 +740,218 @@ def test_queue_excludes_the_item_a_claim_holds(
     # in-force Claim Comment reads as holding every candidate here; a real
     # tracker scopes comments per input and only the held item is excluded.
     assert 40 not in [entry.number for entry in enumeration.entries]
+
+
+# --- Queue Read edge semantics (§7.7) -----------------------------------------
+#
+# The producer budget, pagination cuts, tracker failures, prefetching and
+# side-effect freedom all live at this seam so the listener and agentctl
+# layers can rely on them.
+
+
+def test_queue_pagination_cut_marks_incomplete_with_partial_count(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """A cut pagination answers ``complete: false`` with what was seen."""
+    tracker.queue_pagination_truncated = True
+    enumeration = list_eligible_inputs(tracker, tracker, ledger, _config(tracker))
+    assert enumeration.complete is False
+    assert enumeration.count == len(enumeration.entries) == 2
+    assert [entry.number for entry in enumeration.entries] == [40, 41]
+
+
+def test_queue_expired_budget_marks_incomplete_without_listing(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """An already-expired budget answers empty and incomplete, never zero-count."""
+    import time
+
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        deadline=time.monotonic() - 1.0,
+    )
+    assert enumeration.complete is False
+    assert enumeration.entries == ()
+    assert enumeration.count == 0
+
+
+def test_queue_tracker_unreachable_raises_instead_of_zero_count(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """A tracker that cannot be read raises, never a zero count."""
+    tracker.fail_on = "list_issue_candidates"
+    tracker.fail_with = RuntimeError("boom")
+    try:
+        list_eligible_inputs(tracker, tracker, ledger, _config(tracker))
+    except TrackerUnavailable as exc:
+        assert exc.reason == "tracker_unreachable"
+    else:
+        raise AssertionError("expected TrackerUnavailable")
+
+
+def test_queue_credential_and_rate_limit_reasons(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """Credential and rate-limit failures map to their ``unavailable`` reasons."""
+    from coding_agent.inputs.errors import CredentialFailure, RateLimitExhausted
+
+    tracker.fail_on = "fetch_repository_owner_id"
+    tracker.fail_with = CredentialFailure("GET", "/user")
+    try:
+        list_eligible_inputs(tracker, tracker, ledger, _config(tracker))
+    except TrackerUnavailable as exc:
+        assert exc.reason == "credentials_missing"
+    else:
+        raise AssertionError("expected TrackerUnavailable")
+
+    tracker2 = FakeStepTracker()
+    tracker2.inputs[40] = _issue(number=40, created_at="2026-09-01T00:00:00Z")
+    tracker2.labeled_events[(40, LABEL)] = _human_event(40)
+    tracker2.fail_on = "fetch_agent_identity"
+    tracker2.fail_with = RateLimitExhausted("GET", "/user", 429, attempts=3, waited_seconds=1.0)
+    try:
+        list_eligible_inputs(tracker2, tracker2, ledger, _config(tracker2))
+    except TrackerUnavailable as exc:
+        assert exc.reason == "rate_limited"
+    else:
+        raise AssertionError("expected TrackerUnavailable")
+
+
+def test_queue_fetches_open_pr_list_once_per_read(
+    ledger: RunLedger,
+) -> None:
+    """Within one read the open-PR scan hits the code host exactly once."""
+    import dataclasses
+
+    fake = FakeStepTracker()
+    for number in (40, 41, 42):
+        fake.inputs[number] = _issue(number=number)
+        fake.labeled_events[(number, LABEL)] = _human_event(number)
+    config = _config(fake)
+    config = dataclasses.replace(config, skip_open_agent_pr=True)
+    enumeration = list_eligible_inputs(fake, fake, ledger, config, identity_mode="dedicated")
+    assert enumeration.count == 3
+    assert fake.call_names().count("list_open_pull_requests") == 1
+
+
+def test_queue_read_has_no_side_effects(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """The read writes nothing: no ledger Claim, no comment, no assignment."""
+    comments_before = len(tracker.comments)
+    calls_before = list(tracker.call_names())
+    pending_before = ledger.pending_next_command()
+    enumeration = list_eligible_inputs(
+        tracker, tracker, ledger, _config(tracker), identity_mode="dedicated"
+    )
+    assert enumeration.count == 2
+    assert len(tracker.comments) == comments_before
+    assert ledger.pending_next_command() == pending_before
+    assert ledger.has_unfinished_attempt() is False
+    writes = {
+        "assign_input",
+        "unassign_input",
+        "post_claim_comment",
+        "delete_claim_comment",
+    }
+    assert not (set(tracker.call_names()[len(calls_before):]) & writes)
+
+
+def test_queue_pickup_never_calls_remote_verifier(
+    ledger: RunLedger,
+) -> None:
+    """Pickup eligibility counts a Round Handoff without the mirror fetch."""
+    import dataclasses
+
+    tracker = FakeStepTracker()
+    tracker.inputs[50] = _issue(number=50, labels=(LABEL, PICKUP_LABEL))
+    tracker.labeled_events[(50, LABEL)] = _human_event(50)
+    _post_pickup_offer(tracker, 50, "implement#50/1")
+    pickup = _pickup_config(tracker)
+    calls: list[str] = []
+
+    def _verifier(_offer: object) -> bool:
+        calls.append("verify")
+        return False
+
+    pickup = dataclasses.replace(pickup, verify_remote=_verifier)
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        pickup=pickup,
+        identity_mode="dedicated",
+    )
+    assert [entry.number for entry in enumeration.entries] == [50]
+    assert calls == []
+
+
+def test_queue_first_entry_is_what_the_relay_sweep_would_claim(
+    ledger: RunLedger,
+) -> None:
+    """The relay sweep claims the enumeration's head for the relay lane."""
+    from coding_agent.inputs.relay import sweep_relay
+
+    tracker = FakeStepTracker()
+    tracker.inputs[60] = _issue(number=60, labels=(RELAY_LABEL,))
+    tracker.labeled_events[(60, RELAY_LABEL)] = _human_event(60, label=RELAY_LABEL)
+    tracker.inputs[61] = _issue(number=61, labels=(RELAY_LABEL,))
+    tracker.labeled_events[(61, RELAY_LABEL)] = _human_event(61, label=RELAY_LABEL)
+    _post_relay_record(tracker, 60, "triage#60/1")
+    _post_relay_record(tracker, 61, "triage#61/1")
+    relay = _relay_config(tracker)
+    enumeration = list_eligible_inputs(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        relay=relay,
+        identity_mode="dedicated",
+    )
+    assert [entry.lane for entry in enumeration.entries] == ["relay", "relay"]
+    claimed = sweep_relay(
+        tracker,
+        tracker,
+        ledger,
+        _config(tracker),
+        relay,
+        identity_mode="dedicated",
+    )
+    assert claimed is not None
+    assert claimed.input_number == enumeration.entries[0].number
+
+
+def test_queue_result_validates_against_contract_schema(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """The QueueList built from the enumeration validates upstream."""
+    from coding_agent.conformance.schemas import validate_result
+
+    enumeration = list_eligible_inputs(
+        tracker, tracker, ledger, _config(tracker), identity_mode="dedicated"
+    )
+    result = {
+        "items": [
+            {
+                "repository": REPO,
+                "kind": entry.kind,
+                "number": entry.number,
+                "lane": entry.lane,
+            }
+            for entry in enumeration.entries
+        ],
+        "count": {"value": enumeration.count, "unit": "count", "basis": "measured"},
+        "complete": enumeration.complete,
+        "observed_at": "2026-11-06T08:00:00Z",
+    }
+    assert validate_result("queue-list", result) == []
+    try:
+        from agent_operator_contract import documents as upstream
+
+        assert upstream.validate_queue_list(result) == []
+    except ImportError:
+        pytest.skip("agent-operator-contract documents not installed")
