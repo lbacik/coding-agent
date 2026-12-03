@@ -954,6 +954,7 @@ catalog; the YAML only routes them (contract
 | `enable-auto-merge` | both | Turns on GitHub native auto-merge for the delivery pull request (`issue`) or the Input pull request (`pull-request`) ([§10.9](../contract/step-workflow-runtime-contract.md#109-enable-auto-merge)). The Worker never merges: GitHub merges once the repository's own gate is satisfied. In a `pull-request` Workflow only an Agent-authored Input pull request is eligible, and a timeline disable by a non-Agent actor is a reversal. | `enabled` / `already-enabled` / `unavailable` | `method` (default `squash`), `requires` |
 | `publish-review` | `pull-request` only | Publishes a COMMENT review against the current Input Head. | `published` / `stale-head` | `body` (required), `requires` |
 | `read-ci-status` | `pull-request` only | Reads the CI Status of the current Input Head as data ([§10.10](../contract/step-workflow-runtime-contract.md#1010-read-ci-status)). Never a model call, never a write, never evidence. | `red` / `green` / `pending` / `none` | — (shares the Workflow's `ci.exclude`) |
+| `read-base-conflict` | `pull-request` only | Reads whether the pull request currently conflicts with its base branch as data ([§10.11](../contract/step-workflow-runtime-contract.md#1011-read-base-conflict)). Never a model call, never a write, never evidence. | `conflicting` / `clear` / `unknown` | — |
 | `post-comment` | both | Posts a comment on the input. | `posted` | `body` (required), `requires` |
 
 Every operation can also end `error` and `limit-exceeded`, and any operation

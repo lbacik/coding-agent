@@ -128,7 +128,7 @@ NOT_STRUCTURAL: dict[str, str] = {
     "66-soft-handoff-limit-to-agent": "graph: the soft receiver fallback stays model-free and never enters an agent step",
     "67-soft-handoff-cycle": "graph: soft receiver fallback routes must be acyclic",
     "82-ci-resume-in-issue-workflow": "input-type pairing: `ci-resume` applies only to pull-request Workflows",
-    "85-ci-resume-entry-not-read-ci-status": "cross-reference: `ci-resume.entry` must name a `read-ci-status` step",
+    "85-ci-resume-entry-not-read-ci-status": "cross-reference: `ci-resume.entry` must name a `read-ci-status` or `read-base-conflict` step",
     "86-ci-resume-without-pending-route-to-unfinished": "graph: an enabled Workflow needs a `read-ci-status` step routing `pending` or `none` directly to `{end: unfinished}`",
     "87-ci-resume-label-equals-selection": "label disjointness: a Resume Label never equals a Selection Label",
 }

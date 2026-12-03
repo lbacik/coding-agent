@@ -150,7 +150,7 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
 
     The one field-by-field ``PinnedInput`` → ``AttemptPin`` copy both Claim
     lanes share. The worker recovery reverse conversion
-    (``worker/run.py`` ``_pin_to_input``) is untouched.
+    (``worker/run.py`` ``_pin_to_input``) copies the same fields back.
     """
     return AttemptPin(
         attempt_id=attempt,

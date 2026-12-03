@@ -115,6 +115,7 @@ CODE_HOST_PORT_OPS = frozenset(
         "fetch_auto_merge",
         "enable_auto_merge",
         "auto_merge_disabled_by_other",
+        "fetch_base_conflict",
         "list_ci_actions_jobs",
         "list_ci_commit_statuses",
         "fetch_ci_job_log",

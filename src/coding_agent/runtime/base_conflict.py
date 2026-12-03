@@ -70,30 +70,33 @@ def run_read_base_conflict(
     mergeable_state = str(state.mergeable_state or "")
     judged_head = state.head_sha
     base_sha = state.base_sha
-    if expected_head is not None and judged_head is not None:
-        if judged_head.lower() != expected_head.lower():
-            facts: dict[str, object] = {
-                "revision": expected_head,
-                "result": "error",
-                "mergeable": mergeable,
-                "mergeable_state": mergeable_state,
-                "head_sha": judged_head,
-                "base_sha": base_sha,
-                "base_tip": pinned_base_tip,
-                "error": (
-                    "base-conflict read judged a different head "
-                    f"({judged_head}) than the Input Head ({expected_head})"
-                ),
-            }
-            return BaseConflictOutcome(
-                result="error",
-                payload={"result": "error", "revision": expected_head},
-                facts=facts,
-                detail=(
-                    "read-base-conflict: error on "
-                    f"{expected_head} (judged {judged_head})"
-                ),
-            )
+    if (
+        expected_head is not None
+        and judged_head is not None
+        and judged_head.lower() != expected_head.lower()
+    ):
+        facts: dict[str, object] = {
+            "revision": expected_head,
+            "result": "error",
+            "mergeable": mergeable,
+            "mergeable_state": mergeable_state,
+            "head_sha": judged_head,
+            "base_sha": base_sha,
+            "base_tip": pinned_base_tip,
+            "error": (
+                "base-conflict read judged a different head "
+                f"({judged_head}) than the Input Head ({expected_head})"
+            ),
+        }
+        return BaseConflictOutcome(
+            result="error",
+            payload={"result": "error", "revision": expected_head},
+            facts=facts,
+            detail=(
+                "read-base-conflict: error on "
+                f"{expected_head} (judged {judged_head})"
+            ),
+        )
     result = classify_base_conflict(mergeable, mergeable_state)
     revision = expected_head if expected_head is not None else judged_head
     facts2: dict[str, object] = {
@@ -124,7 +127,7 @@ def read_base_conflict_result(
     host: BaseConflictHost,
     number: int,
     expected_head: str | None,
-) -> tuple[str | None, bool, str | None, str | None]:
+) -> tuple[bool | None, bool, str | None, str | None]:
     """Read only the Base Conflict result for the Resume lane (§23).
 
     Returns ``(conflicting, unavailable, mergeable_state, head_sha)`` where

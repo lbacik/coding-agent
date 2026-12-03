@@ -571,7 +571,7 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         """
         ...
 
-    def fetch_base_conflict(self, number: int) -> "BaseConflictState":
+    def fetch_base_conflict(self, number: int) -> BaseConflictState:
         """Read one pull request mergeability at this moment (ADR 0043)."""
         ...
 

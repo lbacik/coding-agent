@@ -1,5 +1,5 @@
 # CI Resume (#770): ci-resume entry names a step that is not read-ci-status
-# expect: must name a `read-ci-status` step
+# expect: must name a `read-ci-status` or `read-base-conflict` step
 version: 4
 target: {kind: github, repository: OWNER/REPO, base-branch: main, token-env: GITHUB_TOKEN}
 models:

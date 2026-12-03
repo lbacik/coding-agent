@@ -305,6 +305,29 @@ def _resume_base_conflict(
         return False, True
 
 
+def _resume_claim_reason(
+    code_host: CodeHostPort,
+    claim_config: ClaimConfig,
+    readback: TrackedInput,
+) -> str | None:
+    """Why this CI Resume is claimed: ``base-conflict`` or ``ci-settled`` (§23, ADR 0043).
+
+    Read fresh at Claim: a Base Conflict wins where both hold; ``None``
+    where neither holds yet (the guard already refused that read-back).
+    """
+    ci_result, _ = _resume_ci_result(
+        code_host, readback.head_sha, tuple(claim_config.ci_exclude)
+    )
+    conflicting, _ = _resume_base_conflict(
+        code_host, readback.number, readback.head_sha
+    )
+    if conflicting:
+        return "base-conflict"
+    if ci_result in ("red", "green"):
+        return "ci-settled"
+    return None
+
+
 def _resume_guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -496,6 +519,7 @@ def attempt_resume_claim(
             resume_head_sha=record.head_sha,
             resume_used=record.used + 1,
             resume_limit=record.limit,
+            resume_reason=_resume_claim_reason(code_host, claim_config, readback),
         )
 
     claimed = execute_claim(
