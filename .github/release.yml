@@ -1,0 +1,21 @@
+# Categories of GitHub's generated release notes. GitHub reads this file from
+# this exact path. Categories match on pull request labels, first match wins;
+# the release-labels GitHub Actions workflow copies the categorising labels
+# from the issue a pull request closes. scripts/backfill_releases.py mirrors
+# these rules in `categorize()`; tests/test_release_config.py keeps the two
+# in step.
+changelog:
+  exclude:
+    labels:
+      - documentation
+      - skip-changelog
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+    - title: Fixes
+      labels:
+        - bug
+    - title: Other changes
+      labels:
+        - "*"
