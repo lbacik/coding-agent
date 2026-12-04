@@ -1,0 +1,74 @@
+name: Release
+
+# Publishes a GitHub Release for every pushed v* tag. A GitHub Actions
+# workflow of its own, apart from CI, so a tag push does not run the full test
+# suite and image builds. The tag must equal `v` + project.version in
+# pyproject.toml, or nothing is published.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag-version:
+    name: tag matches pyproject.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check the tag against project.version
+        run: python scripts/check_tag_version.py "$GITHUB_REF_NAME"
+
+  publish:
+    name: publish Release
+    needs: tag-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history and every tag: the previous semver tag bounds the notes.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving it unchanged."
+            exit 0
+          fi
+
+          # Semver order, never lexical: v0.5.10 follows v0.5.9.
+          previous="$(git tag --list 'v*' | python scripts/release_tags.py previous "$TAG")"
+
+          # A stable Release: not a draft, not a prerelease.
+          args=(--verify-tag --title "$TAG" --generate-notes)
+          if [ -n "$previous" ]; then
+            echo "Creating Release $TAG with notes since $previous."
+            args+=(--notes-start-tag "$previous")
+          else
+            echo "Creating Release $TAG; no earlier v* tag."
+          fi
+          gh release create "$TAG" "${args[@]}"

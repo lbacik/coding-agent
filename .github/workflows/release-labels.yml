@@ -1,0 +1,73 @@
+name: Release labels
+
+# Generated release notes (.github/release.yml) categorise by pull request
+# labels, while issues carry the categorising labels. This GitHub Actions
+# workflow copies `bug`, `enhancement` and `documentation` from every issue
+# the pull request body closes (`Closes #N` / `Fixes #N`), and adds
+# `documentation` for `docs/*` branches. The rule is
+# scripts/release_labels.py; this file only does the I/O. Labels are only
+# ever added, never removed.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+concurrency:
+  group: release-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  copy-issue-labels:
+    name: copy issue labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Copy linked-issue labels onto the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Untrusted text: passed through the environment, never inlined.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+
+          issue_labels='{}'
+          for number in $(printf '%s' "$PR_BODY" | python scripts/release_labels.py linked-issues); do
+            # An unreadable reference must not fail the run: at worst the
+            # pull request lands under "Other changes".
+            if labels="$(gh api "repos/$GH_REPO/issues/$number" --jq '[.labels[].name]')"; then
+              issue_labels="$(jq -c --arg n "$number" --argjson l "$labels" '. + {($n): $l}' <<<"$issue_labels")"
+            else
+              echo "::warning::Could not read the labels of #$number; skipping it."
+            fi
+          done
+
+          add="$(printf '%s' "$PR_BODY" | python scripts/release_labels.py labels-to-add \
+            --head-branch "$HEAD_BRANCH" --issue-labels "$issue_labels" --pr-labels "$PR_LABELS")"
+          if [ -z "$add" ]; then
+            echo "No release labels to add."
+            exit 0
+          fi
+
+          echo "Adding labels: $add"
+          args=()
+          IFS=',' read -ra labels_to_add <<<"$add"
+          for label in "${labels_to_add[@]}"; do
+            args+=(-f "labels[]=$label")
+          done
+          # POST .../labels adds to the existing labels; it never removes one.
+          gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" "${args[@]}" >/dev/null
