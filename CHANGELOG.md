@@ -2,6 +2,29 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Added operator contract 1.3 (agent-operator-contract `v1.3.0`):
+  `agentctl --contract 1 queue list [--limit N]` reports a running
+  Worker's Eligible Inputs as `{repository, kind, number, lane}` items,
+  with `complete`, `observed_at` and a `count` Figure. The read uses the
+  same enumeration as the Claim path, writes nothing, and skips the
+  Pickup lane's mirror fetch. `--limit` defaults to 100 and cannot
+  exceed 100. A read that runs past the 20 s producer budget returns a
+  partial result with `complete: false`. When the tracker cannot be
+  read, the reply is the new retryable `unavailable` error (exit 8)
+  with a `details.reason` such as `tracker_unreachable`,
+  `credentials_missing` or `rate_limited`, never a zero count.
+  `queue list --offline` answers `unsupported`, and `status` stays
+  networkless (#799).
+- Added Probe mode for a stopped Worker:
+  `agentctl --contract 1 --probe queue list [--limit N] -- <original args>`
+  answers `queue list` from a container started like the stopped one,
+  with volumes mounted read-only. It takes no lock, writes nothing,
+  opens no Claim, needs no model credentials and does not start the
+  engine. Every other operation answers `unsupported` with
+  `details.mode: "probe"`. A running instance answers `rejected` with
+  `details.reason: "instance_running"`, and `--probe` together with
+  `--offline` is `usage`. The Offline Read identity now advertises
+  `queue` (#800).
 - Added `agent config graph --config <file>`: a static, offline Mermaid
   renderer next to `config validate`/`config schema`. The default Route
   view shows every effective Route with distinct edge styles for own,
