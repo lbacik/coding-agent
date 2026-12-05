@@ -755,4 +755,12 @@ def test_offline_unstarted_instance_names_no_repository(
     assert snapshot["current_attempt"] is None
     assert snapshot["last_finished"] is None
 
+    code, out = _run_offline(["attempts", "list"], tmp_path, monkeypatch, capsys)
+    assert code == 0
+    assert _parse_envelope(out)["result"]["attempts"] == []
+    for argv in (["command", "x"], ["attempts", "show", "x"], ["attempts", "export", "x"]):
+        code, out = _run_offline(argv, tmp_path, monkeypatch, capsys)
+        assert code != 0
+        assert _parse_envelope(out)["error"]["code"] == "not_found"
+
     assert _file_hashes(tmp_path) == before
