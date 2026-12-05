@@ -1,0 +1,41 @@
+# Producer suite scenarios expected to fail today (issue #813).
+#
+# One scenario ID per line; `#` starts a comment. producer-suite.sh passes
+# every ID to `--expect-fail`, which is exact: a listed scenario that
+# passes, does not run or does not exist fails the run, so this file only
+# shrinks as the harness grows. #816 (a fake tracker and model for the
+# containerised Worker, and the remaining harness verbs) removes these.
+#
+# Why they fail: the harness starts the Worker exactly like the reference
+# `worker` service, but against the base image with no secrets. Every start
+# ends in a Startup Refusal (no Supported Toolchain Matrix, skill policy or
+# Skill Bundle in the base image, no tracker, no model), the container
+# exits, and every online read finds no running container.
+
+identity                         # Startup Refusal: no running container to docker exec into; #816
+status                           # Startup Refusal: no running container to docker exec into; #816
+argv-usage                       # Startup Refusal: no running container to docker exec into; #816
+contract-mismatch                # Startup Refusal: no running container to docker exec into; #816
+unsupported-capability           # Startup Refusal: no running container to docker exec into; #816
+command-not-found                # Startup Refusal: no running container to docker exec into; #816
+repository-mismatch              # Startup Refusal: no running container to docker exec into; #816
+stop-replay                      # Startup Refusal: no running container to docker exec into; #816
+payload-mismatch                 # Startup Refusal: no running container to docker exec into; #816
+resume                           # Startup Refusal: no running container to docker exec into; #816
+command-found                    # Startup Refusal: no running container to docker exec into; #816
+crash-between-commit-and-reply   # Startup Refusal: no running container to docker exec into; #816
+status-during-lock               # Startup Refusal: no running container to docker exec into; #816
+budget-reads                     # Startup Refusal: no running container to docker exec into; #816
+budget-mutations                 # Startup Refusal: no running container to docker exec into; #816
+budget-attempts                  # Startup Refusal: no running container to docker exec into; #816
+budget-export                    # Startup Refusal: no running container to docker exec into; #816
+attempts-list-paging             # Startup Refusal: no running container to docker exec into; #816
+attempts-show                    # Startup Refusal: no running container to docker exec into; #816
+attempts-not-found               # Startup Refusal: no running container to docker exec into; #816
+contract-events                  # Startup Refusal: no running container to docker exec into; #816
+snapshot-bounds                  # Startup Refusal: no running container to docker exec into; #816
+stop-after-invalid               # Startup Refusal: no running container to docker exec into; #816
+queue-list-invalid-limit         # queue list against the started instance after its Startup Refusal; #816
+queue-list-offline               # queue list against the started instance after its Startup Refusal; #816
+unstarted-probe-queue-list       # no tracker credentials: the Probe answers unavailable (credentials_missing); #815, #816
+unstarted-start-identity         # the first start ends in a Startup Refusal, so identity finds no container; #816

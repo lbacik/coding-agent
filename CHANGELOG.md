@@ -2,6 +2,17 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Added `conformance/harness`, a Conformance Harness that speaks harness
+  protocol 1.3, and CI now runs the pinned operator-contract producer
+  suite (`agent_operator_contract.producer_suite`) through it against the
+  built image. `setup` creates a Managed Instance shaped like the
+  reference `worker` service, with a fresh state volume that holds only a
+  minimal Workflow Configuration. `setup` with `started: false` creates an
+  Unstarted Instance that is never started. `teardown` and
+  `start-container` are supported, and every other verb answers
+  `unsupported`. `unstarted-offline-reads` passes. The scenarios that need
+  a running Worker are listed in `conformance/expect-fail.txt` until #816
+  supplies a fake tracker and model (#813).
 - Moved to operator contract 1.4 (agent-operator-contract `v1.4.0`): an
   Offline Read of an Unstarted Instance (a state volume with no Run Ledger
   or no recorded instance) answers `identity` and `status.identity` with
