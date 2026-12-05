@@ -1766,7 +1766,7 @@ def offline_identity_from_stored(
     """
     from coding_agent.agentctl import ADVERTISED_CAPABILITIES
 
-    repository = stored["target_repository"] if stored is not None else ""
+    repository = stored["target_repository"] if stored is not None else None
     backend = stored["backend"] if stored is not None else OPERATOR_BACKEND
     version = stored["agent_version"] if stored is not None else agent_version()
     return {

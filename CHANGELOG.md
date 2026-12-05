@@ -2,6 +2,13 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Moved to operator contract 1.4 (agent-operator-contract `v1.4.0`): an
+  Offline Read of an Unstarted Instance (a state volume with no Run Ledger
+  or no recorded instance) answers `identity` and `status.identity` with
+  `repository: null` instead of `""`. The producer names only a
+  repository the engine recorded on the volume; it never derives one from
+  the Workflow Configuration. A recorded instance still wins, and the
+  replies report `contract.minor: 4` (#810).
 - Added operator contract 1.3 (agent-operator-contract `v1.3.0`):
   `agentctl --contract 1 queue list [--limit N]` reports a running
   Worker's Eligible Inputs as `{repository, kind, number, lane}` items,
