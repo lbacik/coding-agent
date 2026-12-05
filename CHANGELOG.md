@@ -25,6 +25,12 @@
   `details.reason: "instance_running"`, and `--probe` together with
   `--offline` is `usage`. The Offline Read identity now advertises
   `queue` (#800).
+- Fixed Probe mode on a never-started Worker: `--probe queue list` with no
+  Run Ledger file in the state directory now answers the queue a Worker
+  started on that volume would answer, instead of `internal`. The missing
+  ledger is read as empty (a Claim Comment with no record stays in force)
+  and nothing is created on the state volume. A ledger file that exists
+  but cannot be read still answers `internal` (#808).
 - Added `agent config graph --config <file>`: a static, offline Mermaid
   renderer next to `config validate`/`config schema`. The default Route
   view shows every effective Route with distinct edge styles for own,

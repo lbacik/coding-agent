@@ -222,6 +222,102 @@ def test_probe_enumeration_matches_online_answer(tmp_path: Path) -> None:
     assert validate_result("queue-list", queue) == []
 
 
+def test_probe_enumeration_without_ledger_file_matches_empty_ledger(
+    tmp_path: Path,
+) -> None:
+    """A never-started Worker has no ledger file; the Probe reads it as empty."""
+    from coding_agent.conformance.schemas import validate_result
+
+    tracker = _tracker()
+    online = list_eligible_inputs(
+        tracker,
+        tracker,
+        RunLedger(tmp_path / "online.db"),
+        _config(tracker),
+        identity_mode="dedicated",
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    context = _probe_context(tracker, state_dir / "ledger.db", state_dir)
+    probed = probe_module.enumerate_probe_queue(context, limit=100)
+    assert "queue" in probed
+    queue = probed["queue"]
+    assert [(item["number"], item["kind"], item["lane"]) for item in queue["items"]] == [
+        (entry.number, entry.kind, entry.lane) for entry in online.entries
+    ]
+    assert queue["count"]["value"] == online.count > 0
+    assert validate_result("queue-list", queue) == []
+    assert list(state_dir.iterdir()) == []
+
+
+def test_probe_enumeration_without_ledger_file_keeps_unknown_claim_in_force(
+    tmp_path: Path,
+) -> None:
+    """A Claim Comment with no ledger record never turns into Demand."""
+    from coding_agent.inputs.claim import claim_marker_for
+    from coding_agent.inputs.port import InputComment
+
+    tracker = _tracker()
+    marker = claim_marker_for("implement#40/1")
+    tracker.comments.append(
+        InputComment(
+            comment_id=1,
+            body=f"claim\n\n{tracker.format_marker(marker)}",
+            author_login=tracker.agent_login,
+            author_id=tracker.agent_id,
+            marker_present=True,
+        )
+    )
+    online = list_eligible_inputs(
+        tracker,
+        tracker,
+        RunLedger(tmp_path / "online.db"),
+        _config(tracker),
+        identity_mode="dedicated",
+    )
+    context = _probe_context(tracker, tmp_path / "missing.db", tmp_path)
+    probed = probe_module.enumerate_probe_queue(context, limit=100)
+    assert [item["number"] for item in probed["queue"]["items"]] == [
+        entry.number for entry in online.entries
+    ]
+    assert probed["queue"]["count"]["value"] == online.count == 0
+
+
+def test_probe_enumeration_with_corrupt_ledger_is_internal(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "ledger.db"
+    ledger_path.write_bytes(b"this is not a sqlite database" * 50)
+    context = _probe_context(_tracker(), ledger_path, tmp_path)
+    assert probe_module.enumerate_probe_queue(context, limit=100) == {
+        "error_code": "internal"
+    }
+
+
+def test_probe_end_to_end_on_missing_state_dir_creates_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--probe queue list`` on an empty or absent state dir answers ok."""
+    from coding_agent.operator.paths import ledger_path_for_state
+
+    tracker = _tracker()
+    for state_dir, create in ((tmp_path / "empty", True), (tmp_path / "absent", False)):
+        if create:
+            state_dir.mkdir()
+        context = _probe_context(tracker, ledger_path_for_state(state_dir), state_dir)
+        monkeypatch.setattr(probe_module, "load_probe_context", lambda _a, c=context: c)
+        code, envelope = _run(
+            ["--contract", "1", "--probe", "queue", "list", "--", "agent", "run"],
+            capsys,
+        )
+        assert code == 0
+        assert envelope["ok"] is True
+        assert envelope["result"]["count"]["value"] == 2
+        assert state_dir.exists() is create
+        if create:
+            assert list(state_dir.iterdir()) == []
+
+
 # --- Offline identity advertises queue ---------------------------------------
 
 
@@ -586,3 +682,15 @@ def test_probe_never_serves_identity(
     assert code == 3
     assert envelope["error"]["code"] == "unsupported"
     assert envelope["error"]["details"] == {"mode": "probe"}
+
+
+def test_probe_enumeration_with_directory_at_ledger_path_is_internal(
+    tmp_path: Path,
+) -> None:
+    """Only a *missing* ledger is empty; an unreadable path stays ``internal``."""
+    ledger_path = tmp_path / "ledger.db"
+    ledger_path.mkdir()
+    context = _probe_context(_tracker(), ledger_path, tmp_path)
+    assert probe_module.enumerate_probe_queue(context, limit=100) == {
+        "error_code": "internal"
+    }
