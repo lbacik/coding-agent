@@ -34,6 +34,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -195,7 +196,7 @@ class ProbeContext:
     """The state directory holding the Run Ledger and the volume lock."""
 
     ledger_path: Path
-    """The Run Ledger file the read-only copy is taken from."""
+    """The Run Ledger file the read-only copy is taken from (may not exist yet)."""
 
 
 def _tracker_error_reason(exc: BaseException) -> str:
@@ -465,7 +466,8 @@ def serve_probe_queue(
     "unavailable", "reason": ...}`` where the tracker cannot be read and
     ``{"error_code": "internal"}`` where the volume or configuration
     cannot serve the read. Takes no volume lock and writes nothing: the
-    ledger is read through a read-only copy.
+    ledger is read through a read-only copy, or as empty when the file
+    does not exist (a never-started Worker).
     """
     try:
         context = load_probe_context(original_args)
@@ -474,6 +476,16 @@ def serve_probe_queue(
     except Exception:
         return {"error_code": "internal"}
     return enumerate_probe_queue(context, limit=limit)
+
+
+class _EmptyAttemptLookup:
+    """The ``AttemptLookup`` of a volume where no Attempt ever opened."""
+
+    def get_attempt(self, attempt_id: str) -> None:
+        return None
+
+    def get_outcome(self, attempt_id: str) -> None:
+        return None
 
 
 def enumerate_probe_queue(context: ProbeContext, *, limit: int) -> dict[str, Any]:
@@ -493,10 +505,14 @@ def enumerate_probe_queue(context: ProbeContext, *, limit: int) -> dict[str, Any
     from coding_agent.ledger.offline import open_offline_ledger
     from coding_agent.operator.contract import utc_now_z
 
-    if not context.ledger_path.is_file():
-        return {"error_code": "internal"}
     try:
-        with open_offline_ledger(context.ledger_path) as ledger:
+        # A never-started Worker has no ledger file: no Attempt ever opened,
+        # exactly what a Worker starting on that volume would read.
+        with (
+            open_offline_ledger(context.ledger_path)
+            if os.path.lexists(context.ledger_path)
+            else nullcontext(_EmptyAttemptLookup())
+        ) as ledger:
             progress = QueueProgress()
             deadline = time.monotonic() + PROBE_QUEUE_TIMEOUT_SECONDS
             box: dict[str, Any] = {}
