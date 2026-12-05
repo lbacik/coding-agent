@@ -23,6 +23,7 @@ from support.workflow_config import load_config
 
 from coding_agent import cli
 from coding_agent.skillbundle.policy import load_policy_file
+from coding_agent.workflow.schema import Workflow
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BAKED_DIR = REPO_ROOT / "docker" / "deployment"
@@ -123,41 +124,45 @@ def test_baked_policy_reviews_match_the_declared_membership() -> None:
         )
 
 
-def _implement_reachability(
-    removed_edges: frozenset[tuple[str, str]] = frozenset(),
-) -> tuple[dict[str, set[str]], set[tuple[str, str]]]:
-    """Step successors and `(step, end-category)` pairs of the implement Workflow."""
+def _implement_workflow() -> Workflow:
     cfg, faults = load_config(BAKED_CONFIG)
     assert not faults
     assert cfg is not None
-    workflow = cfg.workflows["implement"]
-    steps: dict[str, set[str]] = {}
+    return cfg.workflows["implement"]
+
+
+def _reachable_ends(
+    workflow: Workflow, removed_edges: frozenset[tuple[str, str]] = frozenset()
+) -> set[tuple[str, str]]:
+    """`(step, end-category)` pairs reachable from the start, minus removed Routes."""
+    seen, frontier = {workflow.start}, [workflow.start]
     ends: set[tuple[str, str]] = set()
-    for step_id in workflow.steps:
-        steps[step_id] = set()
+    while frontier:
+        step_id = frontier.pop()
         for result, target in workflow.effective_routes(step_id).items():
             if (step_id, result) in removed_edges:
                 continue
             if target.end is not None:
                 ends.add((step_id, target.end))
-            else:
-                assert target.step is not None
-                steps[step_id].add(target.step)
-    return steps, ends
+            elif target.step is not None and target.step not in seen:
+                seen.add(target.step)
+                frontier.append(target.step)
+    return ends
 
 
-def test_implement_completes_only_through_open_pr_after_validation() -> None:
-    cfg, faults = load_config(BAKED_CONFIG)
-    assert not faults
-    assert cfg is not None
-    workflow = cfg.workflows["implement"]
-
+def test_implement_declares_the_delivery_steps_and_no_auto_merge() -> None:
+    workflow = _implement_workflow()
     assert workflow.start == "preflight"
     ops = {sid: step.operation for sid, step in workflow.steps.items()}
+    assert ops["preflight"] == "check-readiness"
     assert ops["validate"] == "run-validation"
     assert ops["push"] == "commit-and-push"
     assert ops["open-pr"] == "open-pull-request"
-    assert not any(op == "enable-auto-merge" for op in ops.values())
+    assert "enable-auto-merge" not in ops.values()
+
+
+def test_implement_completes_only_through_open_pr_after_validation() -> None:
+    workflow = _implement_workflow()
 
     # `completed` is ended only by `open-pr`, on `opened` / `already-open`.
     completing = {
@@ -169,21 +174,28 @@ def test_implement_completes_only_through_open_pr_after_validation() -> None:
     assert completing == {("open-pr", "opened"), ("open-pr", "already-open")}
 
     # Without the `validate.passed` edge, `completed` is unreachable.
-    steps, ends = _implement_reachability(frozenset({("validate", "passed")}))
-    seen, frontier = {workflow.start}, [workflow.start]
-    while frontier:
-        for nxt in steps[frontier.pop()]:
-            if nxt not in seen:
-                seen.add(nxt)
-                frontier.append(nxt)
-    assert not any(end == "completed" for sid, end in ends if sid in seen)
+    ends = _reachable_ends(workflow, frozenset({("validate", "passed")}))
+    assert not any(end == "completed" for _, end in ends)
+    assert any(end == "completed" for _, end in _reachable_ends(workflow))
 
-    # `validate` and `process` both route through `push` before `open-pr`.
+    # `open-pr` is entered only from `push`, so a pushed revision comes first.
+    entering_open_pr = {
+        sid
+        for sid in workflow.steps
+        for target in workflow.effective_routes(sid).values()
+        if target.step == "open-pr"
+    }
+    assert entering_open_pr == {"push"}
+
+
+def test_implement_routes_and_bounds_the_validation_loop() -> None:
+    workflow = _implement_workflow()
     routes = workflow.effective_routes
     assert routes("process")["done"].step == "validate"
     assert routes("validate")["passed"].step == "push"
     assert routes("validate")["failed"].step == "process"
     assert workflow.steps["validate"].max_executions == 3
+    assert workflow.steps["process"].max_executions == 3
     assert routes("push")["pushed"].step == "open-pr"
     assert routes("open-pr")["requirement-unmet"].step == "hard-handoff"
     assert routes("preflight")["not-ready"].end == "blocked"

@@ -85,7 +85,6 @@ workflows:
             - optional: validate.facts
           results:
             done:
-              criteria: {list: evidence-ref}
               summary: document
             blocked:
               reason: document
