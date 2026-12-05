@@ -1758,7 +1758,9 @@ def offline_identity_from_stored(
 
     Contract ``v1.1`` shape: the same document ``identity`` returns,
     with ``mode`` ``offline`` and ``process_started_at`` ``None`` (the
-    Workflow Configuration is not mounted). The envelope's ``contract``
+    Workflow Configuration is not mounted). With no instance row (an
+    Unstarted Instance, contract ``v1.4``) ``repository`` is ``None``: the
+    producer names only what the engine recorded on the volume. The envelope's ``contract``
     stays the ``"major.minor"`` string; only this nested object uses the
     ``{"major", "minor"}`` shape. The Offline Read identity advertises
     ``queue``: a consumer may probe the stopped instance's ``queue list``
@@ -1766,7 +1768,7 @@ def offline_identity_from_stored(
     """
     from coding_agent.agentctl import ADVERTISED_CAPABILITIES
 
-    repository = stored["target_repository"] if stored is not None else ""
+    repository = stored["target_repository"] if stored is not None else None
     backend = stored["backend"] if stored is not None else OPERATOR_BACKEND
     version = stored["agent_version"] if stored is not None else agent_version()
     return {

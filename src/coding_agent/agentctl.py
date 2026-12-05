@@ -1,6 +1,6 @@
 """The ``agentctl`` contract CLI: one JSON envelope on stdout, distinct exit codes.
 
-Contract: agent-operator-contract major 1 at ``v1.3.0``
+Contract: agent-operator-contract major 1 at ``v1.4.0``
 (``docs/spec.md`` §4, §4.1, §5, §6), ``examples/agentctl/`` fixtures at
 that revision as reference shapes. There is no legacy grammar: without
 ``--contract`` as the first argument the call answers ``usage``.
@@ -32,7 +32,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from coding_agent.operator import sources as _sources
 
 CONTRACT_MAJOR: int = 1
-CONTRACT_MINOR: int = 3
+CONTRACT_MINOR: int = 4
 CONTRACT_VERSION: str = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"
 SUPPORTED_MAJORS: list[int] = [1]
 

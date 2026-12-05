@@ -134,7 +134,7 @@ def test_offline_identity_reports_stopped_instance(
         assert "target_repository" not in result
         assert result["mode"] == "offline"
         assert result["process_started_at"] is None
-        assert result["contract"] == {"major": 1, "minor": 3}
+        assert result["contract"] == {"major": 1, "minor": 4}
         assert result["agent_version"] == agent_version()
 
         code, out = _run_offline(["identity"], tmp_path, monkeypatch, capsys)
@@ -725,3 +725,42 @@ def test_offline_read_only_state_dir(
         assert len(buffer.getvalue()) > 0
     finally:
         os.chmod(tmp_path, 0o755)
+
+
+def test_offline_unstarted_instance_names_no_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A volume with no recorded instance answers ``repository: null`` (1.4)."""
+    from coding_agent.conformance.schemas import validate_reply
+
+    before = _file_hashes(tmp_path)
+
+    code, out = _run_offline(["identity"], tmp_path, monkeypatch, capsys)
+    assert code == 0
+    envelope = _parse_envelope(out)
+    assert validate_reply("identity", envelope) == []
+    identity = envelope["result"]
+    assert identity["repository"] is None
+    assert identity["mode"] == "offline"
+    assert identity["process_started_at"] is None
+    assert identity["contract"] == {"major": 1, "minor": 4}
+
+    code, out = _run_offline(["status"], tmp_path, monkeypatch, capsys)
+    assert code == 0
+    status_envelope = _parse_envelope(out)
+    assert validate_reply("status", status_envelope) == []
+    snapshot = status_envelope["result"]
+    assert snapshot["identity"]["repository"] is None
+    assert snapshot["instance"]["state"] == "stopped"
+    assert snapshot["current_attempt"] is None
+    assert snapshot["last_finished"] is None
+
+    code, out = _run_offline(["attempts", "list"], tmp_path, monkeypatch, capsys)
+    assert code == 0
+    assert _parse_envelope(out)["result"]["attempts"] == []
+    for argv in (["command", "x"], ["attempts", "show", "x"], ["attempts", "export", "x"]):
+        code, out = _run_offline(argv, tmp_path, monkeypatch, capsys)
+        assert code != 0
+        assert _parse_envelope(out)["error"]["code"] == "not_found"
+
+    assert _file_hashes(tmp_path) == before
