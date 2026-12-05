@@ -14,9 +14,9 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
 
 
-def load_script(filename: str) -> types.ModuleType:
-    """Execute ``scripts/<filename>`` as a fresh module and return it."""
-    path = SCRIPTS_DIR / filename
+def load_script(filename: str, directory: Path = SCRIPTS_DIR) -> types.ModuleType:
+    """Execute ``<directory>/<filename>`` (default ``scripts/``) as a fresh module."""
+    path = directory / filename
     name = f"script_{path.stem.replace('-', '_')}"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None

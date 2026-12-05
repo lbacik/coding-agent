@@ -59,7 +59,7 @@ jobs:
         run: uv run --locked python -m coding_agent.cli config validate --config examples/workflows.yaml
 
       - name: Type check
-        run: uv run --locked mypy src tests
+        run: uv run --locked mypy src tests conformance/docker_harness.py
 
       - name: Lint
         run: uv run --locked ruff check
@@ -83,15 +83,16 @@ jobs:
       # and harness API over the fake provider and fake GitHub. Runs here
       # too so a schema-or-harness regression fails before Docker starts.
       - name: In-repo conformance
-        run: uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py
+        run: uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py tests/test_conformance_docker_harness.py
 
       # Drift gate: a deliberate contract deviation must fail validation.
       - name: Drift gate
         run: ./conformance/check-drift.sh
 
       # Image half: real process death, docker exec/run, the read-only
-      # root filesystem, the labels and the socket permissions, against
-      # the built base image. Needs the daemon, so it lives in this job and
-      # not in the daemon-less `check` job above.
+      # root filesystem, the labels and the socket permissions, then the
+      # pinned operator-contract producer suite through conformance/harness
+      # (#813), against the built base image. Needs the daemon, so it lives
+      # in this job and not in the daemon-less `check` job above.
       - name: Producer suite against the built base image
         run: ./conformance/producer-suite.sh --image coding-agent:base

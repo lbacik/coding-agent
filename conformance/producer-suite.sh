@@ -3,7 +3,9 @@
 # that only run against the built base image — real process death, `docker
 # exec` / `docker run` invocation, the read-only root filesystem, the
 # discovery labels and the socket permissions — plus the schema and
-# drift gates that also run in-process under pytest. Provisioned-image
+# drift gates that also run in-process under pytest, and the pinned
+# operator-contract producer suite through the verb-protocol harness
+# (`conformance/harness`, #813). Provisioned-image
 # checks (toolchain matrix, Skill Bundle) live in scripts/verify-image.sh
 # against the reference deployment image instead.
 #
@@ -32,7 +34,7 @@ skip() { echo "[SKIP] $1"; }
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 
 echo "=== schema gate (no Docker needed) ==="
-if uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py tests/test_conformance_pin.py; then
+if uv run --locked pytest -q tests/test_conformance_schemas.py tests/test_conformance_harness.py tests/test_conformance_docker_harness.py tests/test_conformance_pin.py; then
   pass "in-repo conformance suites are green"
 else
   fail "in-repo conformance suites failed"
@@ -177,6 +179,32 @@ if uv run --locked pytest -q -k "socket_permissions or discovery_labels" >/dev/n
 else
   fail "socket/label assertions failed"
 fi
+
+echo "=== operator-contract producer suite through conformance/harness ==="
+# The pinned suite (agent_operator_contract.producer_suite) drives the
+# image only through the verb-protocol harness. It runs every scenario
+# against a started instance, then the Unstarted Instance scenarios
+# against one created with `started: false`. The IDs in expect-fail.txt
+# fail today (#816 removes them); `--expect-fail` is exact, so a listed
+# scenario that starts to pass fails this section until it is unlisted.
+# No `--require-all`: scenarios whose harness verb answers `unsupported`
+# are reported as not run.
+CAPABILITIES="$(uv run --locked python -c 'from coding_agent.agentctl import ADVERTISED_CAPABILITIES as c; print(",".join(sorted(c)))')"
+EXPECT_FAIL="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' conformance/expect-fail.txt | grep -v '^$' | paste -sd, -)"
+HARNESS_STATE_DIR="$(mktemp -d)"
+export CONFORMANCE_HARNESS_IMAGE="$IMAGE_TAG"
+export CONFORMANCE_HARNESS_STATE="${HARNESS_STATE_DIR}/instance.json"
+if uv run --locked python -m agent_operator_contract.producer_suite \
+    --harness conformance/harness \
+    --capabilities "$CAPABILITIES" \
+    --expect-fail "$EXPECT_FAIL"; then
+  pass "producer suite matches conformance/expect-fail.txt"
+else
+  fail "producer suite: a scenario outside expect-fail.txt failed, or a listed one did not"
+fi
+# The suite tears its instances down; this only catches one it left behind.
+uv run --locked conformance/harness teardown '{"verb":"teardown","params":{}}' >/dev/null 2>&1 || true
+rm -rf "$HARNESS_STATE_DIR"
 
 if [ "$FAILED" -ne 0 ]; then exit 1; fi
 echo "producer suite: all green"
