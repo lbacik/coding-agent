@@ -9,6 +9,16 @@
   repository the engine recorded on the volume; it never derives one from
   the Workflow Configuration. A recorded instance still wins, and the
   replies report `contract.minor: 4` (#810).
+- Fixed the reference deployment's `implement` Workflow ending a
+  successful Attempt as `completed` without delivering anything. It now
+  runs `preflight (check-readiness) → process → validate (run-validation)
+  → push (commit-and-push) → open-pr (open-pull-request)`, and
+  `completed` is reachable only through `open-pr` (`opened` or
+  `already-open`) after `run-validation: passed` and a pushed revision. A
+  `failed` validation routes back to `process` (bounded by
+  `max-executions: 3`), `hard-handoff` and `blocked` are unchanged, and
+  nothing is merged. `prompts/implement-policy.md` now leaves validation
+  and publication to the Workflow (#811).
 - Added operator contract 1.3 (agent-operator-contract `v1.3.0`):
   `agentctl --contract 1 queue list [--limit N]` reports a running
   Worker's Eligible Inputs as `{repository, kind, number, lane}` items,
