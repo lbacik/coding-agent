@@ -150,12 +150,29 @@ def run_worker(
                 pickup_config=_verified_pickup_config(ready),
                 relay_config=ready.relay_config,
                 resume_config=ready.resume_config,
+                current_bindings=_current_bindings(ready),
             ),
             run_one_attempt=run_one_attempt,
             sleep=sleep,
             max_sweeps=max_sweeps,
             max_attempts=max_attempts,
         )
+
+
+def _current_bindings(ready: Ready) -> dict[str, dict[str, object]] | None:
+    """The verified bindings the poll-loop recovery compares against (ADR 0038).
+
+    Reads the bindings this startup pinned in the Effective Configuration:
+    ``version: 5`` records carry both verified bindings, ``version: 4``
+    records carry none. Returned as plain dicts so the loop never mutates
+    the pinned record.
+    """
+    from coding_agent.workflow.effective import effective_bindings
+
+    bindings = effective_bindings(ready.pinned_configuration)
+    if bindings is None:
+        return None
+    return {role: dict(section) for role, section in bindings.items()}
 
 
 def _verified_pickup_config(ready: Ready) -> PickupConfig | None:

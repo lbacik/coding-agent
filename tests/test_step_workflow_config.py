@@ -246,10 +246,12 @@ def test_cli_refusal_names_the_yaml_path(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _without_env(monkeypatch)
+    # ``version: 5`` is supported: the flat v4 body is refused at the
+    # target path, naming the v5 ``code-host`` split.
     config = _write_config(tmp_path, _minimal_config(version="version: 5\n"))
 
     assert cli.main(["config", "validate", "--config", str(config)]) == 1
-    assert "version" in capsys.readouterr().err
+    assert "target" in capsys.readouterr().err
 
 
 def test_cli_refusal_of_a_v2_fault_names_the_yaml_path(

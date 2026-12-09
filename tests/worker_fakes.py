@@ -113,7 +113,7 @@ class FakeCodeHostPort:
     """The fake :class:`CodeHostStartupPort`: pass, refuse or raise on demand.
 
     The Worker builds two GitHub bindings from this one fake (tracker and
-    code host) over the same configured tracker, mirroring the v4 GitHub
+    code host) over the same configured tracker, mirroring the GitHub
     arrangement where both roles share the verified repository, credential
     and Agent Identity.
     """
@@ -134,6 +134,10 @@ class FakeCodeHostPort:
     """The tracker the factory hands out; built per identity by default."""
     repository_url: str | None = None
     """The remote URL override; the real canonical URL by default."""
+    repository_id: int | None = 123456
+    """The stable numeric repository id the fake checks report (ADR 0038)."""
+    owner_id: int | None = 789
+    """The stable numeric repository-owner id the fake checks report."""
     tracker_calls: list[dict[str, object]] = field(default_factory=list)
     """The recorded tracker-factory kwargs, one entry per call."""
 
@@ -158,6 +162,8 @@ class FakeCodeHostPort:
             push_allowed=self.push_allowed,
             rate_limit_remaining=4999,
             rate_limit_limit=5000,
+            repository_id=self.repository_id,
+            owner_id=self.owner_id,
         )
 
     def make_tracker(

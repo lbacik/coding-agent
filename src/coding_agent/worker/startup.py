@@ -108,6 +108,8 @@ from coding_agent.worker.volume import VolumeLockHeld, acquire_volume_lock
 from coding_agent.workflow.configuration import load_workflow_configuration
 from coding_agent.workflow.effective import (
     build_effective_configuration,
+    build_verified_bindings,
+    effective_config_version,
     prompt_texts_from_run_inputs,
     skill_names_for_workflow,
 )
@@ -1124,12 +1126,13 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
             f"permissions.push is not true on {state.owner}/{state.repo}",
         )
     state.identity = state.startup.identity
-    # The v4 GitHub arrangement serves both roles from the same verified
+    # The GitHub arrangement serves both roles from the same verified
     # repository, credential and Agent Identity (ADR 0038): build two
-    # bindings with separate transports. Issue selection, authorisation,
-    # Claim and tracker lifecycle writes use the Issue Tracker binding;
-    # pull-request input, repository reads, Git and delivery use the Code
-    # Host binding.
+    # bindings with separate transports over the same canonical endpoint.
+    # Issue selection, authorisation, Claim and tracker lifecycle writes
+    # use the Issue Tracker binding; pull-request input, repository reads,
+    # Git and delivery use the Code Host binding. Both bindings share the
+    # Code Host endpoint on ``version: 5`` as on ``version: 4``.
     state.tracker = ports.github.make_tracker(
         owner=state.owner,
         repo=state.repo,
@@ -1142,6 +1145,13 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
         repo=state.repo,
         token=state.token,
         identity=state.identity,
+        base_url=state.api_base_url,
+    )
+    # The credential-free remote is derived here so the ``version: 5``
+    # verified bindings pinned at Claim time carry the Code Host write
+    # address; the finalize phase recomputes the same value.
+    state.canonical_remote = ports.github.target_repository_url(
+        state.owner, state.repo
     )
     try:
         state.identity_mode = ports.github.resolve_identity_mode(state.tracker, state.identity)
@@ -1291,6 +1301,40 @@ def _startup_phase_provider_capability(state: _StartupState, config: Path, ports
     state.live.set_startup_check(None)
 
 
+def _unfinished_pinned_from_other_version(
+    unfinished: object, *, current_version: int
+) -> tuple[int, list[str]] | None:
+    """The first archived configuration version differing from current.
+
+    Returns the archived version with its unfinished Attempt ids, or
+    ``None`` where every unfinished Attempt was pinned from the running
+    version. Records whose archived configuration is missing or unreadable
+    are skipped here: recovery refuses them with ``PinnedConfiguration``.
+    """
+    from collections.abc import Mapping as _Mapping
+    from typing import Any as _Any
+    from typing import cast as _cast
+
+    by_version: dict[int, list[str]] = {}
+    records: object = unfinished
+    if not isinstance(records, (list, tuple)):
+        return None
+    for record in records:
+        attempt_id = getattr(record, "attempt_id", None)
+        archived = getattr(record, "effective_configuration", None)
+        if not isinstance(attempt_id, str) or not isinstance(archived, _Mapping):
+            continue
+        archived_version = effective_config_version(
+            _cast("_Mapping[str, _Any]", archived)
+        )
+        if archived_version != current_version:
+            by_version.setdefault(archived_version, []).append(attempt_id)
+    if not by_version:
+        return None
+    archived_version = sorted(by_version)[0]
+    return archived_version, sorted(by_version[archived_version])
+
+
 def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: ExitStack) -> None:
     """Open the Run Ledger and build the effective configuration (step 6).
 
@@ -1341,6 +1385,29 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
                 "run-ledger", state.detail, halt_reason=HALT_MALFORMED_ATTEMPT
             )
         state.unfinished = state.ledger.unfinished_attempts()
+        # A configuration-version switch with unfinished work is refused
+        # here, before the first Claim and before any recovery lookup,
+        # replay or Claim cleanup: an open Attempt, an unconfirmed Claim
+        # or unfinished lifecycle work pinned from another version must be
+        # recovered with its own version's YAML on the same Worker
+        # release. The diagnostic names the Attempts and directs the
+        # operator back to the recorded version.
+        mismatched = _unfinished_pinned_from_other_version(
+            state.unfinished, current_version=state.cfg.version
+        )
+        if mismatched is not None:
+            archived_version, attempt_ids = mismatched
+            state.detail = (
+                "the state volume holds unfinished Attempt(s) "
+                f"{', '.join(attempt_ids)} pinned from version "
+                f"{archived_version}; recover with the existing version "
+                f"{archived_version} YAML on the same Worker release "
+                f"before switching to version {state.cfg.version} "
+                "(step-workflow contract §16.4)"
+            )
+            raise StartupRefused(
+                "run-ledger", state.detail, halt_reason=HALT_RECOVERY_REFUSED
+            )
     except StartupRefused:
         raise
     except Exception as exc:
@@ -1373,6 +1440,32 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
         for pin_id in state.pins
         if pin_id != state.model_decl.id and pin_id != state.selected.model
     ]
+    # Before the first external Claim write, the ``version: 5`` record pins
+    # both verified bindings in its digested identity core: provider, the
+    # canonical endpoint, the stable numeric repository and account ids,
+    # the write addresses, the base branch and the credential reference
+    # names (ADR 0038). ``version: 4`` records pin neither.
+    bindings: dict[str, dict[str, object]] | None = None
+    if state.cfg.version == 5:
+        endpoint = state.api_base_url
+        repository = f"{state.owner}/{state.repo}"
+        tracker_write_address = f"{endpoint}/repos/{state.owner}/{state.repo}/issues"
+        code_host_write_address = state.canonical_remote or (
+            state.ports.github.target_repository_url(state.owner, state.repo)
+        )
+        bindings = build_verified_bindings(
+            provider="github",
+            endpoint=endpoint,
+            repository=repository,
+            repository_id=state.startup.repository_id,
+            owner_id=state.startup.owner_id,
+            account_id=state.identity.account_id,
+            account_login=state.identity.login,
+            base_branch=state.cfg.target.base_branch,
+            token_env=state.cfg.target.token_env,
+            tracker_write_address=tracker_write_address,
+            code_host_write_address=code_host_write_address,
+        )
     state.pinned_configuration = build_effective_configuration(
         state.run_inputs,
         workflow=state.selected,
@@ -1382,6 +1475,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
         advisor_prices={
             pin_id: state.pin_prices[pin_id] for pin_id in state.advisor_ids
         },
+        bindings=bindings,
     )
     _log_startup_phase_ok("run-ledger")
 
