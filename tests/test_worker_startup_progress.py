@@ -289,8 +289,8 @@ def test_startup_refusal_names_its_phase_with_elapsed_and_stops_there(
     assert exit_code == 1
     if refusal == "provider":
         # The owner lookup runs inside github-checks, before
-        # provider-capability, so the tracker is already built.
-        assert len(fakes.github.tracker_calls) == 1
+        # provider-capability, so both bindings are already built.
+        assert len(fakes.github.tracker_calls) == 2
         assert tracker.call_names() == ["fetch_repository_owner_id"]
     else:
         assert fakes.github.tracker_calls == []
@@ -509,8 +509,8 @@ def test_failing_owner_lookup_refuses_at_github_checks_before_ready(
     )
 
     assert exit_code == 1
-    # The tracker is built once, inside github-checks, and the lookup fails.
-    assert len(fakes.github.tracker_calls) == 1
+    # Both bindings are built inside github-checks, and the lookup fails.
+    assert len(fakes.github.tracker_calls) == 2
     assert tracker.call_names() == ["fetch_repository_owner_id"]
     # The Provider Capability Assertion never runs.
     assert fakes.order == ["skill-bundle", "github"]

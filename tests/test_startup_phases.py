@@ -602,4 +602,10 @@ def test_finalize_ready_hands_over_ready(
         assert isinstance(ready, Ready)
         assert ready.workflow.id == "implement"
         assert ready.tracker is fakes.github.tracker
+        assert ready.code_host is fakes.github.tracker
+        assert len(fakes.github.tracker_calls) == 2
+        first, second = fakes.github.tracker_calls
+        assert first == second
+        assert first["owner"] == second["owner"]
+        assert first["token"] == second["token"]
         assert ready.ledger is state.ledger

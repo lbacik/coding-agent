@@ -43,7 +43,7 @@ from coding_agent.inputs.authorisation import IdentityMode, detect_identity_mode
 from coding_agent.inputs.github import (
     fetch_repository_file as _fetch_repository_file,
 )
-from coding_agent.inputs.port import CodeHostPort
+from coding_agent.inputs.port import CodeHostPort, IssueTrackerPort
 from coding_agent.provider.capability import (
     CapabilityAssertionResult,
     ProviderCapabilityReport,
@@ -110,7 +110,13 @@ class FakeSkillBundlePort:
 
 @dataclass
 class FakeCodeHostPort:
-    """The fake :class:`CodeHostStartupPort`: pass, refuse or raise on demand."""
+    """The fake :class:`CodeHostStartupPort`: pass, refuse or raise on demand.
+
+    The Worker builds two GitHub bindings from this one fake (tracker and
+    code host) over the same configured tracker, mirroring the v4 GitHub
+    arrangement where both roles share the verified repository, credential
+    and Agent Identity.
+    """
 
     order: list[str] = field(default_factory=list)
     """The shared startup order, appended with ``"github"`` per check run."""
@@ -163,7 +169,12 @@ class FakeCodeHostPort:
         identity: Identity,
         base_url: str = "https://api.github.com",
     ) -> CodeHostPort:
-        """Hand out the configured tracker, recording the startup facts."""
+        """Hand out one GitHub binding, recording the startup facts.
+
+        The Worker calls this twice (tracker and code host); both calls
+        hand out the configured tracker where set, so the two bindings
+        share the one fake while staying distinct fields on ``Ready``.
+        """
         self.tracker_calls.append(
             {
                 "owner": owner,
@@ -196,7 +207,7 @@ class FakeCodeHostPort:
 
     def resolve_identity_mode(
         self,
-        tracker: CodeHostPort,
+        tracker: IssueTrackerPort,
         identity: Identity,
     ) -> IdentityMode:
         """Resolve the owner through the tracker, then detect the mode."""

@@ -127,10 +127,19 @@ def run_worker(
 
         # The poll loop settles unfinished Attempts before the first
         # selection (§4.1, §16.1); ``run_one_attempt`` covers the Workflow
-        # run itself.
+        # run itself. The Worker threads separate Issue Tracker and Code
+        # Host bindings (ADR 0038): issue selection, authorisation, Claim
+        # and tracker lifecycle writes use the Issue Tracker binding, while
+        # pull-request input, repository reads, Git and delivery use the
+        # Code Host binding. The v4 GitHub arrangement binds both to the
+        # same verified repository, credential and Agent Identity.
+        if ready.workflow.input.type == "pull-request":
+            loop_inputs = ready.code_host.pull_requests
+        else:
+            loop_inputs = ready.tracker
         return _worker_run.run_worker_loop(
-            inputs=ready.tracker,
-            code_host=ready.tracker,
+            inputs=loop_inputs,
+            code_host=ready.code_host,
             ledger=ready.ledger,
             loop_config=WorkerLoopConfig(
                 claim_config=ready.claim_config,
@@ -168,6 +177,8 @@ def _verified_pickup_config(ready: Ready) -> PickupConfig | None:
     if pickup is None:
         return None
 
+    # The mirror authenticates with the Code Host credential through the
+    # credential helper; the v4 arrangement shares the one verified token.
     mirror = TargetMirror(
         ready.mirror_dir, ready.canonical_remote, ready.token, ready.registry
     )
@@ -184,7 +195,8 @@ def _merge_base_resolver(
 ) -> Callable[[str, str], str]:
     """Resolve the merge base of a pull-request head and the base tip (§7.2).
 
-    Delegates to the Target Repository mirror, which brings itself up to
+    The mirror authenticates with the Code Host credential through the
+    credential helper. Delegates to the Target Repository mirror, which brings itself up to
     date — cloning where the state volume is fresh, fetching where it
     already exists — under its own short-lived credential helper. A failure
     raises ``GitFailure`` after the Claim has opened, so the poll loop halts

@@ -45,7 +45,7 @@ from coding_agent.identity.token import TokenRejected
 from coding_agent.inputs.authorisation import IdentityMode
 from coding_agent.inputs.claim import ClaimConfig
 from coding_agent.inputs.pickup import PickupConfig
-from coding_agent.inputs.port import CodeHostPort, InputType
+from coding_agent.inputs.port import CodeHostPort, InputType, IssueTrackerPort
 from coding_agent.inputs.relay import RelayConfig
 from coding_agent.inputs.resume import ResumeConfig
 from coding_agent.ledger.store import RunLedger
@@ -355,8 +355,22 @@ class Ready:
     The step loop decides against ``usable_threshold``; anything publishing
     the configured value reads ``threshold_tokens`` off this config.
     """
-    tracker: CodeHostPort
-    """The step tracker the poll loop selects and finalises through."""
+    tracker: IssueTrackerPort
+    """The Issue Tracker binding the poll loop selects and claims through.
+
+    The v4 GitHub arrangement binds this to the same verified repository,
+    credential and Agent Identity as :attr:`code_host` (ADR 0038); issue
+    selection, authorisation, Claim and tracker lifecycle writes use this
+    port.
+    """
+    code_host: CodeHostPort
+    """The Code Host binding for repository reads, Git and delivery.
+
+    The v4 GitHub arrangement binds this to the same verified repository,
+    credential and Agent Identity as :attr:`tracker`; pull-request input,
+    repository reads, Git and delivery use this port. Git authenticates
+    through the existing credential helper with the Code Host credential.
+    """
     ledger: RunLedger
     """The open Run Ledger (§15)."""
     live: LiveView | None
@@ -380,9 +394,14 @@ class Ready:
     canonical_remote: str
     """The credential-free remote URL git authenticates against."""
     token: str
-    """The Agent Identity token (never logged)."""
+    """The Code Host credential (never logged).
+
+    The v4 GitHub arrangement uses this one credential for both roles;
+    Git reaches it only through the existing credential helper while the
+    remote URL stays credential-free.
+    """
     token_env: str
-    """The configured variable holding the Agent Identity token."""
+    """The configured variable holding the Code Host credential."""
     api_key_env: str
     """The configured variable holding the selected model's API key."""
     owner: str
@@ -520,7 +539,7 @@ def read_target_repository_profile(
     *,
     github: CodeHostStartupPort,
     token: str,
-    tracker: CodeHostPort,
+    code_host: CodeHostPort,
     owner: str,
     repo: str,
     base_branch: str,
@@ -537,7 +556,7 @@ def read_target_repository_profile(
     ``project-profile``) naming the searched path and the revision read.
     """
     try:
-        tip = tracker.fetch_base_tip(base_branch)
+        tip = code_host.fetch_base_tip(base_branch)
     except Exception as exc:
         raise StartupRefused(
             "project-profile",
@@ -705,6 +724,7 @@ class _StartupState:
     token_env: str = None  # type: ignore[assignment]
     api_base_url: str = None  # type: ignore[assignment]
     tracker: Any = None
+    code_host: Any = None
     unfinished: Any = None
     uninstall_streams: Any = None
     unknown_static: Any = None
@@ -1104,12 +1124,24 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
             f"permissions.push is not true on {state.owner}/{state.repo}",
         )
     state.identity = state.startup.identity
+    # The v4 GitHub arrangement serves both roles from the same verified
+    # repository, credential and Agent Identity (ADR 0038): build two
+    # bindings with separate transports. Issue selection, authorisation,
+    # Claim and tracker lifecycle writes use the Issue Tracker binding;
+    # pull-request input, repository reads, Git and delivery use the Code
+    # Host binding.
     state.tracker = ports.github.make_tracker(
         owner=state.owner,
         repo=state.repo,
         token=state.token,
         identity=state.identity,
         base_url=state.api_base_url,
+    )
+    state.code_host = ports.github.make_tracker(
+        owner=state.owner,
+        repo=state.repo,
+        token=state.token,
+        identity=state.identity,
     )
     try:
         state.identity_mode = ports.github.resolve_identity_mode(state.tracker, state.identity)
@@ -1159,7 +1191,7 @@ def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerP
         read_target_repository_profile(
             github=ports.github,
             token=state.token,
-            tracker=state.tracker,
+            code_host=state.code_host,
             owner=state.owner,
             repo=state.repo,
             base_branch=state.cfg.target.base_branch,
@@ -1536,6 +1568,9 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
     to refuse startup exactly as the inline phase did.
     """
     def _listener_tracker() -> CodeHostPort:
+        # Operator diagnostics (next-issue, queue) read through the Issue
+        # Tracker role: a fresh GitHub binding per read, never the Worker's
+        # instances, so even the transport stays separate.
         return ports.github.make_tracker(
             owner=state.owner,
             repo=state.repo,
@@ -1585,6 +1620,7 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         output_cap=state.output_cap,
         context_window=state.context_window,
         tracker=state.tracker,
+        code_host=state.code_host,
         ledger=state.ledger,
         live=state.live,
         claim_config=state.claim_config,

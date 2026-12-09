@@ -49,6 +49,7 @@ from coding_agent.inputs.port import (
     InputPullRequest,
     InputReview,
     InputType,
+    IssueTrackerPort,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE
 from coding_agent.ledger.protocols import PublicationLedger, PublishingOperationLedger
@@ -1889,12 +1890,19 @@ class PublishingOperationRunner:
     (sharing its Validation Registry, Gate, workspace and pull-request
     compare-and-swap head) and runs the publishing operations for real:
     resolving the named ``document`` from the Run Ledger, rendering the
-    fixed publication body around it, and writing through the tracker with
+    fixed publication body around it, and writing through the ports with
     an Effect Intent and Receipt per write.
+
+    The Worker holds two bindings (ADR 0038): ``tracker`` is the Issue
+    Tracker binding for tracker lifecycle reads and ``code_host`` is the
+    Code Host binding for pull-request input, repository reads and
+    delivery. The v4 GitHub arrangement binds both to the same verified
+    repository, credential and Agent Identity.
     """
 
     local: LocalOperationRunner
-    tracker: CodeHostPort
+    tracker: IssueTrackerPort
+    code_host: CodeHostPort
     workflow_id: str
     config_digest: str
     issue_title: str = ""
@@ -1971,7 +1979,7 @@ class PublishingOperationRunner:
                 input_number=self.local.input_number,
                 config_digest=self.config_digest,
                 inputs=self.tracker,
-                code_host=self.tracker,
+                code_host=self.code_host,
                 with_body=with_body,
                 with_requires=step.with_requires,
                 validation_registry=self.local.validation_registry,
@@ -2025,7 +2033,7 @@ class PublishingOperationRunner:
                 input_number=self.local.input_number,
                 config_digest=self.config_digest,
                 inputs=self.tracker,
-                code_host=self.tracker,
+                code_host=self.code_host,
                 with_body=with_body,
                 with_requires=step.with_requires,
                 validation_registry=self.local.validation_registry,
@@ -2066,7 +2074,7 @@ class PublishingOperationRunner:
                 input_number=self.local.input_number,
                 config_digest=self.config_digest,
                 inputs=self.tracker,
-                code_host=self.tracker,
+                code_host=self.code_host,
                 with_body=with_body,
                 with_requires=step.with_requires,
                 validation_registry=self.local.validation_registry,
@@ -2112,7 +2120,7 @@ class PublishingOperationRunner:
             gate=self.local.gate,
             claim_active=self.claim_active,
             inputs=self.tracker,
-            code_host=self.tracker,
+            code_host=self.code_host,
             ledger=ledger,
             step_id=step.id,
             seq=seq,
