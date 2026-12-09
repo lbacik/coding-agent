@@ -58,7 +58,9 @@ def test_main_dispatches_to_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "github_pat_abc")
     calls: list[tuple[str, str, str]] = []
 
-    def fake_run_preflight_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_preflight_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         calls.append((owner, repo, token))
         return 0
 
@@ -74,7 +76,9 @@ def test_main_dispatches_to_startup_check(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("SANDBOX_TOKEN", "github_pat_abc")
     calls: list[tuple[str, str, str]] = []
 
-    def fake_run_startup_check_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_startup_check_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         calls.append((owner, repo, token))
         return 1
 
@@ -549,7 +553,9 @@ def test_main_loads_an_app_env_file_before_dispatching(
 
     calls: list[str] = []
 
-    def fake_run_preflight_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_preflight_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         calls.append(token)
         return 0
 
@@ -572,7 +578,9 @@ def test_main_app_env_file_does_not_override_an_existing_variable(
 
     calls: list[str] = []
 
-    def fake_run_preflight_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_preflight_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         calls.append(token)
         return 0
 
@@ -591,7 +599,9 @@ def test_main_reports_a_missing_env_file_as_a_clear_cli_error(
 ) -> None:
     calls: list[str] = []
 
-    def fake_run_preflight_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_preflight_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         calls.append(token)
         return 0
 

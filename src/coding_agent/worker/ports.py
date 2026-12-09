@@ -36,6 +36,9 @@ from coding_agent.identity.startup import (
 )
 from coding_agent.inputs.authorisation import IdentityMode, detect_identity_mode
 from coding_agent.inputs.github import (
+    DEFAULT_BASE_URL,
+)
+from coding_agent.inputs.github import (
     fetch_repository_file as _fetch_repository_file,
 )
 from coding_agent.inputs.github import (
@@ -70,6 +73,8 @@ class CodeHostStartupPort(Protocol):
         token: str,
         owner: str,
         repo: str,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> StartupCheckResult:
         """Run the non-mutating code-host startup checks (§18)."""
         ...
@@ -81,6 +86,7 @@ class CodeHostStartupPort(Protocol):
         repo: str,
         token: str,
         identity: Identity,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> CodeHostPort:
         """Build the Worker's step tracker for the Agent Identity."""
         ...
@@ -93,6 +99,7 @@ class CodeHostStartupPort(Protocol):
         repo: str,
         rev: str,
         path: str,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> requests.Response:
         """GET one repository file at a revision; statuses come back to read."""
         ...
@@ -184,9 +191,11 @@ class ProductionCodeHostPort:
         token: str,
         owner: str,
         repo: str,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> StartupCheckResult:
         """Run the non-mutating code-host startup checks (§18)."""
-        return run_startup_checks_for_token(token, owner, repo)
+        return run_startup_checks_for_token(token, owner, repo, base_url=base_url)
 
     def make_tracker(
         self,
@@ -195,6 +204,7 @@ class ProductionCodeHostPort:
         repo: str,
         token: str,
         identity: Identity,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> CodeHostPort:
         """Build the production step tracker for the Agent Identity."""
         return _github_step_tracker(
@@ -203,6 +213,7 @@ class ProductionCodeHostPort:
             token=token,
             agent_login=identity.login,
             agent_id=identity.account_id,
+            base_url=base_url,
         )
 
     def fetch_repository_file(
@@ -213,10 +224,11 @@ class ProductionCodeHostPort:
         repo: str,
         rev: str,
         path: str,
+        base_url: str = DEFAULT_BASE_URL,
     ) -> requests.Response:
         """GET one repository file at a revision; statuses come back to read."""
         return _fetch_repository_file(
-            token=token, owner=owner, repo=repo, rev=rev, path=path
+            token=token, owner=owner, repo=repo, rev=rev, path=path, base_url=base_url
         )
 
     def resolve_identity_mode(

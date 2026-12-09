@@ -349,6 +349,43 @@ def validate_target(
             "target.kind", f"unsupported target kind {kind!r}: must be 'github'"
         )
     token_env = check_env_name(problems, "target.token-env", token_env)
+    # `api-url` / `api-url-env` are optional and mutually exclusive: where
+    # both are absent the public API is used. A literal is canonicalised
+    # here (lowercase scheme and host, no trailing `/`); an env name is
+    # only a name - the variable is never read here, so offline commands
+    # pass with it unset. A value-shaped name is refused like any other
+    # secret-shaped name.
+    from coding_agent.inputs.github import canonical_github_api_url
+
+    has_api_url = "api-url" in mapping
+    has_api_url_env = "api-url-env" in mapping
+    api_url: str | None = None
+    api_url_env: str | None = None
+    api_ok = True
+    if has_api_url and has_api_url_env:
+        problems.add(
+            "target",
+            "only one of 'api-url' or 'api-url-env' may be set",
+        )
+        api_ok = False
+    elif has_api_url:
+        raw_url = mapping.get("api-url")
+        if not isinstance(raw_url, str) or not raw_url:
+            problems.add(
+                "target.api-url", "'target.api-url' must be a non-empty string"
+            )
+            api_ok = False
+        else:
+            try:
+                api_url = canonical_github_api_url(raw_url)
+            except ValueError as exc:
+                problems.add("target.api-url", str(exc))
+                api_ok = False
+    elif has_api_url_env:
+        raw_env = check_leaf(problems, mapping, "target", descs["api-url-env"])
+        api_url_env = check_env_name(problems, "target.api-url-env", raw_env)
+        if api_url_env is None:
+            api_ok = False
     # `profile` is optional: where present it must name a readable
     # strict-UTF-8 file inside the configuration directory, by the same
     # path rules as `prompt:` locators (ADR 0030). Parsing and the
@@ -372,6 +409,7 @@ def validate_target(
         or base_branch is None
         or token_env is None
         or not profile_ok
+        or not api_ok
     ):
         return None
     return TargetRepository(
@@ -379,5 +417,7 @@ def validate_target(
         repository=repository,
         base_branch=base_branch,
         token_env=token_env,
+        api_url=api_url,
+        api_url_env=api_url_env,
         profile=profile,
     )

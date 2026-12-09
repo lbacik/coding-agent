@@ -198,6 +198,19 @@ def build_parser() -> argparse.ArgumentParser:
             default="GITHUB_TOKEN",
             help="Environment variable holding the credential (default: GITHUB_TOKEN).",
         )
+        sub.add_argument(
+            "--api-url",
+            default=None,
+            metavar="URL",
+            help="GitHub REST API base URL (for a fake sidecar). "
+            "Where omitted the public API is used.",
+        )
+        sub.add_argument(
+            "--api-url-env",
+            default=None,
+            metavar="NAME",
+            help="Environment variable holding the GitHub REST API base URL.",
+        )
 
     provider_check = subparsers.add_parser(
         "provider-check",
@@ -481,8 +494,51 @@ def load_token(token_env: str) -> str:
     return token
 
 
-def run_preflight_command(owner: str, repo: str, token: str) -> int:
-    transport = github_adapter.make_probe_transport(token)
+def resolve_cli_api_base_url(api_url: str | None, api_url_env: str | None) -> str:
+    """Resolve the ``--api-url`` / ``--api-url-env`` pair for operator commands.
+
+    Both absent reads exactly as today (``https://api.github.com``). Both
+    present, an empty literal, a value-shaped env name, or an unset, empty
+    or malformed env value raises ``SystemExit`` naming the flag or the
+    variable - never the value, which may carry userinfo. The adapter owns
+    the transport: the resolved URL travels through the existing port only.
+    """
+    from coding_agent.inputs.github import DEFAULT_BASE_URL, canonical_github_api_url
+
+    if api_url is not None and api_url_env is not None:
+        raise SystemExit("only one of --api-url or --api-url-env may be set")
+    if api_url is not None:
+        if not api_url:
+            raise SystemExit("--api-url must be a non-empty string")
+        try:
+            return canonical_github_api_url(api_url)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    if api_url_env is not None:
+        from coding_agent.inputs.github import resolve_github_api_url
+
+        if not api_url_env:
+            raise SystemExit("--api-url-env must be a non-empty string")
+        import re as _re
+
+        if _re.fullmatch(r"[A-Z_][A-Z0-9_]*", api_url_env) is None:
+            raise SystemExit(
+                "--api-url-env looks like a secret value, "
+                "not an environment-variable name"
+            )
+        try:
+            return resolve_github_api_url(api_url_env, os.environ)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    return DEFAULT_BASE_URL
+
+
+def run_preflight_command(
+    owner: str, repo: str, token: str, *, base_url: str | None = None
+) -> int:
+    from coding_agent.inputs.github import DEFAULT_BASE_URL as _DEFAULT
+
+    transport = github_adapter.make_probe_transport(token, base_url=base_url or _DEFAULT)
     report = run_preflight(transport, owner, repo)
     for result in report.results:
         mark = "PASS" if result.passed else "FAIL"
@@ -494,9 +550,15 @@ def run_preflight_command(owner: str, repo: str, token: str) -> int:
     return 1
 
 
-def run_startup_check_command(owner: str, repo: str, token: str) -> int:
+def run_startup_check_command(
+    owner: str, repo: str, token: str, *, base_url: str | None = None
+) -> int:
+    from coding_agent.inputs.github import DEFAULT_BASE_URL as _DEFAULT
+
     try:
-        result = github_adapter.run_startup_checks(token, owner, repo)
+        result = github_adapter.run_startup_checks(
+            token, owner, repo, base_url=base_url or _DEFAULT
+        )
     except (TokenRejected, StartupCheckFailed) as exc:
         print(f"startup-check: FAILED: {exc}", file=sys.stderr)
         return 1
@@ -1255,11 +1317,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     owner, repo = split_repo(args.repo)
     token = load_token(args.token_env)
+    api_base_url = resolve_cli_api_base_url(args.api_url, args.api_url_env)
 
     if args.command == "preflight":
-        return run_preflight_command(owner, repo, token)
+        return run_preflight_command(owner, repo, token, base_url=api_base_url)
     if args.command == "startup-check":
-        return run_startup_check_command(owner, repo, token)
+        return run_startup_check_command(owner, repo, token, base_url=api_base_url)
     parser.error(f"unknown command {args.command!r}")
     raise AssertionError("unreachable")
 

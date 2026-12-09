@@ -136,6 +136,8 @@ class FakeCodeHostPort:
         token: str,
         owner: str,
         repo: str,
+        *,
+        base_url: str = "https://api.github.com",
     ) -> StartupCheckResult:
         """Report the configured identity, or refuse/raise, or run live."""
         self.order.append("github")
@@ -143,7 +145,7 @@ class FakeCodeHostPort:
             raise self.checks_error
         if self.real_checks:
             return run_startup_checks(
-                GitHubClient(token), token, owner, repo
+                GitHubClient(token, base_url=base_url), token, owner, repo
             )
         return StartupCheckResult(
             identity=self.identity,
@@ -159,10 +161,17 @@ class FakeCodeHostPort:
         repo: str,
         token: str,
         identity: Identity,
+        base_url: str = "https://api.github.com",
     ) -> CodeHostPort:
         """Hand out the configured tracker, recording the startup facts."""
         self.tracker_calls.append(
-            {"owner": owner, "repo": repo, "token": token, "identity": identity}
+            {
+                "owner": owner,
+                "repo": repo,
+                "token": token,
+                "identity": identity,
+                "base_url": base_url,
+            }
         )
         if self.tracker is not None:
             return self.tracker
@@ -178,10 +187,11 @@ class FakeCodeHostPort:
         repo: str,
         rev: str,
         path: str,
+        base_url: str = "https://api.github.com",
     ) -> requests.Response:
         """GET one repository file at a revision; statuses come back to read."""
         return _fetch_repository_file(
-            token=token, owner=owner, repo=repo, rev=rev, path=path
+            token=token, owner=owner, repo=repo, rev=rev, path=path, base_url=base_url
         )
 
     def resolve_identity_mode(

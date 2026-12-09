@@ -524,6 +524,7 @@ def read_target_repository_profile(
     owner: str,
     repo: str,
     base_branch: str,
+    base_url: str | None = None,
 ) -> str:
     """Read the Target Repository's Project Profile at the base tip (§10.2).
 
@@ -544,9 +545,16 @@ def read_target_repository_profile(
             f"to read {PROFILE_RELPATH}: {exc}",
         ) from exc
     try:
-        response = github.fetch_repository_file(
-            token=token, owner=owner, repo=repo, rev=tip, path=PROFILE_RELPATH
-        )
+        kwargs: dict[str, object] = {
+            "token": token,
+            "owner": owner,
+            "repo": repo,
+            "rev": tip,
+            "path": PROFILE_RELPATH,
+        }
+        if base_url is not None:
+            kwargs["base_url"] = base_url
+        response = github.fetch_repository_file(**kwargs)  # type: ignore[arg-type]
     except requests.RequestException as exc:
         raise StartupRefused(
             "project-profile",
@@ -695,6 +703,7 @@ class _StartupState:
     store: OperatorStore | None = None
     token: str = None  # type: ignore[assignment]
     token_env: str = None  # type: ignore[assignment]
+    api_base_url: str = None  # type: ignore[assignment]
     tracker: Any = None
     unfinished: Any = None
     uninstall_streams: Any = None
@@ -1071,7 +1080,20 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
         )
     state.token = _token
     try:
-        state.startup = ports.github.run_checks(state.token, state.owner, state.repo)
+        from coding_agent.inputs import github as _github_adapter_resolve
+
+        state.api_base_url = _github_adapter_resolve.resolve_target_api_base_url(
+            state.cfg.target, os.environ
+        )
+    except ValueError as exc:
+        raise StartupRefused("github-checks", f"{config}: {exc}")
+    try:
+        kwargs_checks: dict[str, object] = {}
+        if state.api_base_url is not None:
+            kwargs_checks["base_url"] = state.api_base_url
+        state.startup = ports.github.run_checks(
+            state.token, state.owner, state.repo, **kwargs_checks  # type: ignore[arg-type]
+        )
     except (TokenRejected, StartupCheckFailed, requests.RequestException) as exc:
         raise StartupRefused(
             "github-checks", f"GitHub startup check failed: {exc}"
@@ -1087,6 +1109,7 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
         repo=state.repo,
         token=state.token,
         identity=state.identity,
+        base_url=state.api_base_url,
     )
     try:
         state.identity_mode = ports.github.resolve_identity_mode(state.tracker, state.identity)
@@ -1106,6 +1129,7 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
                 repo=state.repo,
                 token=state.token,
                 base_branch=state.cfg.target.base_branch,
+                base_url=state.api_base_url,
             )
     except StartupRefused:
         raise
@@ -1139,6 +1163,7 @@ def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerP
             owner=state.owner,
             repo=state.repo,
             base_branch=state.cfg.target.base_branch,
+            base_url=state.api_base_url,
         )
         _log_startup_phase_ok("project-profile")
 
@@ -1516,6 +1541,7 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
             repo=state.repo,
             token=state.token,
             identity=state.identity,
+            base_url=state.api_base_url,
         )
 
     state.operator_listener.configure_next_issue(

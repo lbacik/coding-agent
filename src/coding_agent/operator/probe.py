@@ -258,9 +258,16 @@ def load_probe_context(original_args: list[str]) -> ProbeContext:
     if not token:
         raise ProbeUnavailable("credentials_missing")
 
-    identity = _resolve_probe_identity(token)
+    from coding_agent.inputs.github import resolve_target_api_base_url
+
+    try:
+        api_base_url = resolve_target_api_base_url(cfg.target, os.environ)
+    except ValueError as exc:
+        raise ProbeConfigError(f"{parsed.config}: {exc}")
+
+    identity = _resolve_probe_identity(token, base_url=api_base_url)
     tracker_factory = _tracker_factory_for(
-        owner=owner, repo=repo, token=token, identity=identity
+        owner=owner, repo=repo, token=token, identity=identity, base_url=api_base_url
     )
     try:
         probe_tracker: CodeHostPort = tracker_factory()
@@ -306,7 +313,7 @@ def _close_tracker(tracker: Any) -> None:
             pass
 
 
-def _resolve_probe_identity(token: str) -> Any:
+def _resolve_probe_identity(token: str, *, base_url: str | None = None) -> Any:
     """Resolve the Agent Identity over the tracker network (no push check).
 
     Uses only the non-mutating identity read; Startup's
@@ -324,7 +331,9 @@ def _resolve_probe_identity(token: str) -> Any:
         raise ProbeUnavailable("credentials_missing") from exc
     # The adapter owns the concrete client: the Probe programs against
     # its structural HTTP surface and never names the client type.
-    transport = make_probe_transport(token)
+    from coding_agent.inputs.github import DEFAULT_BASE_URL
+
+    transport = make_probe_transport(token, base_url=base_url or DEFAULT_BASE_URL)
     try:
         identity, _response = resolve_identity(transport)
     except TokenRejected as exc:
@@ -339,12 +348,12 @@ def _resolve_probe_identity(token: str) -> Any:
 
 
 def _tracker_factory_for(
-    *, owner: str, repo: str, token: str, identity: Any
+    *, owner: str, repo: str, token: str, identity: Any, base_url: str | None = None
 ) -> Callable[[], Any]:
     """Build fresh trackers per Probe read, never the Worker's instance."""
 
     def _factory() -> Any:
-        from coding_agent.inputs.github import github_step_tracker
+        from coding_agent.inputs.github import DEFAULT_BASE_URL, github_step_tracker
 
         return github_step_tracker(
             owner=owner,
@@ -352,6 +361,7 @@ def _tracker_factory_for(
             token=token,
             agent_login=identity.login,
             agent_id=identity.account_id,
+            base_url=base_url or DEFAULT_BASE_URL,
         )
 
     return _factory

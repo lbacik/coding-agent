@@ -70,7 +70,11 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
 - `target.kind` is `github`. `target.repository` is `OWNER/REPO`, for example
   `lbacik/coding-agent-sandbox`. `target.base-branch` is the branch the Base
   Revision of an issue Attempt resolves from. `target.token-env` names the
-  environment variable holding the GitHub token.
+  environment variable holding the GitHub token. `target.api-url` names the
+  GitHub REST API base URL literally (for a fake sidecar), while
+  `target.api-url-env` names the variable holding it (resolved at `run`
+  startup); at most one may be set and both absent means the public API
+  (`https://api.github.com`).
 - `models.<id>` pins `provider`, `model`, `endpoint`, `effort`,
   `api-key-env` (the name of the variable holding the key),
   `prices-usd-per-mtok` (`input`, `output`, `cache-read`, `cache-write`),
