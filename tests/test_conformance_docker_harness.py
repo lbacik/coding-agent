@@ -1,12 +1,15 @@
-"""The verb-protocol Conformance Harness, without a Docker daemon (issue #813).
+"""The verb-protocol Conformance Harness, without a Docker daemon (issues #813, #816).
 
 ``conformance/harness`` speaks harness protocol 1.3 to the pinned producer
-suite: ``setup`` (also with ``started: false``), ``teardown`` and
-``start-container`` drive ``docker``; every other verb answers
-``unsupported``. These tests replace ``docker`` with a recording fake, so they
-assert the exact argv the harness builds, and validate every reply it can
-produce against the pinned ``harness-reply.schema.json`` together with the
-exit code the contract's harness README gives its error code.
+suite: ``setup`` (also with ``started: false``), ``teardown``,
+``start-container``, ``stop-container``, ``terminate``, ``crash`` (now),
+``set-issue``, ``set-tracker`` (ok/unavailable), ``release`` and
+``grow-archive`` drive ``docker`` and the fake sidecars' host state; the
+remaining verbs answer ``unsupported`` with the contract's ``what``/``name``.
+These tests replace ``docker`` with a recording fake, so they assert the
+exact argv the harness builds, and validate every reply it can produce
+against the pinned ``harness-reply.schema.json`` together with the exit code
+the contract's harness README gives its error code.
 """
 
 from __future__ import annotations
@@ -30,6 +33,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 CONTAINER = "coding-agent-conformance-0123abcd"
 VOLUME = f"{CONTAINER}-state"
+NETWORK = f"{CONTAINER}-net"
+GITHUB_SIDECAR = f"{CONTAINER}-github"
+MODEL_SIDECAR = f"{CONTAINER}-model"
 IMAGE = "coding-agent:base"
 IMAGE_ID = "sha256:" + "ab" * 32
 STATE = "/var/lib/coding-agent"
@@ -61,7 +67,11 @@ class FakeDocker:
         if argv[1:2] == ["inspect"]:
             return harness.DockerResult(0, (self.running.pop(0) if self.running else "false") + "\n", "")
         if argv[1:2] == ["exec"]:
-            return harness.DockerResult(self.identity_exits.pop(0) if self.identity_exits else 6, "", "")
+            if "identity" in argv:
+                return harness.DockerResult(
+                    self.identity_exits.pop(0) if self.identity_exits else 6, "", ""
+                )
+            return harness.DockerResult(0, "", "")
         return harness.DockerResult(0, "", "")
 
     @property
@@ -100,7 +110,9 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def make(docker: FakeDocker, state_file: Path, clock: FakeClock) -> Callable[[], Any]:
+def make(
+    docker: FakeDocker, state_file: Path, clock: FakeClock, tmp_path: Path
+) -> Callable[[], Any]:
     def build() -> Any:
         return harness.Harness(
             run=docker,
@@ -111,9 +123,19 @@ def make(docker: FakeDocker, state_file: Path, clock: FakeClock) -> Callable[[],
             clock=clock,
             sleep=clock.sleep,
             settle_timeout=5.0,
+            host_base=tmp_path,
+            conformance_dir=ROOT / "conformance",
         )
 
     return build
+
+
+def _host_dir(tmp_path: Path) -> Path:
+    return tmp_path / f"{CONTAINER}-sidecars"
+
+
+def _fake_state_path(tmp_path: Path) -> Path:
+    return _host_dir(tmp_path) / "fake-github.json"
 
 
 def _invoke(make: Callable[[], Any], verb: str, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -146,6 +168,12 @@ def _instance_argv(subcommand: list[str]) -> list[str]:
         "io.github.lbacik.agent-operator.backend=coding-agent",
         "--label",
         f"io.github.lbacik.agent-operator.instance={CONTAINER}",
+        "--network",
+        NETWORK,
+        "-e",
+        f"GITHUB_TOKEN={harness.FAKE_GITHUB_TOKEN}",
+        "-e",
+        f"{harness.MODEL_KEY_ENV}={harness.MODEL_KEY}",
         "--read-only",
         "--tmpfs",
         "/tmp",
@@ -179,6 +207,60 @@ def _instance_argv(subcommand: list[str]) -> list[str]:
     ]
 
 
+def _github_argv(host_dir: Path) -> list[str]:
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        GITHUB_SIDECAR,
+        "--network",
+        NETWORK,
+        "--network-alias",
+        "github",
+        "--mount",
+        f"type=bind,src={host_dir},dst=/sidecar",
+        "--restart",
+        "no",
+        "--entrypoint",
+        "python3",
+        IMAGE,
+        "/sidecar/fake_github.py",
+        "--state",
+        "/sidecar/fake-github.json",
+        "--port",
+        "8080",
+        "--host",
+        "0.0.0.0",
+    ]
+
+
+def _model_argv(host_dir: Path) -> list[str]:
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        MODEL_SIDECAR,
+        "--network",
+        NETWORK,
+        "--network-alias",
+        "model",
+        "--mount",
+        f"type=bind,src={host_dir},dst=/sidecar",
+        "--restart",
+        "no",
+        "--entrypoint",
+        "python3",
+        IMAGE,
+        "/sidecar/fake_litellm.py",
+        "--port",
+        "8081",
+        "--host",
+        "0.0.0.0",
+    ]
+
+
 RUNNING = ["docker", "inspect", "--format", "{{.State.Running}}", CONTAINER]
 IDENTITY = [
     "docker",
@@ -193,9 +275,10 @@ IDENTITY = [
 ]
 
 
-def _setup_argvs(subcommand: list[str]) -> list[list[str]]:
+def _setup_argvs(subcommand: list[str], host_dir: Path) -> list[list[str]]:
     settle = [RUNNING] if subcommand == ["run", "-d"] else []
     return [
+        ["docker", "network", "create", NETWORK],
         ["docker", "volume", "create", VOLUME],
         [
             "docker",
@@ -211,9 +294,21 @@ def _setup_argvs(subcommand: list[str]) -> list[list[str]]:
             IMAGE,
             f"{STATE}/workflows.yaml",
         ],
+        _github_argv(host_dir),
+        _model_argv(host_dir),
         _instance_argv(subcommand),
         ["docker", "inspect", "--format", "{{.Image}}", CONTAINER],
         *settle,
+    ]
+
+
+def _remove_argvs() -> list[list[str]]:
+    return [
+        ["docker", "rm", "-f", CONTAINER],
+        ["docker", "rm", "-f", GITHUB_SIDECAR],
+        ["docker", "rm", "-f", MODEL_SIDECAR],
+        ["docker", "network", "rm", NETWORK],
+        ["docker", "volume", "rm", "-f", VOLUME],
     ]
 
 
@@ -221,7 +316,7 @@ def _setup_argvs(subcommand: list[str]) -> list[list[str]]:
 
 
 def test_setup_unstarted_creates_the_container_without_starting_it(
-    make: Callable[[], Any], docker: FakeDocker
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
 ) -> None:
     reply, code = _invoke(
         make,
@@ -229,7 +324,7 @@ def test_setup_unstarted_creates_the_container_without_starting_it(
         {"repository": "o/r", "capabilities": ["queue"], "started": False},
     )
     _assert_valid(reply, code)
-    assert docker.argvs == _setup_argvs(["create"])
+    assert docker.argvs == _setup_argvs(["create"], _host_dir(tmp_path))
     assert not any(argv[1:2] == ["start"] for argv in docker.argvs)
     assert reply["result"] == {
         "container": CONTAINER,
@@ -243,11 +338,11 @@ def test_setup_unstarted_creates_the_container_without_starting_it(
 
 @pytest.mark.parametrize("params", [{}, {"started": True}], ids=["default", "started-true"])
 def test_setup_started_runs_the_container_detached(
-    make: Callable[[], Any], docker: FakeDocker, params: dict[str, Any]
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path, params: dict[str, Any]
 ) -> None:
     reply, code = _invoke(make, "setup", {"repository": "o/r", **params})
     _assert_valid(reply, code)
-    assert docker.argvs == _setup_argvs(["run", "-d"])
+    assert docker.argvs == _setup_argvs(["run", "-d"], _host_dir(tmp_path))
 
 
 def test_setup_writes_only_a_workflow_configuration_naming_the_repository(
@@ -261,6 +356,35 @@ def test_setup_writes_only_a_workflow_configuration_naming_the_repository(
     assert config["version"] == 4
     assert config["target"]["repository"] == "acme/widgets"
     assert "implement" in config["workflows"]
+
+
+def test_setup_workflow_configuration_points_at_the_fake_sidecars(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """The Worker talks to the instance network's fakes, with a fast poll loop."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    writes = [stdin for argv, stdin in docker.calls if stdin is not None]
+    config = yaml.safe_load(writes[0])
+    assert config["target"]["api-url"] == "http://github:8080"
+    assert config["target"]["token-env"] == "GITHUB_TOKEN"
+    model = config["models"]["conformance"]
+    assert model["gateway"] == {"kind": "litellm", "url": "http://model:8081"}
+    assert model["effort"] == "medium"
+    assert model["api-key-env"] == harness.MODEL_KEY_ENV
+    assert config["worker"]["poll-interval-seconds"] == 2
+
+
+def test_setup_prepares_the_sidecar_host_directory(
+    make: Callable[[], Any], tmp_path: Path
+) -> None:
+    """The bind-mounted directory holds both fake scripts and a fresh tracker state."""
+    _invoke(make, "setup", {"repository": "acme/widgets", "started": False})
+    host_dir = _host_dir(tmp_path)
+    assert (host_dir / "fake_github.py").is_file()
+    assert (host_dir / "fake_litellm.py").is_file()
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert state["repository"] == "acme/widgets"
+    assert state["tracker"] == {"state": "ok"}
 
 
 def test_setup_workflow_configuration_validates(tmp_path: Path) -> None:
@@ -305,18 +429,16 @@ def test_setup_refuses_while_an_earlier_instance_exists(
 
 
 def test_setup_failure_removes_what_it_created(
-    make: Callable[[], Any], docker: FakeDocker, state_file: Path
+    make: Callable[[], Any], docker: FakeDocker, state_file: Path, tmp_path: Path
 ) -> None:
     docker.failures["create"] = "no such image"
     reply, code = _invoke(make, "setup", {"repository": "o/r", "started": False})
     _assert_valid(reply, code)
     assert reply["error"]["code"] == "failed"
     assert "no such image" in reply["error"]["message"]
-    assert docker.argvs[-2:] == [
-        ["docker", "rm", "-f", CONTAINER],
-        ["docker", "volume", "rm", "-f", VOLUME],
-    ]
+    assert docker.argvs[-5:] == _remove_argvs()
     assert not state_file.exists()
+    assert not _host_dir(tmp_path).exists()
 
 
 def test_setup_with_native_config_answers_unsupported_parameter(
@@ -331,19 +453,17 @@ def test_setup_with_native_config_answers_unsupported_parameter(
 # --- teardown and start-container ------------------------------------------
 
 
-def test_teardown_removes_the_container_and_volume_of_the_last_setup(
-    make: Callable[[], Any], docker: FakeDocker, state_file: Path
+def test_teardown_removes_the_sidecars_network_container_and_volume(
+    make: Callable[[], Any], docker: FakeDocker, state_file: Path, tmp_path: Path
 ) -> None:
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
     reply, code = _invoke(make, "teardown", {})
     _assert_valid(reply, code)
     assert reply["result"] == {"removed": True}
-    assert docker.argvs == [
-        ["docker", "rm", "-f", CONTAINER],
-        ["docker", "volume", "rm", "-f", VOLUME],
-    ]
+    assert docker.argvs == _remove_argvs()
     assert not state_file.exists()
+    assert not _host_dir(tmp_path).exists()
 
 
 def test_teardown_with_nothing_left_succeeds(make: Callable[[], Any], docker: FakeDocker) -> None:
@@ -409,10 +529,7 @@ def test_a_start_that_never_settles_fails_and_setup_cleans_up(
     _assert_valid(reply, code)
     assert reply["error"]["code"] == "failed"
     assert "neither answered identity nor exited" in reply["error"]["message"]
-    assert docker.argvs[-2:] == [
-        ["docker", "rm", "-f", CONTAINER],
-        ["docker", "volume", "rm", "-f", VOLUME],
-    ]
+    assert docker.argvs[-5:] == _remove_argvs()
     assert not state_file.exists()
 
 
@@ -432,6 +549,210 @@ def test_start_container_docker_failure_fails(
     assert reply["error"]["code"] == "failed"
 
 
+# --- the remaining genuine verbs --------------------------------------------
+
+
+def test_stop_container_stops_the_instance_container(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "stop-container", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"running": False}
+    assert docker.argvs == [["docker", "stop", CONTAINER]]
+
+
+def test_terminate_sends_sigterm_to_the_instance_container(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "terminate", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"signal": "SIGTERM"}
+    assert docker.argvs == [["docker", "kill", "-s", "TERM", CONTAINER]]
+
+
+def test_crash_now_sigkills_the_instance_container(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "crash", {"point": "now"})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"point": "now"}
+    assert docker.argvs == [["docker", "kill", "-s", "KILL", CONTAINER]]
+
+
+@pytest.mark.parametrize("point", ["between-commit-and-reply", "during-finalization"])
+def test_crash_at_any_other_point_answers_unsupported_crash_point(
+    make: Callable[[], Any], docker: FakeDocker, point: str
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "crash", {"point": point})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "unsupported"
+    assert reply["error"]["details"] == {"what": "crash-point", "name": point}
+    assert docker.calls == []
+
+
+def test_set_issue_plants_and_drops_an_eligible_issue(
+    make: Callable[[], Any], tmp_path: Path
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    reply, code = _invoke(make, "set-issue", {"issue": 42, "eligible": True})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"issue": 42, "eligible": True}
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert "agent:implement" in state["issues"]["42"]["labels"]
+    reply, code = _invoke(make, "set-issue", {"issue": 42, "eligible": False})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"issue": 42, "eligible": False}
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert "agent:implement" not in state["issues"]["42"]["labels"]
+
+
+def test_set_tracker_ok_and_unavailable_round_trip(
+    make: Callable[[], Any], tmp_path: Path
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    reply, code = _invoke(
+        make, "set-tracker", {"state": "unavailable", "reason": "tracker_unreachable"}
+    )
+    _assert_valid(reply, code)
+    assert reply["result"] == {"state": "unavailable"}
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert state["tracker"] == {"state": "unavailable", "reason": "tracker_unreachable"}
+    reply, code = _invoke(make, "set-tracker", {"state": "ok"})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"state": "ok"}
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert state["tracker"] == {"state": "ok"}
+
+
+def test_set_tracker_partial_answers_unsupported_tracker_state(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "set-tracker", {"state": "partial"})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "unsupported"
+    assert reply["error"]["details"] == {"what": "tracker-state", "name": "partial"}
+    assert docker.calls == []
+
+
+def test_release_answers_released_true_without_touching_docker(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert docker.calls == []
+
+
+def test_grow_archive_appends_to_the_attempt_transcript(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    _invoke(make, "setup", {"repository": "acme/widgets"})
+    docker.calls.clear()
+    reply, code = _invoke(
+        make, "grow-archive", {"attempt_id": "implement#114/1", "append_bytes": 64}
+    )
+    _assert_valid(reply, code)
+    assert reply["result"] == {"path": "transcript.jsonl", "appended_bytes": 64}
+    assert docker.argvs == [
+        [
+            "docker",
+            "exec",
+            "--user",
+            "agent",
+            CONTAINER,
+            "sh",
+            "-c",
+            "printf '%64s' '' >> '/var/lib/coding-agent/evidence/acme/widgets/implement/114/1/transcript.jsonl'",
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("verb", "params", "what", "name"),
+    [
+        ("hold", {"point": "before-claim"}, "hold-point", "before-claim"),
+        ("hold", {"point": "after-outcome", "scope": "active"}, "hold-point", "after-outcome"),
+        ("finish-attempt", {"native_outcome": "complete"}, "native-outcome", "complete"),
+        (
+            "finish-attempt",
+            {"native_outcome": "infrastructure_error", "reason": "boom"},
+            "native-outcome",
+            "infrastructure_error",
+        ),
+        ("hold-lock", {"duration_ms": 100}, "verb", "hold-lock"),
+        ("halt", {"reason": "stub-halt-test"}, "verb", "halt"),
+        ("defer-publication", {}, "verb", "defer-publication"),
+        ("fail-finalization", {}, "verb", "fail-finalization"),
+    ],
+    ids=[
+        "hold-before-claim",
+        "hold-after-outcome",
+        "finish-complete",
+        "finish-infrastructure-error",
+        "hold-lock",
+        "halt",
+        "defer-publication",
+        "fail-finalization",
+    ],
+)
+def test_verbs_without_an_engine_hook_answer_unsupported(
+    make: Callable[[], Any],
+    docker: FakeDocker,
+    verb: str,
+    params: dict[str, Any],
+    what: str,
+    name: str,
+) -> None:
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(make, verb, params)
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "unsupported"
+    assert reply["error"]["details"] == {"what": what, "name": name}
+    assert docker.calls == []
+
+
+@pytest.mark.parametrize(
+    ("verb", "params"),
+    [
+        ("stop-container", {}),
+        ("terminate", {}),
+        ("crash", {"point": "now"}),
+        ("set-issue", {"issue": 42, "eligible": True}),
+        ("set-tracker", {"state": "ok"}),
+        ("release", {}),
+        ("grow-archive", {"attempt_id": "implement#114/1", "append_bytes": 64}),
+    ],
+    ids=[
+        "stop-container",
+        "terminate",
+        "crash-now",
+        "set-issue",
+        "set-tracker",
+        "release",
+        "grow-archive",
+    ],
+)
+def test_genuine_verbs_without_an_instance_answer_failed(
+    make: Callable[[], Any], verb: str, params: dict[str, Any]
+) -> None:
+    reply, code = _invoke(make, verb, params)
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+
+
 # --- every other verb, and malformed invocations ----------------------------
 
 
@@ -444,7 +765,19 @@ def _example_request(verb: str) -> dict[str, Any]:
     raise AssertionError(f"no request example for {verb!r}")
 
 
-UNSUPPORTED = sorted(set(documents.HARNESS_VERBS) - {"setup", "teardown", "start-container"})
+GENUINE = {
+    "setup",
+    "teardown",
+    "start-container",
+    "stop-container",
+    "terminate",
+    "crash",
+    "set-issue",
+    "set-tracker",
+    "release",
+    "grow-archive",
+}
+UNSUPPORTED = sorted(set(documents.HARNESS_VERBS) - GENUINE)
 
 
 @pytest.mark.parametrize("verb", UNSUPPORTED)
@@ -456,7 +789,6 @@ def test_every_other_verb_answers_unsupported(
     _assert_valid(reply, code)
     assert reply["verb"] == verb
     assert reply["error"]["code"] == "unsupported"
-    assert reply["error"]["details"] == {"what": "verb", "name": verb}
     assert docker.calls == []
 
 
@@ -560,6 +892,15 @@ def test_instance_shape_follows_the_compose_worker_service() -> None:
     assert worker["labels"]["io.github.lbacik.agent-operator.exec-user"] == harness.EXEC_USER
 
 
+def test_instance_carries_the_fake_credentials_on_the_instance_network() -> None:
+    """The Worker joins the instance network with the fake tracker and gateway keys."""
+    argv = harness.instance_argv("docker", IMAGE, harness.Instance(CONTAINER, VOLUME), started=True)
+    assert argv[argv.index("--network") + 1] == NETWORK
+    envs = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"]
+    assert f"GITHUB_TOKEN={harness.FAKE_GITHUB_TOKEN}" in envs
+    assert f"{harness.MODEL_KEY_ENV}={harness.MODEL_KEY}" in envs
+
+
 def test_worker_command_is_the_compose_one_with_the_config_in_the_volume() -> None:
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     command = list(compose["services"]["worker"]["command"])
@@ -568,8 +909,8 @@ def test_worker_command_is_the_compose_one_with_the_config_in_the_volume() -> No
     assert list(harness.WORKER_COMMAND) == command
 
 
-def test_expect_fail_lists_known_scenarios_each_with_a_reason_and_816() -> None:
-    """Every entry names a real scenario, a reason and #816; the Unstarted Offline Read is not one."""
+def test_expect_fail_lists_only_known_scenarios_each_with_a_reason_and_816() -> None:
+    """Every entry names a real scenario, a reason and #816; empty means #816 is done."""
     known = set(producer_suite.scenario_ids())
     entries = []
     for line in (ROOT / "conformance" / "expect-fail.txt").read_text(encoding="utf-8").splitlines():
@@ -579,6 +920,5 @@ def test_expect_fail_lists_known_scenarios_each_with_a_reason_and_816() -> None:
         entries.append(scenario.strip())
         assert scenario.strip() in known, line
         assert "#816" in reason and len(reason.replace("#816", "").strip(" ;,")) > 10, line
-    assert entries
     assert len(entries) == len(set(entries))
     assert "unstarted-offline-reads" not in entries

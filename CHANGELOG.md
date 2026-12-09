@@ -2,6 +2,23 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Added fake GitHub and LiteLLM sidecars plus the remaining harness verbs
+  to the verb-protocol Conformance Harness, and emptied
+  `conformance/expect-fail.txt`. `setup` now creates a per-instance docker
+  network with a fake tracker (`conformance/fake_github.py`) and a fake
+  gateway (`conformance/fake_litellm.py`) on it, points the Worker's
+  Workflow Configuration at them (`target.api-url`, a LiteLLM gateway pin),
+  and starts the Worker on the reference deployment image with the fake
+  credentials, so startup passes and the Probe can read the queue.
+  `set-issue`, `set-tracker` (`ok`/`unavailable`), `release` (no-op),
+  `stop-container`, `terminate`, `crash` (`now`) and `grow-archive` are
+  genuine; `hold`, `finish-attempt`, other `crash` points,
+  `set-tracker: partial`, `hold-lock`, `halt`, `defer-publication` and
+  `fail-finalization` answer `unsupported` with the contract's
+  `what`/`name` (documented in `conformance/README.md`). Every producer
+  suite scenario passes, or its verb is unsupported and the suite reports
+  it as not run. `producer-suite.sh` builds `coding-agent:deployment`
+  for the suite (#816).
 - Added `conformance/harness`, a Conformance Harness that speaks harness
   protocol 1.3, and CI now runs the pinned operator-contract producer
   suite (`agent_operator_contract.producer_suite`) through it against the
