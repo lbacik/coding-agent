@@ -1,4 +1,4 @@
-"""Typed Workflow Configuration objects (`version: 4`).
+"""Typed Workflow Configuration objects (`version: 4` and `version: 5`).
 
 `version: 3` is no longer supported — `agent config validate`
 and `agent run` refuse it with a migration diagnostic.
@@ -104,6 +104,23 @@ FIELD_TYPES: tuple[str, ...] = ("document", "string", "integer", "boolean", "evi
 
 TARGET_KINDS: tuple[str, ...] = ("github",)
 """Allowed `target.kind` values (§2.1)."""
+
+SUPPORTED_CONFIG_VERSIONS: tuple[int, ...] = (4, 5)
+"""Workflow Configuration versions this release runs (§2.1, ADR 0038).
+
+``4`` keeps the flat GitHub ``target``; ``5`` splits it into ``code-host``
+and an optional GitHub ``tracker`` sharing the Code Host repository,
+credential and Agent Identity. Both resolve into the same Worker runtime.
+"""
+
+TRACKER_KINDS: tuple[str, ...] = ("github",)
+"""Allowed ``target.tracker.kind`` values on ``version: 5`` (§2.1).
+
+GitHub-only in this release: an omitted tracker means issues come from the
+Code Host; an explicit ``{kind: github}`` tracker uses the Code Host
+repository and token reference. A future Jira tracker is decided but not
+accepted (ADR 0038).
+"""
 
 EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 """Allowed `models.<id>.effort` values (§2.1)."""
@@ -486,6 +503,144 @@ class TargetRepository:
         label="'target.profile'",
         default=None,
     )
+
+
+@dataclass(frozen=True)
+class TargetCodeHost:
+    """The ``version: 5`` Code Host block (§2.1, ADR 0038)."""
+
+    kind: str = described(
+        "kind",
+        "custom",
+        required=True,
+        description="The Code Host kind.",
+        label="'target.code-host.kind'",
+        schema={"enum": sorted(TARGET_KINDS)},
+    )
+    repository: str = described(
+        "repository",
+        "nonempty_str",
+        required=True,
+        description="The `OWNER/REPO` repository.",
+        label="'target.code-host.repository'",
+    )
+    token_env: str = described(
+        "token-env",
+        "nonempty_str",
+        required=True,
+        description="The environment-variable name holding the GitHub token.",
+        label="'target.code-host.token-env'",
+    )
+    api_url: str | None = described(
+        "api-url",
+        "custom",
+        required=False,
+        description=(
+            "The GitHub REST API base URL (for a fake sidecar). "
+            "Where both this and 'api-url-env' are absent the public API "
+            "is used."
+        ),
+        label="'target.code-host.api-url'",
+        schema={"type": "string", "minLength": 1},
+        default=None,
+    )
+    api_url_env: str | None = described(
+        "api-url-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the GitHub REST API "
+            "base URL (resolved at `run` startup)."
+        ),
+        label="'target.code-host.api-url-env'",
+        default=None,
+    )
+
+
+@dataclass(frozen=True)
+class TargetTracker:
+    """The ``version: 5`` Issue Tracker block (§2.1, ADR 0038).
+
+    GitHub-only: an explicit tracker carries only ``kind: github`` and uses
+    the Code Host repository and token reference, so both roles share one
+    repository, credential and Agent Identity.
+    """
+
+    kind: str = described(
+        "kind",
+        "custom",
+        required=True,
+        description="The Issue Tracker kind.",
+        label="'target.tracker.kind'",
+        schema={"enum": sorted(TRACKER_KINDS)},
+    )
+
+
+@dataclass(frozen=True)
+class TargetV5:
+    """The ``version: 5`` target block (§2.1, ADR 0038)."""
+
+    code_host: TargetCodeHost = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
+        "code-host",
+        "custom",
+        required=True,
+        description="The Code Host binding.",
+    )
+    base_branch: str = described(
+        "base-branch",
+        "nonempty_str",
+        required=True,
+        description="The Base Revision branch.",
+        label="'target.base-branch'",
+    )
+    tracker: TargetTracker | None = described(  # noqa: RUF009 -- described() returns dataclasses.field(); the descriptor is per-class by design
+        "tracker",
+        "custom",
+        required=False,
+        description=(
+            "The Issue Tracker binding. Omitted means issues come from the "
+            "Code Host; an explicit `{kind: github}` tracker uses the Code "
+            "Host repository and token reference."
+        ),
+        default=None,
+    )
+    profile: str | None = described(
+        "profile",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The instance-supplied Project Profile: a path relative to the "
+            "configuration file's directory, resolved like a `prompt:` "
+            "locator."
+        ),
+        label="'target.profile'",
+        default=None,
+    )
+
+    @property
+    def kind(self) -> str:
+        """Compat: the Code Host kind, so v4 runtime reads keep working."""
+        return self.code_host.kind
+
+    @property
+    def repository(self) -> str:
+        """Compat: the Code Host repository."""
+        return self.code_host.repository
+
+    @property
+    def token_env(self) -> str:
+        """Compat: the Code Host credential reference."""
+        return self.code_host.token_env
+
+    @property
+    def api_url(self) -> str | None:
+        """Compat: the Code Host literal API base URL."""
+        return self.code_host.api_url
+
+    @property
+    def api_url_env(self) -> str | None:
+        """Compat: the Code Host API base URL env reference."""
+        return self.code_host.api_url_env
 
 
 @dataclass(frozen=True)
@@ -1239,7 +1394,7 @@ class SkillBundleRequirement:
 
 @dataclass(frozen=True)
 class WorkflowConfiguration:
-    """A validated `version: 4` Workflow Configuration file (§2.1–§2.3).
+    """A validated Workflow Configuration file (§2.1–§2.3).
 
     Structural shape only at the type level; reference, trust, environment
     and graph checks live in `coding_agent.workflow._checks` and run
@@ -1249,7 +1404,7 @@ class WorkflowConfiguration:
     """
 
     version: int
-    target: TargetRepository
+    target: TargetRepository | TargetV5
     models: dict[str, ModelDecl]
     worker: WorkerSettings
     workflows: dict[str, Workflow]

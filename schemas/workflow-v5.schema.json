@@ -1,0 +1,1588 @@
+{
+  "$id": "https://example.invalid/schemas/workflow-v5.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Editor aid for the `version: 5` Workflow Configuration file: the target splits into Code Host and an optional GitHub tracker sharing one repository, credential and Agent Identity. Structure only; `agent config validate` remains required (contract \u00a73). See docs/ops/workflow-configuration.md.",
+  "properties": {
+    "models": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "endpoint": {
+                    "const": "messages"
+                  },
+                  "model": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "provider": {
+                    "const": "anthropic"
+                  }
+                },
+                "required": [
+                  "provider"
+                ]
+              },
+              {
+                "properties": {
+                  "endpoint": {
+                    "const": "responses"
+                  },
+                  "model": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "provider": {
+                    "const": "openai"
+                  }
+                },
+                "required": [
+                  "provider"
+                ]
+              },
+              {
+                "properties": {
+                  "endpoint": {
+                    "const": "responses"
+                  },
+                  "gateway": {
+                    "properties": {
+                      "kind": {
+                        "const": "litellm"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  }
+                },
+                "required": [
+                  "gateway"
+                ]
+              }
+            ]
+          },
+          {
+            "oneOf": [
+              {
+                "description": "A direct `provider` pin.",
+                "not": {
+                  "required": [
+                    "gateway"
+                  ]
+                },
+                "required": [
+                  "provider"
+                ]
+              },
+              {
+                "description": "A `gateway` pin.",
+                "not": {
+                  "required": [
+                    "provider"
+                  ]
+                },
+                "required": [
+                  "gateway"
+                ]
+              }
+            ]
+          }
+        ],
+        "description": "One `models.<id>` entry: a Pinned Model (\u00a72.1) \u2014 either a direct `provider` pin, whose provider and endpoint must be code-owned while `model` is free-form, or a `gateway` pin. Every pin carries its own Model Context Window, output cap and context-window threshold. See docs/ops/workflow-configuration.md.",
+        "properties": {
+          "api-key-env": {
+            "description": "The environment-variable name holding the key.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "context-threshold-tokens": {
+            "description": "The context-window threshold (every pin).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "context-window-tokens": {
+            "description": "The Model Context Window (every pin).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "effort": {
+            "description": "The pinned effort level.",
+            "enum": [
+              "high",
+              "low",
+              "medium"
+            ]
+          },
+          "endpoint": {
+            "description": "The pinned endpoint (part of the pin).",
+            "type": "string"
+          },
+          "gateway": {
+            "additionalProperties": false,
+            "description": "The Model Gateway (gateway pins only): its kind and address \u2014 exactly one of `url` (a literal `http`/`https` URL) or `url-env` (the environment-variable name holding it).",
+            "oneOf": [
+              {
+                "description": "A literal gateway URL.",
+                "not": {
+                  "required": [
+                    "url-env"
+                  ]
+                },
+                "required": [
+                  "url"
+                ]
+              },
+              {
+                "description": "A gateway URL from the environment.",
+                "not": {
+                  "required": [
+                    "url"
+                  ]
+                },
+                "required": [
+                  "url-env"
+                ]
+              }
+            ],
+            "properties": {
+              "kind": {
+                "description": "The gateway kind (today only `litellm`).",
+                "type": "string"
+              },
+              "url": {
+                "description": "The gateway URL (literal `http`/`https`).",
+                "minLength": 1,
+                "type": "string"
+              },
+              "url-env": {
+                "description": "The environment-variable name holding the gateway URL (resolved at `run` startup).",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "max-rounds": {
+            "description": "The round bound for Advisor calls and Sub-agent runs this pin answers (default 8, at most 32). A round is one model response plus its tool results; reaching the bound without a report ends the run `no-report` / `round-limit`.",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "description": "The pinned model id (the gateway's own name on a gateway pin).",
+            "type": "string"
+          },
+          "output-cap-tokens": {
+            "description": "The per-request output cap (every pin).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prices-usd-per-mtok": {
+            "additionalProperties": false,
+            "description": "Per-bucket prices in USD per million tokens.",
+            "properties": {
+              "cache-read": {
+                "description": "The cache-read price.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "cache-write": {
+                "description": "The cache-write price.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "input": {
+                "description": "The input price.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "output": {
+                "description": "The output price.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "cache-read",
+              "cache-write",
+              "input",
+              "output"
+            ],
+            "type": "object"
+          },
+          "provider": {
+            "description": "The model provider (direct pins only).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "api-key-env",
+          "context-threshold-tokens",
+          "context-window-tokens",
+          "effort",
+          "endpoint",
+          "model",
+          "output-cap-tokens",
+          "prices-usd-per-mtok"
+        ],
+        "type": "object"
+      },
+      "description": "Pinned Model definitions, referenced by id. See docs/ops/workflow-configuration.md.",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+      },
+      "type": "object"
+    },
+    "skills": {
+      "description": "The Skill Bundle membership (SKV3-01): one entry per skill source. `source` is an HTTPS Git URL (`https://` or `git+https://`); `include` names its exact member skills; `ref` optionally pins the entry. A missing field and `[]` both mean an empty Skill Bundle. See docs/ops/workflow-configuration.md.",
+      "items": {
+        "additionalProperties": false,
+        "description": "One skill source: its URL, its exact member skill names and its optional pin.",
+        "properties": {
+          "include": {
+            "description": "The source's exact member skill names (case, spaces and underscores preserved).",
+            "items": {
+              "description": "One exact member skill name.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "ref": {
+            "description": "The entry's pin (a branch, tag or commit); absent floats on the source's default.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "description": "The skill source: an HTTPS Git URL in `https://` or `git+https://` spelling.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "include"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "target": {
+      "additionalProperties": false,
+      "description": "The Target Repository split along the Issue Tracker / Code Host seam (ADR 0038). See docs/ops/workflow-configuration.md.",
+      "properties": {
+        "base-branch": {
+          "description": "The Base Revision branch.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "code-host": {
+          "additionalProperties": false,
+          "description": "The Code Host binding. See docs/ops/workflow-configuration.md.",
+          "properties": {
+            "api-url": {
+              "description": "The GitHub REST API base URL (for a fake sidecar). Where both this and 'api-url-env' are absent the public API is used.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "api-url-env": {
+              "description": "The environment-variable name holding the GitHub REST API base URL (resolved at `run` startup).",
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "description": "The Code Host kind.",
+              "enum": [
+                "github"
+              ]
+            },
+            "repository": {
+              "description": "The `OWNER/REPO` repository.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "token-env": {
+              "description": "The environment-variable name holding the GitHub token.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repository",
+            "token-env"
+          ],
+          "type": "object"
+        },
+        "profile": {
+          "description": "The instance-supplied Project Profile: a path relative to the configuration file's directory, resolved like a `prompt:` locator.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "tracker": {
+          "additionalProperties": false,
+          "description": "The Issue Tracker binding. Omitted means issues come from the Code Host.",
+          "properties": {
+            "kind": {
+              "description": "The Issue Tracker kind.",
+              "enum": [
+                "github"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "code-host",
+        "base-branch"
+      ],
+      "type": "object"
+    },
+    "version": {
+      "const": 5,
+      "description": "Must be `5`. See docs/ops/workflow-configuration.md."
+    },
+    "worker": {
+      "additionalProperties": false,
+      "description": "Optional worker settings. See docs/ops/workflow-configuration.md.",
+      "properties": {
+        "command-timeout-seconds": {
+          "default": 600.0,
+          "description": "Per-command timeout in seconds: every workspace command (readiness bootstrap, run-validation, the tests tools and shell) runs in its own process group with min(configured, remaining step / pool / reserve time). Raise it on a slow or shared host where the fixed 600 s bound times out a correct tree.",
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "type": "number"
+        },
+        "poll-interval-seconds": {
+          "default": 60.0,
+          "description": "Idle sleep between selection sweeps.",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "shutdown-grace-seconds": {
+          "default": 30.0,
+          "description": "SIGTERM grace for the live Attempt.",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "workflows": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "One Workflow: policy for one scenario (\u00a72.2). See docs/ops/workflow-configuration.md.",
+        "properties": {
+          "ci": {
+            "additionalProperties": false,
+            "description": "CI Status selection shared by the `ci-status` filter and the `read-ci-status` operation (pull-request only). See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "exclude": {
+                "description": "Check names excluded from the CI Status judgement.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "ci-resume": {
+            "additionalProperties": false,
+            "description": "CI Resume enablement for a pull-request Workflow: resume once CI settles on its own push. Omitted disables it. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "entry": {
+                "description": "The id of the `read-ci-status` or `read-base-conflict` step a CI Resume starts at. See docs/ops/workflow-configuration.md.",
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "label": {
+                "description": "The Resume Label for CI Resume offers (no default). See docs/ops/workflow-configuration.md.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "max-resumes": {
+                "description": "The positive limit on CI Resumes per human-authorised series. See docs/ops/workflow-configuration.md.",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "max-resumes",
+              "label",
+              "entry"
+            ],
+            "type": "object"
+          },
+          "defaults": {
+            "additionalProperties": false,
+            "description": "`max-executions` and `routes` for the reserved results only. No `defaults.limits`. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "max-executions": {
+                "default": 1,
+                "description": "The default Execution Ceiling.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "routes": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "description": "The target step id.",
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "description": "A Workflow End.",
+                      "properties": {
+                        "end": {
+                          "description": "The Workflow End category (blocked, completed, failed, unfinished).",
+                          "enum": [
+                            "blocked",
+                            "completed",
+                            "failed",
+                            "unfinished"
+                          ]
+                        },
+                        "round-handoff": {
+                          "additionalProperties": false,
+                          "allOf": [
+                            {
+                              "if": {
+                                "properties": {
+                                  "kind": {
+                                    "const": "ai-assisted"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "required": [
+                                  "kind",
+                                  "note"
+                                ]
+                              }
+                            },
+                            {
+                              "if": {
+                                "properties": {
+                                  "kind": {
+                                    "const": "hard"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "not": {
+                                  "required": [
+                                    "note"
+                                  ]
+                                }
+                              }
+                            }
+                          ],
+                          "description": "A step-local Round Handoff annotation (\u00a78): `ai-assisted` publishes the declared note Step Artifact, `hard` publishes the model-free runtime account. Valid only on a `pushed`/`no-changes` Route from `commit-and-push` in an issue Workflow; `agent config validate` proves the placement. See docs/ops/workflow-configuration.md.",
+                          "properties": {
+                            "kind": {
+                              "description": "How the round publishes.",
+                              "enum": [
+                                "ai-assisted",
+                                "hard"
+                              ]
+                            },
+                            "note": {
+                              "description": "The published note reference `<step>.<result>.<field>` (`ai-assisted` only).",
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "end"
+                      ],
+                      "type": "object"
+                    }
+                  ],
+                  "description": "A Route target (\u00a78): a step id or a Workflow End `{end: <category>}`. Never a list: fan-out is deferred. End categories: blocked, completed, failed, unfinished. See docs/ops/workflow-configuration.md."
+                },
+                "description": "Default routes for the runtime-reserved results (`error, limit-exceeded`) only. See docs/ops/workflow-configuration.md.",
+                "propertyNames": {
+                  "enum": [
+                    "error",
+                    "limit-exceeded"
+                  ]
+                },
+                "type": "object"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "input": {
+            "additionalProperties": false,
+            "description": "Which Workflow Inputs the Worker selects. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "ci-status": {
+                "description": "CI Status eligibility (pull-request inputs only, ADR 0040): the candidate is eligible only when the CI Status of its Input Head is in this list.",
+                "items": {
+                  "enum": [
+                    "green",
+                    "none",
+                    "pending",
+                    "red"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "drafts": {
+                "description": "Draft eligibility (pull-request inputs only).",
+                "enum": [
+                  "exclude",
+                  "include"
+                ]
+              },
+              "exclude": {
+                "description": "Excluded labels.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "label": {
+                "description": "The Selection Label.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "relay-label": {
+                "description": "The Relay Label: opts the Workflow in to receive Relays from other Workflows of the file (issue or pull-request inputs; only an issue Workflow sends). It has no default.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "require-all": {
+                "description": "Narrowing filter: all of these labels.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "require-any": {
+                "description": "Narrowing filter: any of these labels.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skip-open-agent-pr": {
+                "description": "Skip an issue with an open agent pull request (issue inputs only).",
+                "type": "boolean"
+              },
+              "type": {
+                "description": "Exactly one input type per Workflow.",
+                "enum": [
+                  "issue",
+                  "pull-request"
+                ]
+              }
+            },
+            "required": [
+              "label",
+              "type"
+            ],
+            "type": "object"
+          },
+          "limits": {
+            "additionalProperties": false,
+            "description": "The Attempt Ceiling: all four meters are required. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "cost-usd": {
+                "description": "The `cost-usd` ceiling.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "effective-tokens": {
+                "description": "The `effective-tokens` ceiling.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "tool-calls": {
+                "description": "The `tool-calls` ceiling.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "wall-clock-minutes": {
+                "description": "The `wall-clock-minutes` ceiling.",
+                "exclusiveMinimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "cost-usd",
+              "effective-tokens",
+              "tool-calls",
+              "wall-clock-minutes"
+            ],
+            "type": "object"
+          },
+          "max-parallel-subagents": {
+            "default": 2,
+            "description": "How many Sub-agents of one group may run at once. See docs/ops/workflow-configuration.md.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "description": "The id of one `models` entry: the Attempt's one Pinned Model. See docs/ops/workflow-configuration.md.",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "type": "string"
+          },
+          "outcomes": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "labels": {
+                  "description": "Labels applied for this outcome.",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "relay": {
+                  "description": "The id of the Workflow that receives the target through its Relay Label (only on completed, blocked, unfinished and failed).",
+                  "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "labels"
+              ],
+              "type": "object"
+            },
+            "description": "End labels per Terminal Outcome (completed, blocked, unfinished, failed, withdrawn, drift, interrupted, internal-failure). There is no `canceled`. See docs/ops/workflow-configuration.md.",
+            "propertyNames": {
+              "enum": [
+                "blocked",
+                "completed",
+                "drift",
+                "failed",
+                "internal-failure",
+                "interrupted",
+                "unfinished",
+                "withdrawn"
+              ]
+            },
+            "type": "object"
+          },
+          "round-handoff": {
+            "additionalProperties": false,
+            "description": "Round Handoff enablement for an issue Workflow: publication and automatic pickup under a Pickup Label with a positive pickup limit. Omitted disables both. See docs/ops/workflow-configuration.md.",
+            "properties": {
+              "max-automatic-pickups": {
+                "description": "The positive limit on automatic round pickups per human-authorised series. See docs/ops/workflow-configuration.md.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "pickup-label": {
+                "default": "round-finished",
+                "description": "The Pickup Label for automatic pickup (default `round-finished`). See docs/ops/workflow-configuration.md.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "max-automatic-pickups"
+            ],
+            "type": "object"
+          },
+          "start": {
+            "description": "The id of the first step. See docs/ops/workflow-configuration.md.",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "type": "string"
+          },
+          "steps": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": {
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "description": "`limits`/`reserved`/`context-thresholds` apply to agent steps only.",
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "limits"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "reserved"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "context-thresholds"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "required": [
+                      "agent"
+                    ]
+                  },
+                  "then": {
+                    "description": "`with` holds operation parameters; agent steps configure `agent`.",
+                    "not": {
+                      "required": [
+                        "with"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "reserved": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "reserved"
+                    ]
+                  },
+                  "then": {
+                    "description": "A Reserved Step declares all four meters.",
+                    "properties": {
+                      "limits": {
+                        "required": [
+                          "cost-usd",
+                          "effective-tokens",
+                          "tool-calls",
+                          "wall-clock-minutes"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "limits"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "check-readiness"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `check-readiness` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "commit-and-push"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `commit-and-push` (allowed: report-inherited-work, requires, no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "report-inherited-work": {
+                            "description": "Report verified inherited Round Handoff work on `commit-and-push`: a clean verification-only Continuation ends `no-changes-with-handoff` instead of `no-changes`, or `unavailable-revision` where the claimed work is gone. See docs/ops/workflow-configuration.md.",
+                            "type": "boolean"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "enable-auto-merge"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `enable-auto-merge` (allowed: method, requires, no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "method": {
+                            "description": "How GitHub merges once the gate is satisfied (`enable-auto-merge` only, default `squash`).",
+                            "enum": [
+                              "merge",
+                              "squash",
+                              "rebase"
+                            ],
+                            "type": "string"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "open-pull-request"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `open-pull-request` (allowed: body, draft, requires, body required). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "body": {
+                            "description": "A `document` field reference (`<step>.<result>.<field>`). The schema checks the shape only; `agent config validate` proves it resolves. See docs/ops/workflow-configuration.md.",
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "draft": {
+                            "description": "Open the pull request as a draft.",
+                            "type": "boolean"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "body"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "post-comment"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `post-comment` (allowed: body, requires, body required). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "body": {
+                            "description": "A `document` field reference (`<step>.<result>.<field>`). The schema checks the shape only; `agent config validate` proves it resolves. See docs/ops/workflow-configuration.md.",
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "body"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "publish-review"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `publish-review` (allowed: body, requires, body required). See docs/ops/workflow-configuration.md.",
+                        "properties": {
+                          "body": {
+                            "description": "A `document` field reference (`<step>.<result>.<field>`). The schema checks the shape only; `agent config validate` proves it resolves. See docs/ops/workflow-configuration.md.",
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "requires": {
+                            "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                            "items": {
+                              "description": "One `{operation: result}` evidence pair.",
+                              "maxProperties": 1,
+                              "minProperties": 1,
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "body"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "read-base-conflict"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `read-base-conflict` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "read-ci-status"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `read-ci-status` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "run-validation"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `run-validation` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "operation": {
+                        "const": "update-from-base"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "with": {
+                        "additionalProperties": false,
+                        "description": "Parameters for `update-from-base` (allowed: (none), no required keys). See docs/ops/workflow-configuration.md.",
+                        "properties": {},
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              ],
+              "description": "One Workflow Step: exactly one executor (`agent` or `operation`) plus the control keys. `limits`/`reserved`/`context-thresholds` appear on agent steps only. See docs/ops/workflow-configuration.md.",
+              "oneOf": [
+                {
+                  "description": "An agent step.",
+                  "not": {
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  "required": [
+                    "agent"
+                  ]
+                },
+                {
+                  "description": "An operation step.",
+                  "not": {
+                    "required": [
+                      "agent"
+                    ]
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                }
+              ],
+              "properties": {
+                "agent": {
+                  "additionalProperties": false,
+                  "description": "An `agent` executor block (\u00a79). See docs/ops/workflow-configuration.md.",
+                  "properties": {
+                    "advisor": {
+                      "additionalProperties": false,
+                      "description": "The step's Advisor declaration (\u00a79). Required exactly where the `advisor` tool group is declared. See docs/ops/workflow-configuration.md.",
+                      "properties": {
+                        "model": {
+                          "description": "A `models` id answering the Advisor (else the Pinned Model).",
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                          "type": "string"
+                        },
+                        "prompt": {
+                          "description": "One operator prompt file (\u00a72.8).",
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "prompt"
+                      ],
+                      "type": "object"
+                    },
+                    "inputs": {
+                      "description": "Step data references (`<step>.<result>.<field>`, `<step>.facts`, or `{optional: <ref>}`). The schema checks the shape only. See docs/ops/workflow-configuration.md.",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "optional": {
+                                "description": "An optional input reference.",
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "optional"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "instructions": {
+                      "description": "Ordered `skill:`/`prompt:` items (\u00a79.3). See docs/ops/workflow-configuration.md.",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "skill": {
+                                "description": "A Skill Bundle skill name.",
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "skill"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "prompt": {
+                                "description": "A prompt file path.",
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "prompt"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "results": {
+                      "additionalProperties": {
+                        "additionalProperties": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "boolean",
+                                "document",
+                                "evidence-ref",
+                                "integer",
+                                "string"
+                              ]
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "list": {
+                                  "description": "The list item scalar type.",
+                                  "enum": [
+                                    "boolean",
+                                    "document",
+                                    "evidence-ref",
+                                    "integer",
+                                    "string"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "list"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "enum": {
+                                  "description": "The allowed string values.",
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "minItems": 1,
+                                  "type": "array"
+                                }
+                              },
+                              "required": [
+                                "enum"
+                              ],
+                              "type": "object"
+                            }
+                          ],
+                          "description": "A payload field type (\u00a72.4): a scalar, `{list: T}` or `{enum: [...]}`. Scalars: document, string, integer, boolean, evidence-ref. See docs/ops/workflow-configuration.md."
+                        },
+                        "description": "A result payload: field -> type.",
+                        "propertyNames": {
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                        },
+                        "type": "object"
+                      },
+                      "description": "The closed set of Step Results, each a payload mapping. Reserved names (error, limit-exceeded, no-changes-with-handoff, requirement-unmet, stale-head, unavailable-revision) cannot be declared. See docs/ops/workflow-configuration.md.",
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "not": {
+                          "enum": [
+                            "error",
+                            "limit-exceeded",
+                            "no-changes-with-handoff",
+                            "requirement-unmet",
+                            "stale-head",
+                            "unavailable-revision"
+                          ]
+                        },
+                        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                      },
+                      "type": "object"
+                    },
+                    "tools": {
+                      "description": "Granted tool groups (workspace-read, workspace-write, shell, tests, subagents, advisor). Always-present tools (report, report-result, activate-skill, read-result) are not declared. See docs/ops/workflow-configuration.md.",
+                      "items": {
+                        "enum": [
+                          "advisor",
+                          "shell",
+                          "subagents",
+                          "tests",
+                          "workspace-read",
+                          "workspace-write"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "results"
+                  ],
+                  "type": "object"
+                },
+                "context-thresholds": {
+                  "additionalProperties": false,
+                  "description": "The step's own Hard Context Threshold policy (agent steps only): required `hard-tokens`, optional `soft-tokens`. See docs/ops/workflow-configuration.md.",
+                  "properties": {
+                    "hard-tokens": {
+                      "description": "The step's Hard Context Threshold in tokens: the next main-conversation request at or below it passes; above it the Step Execution reports `hard-context-threshold`.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "soft-tokens": {
+                      "description": "The step's Soft Context Threshold in tokens: strictly between the safety margin plus overhead and `hard-tokens`. A request above it but at or below hard reports `soft-context-threshold` onto the inheriting Route to the Reserved receiver step.",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "hard-tokens"
+                  ],
+                  "type": "object"
+                },
+                "limits": {
+                  "additionalProperties": false,
+                  "description": "The Step Allowance (agent steps only): any subset of meters. A Reserved Step declares all four. See docs/ops/workflow-configuration.md.",
+                  "properties": {
+                    "cost-usd": {
+                      "description": "The `cost-usd` allowance.",
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    },
+                    "effective-tokens": {
+                      "description": "The `effective-tokens` allowance.",
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    },
+                    "tool-calls": {
+                      "description": "The `tool-calls` allowance.",
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    },
+                    "wall-clock-minutes": {
+                      "description": "The `wall-clock-minutes` allowance.",
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "type": "object"
+                },
+                "max-executions": {
+                  "default": 1,
+                  "description": "The Execution Ceiling (default from `defaults`, else 1). See docs/ops/workflow-configuration.md.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "operation": {
+                  "description": "A catalog Runtime Operation (check-readiness, commit-and-push, enable-auto-merge, open-pull-request, post-comment, publish-review, read-base-conflict, read-ci-status, run-validation, update-from-base). See docs/ops/workflow-configuration.md.",
+                  "enum": [
+                    "check-readiness",
+                    "commit-and-push",
+                    "enable-auto-merge",
+                    "open-pull-request",
+                    "post-comment",
+                    "publish-review",
+                    "read-base-conflict",
+                    "read-ci-status",
+                    "run-validation",
+                    "update-from-base"
+                  ]
+                },
+                "reserved": {
+                  "default": false,
+                  "description": "A Reserved Step (agent steps only): declares all four meters. See docs/ops/workflow-configuration.md.",
+                  "type": "boolean"
+                },
+                "routes": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "description": "The target step id.",
+                        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "A step target, optionally inheriting the source conversation (`{step: <id>, inherit-conversation: <bool>}`).",
+                        "properties": {
+                          "inherit-conversation": {
+                            "description": "Opt into Conversation Inheritance (\u00a78): only `true` inherits; omitted and `false` are fresh.",
+                            "type": "boolean"
+                          },
+                          "step": {
+                            "description": "The target step id.",
+                            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "step"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "A Workflow End.",
+                        "properties": {
+                          "end": {
+                            "description": "The Workflow End category (blocked, completed, failed, unfinished).",
+                            "enum": [
+                              "blocked",
+                              "completed",
+                              "failed",
+                              "unfinished"
+                            ]
+                          },
+                          "round-handoff": {
+                            "additionalProperties": false,
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "kind": {
+                                      "const": "ai-assisted"
+                                    }
+                                  }
+                                },
+                                "then": {
+                                  "required": [
+                                    "kind",
+                                    "note"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "kind": {
+                                      "const": "hard"
+                                    }
+                                  }
+                                },
+                                "then": {
+                                  "not": {
+                                    "required": [
+                                      "note"
+                                    ]
+                                  }
+                                }
+                              }
+                            ],
+                            "description": "A step-local Round Handoff annotation (\u00a78): `ai-assisted` publishes the declared note Step Artifact, `hard` publishes the model-free runtime account. Valid only on a `pushed`/`no-changes` Route from `commit-and-push` in an issue Workflow; `agent config validate` proves the placement. See docs/ops/workflow-configuration.md.",
+                            "properties": {
+                              "kind": {
+                                "description": "How the round publishes.",
+                                "enum": [
+                                  "ai-assisted",
+                                  "hard"
+                                ]
+                              },
+                              "note": {
+                                "description": "The published note reference `<step>.<result>.<field>` (`ai-assisted` only).",
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "end"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "description": "A Route target (\u00a78): a step id or a Workflow End `{end: <category>}`. Never a list: fan-out is deferred. End categories: blocked, completed, failed, unfinished. See docs/ops/workflow-configuration.md."
+                  },
+                  "description": "Routes by result name: every result the step can produce. Keys match step/result ids; values are step ids or Workflow Ends. See docs/ops/workflow-configuration.md.",
+                  "propertyNames": {
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  },
+                  "type": "object"
+                },
+                "with": {
+                  "additionalProperties": false,
+                  "description": "Operation parameters; allowed keys depend on `operation`. See docs/ops/workflow-configuration.md.",
+                  "properties": {
+                    "body": {
+                      "description": "A `document` field reference (`<step>.<result>.<field>`). The schema checks the shape only; `agent config validate` proves it resolves. See docs/ops/workflow-configuration.md.",
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "draft": {
+                      "description": "Open the pull request as a draft.",
+                      "type": "boolean"
+                    },
+                    "method": {
+                      "description": "How GitHub merges once the gate is satisfied (`enable-auto-merge` only, default `squash`).",
+                      "enum": [
+                        "merge",
+                        "squash",
+                        "rebase"
+                      ],
+                      "type": "string"
+                    },
+                    "report-inherited-work": {
+                      "description": "Report verified inherited Round Handoff work on `commit-and-push`: a clean verification-only Continuation ends `no-changes-with-handoff` instead of `no-changes`, or `unavailable-revision` where the claimed work is gone. See docs/ops/workflow-configuration.md.",
+                      "type": "boolean"
+                    },
+                    "requires": {
+                      "description": "Requirable evidence (first release: `run-validation: passed` only).",
+                      "items": {
+                        "description": "One `{operation: result}` evidence pair.",
+                        "maxProperties": 1,
+                        "minProperties": 1,
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "routes"
+              ],
+              "type": "object"
+            },
+            "description": "A map from step id to step (\u00a72.3). See docs/ops/workflow-configuration.md.",
+            "minProperties": 1,
+            "propertyNames": {
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "input",
+          "limits",
+          "model",
+          "start",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "description": "Workflow id -> Workflow. See docs/ops/workflow-configuration.md.",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "models",
+    "target",
+    "version",
+    "workflows"
+  ],
+  "title": "Workflow Configuration (version: 5)",
+  "type": "object"
+}

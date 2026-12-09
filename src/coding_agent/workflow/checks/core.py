@@ -24,7 +24,10 @@ from coding_agent.workflow.schema import (
     InputDecl,
     ModelDecl,
     ModelPrices,
+    TargetCodeHost,
     TargetRepository,
+    TargetTracker,
+    TargetV5,
     WorkerSettings,
     Workflow,
     WorkflowStep,
@@ -51,6 +54,15 @@ ROOT_FIELDS = frozenset({"version", "target", "models", "worker", "workflows"})
 ROOT_REQUIRED = frozenset({"version", "target", "models", "workflows"})
 TARGET_FIELDS = section_keys(TargetRepository)
 """Allowed `target` keys, derived from its field descriptors."""
+
+TARGET_V5_FIELDS = section_keys(TargetV5)
+"""Allowed ``version: 5`` ``target`` keys."""
+
+CODE_HOST_FIELDS = section_keys(TargetCodeHost)
+"""Allowed ``target.code-host`` keys."""
+
+TRACKER_FIELDS = section_keys(TargetTracker)
+"""Allowed ``target.tracker`` keys."""
 MODEL_FIELDS = section_keys(ModelDecl)
 """Allowed `models.<id>` keys, derived from its field descriptors."""
 MODEL_REQUIRED_COMMON = section_required(ModelDecl)

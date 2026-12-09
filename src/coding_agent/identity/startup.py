@@ -43,6 +43,10 @@ class StartupCheckResult:
     push_allowed: bool
     rate_limit_remaining: int
     rate_limit_limit: int
+    repository_id: int | None = None
+    """The Target Repository numeric id (``GET /repos`` ``id``)."""
+    owner_id: int | None = None
+    """The Target Repository owner numeric id (``owner.id``)."""
 
 
 def resolve_identity(client: StartupHttp) -> tuple[Identity, requests.Response]:
@@ -61,15 +65,48 @@ def resolve_identity(client: StartupHttp) -> tuple[Identity, requests.Response]:
     return Identity(account_id=body["id"], login=body["login"]), response
 
 
-def check_push_permission(client: StartupHttp, owner: str, repo: str) -> bool:
-    """`GET /repos/{owner}/{repo}` for `permissions.push`."""
+def _repository_push_and_ids(
+    client: StartupHttp, owner: str, repo: str
+) -> tuple[bool, int | None, int | None]:
+    """One ``GET /repos`` read: push permission plus stable numeric ids."""
     response = client.get(f"/repos/{owner}/{repo}")
     if response.status_code != 200:
         raise StartupCheckFailed(
             f"GET /repos/{owner}/{repo} returned {response.status_code}: {response.text}"
         )
     body = response.json()
-    return bool(body.get("permissions", {}).get("push", False))
+    if not isinstance(body, dict):
+        return False, None, None
+    push = bool(body.get("permissions", {}).get("push", False)) if isinstance(body.get("permissions"), dict) else False
+    repo_id = body.get("id")
+    owner_block = body.get("owner")
+    owner_id = owner_block.get("id") if isinstance(owner_block, dict) else None
+    return (
+        push,
+        repo_id if isinstance(repo_id, int) and not isinstance(repo_id, bool) else None,
+        owner_id if isinstance(owner_id, int) and not isinstance(owner_id, bool) else None,
+    )
+
+
+def check_push_permission(client: StartupHttp, owner: str, repo: str) -> bool:
+    """`GET /repos/{owner}/{repo}` for `permissions.push`."""
+    push, _repo_id, _owner_id = _repository_push_and_ids(client, owner, repo)
+    return push
+
+
+def fetch_repository_ids(
+    client: StartupHttp, owner: str, repo: str
+) -> tuple[int | None, int | None]:
+    """Fetch the stable numeric repository and owner ids (ADR 0038).
+
+    ``GET /repos/{owner}/{repo}`` ``id`` and ``owner.id``; ``None`` where
+    the payload carries no integer id. Startup records both in the verified
+    bindings pinned in the ``version: 5`` Effective Configuration, so a
+    rotated credential proving the same binding still recovers while a
+    changed binding refuses.
+    """
+    _push, repo_id, owner_id = _repository_push_and_ids(client, owner, repo)
+    return repo_id, owner_id
 
 
 def check_rate_limit_headroom(
@@ -129,11 +166,13 @@ def run_startup_checks(
 
     identity, user_response = resolve_identity(client)
     remaining, limit = check_rate_limit_headroom(user_response, minimum=rate_limit_minimum)
-    push_allowed = check_push_permission(client, owner, repo)
+    push_allowed, repository_id, owner_id = _repository_push_and_ids(client, owner, repo)
 
     return StartupCheckResult(
         identity=identity,
         push_allowed=push_allowed,
         rate_limit_remaining=remaining,
         rate_limit_limit=limit,
+        repository_id=repository_id,
+        owner_id=owner_id,
     )
