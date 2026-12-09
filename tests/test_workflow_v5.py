@@ -28,9 +28,8 @@ from support.workflow_config import load_config
 from worker_fakes import WorkerFakes, make_worker_ports
 
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
-from coding_agent.inputs.port import LabeledEvent, TrackedInput
 from coding_agent.inputs.github import DEFAULT_BASE_URL
-from coding_agent.inputs.port import TrackedInput
+from coding_agent.inputs.port import LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger, digest_effective_configuration
 from coding_agent.runtime.git import target_repository_url
 from coding_agent.worker.run import (
@@ -664,7 +663,7 @@ def test_v5_pull_request_input_claims_like_v4(
 
     claimed = sweep_and_claim(
         tracker,
-        tracker.pull_requests,
+        tracker,
         ledger,
         config,
         merge_base_resolver=lambda head, tip: "m" * 40,
@@ -884,22 +883,22 @@ def test_startup_v4_and_v5_share_repo_credential_and_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Both GitHub roles share one repository, credential and Agent Identity."""
-    v4_state, _v4, v4_config, v4_stack = _open_state(
+    v4_state, v4_fakes, v4_config, v4_stack = _open_state(
         tmp_path / "v4", monkeypatch, _v4_text()
     )
-    v5_state, _v5, v5_config, v5_stack = _open_state(
+    v5_state, v5_fakes, v5_config, v5_stack = _open_state(
         tmp_path / "v5", monkeypatch, _v5_text()
     )
     try:
         _run_prefix_through_provider(v4_state, v4_config)
         _run_prefix_through_provider(v5_state, v5_config)
-        for state in (v4_state, v5_state):
+        for state, fakes in ((v4_state, v4_fakes), (v5_state, v5_fakes)):
             assert (state.owner, state.repo) == ("example-owner", "example-repo")
             assert state.token_env == "GITHUB_TOKEN"
             assert state.identity.login == "coding-agent"
             assert state.identity.account_id == 999
-            assert state.tracker is state.ports.github.tracker
-            assert state.code_host is state.ports.github.tracker
+            assert state.tracker is fakes.github.tracker
+            assert state.code_host is fakes.github.tracker
         assert v4_state.identity_mode == v5_state.identity_mode
         assert v4_state.canonical_remote == v5_state.canonical_remote
     finally:
