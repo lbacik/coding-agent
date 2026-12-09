@@ -5,7 +5,9 @@
 # discovery labels and the socket permissions — plus the schema and
 # drift gates that also run in-process under pytest, and the pinned
 # operator-contract producer suite through the verb-protocol harness
-# (`conformance/harness`, #813). Provisioned-image
+# (`conformance/harness`, #813, #816) against the built reference deployment
+# image, whose baked toolchain matrix, skill policy and Skill Bundle let the
+# containerised Worker start. Provisioned-image
 # checks (toolchain matrix, Skill Bundle) live in scripts/verify-image.sh
 # against the reference deployment image instead.
 #
@@ -56,6 +58,10 @@ fi
 
 echo "=== building base image ${IMAGE_TAG} ==="
 docker build -t "$IMAGE_TAG" .
+
+DEPLOYMENT_TAG="coding-agent:deployment"
+echo "=== building reference deployment image ${DEPLOYMENT_TAG} ==="
+docker build -f docker/deployment/Dockerfile --build-arg BASE_IMAGE="$IMAGE_TAG" -t "$DEPLOYMENT_TAG" .
 
 VOLUME_NAME="conformance-producer-$$"
 cleanup() { docker volume rm -f "$VOLUME_NAME" >/dev/null 2>&1 || true; }
@@ -182,17 +188,19 @@ fi
 
 echo "=== operator-contract producer suite through conformance/harness ==="
 # The pinned suite (agent_operator_contract.producer_suite) drives the
-# image only through the verb-protocol harness. It runs every scenario
-# against a started instance, then the Unstarted Instance scenarios
-# against one created with `started: false`. The IDs in expect-fail.txt
-# fail today (#816 removes them); `--expect-fail` is exact, so a listed
-# scenario that starts to pass fails this section until it is unlisted.
-# No `--require-all`: scenarios whose harness verb answers `unsupported`
-# are reported as not run.
+# reference deployment image only through the verb-protocol harness: the base
+# image lacks the baked toolchain matrix, skill policy and Skill Bundle, so a
+# Worker started from it refuses startup. The suite runs every scenario
+# against a started instance, then the Unstarted Instance scenarios against
+# one created with `started: false`. `expect-fail.txt` is empty since #816:
+# every scenario passes, or its harness verb answers `unsupported` and the
+# suite reports it as not run. `--expect-fail` is exact, so a regression
+# fails this section until it is relisted. No `--require-all`: scenarios
+# whose harness verb answers `unsupported` are reported as not run.
 CAPABILITIES="$(uv run --locked python -c 'from coding_agent.agentctl import ADVERTISED_CAPABILITIES as c; print(",".join(sorted(c)))')"
-EXPECT_FAIL="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' conformance/expect-fail.txt | grep -v '^$' | paste -sd, -)"
+EXPECT_FAIL="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' conformance/expect-fail.txt | { grep -v '^$' || true; } | paste -sd, -)"
 HARNESS_STATE_DIR="$(mktemp -d)"
-export CONFORMANCE_HARNESS_IMAGE="$IMAGE_TAG"
+export CONFORMANCE_HARNESS_IMAGE="$DEPLOYMENT_TAG"
 export CONFORMANCE_HARNESS_STATE="${HARNESS_STATE_DIR}/instance.json"
 if uv run --locked python -m agent_operator_contract.producer_suite \
     --harness conformance/harness \

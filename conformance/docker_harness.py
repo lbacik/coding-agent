@@ -1,4 +1,4 @@
-"""The verb-protocol Conformance Harness over ``docker`` (issue #813).
+"""The verb-protocol Conformance Harness over ``docker`` (issues #813, #816).
 
 The pinned producer suite (``python -m agent_operator_contract.producer_suite
 --harness conformance/harness``) drives the engine only through this harness:
@@ -12,37 +12,59 @@ Verbs:
   ``worker`` service (``compose.yaml``): its Worker command (only ``--config``
   points into the volume), the discovery labels, ``--read-only`` with a
   ``/tmp`` tmpfs, the operator socket tmpfs, ``--init``, the stop grace period,
-  the ``agent`` exec user and a fresh state volume. The volume receives only a
-  minimal Workflow Configuration naming the requested ``repository``; no Run
-  Ledger and no instance row. ``started: false`` creates the container without
-  starting it (an Unstarted Instance); otherwise it runs detached.
-- ``teardown`` removes the container and volume of the last ``setup``.
-- ``start-container`` starts that container.
-- Every other verb answers ``unsupported`` (``what: verb``).
+  the ``agent`` exec user and a fresh state volume. The instance also gets a
+  per-instance docker network and two sidecars on it: a fake GitHub API
+  (``fake_github.py``) and a fake LiteLLM gateway (``fake_litellm.py``), run
+  from bind-mounted host files so the base image needs no install. The volume
+  receives a Workflow Configuration naming the requested ``repository``,
+  pointing ``target.api-url`` at the fake tracker and the ``conformance``
+  model at the fake gateway; the Worker container joins the instance network
+  with the fake ``GITHUB_TOKEN`` and model key in its environment, so Worker
+  startup passes and the Probe (which inherits the container's networks and
+  environment) can read the queue. No Run Ledger and no instance row are
+  pre-created. ``started: false`` creates the containers without starting the
+  Worker (an Unstarted Instance); the sidecars still run, so the Probe can
+  read. Otherwise the Worker runs detached.
+- ``teardown`` removes the Worker, both sidecars, the network, the volume and
+  the host sidecar directory of the last ``setup``.
+- ``start-container`` starts that Worker's container.
+- ``stop-container`` stops it (``docker stop``).
+- ``terminate`` sends it ``SIGTERM`` (``docker kill -s TERM``).
+- ``crash`` with ``point: now`` ``SIGKILL``s it; any other point is
+  ``unsupported`` (``crash-point``): the engine has no one-shot crash hook.
+- ``set-issue`` plants or drops an issue in the fake tracker's state file.
+- ``set-tracker`` switches the fake tracker between whole (``ok``) and
+  failing (``unavailable``) reads; ``partial`` is ``unsupported``
+  (``tracker-state``): the engine cannot cut a queue read short.
+- ``release`` is a no-op answering ``released: true``: the harness holds no
+  pauses, so there is nothing to clear and the engine's own recovery is left
+  to the suite's reads.
+- ``grow-archive`` appends bytes to the Attempt archive's ``transcript.jsonl``
+  inside the Worker, so the next export carries a torn read.
+- ``hold`` is ``unsupported`` (``hold-point``), ``finish-attempt`` is
+  ``unsupported`` (``native-outcome``), and ``hold-lock``, ``halt``,
+  ``defer-publication`` and ``fail-finalization`` are ``unsupported``
+  (``verb``): the engine exposes no hook for them.
 
 Whenever the harness starts the Worker it waits for the start to settle
 (:meth:`Harness._settle`): ``identity`` answers over ``docker exec``, or the
-container has exited. Until #816 supplies a fake tracker and model (and the
-deployment artifacts the base image lacks) every start ends in a Startup
-Refusal, so the started instance is reliably a stopped one rather than
-whichever state a race leaves. ``start-container`` still answers
-``running: true`` (the only value its reply allows) once ``docker start``
-succeeded: the start happened, and what the engine made of it is for the
-suite's own reads to judge.
+container has exited.
 
 Configuration comes from the environment, because the suite invokes the
 harness with no extra arguments: ``CONFORMANCE_HARNESS_IMAGE`` (the image tag,
-default ``coding-agent:base``), ``CONFORMANCE_HARNESS_DOCKER`` (default
-``docker``) and ``CONFORMANCE_HARNESS_STATE`` (the file in which the harness
-remembers the instance between invocations).
+default ``coding-agent:deployment``), ``CONFORMANCE_HARNESS_DOCKER``
+(default ``docker``) and ``CONFORMANCE_HARNESS_STATE`` (the file in which the
+harness remembers the instance between invocations).
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,6 +72,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal
 
 from agent_operator_contract import documents
@@ -60,7 +83,7 @@ from coding_agent.conformance.harness import EXEC_USER, discovery_labels_for
 IMAGE_ENV = "CONFORMANCE_HARNESS_IMAGE"
 DOCKER_ENV = "CONFORMANCE_HARNESS_DOCKER"
 STATE_ENV = "CONFORMANCE_HARNESS_STATE"
-DEFAULT_IMAGE = "coding-agent:base"
+DEFAULT_IMAGE = "coding-agent:deployment"
 
 STATE_DIR = "/var/lib/coding-agent"
 """Where the image keeps the Worker's state; the instance's volume mounts here."""
@@ -87,7 +110,8 @@ WORKER_COMMAND: tuple[str, ...] = (
 """``agent`` arguments of the ``worker`` service, after the ``agent`` entrypoint.
 
 Only ``--config`` differs from ``compose.yaml``: the Workflow Configuration
-lives in the instance's volume so it can name the requested repository.
+lives in the instance's volume so it can name the requested repository and
+point at the instance's fake sidecars.
 """
 
 AGENTCTL = "/usr/local/bin/agentctl"
@@ -102,6 +126,28 @@ SETTLE_POLL_S = 0.5
 OPERATOR_TMPFS = f"{STATE_DIR}/operator:uid=1000,gid=1000,mode=0700"
 STOP_TIMEOUT_S = 60
 """``compose.yaml``'s ``stop_grace_period`` for the ``worker`` service."""
+
+GITHUB_ALIAS = "github"
+GITHUB_PORT = 8080
+MODEL_ALIAS = "model"
+MODEL_PORT = 8081
+SIDECAR_DIR = "/sidecar"
+FAKE_GITHUB_SCRIPT = "fake_github.py"
+FAKE_LITELLM_SCRIPT = "fake_litellm.py"
+FAKE_GITHUB_STATE_FILENAME = "fake-github.json"
+"""The fake sidecars' DNS names, ports and bind-mount point inside the sidecars."""
+
+FAKE_GITHUB_TOKEN = "github_pat_conformance_fake_000000000000000000000001"
+"""The fake tracker credential the Worker container carries (a ``github_pat_`` value)."""
+
+MODEL_KEY_ENV = "CONFORMANCE_MODEL_KEY"
+MODEL_KEY = "conformance-test-gateway-key"
+"""The fake gateway credential name and value the Worker container carries."""
+
+AGENT_LOGIN = "conformance-agent"
+AGENT_ID = 4242
+SELECTION_LABEL = "agent:implement"
+"""The fake tracker's Agent Identity and the Workflow's Selection Label."""
 
 
 @dataclass(frozen=True)
@@ -140,9 +186,16 @@ class HarnessError(Exception):
 
 
 def workflow_configuration(repository: str) -> str:
-    """A minimal ``version: 4`` Workflow Configuration naming ``repository``."""
+    """A ``version: 4`` Workflow Configuration naming ``repository`` (#816).
+
+    ``target.api-url`` points at the instance's fake tracker and the
+    ``conformance`` model is a LiteLLM gateway pin at the fake gateway, so
+    the containerised Worker starts without real credentials. The idle sweep
+    sleeps two seconds so the suite's reads settle quickly; the Workflow is
+    the same single ``workspace-read`` step the #813 harness ran.
+    """
     return f"""\
-# Written by the conformance harness (conformance/harness, #813).
+# Written by the conformance harness (conformance/harness, #813, #816).
 version: 4
 
 target:
@@ -150,23 +203,27 @@ target:
   repository: {repository}
   base-branch: main
   token-env: GITHUB_TOKEN
+  api-url: http://{GITHUB_ALIAS}:{GITHUB_PORT}
 
 models:
   conformance:
-    provider: anthropic
-    model: claude-sonnet-5
-    endpoint: messages
+    gateway: {{kind: litellm, url: http://{MODEL_ALIAS}:{MODEL_PORT}}}
+    model: conformance
+    endpoint: responses
     effort: medium
-    api-key-env: ANTHROPIC_API_KEY
+    api-key-env: {MODEL_KEY_ENV}
     prices-usd-per-mtok: {{input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}}
     context-window-tokens: 1000000
     context-threshold-tokens: 80000
     output-cap-tokens: 32000
 
+worker:
+  poll-interval-seconds: 2
+
 workflows:
   {WORKFLOW}:
     model: conformance
-    input: {{type: issue, label: agent:implement}}
+    input: {{type: issue, label: {SELECTION_LABEL}}}
     limits: {{cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}}
     start: work
     defaults:
@@ -182,12 +239,44 @@ workflows:
 """
 
 
+def network_name(container: str) -> str:
+    """The per-instance docker network for ``container``."""
+    return f"{container}-net"
+
+
+def github_container(container: str) -> str:
+    """The fake-tracker sidecar's container name for ``container``."""
+    return f"{container}-github"
+
+
+def model_container(container: str) -> str:
+    """The fake-gateway sidecar's container name for ``container``."""
+    return f"{container}-model"
+
+
+def host_dir_for(container: str, base: Path) -> Path:
+    """The host directory bind-mounted into the sidecars for ``container``."""
+    return base / f"{container}-sidecars"
+
+
 def _volume_mount(volume: str) -> str:
     return f"type=volume,src={volume},dst={STATE_DIR}"
 
 
+def _bind_mount(host_dir: Path) -> str:
+    return f"type=bind,src={host_dir},dst={SIDECAR_DIR}"
+
+
 def volume_create_argv(docker: str, volume: str) -> list[str]:
     return [docker, "volume", "create", volume]
+
+
+def network_create_argv(docker: str, network: str) -> list[str]:
+    return [docker, "network", "create", network]
+
+
+def network_rm_argv(docker: str, network: str) -> list[str]:
+    return [docker, "network", "rm", network]
 
 
 def write_configuration_argv(docker: str, image: str, volume: str) -> list[str]:
@@ -212,6 +301,62 @@ def write_configuration_argv(docker: str, image: str, volume: str) -> list[str]:
     ]
 
 
+def sidecar_github_argv(docker: str, image: str, container: str, host_dir: Path) -> list[str]:
+    """``docker run -d`` for the fake-tracker sidecar of ``container``."""
+    return [
+        docker,
+        "run",
+        "-d",
+        "--name",
+        github_container(container),
+        "--network",
+        network_name(container),
+        "--network-alias",
+        GITHUB_ALIAS,
+        "--mount",
+        _bind_mount(host_dir),
+        "--restart",
+        "no",
+        "--entrypoint",
+        "python3",
+        image,
+        f"{SIDECAR_DIR}/{FAKE_GITHUB_SCRIPT}",
+        "--state",
+        f"{SIDECAR_DIR}/{FAKE_GITHUB_STATE_FILENAME}",
+        "--port",
+        str(GITHUB_PORT),
+        "--host",
+        "0.0.0.0",
+    ]
+
+
+def sidecar_model_argv(docker: str, image: str, container: str, host_dir: Path) -> list[str]:
+    """``docker run -d`` for the fake-gateway sidecar of ``container``."""
+    return [
+        docker,
+        "run",
+        "-d",
+        "--name",
+        model_container(container),
+        "--network",
+        network_name(container),
+        "--network-alias",
+        MODEL_ALIAS,
+        "--mount",
+        _bind_mount(host_dir),
+        "--restart",
+        "no",
+        "--entrypoint",
+        "python3",
+        image,
+        f"{SIDECAR_DIR}/{FAKE_LITELLM_SCRIPT}",
+        "--port",
+        str(MODEL_PORT),
+        "--host",
+        "0.0.0.0",
+    ]
+
+
 def instance_argv(docker: str, image: str, instance: Instance, *, started: bool) -> list[str]:
     """``docker run -d`` (or ``docker create``) for the ``worker``-shaped container."""
     subcommand = ["run", "-d"] if started else ["create"]
@@ -219,6 +364,12 @@ def instance_argv(docker: str, image: str, instance: Instance, *, started: bool)
     for key, value in discovery_labels_for(instance.container).items():
         argv += ["--label", f"{key}={value}"]
     argv += [
+        "--network",
+        network_name(instance.container),
+        "-e",
+        f"GITHUB_TOKEN={FAKE_GITHUB_TOKEN}",
+        "-e",
+        f"{MODEL_KEY_ENV}={MODEL_KEY}",
         "--read-only",
         "--tmpfs",
         "/tmp",
@@ -247,6 +398,28 @@ def start_argv(docker: str, container: str) -> list[str]:
     return [docker, "start", container]
 
 
+def stop_argv(docker: str, container: str) -> list[str]:
+    return [docker, "stop", container]
+
+
+def kill_argv(docker: str, container: str, signal: str) -> list[str]:
+    return [docker, "kill", "-s", signal, container]
+
+
+def grow_archive_argv(docker: str, container: str, transcript_path: str, append_bytes: int) -> list[str]:
+    """Append ``append_bytes`` of padding to ``transcript_path`` inside ``container``."""
+    return [
+        docker,
+        "exec",
+        "--user",
+        EXEC_USER,
+        container,
+        "sh",
+        "-c",
+        f"printf '%{append_bytes}s' '' >> '{transcript_path}'",
+    ]
+
+
 def running_argv(docker: str, container: str) -> list[str]:
     return [docker, "inspect", "--format", "{{.State.Running}}", container]
 
@@ -257,9 +430,13 @@ def identity_argv(docker: str, container: str) -> list[str]:
 
 
 def remove_argvs(docker: str, instance: Instance) -> list[list[str]]:
-    """Remove the container, then its volume; both succeed when already gone."""
+    """Remove the Worker, both sidecars, the network, then its volume."""
+    container = instance.container
     return [
-        [docker, "rm", "-f", instance.container],
+        [docker, "rm", "-f", container],
+        [docker, "rm", "-f", github_container(container)],
+        [docker, "rm", "-f", model_container(container)],
+        [docker, "network", "rm", network_name(container)],
         [docker, "volume", "rm", "-f", instance.volume],
     ]
 
@@ -271,6 +448,20 @@ def run_docker(argv: list[str], stdin: str | None = None) -> DockerResult:
 
 def _new_name() -> str:
     return f"coding-agent-conformance-{secrets.token_hex(4)}"
+
+
+def _load_fake_github(conformance_dir: Path) -> ModuleType:
+    """Import ``fake_github.py`` from the harness directory without installing it."""
+    path = conformance_dir / FAKE_GITHUB_SCRIPT
+    spec = importlib.util.spec_from_file_location("conformance_fake_github", path)
+    if spec is None or spec.loader is None:
+        raise HarnessError("failed", f"the fake tracker script is missing: {path}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except OSError as exc:
+        raise HarnessError("failed", f"cannot load the fake tracker script: {exc}") from exc
+    return module
 
 
 class Harness:
@@ -287,6 +478,8 @@ class Harness:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         settle_timeout: float = SETTLE_TIMEOUT_S,
+        host_base: Path | None = None,
+        conformance_dir: Path | None = None,
     ) -> None:
         self.run = run
         self.docker = docker
@@ -296,6 +489,10 @@ class Harness:
         self.clock = clock
         self.sleep = sleep
         self.settle_timeout = settle_timeout
+        self.host_base = host_base if host_base is not None else Path(tempfile.gettempdir())
+        self.conformance_dir = (
+            conformance_dir if conformance_dir is not None else Path(__file__).resolve().parent
+        )
 
     # -- invocation ------------------------------------------------------
 
@@ -336,6 +533,58 @@ class Harness:
             return self.teardown()
         if verb == "start-container":
             return self.start_container()
+        if verb == "stop-container":
+            return self.stop_container()
+        if verb == "terminate":
+            return self.terminate()
+        if verb == "crash":
+            return self.crash(params)
+        if verb == "set-issue":
+            return self.set_issue(params)
+        if verb == "set-tracker":
+            return self.set_tracker(params)
+        if verb == "release":
+            return self.release()
+        if verb == "grow-archive":
+            return self.grow_archive(params)
+        if verb == "hold":
+            point = params.get("point")
+            raise HarnessError(
+                "unsupported",
+                f"this engine cannot pause at hold point {point!r}",
+                {"what": "hold-point", "name": point},
+            )
+        if verb == "finish-attempt":
+            outcome = params.get("native_outcome")
+            raise HarnessError(
+                "unsupported",
+                f"this engine has no native outcome {outcome!r}",
+                {"what": "native-outcome", "name": outcome},
+            )
+        if verb == "hold-lock":
+            raise HarnessError(
+                "unsupported",
+                "this engine cannot lend its lock to the harness",
+                {"what": "verb", "name": "hold-lock"},
+            )
+        if verb == "halt":
+            raise HarnessError(
+                "unsupported",
+                "this engine cannot halt by decision",
+                {"what": "verb", "name": "halt"},
+            )
+        if verb == "defer-publication":
+            raise HarnessError(
+                "unsupported",
+                "this engine publishes synchronously, so there is nothing to defer",
+                {"what": "verb", "name": "defer-publication"},
+            )
+        if verb == "fail-finalization":
+            raise HarnessError(
+                "unsupported",
+                "this engine cannot fail finalization on demand",
+                {"what": "verb", "name": "fail-finalization"},
+            )
         raise HarnessError(
             "unsupported",
             f"the conformance harness does not implement {verb!r} yet (#816)",
@@ -368,12 +617,17 @@ class Harness:
         name = self.new_name()
         instance = Instance(container=name, volume=f"{name}-state")
         self._save(instance)
+        host_dir = self._host_dir(name)
         try:
+            self._prepare_host_dir(host_dir, repository)
+            self._docker(network_create_argv(self.docker, network_name(name)))
             self._docker(volume_create_argv(self.docker, instance.volume))
             self._docker(
                 write_configuration_argv(self.docker, self.image, instance.volume),
                 stdin=workflow_configuration(repository),
             )
+            self._docker(sidecar_github_argv(self.docker, self.image, name, host_dir))
+            self._docker(sidecar_model_argv(self.docker, self.image, name, host_dir))
             self._docker(instance_argv(self.docker, self.image, instance, started=started))
             image_id = self._docker(image_id_argv(self.docker, instance.container)).stdout.strip()
             if started:
@@ -401,12 +655,96 @@ class Harness:
         return {"removed": True}
 
     def start_container(self) -> dict[str, Any]:
-        instance = self._load()
-        if instance is None:
-            raise HarnessError("failed", "there is no instance to start; run setup first")
+        instance = self._require_instance("there is no instance to start; run setup first")
         self._docker(start_argv(self.docker, instance.container))
         self._settle(instance.container)
         return {"running": True}
+
+    def stop_container(self) -> dict[str, Any]:
+        instance = self._require_instance("there is no instance to stop; run setup first")
+        self._docker(stop_argv(self.docker, instance.container))
+        return {"running": False}
+
+    def terminate(self) -> dict[str, Any]:
+        instance = self._require_instance("there is no instance to terminate; run setup first")
+        self._docker(kill_argv(self.docker, instance.container, "TERM"))
+        return {"signal": "SIGTERM"}
+
+    def crash(self, params: dict[str, Any]) -> dict[str, Any]:
+        point = params.get("point")
+        if point != "now":
+            raise HarnessError(
+                "unsupported",
+                f"this engine cannot arm a crash at {point!r}",
+                {"what": "crash-point", "name": point},
+            )
+        instance = self._require_instance("there is no instance to crash; run setup first")
+        self._docker(kill_argv(self.docker, instance.container, "KILL"))
+        return {"point": "now"}
+
+    def set_issue(self, params: dict[str, Any]) -> dict[str, Any]:
+        instance = self._require_instance("there is no instance to set an issue on; run setup first")
+        issue = params["issue"]
+        eligible = params["eligible"]
+        title = params.get("title")
+        fake_github = _load_fake_github(self.conformance_dir)
+        try:
+            fake_github.apply_set_issue(
+                self._fake_state_path(instance.container),
+                issue,
+                eligible,
+                SELECTION_LABEL,
+                title=title,
+            )
+        except (OSError, ValueError) as exc:
+            raise HarnessError("failed", f"cannot set issue {issue}: {exc}") from exc
+        return {"issue": issue, "eligible": eligible}
+
+    def set_tracker(self, params: dict[str, Any]) -> dict[str, Any]:
+        state = params.get("state")
+        if state == "partial":
+            raise HarnessError(
+                "unsupported",
+                "this engine cannot cut a tracker read short",
+                {"what": "tracker-state", "name": "partial"},
+            )
+        instance = self._require_instance("there is no instance to set the tracker on; run setup first")
+        fake_github = _load_fake_github(self.conformance_dir)
+        try:
+            fake_github.apply_set_tracker(
+                self._fake_state_path(instance.container),
+                state,
+                reason=params.get("reason"),
+            )
+        except (OSError, ValueError) as exc:
+            raise HarnessError("failed", f"cannot set tracker state {state}: {exc}") from exc
+        return {"state": state}
+
+    def release(self) -> dict[str, Any]:
+        self._require_instance("there is no instance to release; run setup first")
+        return {"released": True}
+
+    def grow_archive(self, params: dict[str, Any]) -> dict[str, Any]:
+        from coding_agent.operator.archive import archive_dir_for
+
+        instance = self._require_instance("there is no archive to grow; run setup first")
+        attempt_id = params.get("attempt_id")
+        append_bytes = params["append_bytes"]
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise HarnessError("failed", "grow-archive needs the archive's attempt_id")
+        try:
+            fake_state = json.loads(self._fake_state_path(instance.container).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HarnessError("failed", f"cannot read the fake tracker state: {exc}") from exc
+        repository = fake_state.get("repository")
+        if not isinstance(repository, str) or not repository:
+            raise HarnessError("failed", "the fake tracker state names no repository")
+        try:
+            transcript = str(archive_dir_for(Path(STATE_DIR), repository, attempt_id) / "transcript.jsonl")
+        except ValueError as exc:
+            raise HarnessError("failed", f"malformed attempt id {attempt_id!r}: {exc}") from exc
+        self._docker(grow_archive_argv(self.docker, instance.container, transcript, append_bytes))
+        return {"path": "transcript.jsonl", "appended_bytes": append_bytes}
 
     # -- helpers ---------------------------------------------------------
 
@@ -436,10 +774,43 @@ class Harness:
                 )
             self.sleep(SETTLE_POLL_S)
 
+    def _host_dir(self, container: str) -> Path:
+        return host_dir_for(container, self.host_base)
+
+    def _fake_state_path(self, container: str) -> Path:
+        return self._host_dir(container) / FAKE_GITHUB_STATE_FILENAME
+
+    def _prepare_host_dir(self, host_dir: Path, repository: str) -> None:
+        """Bind-mount sources and a fresh fake-tracker state for ``repository``."""
+        try:
+            host_dir.mkdir(parents=True, exist_ok=True)
+            for script in (FAKE_GITHUB_SCRIPT, FAKE_LITELLM_SCRIPT):
+                shutil.copy(self.conformance_dir / script, host_dir / script)
+        except OSError as exc:
+            raise HarnessError("failed", f"cannot prepare the sidecar directory: {exc}") from exc
+        fake_github = _load_fake_github(self.conformance_dir)
+        try:
+            fake_github.init_state_file(
+                repository,
+                selection_label=SELECTION_LABEL,
+                agent_login=AGENT_LOGIN,
+                agent_id=AGENT_ID,
+                path=host_dir / FAKE_GITHUB_STATE_FILENAME,
+            )
+        except (OSError, ValueError) as exc:
+            raise HarnessError("failed", f"cannot write the fake tracker state: {exc}") from exc
+
+    def _require_instance(self, message: str) -> Instance:
+        instance = self._load()
+        if instance is None:
+            raise HarnessError("failed", message)
+        return instance
+
     def _remove(self, instance: Instance) -> None:
-        """Remove the instance; the state is forgotten only once both are gone."""
+        """Remove the instance; the state is forgotten only once everything is gone."""
         for argv in remove_argvs(self.docker, instance):
             self._docker(argv)
+        shutil.rmtree(self._host_dir(instance.container), ignore_errors=True)
         self.state_file.unlink(missing_ok=True)
 
     def _load(self) -> Instance | None:
