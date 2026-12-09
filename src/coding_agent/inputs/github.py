@@ -30,14 +30,19 @@ from __future__ import annotations
 
 import base64
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import requests
 
-from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
+from coding_agent.github.client import DEFAULT_BASE_URL as DEFAULT_BASE_URL  # noqa: PLC0414 -- re-exported; core ports resolve the base URL through the adapter
+from coding_agent.github.client import GitHubClient as GitHubClient  # noqa: PLC0414 -- re-exported; tests import github.GitHubClient
+from coding_agent.github.client import (
+    canonical_github_api_url as canonical_github_api_url,  # noqa: PLC0414 -- re-exported; workflow validation canonicalises through the adapter
+)
+from coding_agent.github.client import resolve_github_api_url as resolve_github_api_url  # noqa: PLC0414 -- re-exported; startup and Probe resolve through the adapter
 from coding_agent.github.errors import request_with_retry
 from coding_agent.inputs.errors import InputError, InputNotFound
 from coding_agent.inputs.errors import StepTrackerError as StepTrackerError  # noqa: PLC0414 -- re-exported for one release (see note below); tests import github.StepTrackerError
@@ -98,6 +103,25 @@ def _write_error(method: str, path: str, response: requests.Response) -> StepTra
     )
 
 
+def resolve_target_api_base_url(target: Any, env: Mapping[str, str]) -> str:
+    """Resolve the GitHub REST API base URL for a ``target`` block.
+
+    Omitted (neither ``api-url`` nor ``api-url-env``) reads exactly as
+    today (``https://api.github.com``). A literal is canonicalised; an env
+    name is resolved through :func:`resolve_github_api_url`, so an unset,
+    empty or malformed value raises ``ValueError`` naming the variable -
+    never the value. The adapter owns the transport: core startup and the
+    Probe pass only this resolved URL to the factories below.
+    """
+    api_url: str | None = getattr(target, "api_url", None)
+    api_url_env: str | None = getattr(target, "api_url_env", None)
+    if api_url is not None:
+        return canonical_github_api_url(api_url)
+    if api_url_env is not None:
+        return resolve_github_api_url(api_url_env, env)
+    return DEFAULT_BASE_URL
+
+
 def github_step_tracker(
     *,
     owner: str,
@@ -105,6 +129,7 @@ def github_step_tracker(
     token: str,
     agent_login: str,
     agent_id: int | None = None,
+    base_url: str = DEFAULT_BASE_URL,
 ) -> GitHubStepTracker:
     """Build the production step tracker, owning its transport (§5, §14, §18).
 
@@ -114,7 +139,7 @@ def github_step_tracker(
     return GitHubStepTracker(
         owner=owner,
         repo=repo,
-        client=GitHubClient(token),
+        client=GitHubClient(token, base_url=base_url),
         agent_login=agent_login,
         agent_id=agent_id,
     )
@@ -127,13 +152,16 @@ def fetch_repository_file(
     repo: str,
     rev: str,
     path: str,
+    base_url: str = DEFAULT_BASE_URL,
 ) -> requests.Response:
     """GET one repository file at a revision; statuses come back to read.
 
     The worker startup port owns the transport: callers pass only the
     credential and the Target Repository coordinates, never a client.
     """
-    return GitHubClient(token).get(f"/repos/{owner}/{repo}/contents/{path}?ref={rev}")
+    return GitHubClient(token, base_url=base_url).get(
+        f"/repos/{owner}/{repo}/contents/{path}?ref={rev}"
+    )
 
 
 @dataclass(frozen=True)
@@ -1372,6 +1400,7 @@ def probe_ci_status_permissions(
     repo: str,
     token: str,
     base_branch: str = "main",
+    base_url: str = DEFAULT_BASE_URL,
 ) -> None:
     """Probe the two conditional CI Status permissions (ADR 0040, §4.1, §18).
 
@@ -1384,7 +1413,7 @@ def probe_ci_status_permissions(
     from coding_agent.github.errors import PermissionRefusal
     from coding_agent.identity.startup import StartupCheckFailed
 
-    client = GitHubClient(token)
+    client = GitHubClient(token, base_url=base_url)
     try:
         response = client.get(
             f"/repos/{owner}/{repo}/actions/runs", params={"per_page": 1, "page": 1}
@@ -1428,6 +1457,7 @@ def run_startup_checks(
     repo: str,
     *,
     rate_limit_minimum: int | None = None,
+    base_url: str = DEFAULT_BASE_URL,
 ) -> StartupCheckResult:
     """Run every non-mutating check contract §18 "Worker startup" requires.
 
@@ -1445,7 +1475,7 @@ def run_startup_checks(
     )
 
     return _identity_startup_checks(
-        GitHubClient(token),
+        GitHubClient(token, base_url=base_url),
         token,
         owner,
         repo,
@@ -1464,6 +1494,7 @@ def read_text_at_revision(
     repo: str,
     path: str,
     ref: str,
+    base_url: str = DEFAULT_BASE_URL,
 ) -> str:
     """Read a text file at a revision through the Contents API (§10.2).
 
@@ -1475,7 +1506,7 @@ def read_text_at_revision(
     refusal. Mirrors the previously raw read: no retry classification, so
     a 401 reads as a failed read, never a halt.
     """
-    client = GitHubClient(token)
+    client = GitHubClient(token, base_url=base_url)
     api_path = f"/repos/{owner}/{repo}/contents/{path}?ref={ref}"
     try:
         response = client.get(api_path)
@@ -1512,10 +1543,10 @@ def read_text_at_revision(
         ) from exc
 
 
-def make_probe_transport(token: str) -> GitHubClient:
+def make_probe_transport(token: str, *, base_url: str = DEFAULT_BASE_URL) -> GitHubClient:
     """Build the narrow HTTP transport the preflight probes need.
 
     The adapter owns the concrete client: the probes program against a
     structural HTTP surface and never name the client type.
     """
-    return GitHubClient(token)
+    return GitHubClient(token, base_url=base_url)

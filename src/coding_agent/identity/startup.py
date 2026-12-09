@@ -94,14 +94,17 @@ def run_startup_checks_for_token(
     repo: str,
     *,
     rate_limit_minimum: int = DEFAULT_RATE_LIMIT_MINIMUM,
+    base_url: str | None = None,
 ) -> StartupCheckResult:
     """Build the code-host transport from the credential and run the checks.
 
     The worker startup port owns the transport: callers pass only the
     credential and the Target Repository coordinates, never a client.
     """
+    from coding_agent.inputs.github import DEFAULT_BASE_URL
+
     return run_startup_checks(
-        github_adapter.make_probe_transport(token),
+        github_adapter.make_probe_transport(token, base_url=base_url or DEFAULT_BASE_URL),
         token,
         owner,
         repo,

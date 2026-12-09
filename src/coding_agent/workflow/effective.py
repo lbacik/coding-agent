@@ -390,13 +390,18 @@ def _file_record(config: WorkflowConfiguration, workflow: Workflow) -> dict[str,
     a membership or revision-constraint change moves the digest while
     absolute roots, image tags and producer versions stay out of it.
     """
+    target_record: dict[str, object] = {
+        "kind": config.target.kind,
+        "repository": config.target.repository,
+        "base_branch": config.target.base_branch,
+        "token_env": config.target.token_env,
+    }
+    if config.target.api_url is not None:
+        target_record["api_url"] = config.target.api_url
+    if config.target.api_url_env is not None:
+        target_record["api_url_env"] = config.target.api_url_env
     return {
-        "target": {
-            "kind": config.target.kind,
-            "repository": config.target.repository,
-            "base_branch": config.target.base_branch,
-            "token_env": config.target.token_env,
-        },
+        "target": target_record,
         "model": workflow.model,
         "worker": {
             "poll_interval_seconds": config.worker.poll_interval_seconds,

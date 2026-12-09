@@ -448,6 +448,30 @@ class TargetRepository:
         description="The environment-variable name holding the GitHub token.",
         label="'target.token-env'",
     )
+    api_url: str | None = described(
+        "api-url",
+        "custom",
+        required=False,
+        description=(
+            "The GitHub REST API base URL (for a fake sidecar). "
+            "Where both this and 'api-url-env' are absent the public API "
+            "is used."
+        ),
+        label="'target.api-url'",
+        schema={"type": "string", "minLength": 1},
+        default=None,
+    )
+    api_url_env: str | None = described(
+        "api-url-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the GitHub REST API "
+            "base URL (resolved at `run` startup)."
+        ),
+        label="'target.api-url-env'",
+        default=None,
+    )
     profile: str | None = described(
         "profile",
         "nonempty_str",

@@ -281,6 +281,16 @@
       "additionalProperties": false,
       "description": "The Target Repository and credential. See docs/ops/workflow-configuration.md.",
       "properties": {
+        "api-url": {
+          "description": "The GitHub REST API base URL (for a fake sidecar). Where both this and 'api-url-env' are absent the public API is used.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "api-url-env": {
+          "description": "The environment-variable name holding the GitHub REST API base URL (resolved at `run` startup).",
+          "minLength": 1,
+          "type": "string"
+        },
         "base-branch": {
           "description": "The Base Revision branch.",
           "minLength": 1,

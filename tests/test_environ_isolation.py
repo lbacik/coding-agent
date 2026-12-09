@@ -35,7 +35,9 @@ def test_app_env_file_values_are_visible_within_the_loading_test(
         "GITHUB_TOKEN=from-custom-file\nAGENT_TEST_ISOLATION_PROBE=leaked-value\n"
     )
 
-    def fake_run_preflight_command(owner: str, repo: str, token: str) -> int:
+    def fake_run_preflight_command(
+        owner: str, repo: str, token: str, *, base_url: str = "https://api.github.com"
+    ) -> int:
         assert token == "from-custom-file"
         return 0
 
