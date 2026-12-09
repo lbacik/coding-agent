@@ -836,8 +836,10 @@ def test_p_wrk_3_a_startup_refusal_exits_nonzero_with_no_attempt_and_no_write(
     assert fakes.order == expected_order
     if refusal == "provider":
         # The owner lookup runs inside github-checks, before
-        # provider-capability, so the tracker is already built.
-        assert len(fakes.github.tracker_calls) == 1
+        # provider-capability, so both bindings are already built: the
+        # Issue Tracker binding and the Code Host binding over the same
+        # verified repository, credential and identity.
+        assert len(fakes.github.tracker_calls) == 2
         assert tracker.call_names() == ["fetch_repository_owner_id"]
     else:
         assert fakes.github.tracker_calls == []
@@ -1186,8 +1188,9 @@ def test_run_refuses_an_unusable_gateway_url_env_at_startup(
 
     assert exit_code == 1
     # The owner lookup runs inside github-checks, before
-    # provider-capability, so the tracker is already built.
-    assert len(fakes.github.tracker_calls) == 1
+    # provider-capability, so both bindings are already built (tracker
+    # and code host over the same verified repository and credential).
+    assert len(fakes.github.tracker_calls) == 2
     assert tracker.call_names() == ["fetch_repository_owner_id"]
     _assert_no_attempt_opened(tmp_path / "state" / "run-ledger.sqlite3")
     err = capsys.readouterr().err

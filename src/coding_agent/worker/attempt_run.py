@@ -338,6 +338,9 @@ def run_attempt(
     pin_facts = claimed.pin
     canonical_remote = ready.canonical_remote
     registry = ready.registry
+    # Git reaches the Code Host credential only through the credential
+    # helper while the remote URL stays credential-free; the v4 GitHub
+    # arrangement uses the one verified credential for both roles.
     mirror = TargetMirror(
         ready.mirror_dir, canonical_remote, ready.token, registry
     )
@@ -487,7 +490,7 @@ def run_attempt(
             input_number=claimed.input_number,
             profile_text_override=pinned_override_text,
             budgets=attempt_budgets,
-            code_host=ready.tracker,
+            code_host=ready.code_host,
             ci_exclude=tuple(ready.workflow.ci_exclude),
         )
         profile, profile_detail = local_runner.pin_validation_contract()
@@ -563,6 +566,7 @@ def run_attempt(
         operation_runner = PublishingOperationRunner(
             local=local_runner,
             tracker=ready.tracker,
+            code_host=ready.code_host,
             workflow_id=ready.workflow.id,
             config_digest=ready.ledger.get_attempt(
                 claimed.attempt_id
@@ -605,7 +609,7 @@ def run_attempt(
         )
         _finalise_live_attempt(
             inputs=ready.tracker,
-            code_host=ready.tracker,
+            code_host=ready.code_host,
             ledger=ready.ledger,
             result=result,
             number=claimed.input_number,
@@ -620,7 +624,7 @@ def run_attempt(
             redact=registry,
             gate=_live_gate(
                 ready.tracker,
-                ready.tracker,
+                ready.code_host,
                 claimed.pin,
                 selection_label=ready.workflow.input.label,
                 base_branch=claimed.pin.base_branch

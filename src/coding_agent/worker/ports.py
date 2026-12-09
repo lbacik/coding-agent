@@ -41,7 +41,7 @@ from coding_agent.inputs.github import (
 from coding_agent.inputs.github import (
     github_step_tracker as _github_step_tracker,
 )
-from coding_agent.inputs.port import CodeHostPort
+from coding_agent.inputs.port import CodeHostPort, IssueTrackerPort
 from coding_agent.provider.capability import (
     CapabilityAssertionResult,
     assert_provider_capability,
@@ -63,7 +63,17 @@ from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
 
 
 class CodeHostStartupPort(Protocol):
-    """The §18 non-mutating checks and everything derived from owner/repo."""
+    """The §18 non-mutating checks and everything derived from owner/repo.
+
+    The v4 GitHub arrangement serves both roles from one verified
+    repository, credential and Agent Identity (ADR 0038): the Worker builds
+    two runtime bindings from this port — the Issue Tracker binding viewed
+    as :class:`IssueTrackerPort` and the Code Host binding viewed as
+    :class:`CodeHostPort`. ``run_checks``, ``fetch_repository_file`` and
+    ``target_repository_url`` are Code Host surfaces; ``make_tracker`` and
+    ``resolve_identity_mode`` are Issue Tracker surfaces. The v5 providers
+    reuse the same split with distinct tracker and host implementations.
+    """
 
     def run_checks(
         self,
@@ -82,7 +92,14 @@ class CodeHostStartupPort(Protocol):
         token: str,
         identity: Identity,
     ) -> CodeHostPort:
-        """Build the Worker's step tracker for the Agent Identity."""
+        """Build one GitHub binding for the Agent Identity.
+
+        The Worker calls this twice for the v4 GitHub arrangement: once
+        for the Issue Tracker binding and once for the Code Host binding.
+        Both share the verified owner/repo, credential and identity; the
+        caller views the first as ``IssueTrackerPort`` and the second as
+        ``CodeHostPort``.
+        """
         ...
 
     def fetch_repository_file(
@@ -99,10 +116,14 @@ class CodeHostStartupPort(Protocol):
 
     def resolve_identity_mode(
         self,
-        tracker: CodeHostPort,
+        tracker: IssueTrackerPort,
         identity: Identity,
     ) -> IdentityMode:
-        """Resolve the repository owner and detect the identity mode (§18)."""
+        """Resolve the repository owner and detect the identity mode (§18).
+
+        An Issue Tracker surface: the mode decides the Selection Label
+        actor test (§5.1) on the tracker binding.
+        """
         ...
 
     def target_repository_url(self, owner: str, repo: str) -> str:
@@ -168,7 +189,7 @@ class WorkerPorts:
     """The startup module's external collaborators, as three ports."""
 
     github: CodeHostStartupPort
-    """The §18 checks, the tracker factory and the owner/mode lookup."""
+    """The §18 checks and both GitHub bindings (tracker and code host)."""
     model: ModelPort
     """The gateway address, the chat model and the Capability Assertion."""
     skills: SkillBundlePort
@@ -196,7 +217,7 @@ class ProductionCodeHostPort:
         token: str,
         identity: Identity,
     ) -> CodeHostPort:
-        """Build the production step tracker for the Agent Identity."""
+        """Build one production GitHub binding for the Agent Identity."""
         return _github_step_tracker(
             owner=owner,
             repo=repo,
@@ -221,7 +242,7 @@ class ProductionCodeHostPort:
 
     def resolve_identity_mode(
         self,
-        tracker: CodeHostPort,
+        tracker: IssueTrackerPort,
         identity: Identity,
     ) -> IdentityMode:
         """Resolve the repository owner and detect the identity mode (§18)."""

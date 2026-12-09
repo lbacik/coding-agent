@@ -1025,6 +1025,7 @@ def _publishing_runner(
     return PublishingOperationRunner(
         local=local,
         tracker=tracker,
+        code_host=tracker,
         workflow_id=WORKFLOW_ID,
         config_digest=CONFIG_DIGEST,
         issue_title="Add a greeting",

@@ -298,8 +298,9 @@ def test_probe_end_to_end_on_missing_state_dir_creates_nothing(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """``--probe queue list`` on an empty or absent state dir answers ok."""
-    from coding_agent.operator.paths import ledger_path_for_state
+    from coding_agent.operator.paths import STATE_DIR_ENV_VAR, ledger_path_for_state
 
+    monkeypatch.setenv(STATE_DIR_ENV_VAR, str(tmp_path))
     tracker = _tracker()
     for state_dir, create in ((tmp_path / "empty", True), (tmp_path / "absent", False)):
         if create:

@@ -21,8 +21,15 @@ Row ids: INP-1 … INP-20, OP-14 (with S7b), REC-22.
 pull requests and reviews, plus a ``pull_requests`` facet reusing
 ``InputPort`` for pull-request Workflows. Each port carries its own
 identity operations through ``AgentIdentityPort``, because the agent has
-a separate account in each system. In production the single ``target:``
-Workflow Configuration block wires every port to the one GitHub adapter.
+a separate account in each system. In the v4 GitHub arrangement the single
+``target:`` Workflow Configuration block wires both roles to GitHub: the
+Worker holds two bindings — the Issue Tracker binding viewed as
+``IssueTrackerPort`` and the Code Host binding viewed as ``CodeHostPort``
+— over the same verified repository, credential and Agent Identity
+(ADR 0038). The runtime threads the narrow port each call site needs:
+issue selection, authorisation, Claim and tracker lifecycle writes use the
+Issue Tracker port; pull-request input, repository reads, Git and delivery
+use the Code Host surfaces.
 
 The port is tracker-agnostic: `LabeledEvent` is the cross-tracker
 authorisation surface of §5.1, whatever record the adapter sources it from
@@ -427,9 +434,10 @@ class CodeHostPort(IssueTrackerPort, Protocol):
 
     Row ids: INP-15 … INP-18, OP-14 (with S7b), REC-22 (§5.3, §7, §10.5,
     §10.6, §14, §18), with the issue-tracker surface inherited. Extends
-    :class:`IssueTrackerPort` so one production object serves every port;
-    the runtime threads the narrow port each call site needs. In
-    production ``inputs`` and ``code_host`` are the same object.
+    :class:`IssueTrackerPort` so one GitHub object can serve every port in
+    the v4 arrangement; the runtime still threads the narrow port each call
+    site needs, and the Worker holds two bindings (tracker and code host)
+    even where both are GitHub-backed.
     """
 
     @property
