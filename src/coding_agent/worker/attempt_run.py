@@ -344,9 +344,13 @@ def run_attempt(
     mirror = TargetMirror(
         ready.mirror_dir, canonical_remote, ready.token, registry
     )
+    pinned_base: str | None = None
+    if pin_facts.input_type == "issue" and pin_facts.base_revision:
+        pinned_base = pin_facts.base_revision
     workspace = mirror.open_workspace(
         ready.workspace_dir,
         branch=ready.config.target.base_branch,
+        at_revision=pinned_base,
     )
     branch = AttemptId(
         ready.workflow.id,

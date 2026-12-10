@@ -195,21 +195,65 @@ class TargetMirror:
         )
 
     def open_workspace(
-        self, workspace_dir: Path, *, branch: str | None = None
+        self,
+        workspace_dir: Path,
+        *,
+        branch: str | None = None,
+        at_revision: str | None = None,
     ) -> Workspace:
         """A fresh checkout from the refreshed mirror (§7).
 
         Brings the mirror up to date first, then checks the workspace out at
         the given branch's head — the Base Revision — with the canonical
-        remote retained as its ``origin``.
+        remote retained as its ``origin``. Where ``at_revision`` names the
+        Claim-pinned Base Revision, the workspace is started exactly at
+        that commit instead of the current branch head, so a base-branch
+        tip that advanced after Claim cannot move the Attempt's work.
+        A missing pinned revision raises :class:`GitFailure` before any
+        model work.
         """
-        with self._fresh():
-            return checkout_workspace(
+        from coding_agent.runtime.git import GitFailure as _GitFailure
+
+        with self._fresh() as helper:
+            workspace = checkout_workspace(
                 self._mirror_dir,
                 workspace_dir,
                 origin_url=self._canonical_remote,
                 branch=branch,
             )
+            if at_revision is not None and workspace.base_revision != at_revision:
+                try:
+                    from coding_agent.runtime.git import fetch_revision as _fetch
+                    from coding_agent.runtime.git import head_revision as _head
+
+                    try:
+                        _fetch(
+                            workspace.path,
+                            self._canonical_remote,
+                            at_revision,
+                            redact=self._registry,
+                            helper=helper,
+                        )
+                    except _GitFailure:
+                        pass
+                    from coding_agent.runtime import git as _git_mod
+
+                    _git_mod.checkout_revision(workspace.path, at_revision)
+                    head = _head(workspace.path)
+                except _GitFailure as exc:
+                    raise _GitFailure(
+                        f"cannot start work at the pinned Base Revision "
+                        f"{at_revision}: {exc}"
+                    ) from exc
+                if head != at_revision:
+                    raise _GitFailure(
+                        f"cannot start work at the pinned Base Revision "
+                        f"{at_revision}: workspace serves {head}"
+                    )
+                from dataclasses import replace as _replace
+
+                workspace = _replace(workspace, base_revision=at_revision)
+            return workspace
 
     def open_for_continuation(
         self,

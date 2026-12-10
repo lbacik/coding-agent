@@ -1032,9 +1032,16 @@ def _commit_push_clean_issue(state: _CommitPushState) -> CommitPushOutcome:
             state.current,
             "no-changes: the workspace is clean and the Attempt made no commit",
         )
-    _commit_push_intent(state, 
+    _commit_push_intent(
+        state,
         f"commit-and-push {state.attempt_id}: push {state.current} to {state.branch}",
-        {"operation": "commit-and-push", "branch": state.branch, "revision": state.current},
+        {
+            "operation": "commit-and-push",
+            "branch": state.branch,
+            "revision": state.current,
+            "expected_head": state.remote or "",
+            "remote_ref": f"refs/heads/{state.branch}",
+        },
     )
     try:
         state.git.push_issue_branch(state.branch)
@@ -1071,13 +1078,15 @@ def _commit_push_clean_pull_request(state: _CommitPushState) -> CommitPushOutcom
             state.current,
             "no-changes: the workspace is clean and the head is up to date",
         )
-    _commit_push_intent(state, 
+    _commit_push_intent(
+        state,
         f"commit-and-push {state.attempt_id}: push {state.current} to {state.branch}",
         {
             "operation": "commit-and-push",
             "branch": state.branch,
             "revision": state.current,
             "expected_head": state.wanted or "",
+            "remote_ref": f"refs/heads/{state.branch}",
         },
     )
     try:
@@ -1292,9 +1301,16 @@ def _commit_push_verify_commit(state: _CommitPushState) -> CommitPushOutcome | N
 def _commit_push_push(state: _CommitPushState) -> CommitPushOutcome | None:
     """Push the new revision to the branch."""
     if state.input_type == "issue":
-        _commit_push_intent(state, 
+        _commit_push_intent(
+            state,
             f"commit-and-push {state.attempt_id}: push {state.revision} to {state.branch}",
-            {"operation": "commit-and-push", "branch": state.branch, "revision": state.revision},
+            {
+                "operation": "commit-and-push",
+                "branch": state.branch,
+                "revision": state.revision,
+                "expected_head": state.remote_before or "",
+                "remote_ref": f"refs/heads/{state.branch}",
+            },
         )
         try:
             state.git.push_issue_branch(state.branch)
@@ -1325,13 +1341,15 @@ def _commit_push_push(state: _CommitPushState) -> CommitPushOutcome | None:
             detail=f"pushed: {state.revision} to {state.branch}",
         )
     state.wanted = state.expected_head
-    _commit_push_intent(state, 
+    _commit_push_intent(
+        state,
         f"commit-and-push {state.attempt_id}: push {state.revision} to {state.branch}",
         {
             "operation": "commit-and-push",
             "branch": state.branch,
             "revision": state.revision,
             "expected_head": state.wanted or "",
+            "remote_ref": f"refs/heads/{state.branch}",
         },
     )
     try:

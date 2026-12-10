@@ -172,6 +172,8 @@ def settle_open_step_effects(
     gate: GateCheck | None = None,
     claim_active: bool = True,
     verify: Callable[[], str | None] | None = None,
+    push_remote_sha: Callable[[str], str | None] | None = None,
+    push_ref: Callable[[str, str], None] | None = None,
 ) -> dict[str, int]:
     """Settle every intent without a receipt (REC-5 … REC-8) (§14.2).
 
@@ -186,6 +188,21 @@ def settle_open_step_effects(
     pass ``None`` and settlement replays the persisted pin only.
     """
     settled = {"receipt": 0, "performed": 0, "not-performed": 0}
+    if push_remote_sha is not None and push_ref is not None:
+        from coding_agent.runtime.push_settlement import (
+            settle_open_push_effects as _settle_push,
+        )
+
+        push_settled = _settle_push(
+            ledger=ledger,
+            attempt_id=attempt_id,
+            remote_sha=push_remote_sha,
+            push_ref=push_ref,
+            gate=gate,
+            claim_active=claim_active,
+        )
+        for key in settled:
+            settled[key] += push_settled.get(key, 0)
     for intent in ledger.list_step_effects(attempt_id):
         if intent.status != "intent":
             continue
@@ -367,6 +384,8 @@ def recover_attempt(
     claim_active: bool = True,
     uncommitted_count: int = 0,
     decision: AttemptDecision | None = None,
+    push_remote_sha: Callable[[str], str | None] | None = None,
+    push_ref: Callable[[str, str], None] | None = None,
 ) -> RecoveredAttempt:
     """Settle and finalise one unfinished Attempt at restart (REC-12) (§16.1).
 
@@ -400,13 +419,16 @@ def recover_attempt(
     )
     try:
         settle_open_step_effects(
-            inputs=inputs, code_host=code_host,
+            inputs=inputs,
+            code_host=code_host,
             ledger=ledger,
             attempt_id=attempt_id,
             number=number,
             input_type=input_type,
             gate=gate,
             claim_active=claim_active,
+            push_remote_sha=push_remote_sha,
+            push_ref=push_ref,
         )
     except CredentialFailure:
         finish_attempt(
