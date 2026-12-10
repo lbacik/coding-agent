@@ -9,8 +9,8 @@ installed package.
 Verbs:
 
 - ``setup`` creates a Managed Instance shaped like the reference deployment's
-  ``worker`` service (``compose.yaml``): its Worker command (only ``--config``
-  points into the volume), the discovery labels, ``--read-only`` with a
+  ``worker`` service (``compose.yaml``): its Worker command (``--config`` and
+  ``--bundle-dir`` point into the volume), the discovery labels, ``--read-only`` with a
   ``/tmp`` tmpfs, the operator socket tmpfs, ``--init``, the stop grace period,
   the ``agent`` exec user and a fresh state volume. The instance also gets a
   per-instance docker network and two sidecars on it: a fake GitHub API
@@ -18,7 +18,8 @@ Verbs:
   from bind-mounted host files so the base image needs no install. The volume
   receives a Workflow Configuration naming the requested ``repository``,
   pointing ``target.api-url`` at the fake tracker and the ``conformance``
-  model at the fake gateway; the Worker container joins the instance network
+  model at the fake gateway, plus the Skill Bundle prepared for that exact
+  configuration; the Worker container joins the instance network
   with the fake ``GITHUB_TOKEN`` and model key in its environment, so Worker
   startup passes and the Probe (which inherits the container's networks and
   environment) can read the queue. No Run Ledger and no instance row are
@@ -89,6 +90,15 @@ STATE_DIR = "/var/lib/coding-agent"
 """Where the image keeps the Worker's state; the instance's volume mounts here."""
 
 CONFIG_PATH = f"{STATE_DIR}/workflows.yaml"
+BUNDLE_DIR = f"{STATE_DIR}/skill-bundle"
+"""Where the harness prepares the Skill Bundle matching its generated Workflow Configuration."""
+
+POLICY_PATH = "/etc/coding-agent/skill-policy.json"
+"""The reviewed skill policy the harness reuses; its unused reviews stay permitted."""
+
+SKILL_HOME = "/home/agent"
+"""The runtime user's home whose managed store the deployment is verified against."""
+
 WORKFLOW = "implement"
 WORKER_COMMAND: tuple[str, ...] = (
     "run",
@@ -101,17 +111,19 @@ WORKER_COMMAND: tuple[str, ...] = (
     "--toolchain-matrix",
     "/opt/coding-agent/toolchain-matrix.json",
     "--policy",
-    "/etc/coding-agent/skill-policy.json",
+    POLICY_PATH,
     "--bundle-dir",
-    "/opt/coding-agent/skill-bundle",
+    BUNDLE_DIR,
     "--skill-home",
-    "/home/agent",
+    SKILL_HOME,
 )
 """``agent`` arguments of the ``worker`` service, after the ``agent`` entrypoint.
 
-Only ``--config`` differs from ``compose.yaml``: the Workflow Configuration
-lives in the instance's volume so it can name the requested repository and
-point at the instance's fake sidecars.
+``--config`` and ``--bundle-dir`` differ from ``compose.yaml``: the Workflow
+Configuration lives in the instance's volume so it can name the requested
+repository and point at the instance's fake sidecars, and the Skill Bundle
+is prepared in that same volume for the generated configuration, so the
+Worker's startup verification sees matching requirements.
 """
 
 AGENTCTL = "/usr/local/bin/agentctl"
@@ -301,6 +313,37 @@ def write_configuration_argv(docker: str, image: str, volume: str) -> list[str]:
     ]
 
 
+def prepare_bundle_argv(docker: str, image: str, volume: str) -> list[str]:
+    """A throwaway container that prepares the harness Skill Bundle in the volume.
+
+    The harness Workflow declares no skills, so the offline ``--mode installed``
+    path generates the matching empty bundle without touching the network.
+    """
+    return [
+        docker,
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        _volume_mount(volume),
+        "--entrypoint",
+        "agent",
+        image,
+        "prepare-skill-bundle",
+        "--mode",
+        "installed",
+        "--config",
+        CONFIG_PATH,
+        "--policy",
+        POLICY_PATH,
+        "--bundle-dir",
+        BUNDLE_DIR,
+        "--home",
+        SKILL_HOME,
+    ]
+
+
 def sidecar_github_argv(docker: str, image: str, container: str, host_dir: Path) -> list[str]:
     """``docker run -d`` for the fake-tracker sidecar of ``container``."""
     return [
@@ -422,6 +465,14 @@ def grow_archive_argv(docker: str, container: str, transcript_path: str, append_
 
 def running_argv(docker: str, container: str) -> list[str]:
     return [docker, "inspect", "--format", "{{.State.Running}}", container]
+
+
+def exit_code_argv(docker: str, container: str) -> list[str]:
+    return [docker, "inspect", "--format", "{{.State.ExitCode}}", container]
+
+
+def logs_argv(docker: str, container: str) -> list[str]:
+    return [docker, "logs", "--tail", "50", container]
 
 
 def identity_argv(docker: str, container: str) -> list[str]:
@@ -626,6 +677,7 @@ class Harness:
                 write_configuration_argv(self.docker, self.image, instance.volume),
                 stdin=workflow_configuration(repository),
             )
+            self._docker(prepare_bundle_argv(self.docker, self.image, instance.volume))
             self._docker(sidecar_github_argv(self.docker, self.image, name, host_dir))
             self._docker(sidecar_model_argv(self.docker, self.image, name, host_dir))
             self._docker(instance_argv(self.docker, self.image, instance, started=started))
@@ -763,7 +815,16 @@ class Harness:
         while True:
             running = self._docker(running_argv(self.docker, container)).stdout.strip()
             if running != "true":
-                return
+                exit_code = self._docker(exit_code_argv(self.docker, container)).stdout.strip()
+                logs = self._docker(logs_argv(self.docker, container))
+                diagnostic = (logs.stdout + "\n" + logs.stderr).strip()
+                if not diagnostic:
+                    diagnostic = "(no logs)"
+                raise HarnessError(
+                    "failed",
+                    f"the Worker in {container} exited {exit_code} before serving identity: "
+                    f"{diagnostic}",
+                )
             if self.run(identity_argv(self.docker, container), None).exit_code == 0:
                 return
             if self.clock() >= deadline:
