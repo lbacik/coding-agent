@@ -3,8 +3,8 @@
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §5 (Workflow
 Inputs and selection: candidates are open project issues carrying the
 Selection Label; selection writes nothing), §5.1 (the ``labels`` changelog
-entry is the authorisation event, falling back to the status-transition
-actor where labels are automation-set), §6 (the Claim: assignment plus a
+entry is the authorisation event with direct addition evidence only and no
+status-transition fallback), §6 (the Claim: assignment plus a
 Claim Comment bearing an Attempt Marker with ``kind=claim``), §7 (Gate
 re-reads), §14 (Effect Intent keys travel in Attempt Markers; lookups
 filter by the Agent Identity and read the full paginated list) and §18
@@ -396,10 +396,10 @@ def test_read_labeled_event_marks_automation_actors_as_bots(
     assert event.actor_type == "Bot"
 
 
-def test_read_labeled_event_falls_back_to_the_status_actor(
+def test_read_labeled_event_status_transition_is_not_authorisation(
     requests_mock: Any,
 ) -> None:
-    """§5.1, ADR 0038: where labels are automation-set, the transition actor decides."""
+    """§5.1: direct label evidence only — a status move never authorises."""
     histories = [
         _history(
             "2026-10-01T00:00:00.000+0000",
@@ -411,9 +411,7 @@ def test_read_labeled_event_falls_back_to_the_status_actor(
         f"{TEST_BASE_URL}/rest/api/3/issue/PROJ-42",
         json={"key": "PROJ-42", "changelog": {"histories": histories}},
     )
-    event = _make_tracker().read_labeled_event(42, "issue", SELECTION_LABEL)
-    assert event is not None
-    assert event.actor_login == "mover"
+    assert _make_tracker().read_labeled_event(42, "issue", SELECTION_LABEL) is None
 
 
 def test_read_labeled_event_absent_is_none(requests_mock: Any) -> None:

@@ -240,6 +240,8 @@ def _resolve_identity_mode(
     """
     if identity_mode is not None:
         return identity_mode
+    if isinstance(getattr(inputs, "account_id", None), str):
+        return "dedicated"
     try:
         owner_id = inputs.fetch_repository_owner_id()
         agent = inputs.fetch_agent_identity()
