@@ -20,7 +20,7 @@ helper that closes on return.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +36,9 @@ from coding_agent.runtime.git import (
     is_ancestor,
     merge_base_of,
     remote_ref_sha,
+)
+from coding_agent.runtime.git import (
+    push_ref as _push_ref,
 )
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
@@ -87,13 +90,11 @@ class TargetMirror:
         self._credential_host = credential_host
 
     @contextmanager
-    def _fresh(self) -> Iterator[GitCredentialHelper]:
-        """The mirror refreshed under its own short-lived helper (§7.2, §18).
+    def _helper(self) -> Iterator[GitCredentialHelper]:
+        """One short-lived credential helper for exactly one remote call (§18).
 
-        Clones where the state volume holds no mirror yet, fetches where one
-        already exists. Yielding the helper lets the caller run its
-        authenticated remote reads under the same lifetime; the helper file
-        is removed when the call returns.
+        The token never outlives the call: the helper file is removed when
+        the call returns.
         """
         host = self._credential_host
         if host is None:
@@ -108,6 +109,18 @@ class TargetMirror:
         else:
             helper_ctx = temporary_git_credential_helper(self._token)
         with helper_ctx as helper:
+            yield helper
+
+    @contextmanager
+    def _fresh(self) -> Iterator[GitCredentialHelper]:
+        """The mirror refreshed under its own short-lived helper (§7.2, §18).
+
+        Clones where the state volume holds no mirror yet, fetches where one
+        already exists. Yielding the helper lets the caller run its
+        authenticated remote reads under the same lifetime; the helper file
+        is removed when the call returns.
+        """
+        with self._helper() as helper:
             ensure_mirror(
                 self._mirror_dir,
                 self._canonical_remote,
@@ -194,22 +207,104 @@ class TargetMirror:
             and sync.ancestor
         )
 
+    def push_settlement_probes(
+        self,
+    ) -> tuple[Callable[[str], str | None], Callable[[str, str], None]]:
+        """Remote access settling an in-flight push at restart (§14.2).
+
+        Returns the ``(remote_sha, push_ref)`` probes
+        :func:`settle_open_push_effects` replays one recorded push intent
+        through: ``remote_sha`` answers what the remote serves at one
+        branch ref (``None`` where absent) straight from the live remote —
+        no workspace and no mirror checkout — while ``push_ref`` repeats
+        the recorded fast-forward write from the refreshed mirror. Each
+        call holds its own short-lived credential helper, so no token
+        outlives the read or the write (§18). The repeat stays
+        fast-forward only: no force flag is ever passed.
+        """
+
+        def remote_sha(branch: str) -> str | None:
+            with self._helper() as helper:
+                return remote_ref_sha(
+                    self._canonical_remote,
+                    branch,
+                    redact=self._registry,
+                    helper=helper,
+                )
+
+        def push_ref(revision: str, branch: str) -> None:
+            with self._fresh() as helper:
+                _push_ref(
+                    self._mirror_dir,
+                    self._canonical_remote,
+                    revision,
+                    branch,
+                    redact=self._registry,
+                    helper=helper,
+                )
+
+        return remote_sha, push_ref
+
     def open_workspace(
-        self, workspace_dir: Path, *, branch: str | None = None
+        self,
+        workspace_dir: Path,
+        *,
+        branch: str | None = None,
+        at_revision: str | None = None,
     ) -> Workspace:
         """A fresh checkout from the refreshed mirror (§7).
 
         Brings the mirror up to date first, then checks the workspace out at
         the given branch's head — the Base Revision — with the canonical
-        remote retained as its ``origin``.
+        remote retained as its ``origin``. Where ``at_revision`` names the
+        Claim-pinned Base Revision, the workspace is started exactly at
+        that commit instead of the current branch head, so a base-branch
+        tip that advanced after Claim cannot move the Attempt's work.
+        A missing pinned revision raises :class:`GitFailure` before any
+        model work.
         """
-        with self._fresh():
-            return checkout_workspace(
+        from coding_agent.runtime.git import GitFailure as _GitFailure
+
+        with self._fresh() as helper:
+            workspace = checkout_workspace(
                 self._mirror_dir,
                 workspace_dir,
                 origin_url=self._canonical_remote,
                 branch=branch,
             )
+            if at_revision is not None and workspace.base_revision != at_revision:
+                try:
+                    from coding_agent.runtime.git import fetch_revision as _fetch
+                    from coding_agent.runtime.git import head_revision as _head
+
+                    try:
+                        _fetch(
+                            workspace.path,
+                            self._canonical_remote,
+                            at_revision,
+                            redact=self._registry,
+                            helper=helper,
+                        )
+                    except _GitFailure:
+                        pass
+                    from coding_agent.runtime import git as _git_mod
+
+                    _git_mod.checkout_revision(workspace.path, at_revision)
+                    head = _head(workspace.path)
+                except _GitFailure as exc:
+                    raise _GitFailure(
+                        f"cannot start work at the pinned Base Revision "
+                        f"{at_revision}: {exc}"
+                    ) from exc
+                if head != at_revision:
+                    raise _GitFailure(
+                        f"cannot start work at the pinned Base Revision "
+                        f"{at_revision}: workspace serves {head}"
+                    )
+                from dataclasses import replace as _replace
+
+                workspace = _replace(workspace, base_revision=at_revision)
+            return workspace
 
     def open_for_continuation(
         self,

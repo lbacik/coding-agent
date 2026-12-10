@@ -24,6 +24,7 @@ from support.scripted_executor import ScriptedStepExecutor
 from support.scripted_model import ScriptedModel
 from test_worker_run import (
     _bare_remote,
+    _remote_head,
     _tracker_with,
     _write_run_config,
     _write_run_matrix,
@@ -99,6 +100,7 @@ def _run_production_attempt(
     _with_env(monkeypatch)
     tracker = _tracker_with((40, "2026-10-01T00:00:00Z"))
     remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
     fakes = make_worker_ports(
         model=model, tracker=tracker, repository_url=str(remote)
     )
@@ -360,6 +362,7 @@ def test_no_live_view_runs_as_before(
     _with_env(monkeypatch)
     tracker = _tracker_with((40, "2026-10-01T00:00:00Z"))
     remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
     fakes = make_worker_ports(
         model=ScriptedModel([]), tracker=tracker, repository_url=str(remote)
     )
@@ -546,6 +549,7 @@ def test_production_attempt_without_archive_still_writes_transcript(
     _with_env(monkeypatch)
     tracker = _tracker_with((40, "2026-10-01T00:00:00Z"))
     remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
     model = ScriptedModel([_report()])
     fakes = make_worker_ports(
         model=model, tracker=tracker, repository_url=str(remote)

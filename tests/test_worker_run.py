@@ -687,6 +687,18 @@ def _bare_remote(tmp_path: Path) -> Path:
     return bare
 
 
+def _remote_head(remote: Path) -> str:
+    """The real tip the bare remote serves: the verified base tip (§6)."""
+    completed = subprocess.run(
+        ["git", "--git-dir", str(remote), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
 def test_agent_run_takes_two_inputs_in_order_to_recorded_terminal_outcomes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -701,6 +713,7 @@ def test_agent_run_takes_two_inputs_in_order_to_recorded_terminal_outcomes(
     model = ScriptedModel([])
     tracker = _tracker_with((41, "2026-10-02T00:00:00Z"), (40, "2026-10-01T00:00:00Z"))
     remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
     recorded: list[str] = []
 
     def _stub_workflow(**kwargs: Any) -> WorkflowResult:

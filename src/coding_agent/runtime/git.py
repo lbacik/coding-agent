@@ -662,6 +662,20 @@ def fetch_revision(
     )
 
 
+def checkout_revision(
+    workspace_path: Path,
+    revision: str,
+) -> None:
+    """Check the workspace out exactly at ``revision`` (§7.1).
+
+    Detached-HEAD checkout plus a clean, so an Attempt whose base-branch
+    tip advanced after Claim still starts from its pinned Base Revision.
+    Raises :class:`GitFailure` where the checkout cannot be completed.
+    """
+    _run(["git", "checkout", "-q", revision], cwd=workspace_path)
+    _run(["git", "clean", "-q", "-fdx"], cwd=workspace_path)
+
+
 def checkout_branch_at(
     workspace_path: Path,
     branch: str,
