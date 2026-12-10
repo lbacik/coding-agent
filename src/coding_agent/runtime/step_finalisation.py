@@ -713,7 +713,18 @@ def other_claim_in_force(
         raw = str(parsed)
         if raw == attempt_id:
             continue
-        if attempt_finished_in_ledger(ledger, raw):
+        comment_id = getattr(comment, "comment_id", None)
+        if isinstance(comment_id, bool):
+            comment_id = None
+        if not isinstance(comment_id, int):
+            try:
+                comment_id = int(str(comment_id)) if comment_id is not None else None
+            except (TypeError, ValueError):
+                comment_id = None
+        if isinstance(comment_id, int):
+            if attempt_finished_in_ledger(ledger, raw, comment_id):
+                continue
+        elif attempt_finished_in_ledger(ledger, raw):
             continue
         if raw in trusted:
             continue
