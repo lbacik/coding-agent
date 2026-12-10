@@ -26,21 +26,14 @@ from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.jira import format_jira_marker
 from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.port import (
-    AgentFacts,
-    InputComment,
     InputPullRequest,
-    InputType,
-    LabeledEvent,
-    TrackedInput,
 )
 from coding_agent.ledger.store import RunLedger
-from coding_agent.runtime.effects.modules import PullRequestTarget
 from coding_agent.runtime.step_operations import ValidationRegistry
 from coding_agent.runtime.step_publication import (
-    PublicationContext,
-    PublishingOperationRunner,
-    PullRequestBranches,
     ClaimedRevision,
+    PublicationContext,
+    PullRequestBranches,
     run_open_pull_request,
 )
 from coding_agent.runtime.step_recovery import settle_step_effect
@@ -79,7 +72,7 @@ def _init_repo(path: Path) -> str:
 
 def _init_bare(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    _git("init", "--bare", "-q", str(path))
+    _git("init", "--bare", "-q", str(path), cwd=path.parent)
 
 
 def _push_to_bare(repo: Path, bare: Path, sha: str, ref: str) -> None:
@@ -93,8 +86,10 @@ def _workspace_git(repo: Path, bare: Path) -> AttemptWorkspaceGit:
 
 
 def _seed_document(ledger: RunLedger, text: str) -> None:
-    ledger.open_attempt(ATTEMPT, effective_configuration={"workflow": WORKFLOW_ID})
-    ledger.record_step_execution(
+    if not ledger.has_attempt(ATTEMPT):
+        ledger.open_attempt(ATTEMPT, effective_configuration={"workflow": WORKFLOW_ID})
+    ledger.open_step_execution(ATTEMPT, "process", 1)
+    ledger.end_step_execution(
         ATTEMPT, "process", 1, result="done", payload={"document": text}
     )
 
@@ -382,7 +377,7 @@ def _open_kwargs(
 
 def _ok_gate() -> Any:
     def gate() -> GateResult:
-        return GateResult(status="ok", reason=None)
+        return GateResult(status="ok", reason="")
 
     return gate
 
@@ -404,7 +399,7 @@ def test_renders_markdown_link_provenance_and_marker(tmp_path: Path) -> None:
         host = _FakeGitLabHost()
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "Implements it.", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "Implements it.", revision=head)
         )
         assert outcome.result == "opened"
         assert outcome.pull_number is not None
@@ -435,7 +430,7 @@ def test_rejects_gitlab_quick_actions_before_intent(tmp_path: Path) -> None:
         host = _FakeGitLabHost()
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "/close please", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "/close please", revision=head)
         )
         assert outcome.result == "error"
         assert "Quick Action" in outcome.detail
@@ -458,7 +453,7 @@ def test_rejects_jira_closing_directives_before_intent(tmp_path: Path) -> None:
         host = _FakeGitLabHost()
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "Closes PROJ-42 now", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "Closes PROJ-42 now", revision=head)
         )
         assert outcome.result == "error"
         assert "closing directive" in outcome.detail.lower()
@@ -482,7 +477,7 @@ def test_body_limit_preserves_link_and_marker(tmp_path: Path) -> None:
         host.client.next_head_sha = head
         big = "x" * 70000
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, big, revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, big, revision=head)
         )
         assert outcome.result == "opened"
         record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
@@ -512,7 +507,7 @@ def test_intent_pins_project_branches_sha_title_and_description(tmp_path: Path) 
         host = _FakeGitLabHost()
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head, gate=_ok_gate())  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head, gate=_ok_gate())
         )
         assert outcome.result == "opened"
         record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
@@ -544,7 +539,7 @@ def test_moved_source_ref_settles_durable_intent_not_performed(tmp_path: Path) -
         host = _FakeGitLabHost()
         host.client.next_head_sha = head
         kwargs = _open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head, gate=_ok_gate())
-        outcome = run_open_pull_request(**kwargs)  # type: ignore[arg-type]
+        outcome = run_open_pull_request(**kwargs)
         assert outcome.result == "opened"
         # Move the remote ref elsewhere.
         (repo / "other.txt").write_text("other\n", encoding="utf-8")
@@ -609,7 +604,7 @@ def test_head_mismatch_reported_while_preserving_mr(tmp_path: Path) -> None:
         host = _FakeGitLabHost()
         host.client.next_head_sha = "d" * 40
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
         )
         assert outcome.result == "error"
         assert "differs from the validated SHA" in outcome.detail
@@ -640,7 +635,7 @@ def test_requires_exact_revision_for_both_publications(tmp_path: Path) -> None:
         host.client.next_head_sha = dirty
         registry = ValidationRegistry()
         outcome = run_open_pull_request(
-            **_open_kwargs(  # type: ignore[arg-type]
+            **_open_kwargs(
                 repo,
                 bare,
                 tracker,
@@ -667,7 +662,7 @@ def test_publishes_to_pinned_base_branch_after_tip_advances(tmp_path: Path) -> N
     _init_bare(bare)
     _git("push", "-q", str(bare), f"{head}:refs/heads/main", cwd=seed)
     _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=bare)
-    _git("clone", "-q", str(bare), str(repo))
+    _git("clone", "-q", str(bare), str(repo), cwd=tmp_path)
     _git("config", "user.email", "agent@example.com", cwd=repo)
     _git("config", "user.name", "agent", cwd=repo)
     # Advance the base tip after Claim.
@@ -687,7 +682,7 @@ def test_publishes_to_pinned_base_branch_after_tip_advances(tmp_path: Path) -> N
         host = _FakeGitLabHost()
         host.client.next_head_sha = work
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=work)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=work)
         )
         assert outcome.result == "opened"
         created = host.client.mrs[-1]
@@ -751,7 +746,7 @@ def test_recovers_lost_create_from_paginated_list(tmp_path: Path) -> None:
         _seed_open_mr(host, branch="agent/implement/42/1-work", marker_text=marker, iid=7, head_sha=head)
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
         )
         assert outcome.result == "already-open"
         assert outcome.pull_number == 7
@@ -811,7 +806,7 @@ def test_recovery_finds_match_on_later_page(tmp_path: Path) -> None:
         # Point the paginated scan at the Attempt branch: the fake filters by
         # source_branch, so the later-page match is found on its own page.
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
         )
         assert outcome.result == "already-open"
         assert outcome.pull_number == 7
@@ -839,7 +834,7 @@ def test_only_open_match_returns_already_open(tmp_path: Path) -> None:
         _seed_open_mr(host, branch="agent/implement/42/1-work", marker_text=marker, iid=9, state="closed", head_sha=head)
         host.client.next_head_sha = head
         outcome = run_open_pull_request(
-            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)  # type: ignore[arg-type]
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
         )
         # A closed match is ignored: a fresh MR opens anew.
         assert outcome.result == "opened"
@@ -855,12 +850,13 @@ def test_recovery_checks_project_author_branch_and_marker(tmp_path: Path) -> Non
     head = _init_repo(repo)
     _init_bare(bare)
     _git("push", "-q", str(bare), f"{head}:refs/heads/main", cwd=repo)
-    for foreign in [
+    foreign_cases: list[dict[str, Any]] = [
         {"source_project_id": 999},
         {"target_project_id": 999},
         {"author": {"id": 9999, "username": "other"}},
         {"source_branch": "other-branch"},
-    ]:
+    ]
+    for foreign in foreign_cases:
         ledger = RunLedger(tmp_path / f"ledger-{abs(hash(str(foreign)))}.db")
         try:
             tracker = _FakeJiraTracker()
@@ -877,7 +873,7 @@ def test_recovery_checks_project_author_branch_and_marker(tmp_path: Path) -> Non
                 pass
             host.client.next_head_sha = head
             outcome = run_open_pull_request(
-                **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)  # type: ignore[arg-type]
+                **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
             )
             assert outcome.result == "opened"
             assert outcome.pull_number != 11
@@ -931,8 +927,9 @@ def test_failed_page_preserves_intent(tmp_path: Path) -> None:
                 input_type="issue",
             )
         assert "77" in str(excinfo.value) or "agent/implement" in str(excinfo.value)
-        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is not None
-        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0).status == "intent"
+        _failed = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert _failed is not None
+        assert _failed.status == "intent"
         assert host.client.posts == 0
     finally:
         ledger.close()
@@ -954,7 +951,7 @@ def test_multiple_matches_preserve_intent(tmp_path: Path) -> None:
         _durable_intent(tmp_path, ledger, "body", "a" * 40)
         intent = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
         assert intent is not None
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="multiple"):
             settle_step_effect(
                 inputs=tracker,  # type: ignore[arg-type]
                 code_host=host,  # type: ignore[arg-type]
@@ -963,7 +960,9 @@ def test_multiple_matches_preserve_intent(tmp_path: Path) -> None:
                 number=42,
                 input_type="issue",
             )
-        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0).status == "intent"
+        _record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert _record is not None
+        assert _record.status == "intent"
         assert host.client.posts == 0
     finally:
         ledger.close()
@@ -986,7 +985,7 @@ def test_empty_list_after_possible_dispatch_makes_no_retry(tmp_path: Path) -> No
             raise ConnectionError("in-flight request")
 
         host.client.request = _fail_once  # type: ignore[method-assign]
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="in-flight"):
             settle_step_effect(
                 inputs=tracker,  # type: ignore[arg-type]
                 code_host=host,  # type: ignore[arg-type]
@@ -996,7 +995,9 @@ def test_empty_list_after_possible_dispatch_makes_no_retry(tmp_path: Path) -> No
                 input_type="issue",
             )
         # The intent stays unsettled and no receipt was recorded.
-        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0).status == "intent"
+        _pending = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert _pending is not None
+        assert _pending.status == "intent"
         host.client.request = original_request  # type: ignore[method-assign]
         # Later visibility settles the original intent with no second MR.
         marker = format_attempt_marker(
@@ -1014,7 +1015,9 @@ def test_empty_list_after_possible_dispatch_makes_no_retry(tmp_path: Path) -> No
             input_type="issue",
         )
         assert settled == "receipt"
-        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0).remote_id == "31"
+        _settled = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert _settled is not None
+        assert _settled.remote_id == "31"
         assert host.client.posts == 0
     finally:
         ledger.close()
@@ -1025,7 +1028,6 @@ def test_empty_list_after_possible_dispatch_makes_no_retry(tmp_path: Path) -> No
 
 def test_worker_chain_requires_validation_and_keeps_jira_status(tmp_path: Path) -> None:
     """check-readiness/run-validation/commit-and-push/open-pr via the Worker."""
-    from coding_agent.runtime.step_operations import LocalOperationRunner
 
     repo = tmp_path / "repo"
     bare = tmp_path / "remote.git"
@@ -1043,7 +1045,7 @@ def test_worker_chain_requires_validation_and_keeps_jira_status(tmp_path: Path) 
         # open fails requirement-unmet while the Jira issue is untouched.
         registry = ValidationRegistry()
         outcome = run_open_pull_request(
-            **_open_kwargs(  # type: ignore[arg-type]
+            **_open_kwargs(
                 repo,
                 bare,
                 tracker,
