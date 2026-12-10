@@ -102,24 +102,27 @@ METERS: tuple[str, ...] = ("cost-usd", "effective-tokens", "tool-calls", "wall-c
 FIELD_TYPES: tuple[str, ...] = ("document", "string", "integer", "boolean", "evidence-ref")
 """Scalar Step Result payload field types (§2.4)."""
 
-TARGET_KINDS: tuple[str, ...] = ("github",)
+TARGET_KINDS: tuple[str, ...] = ("github", "gitlab")
 """Allowed `target.kind` values (§2.1)."""
 
 SUPPORTED_CONFIG_VERSIONS: tuple[int, ...] = (4, 5)
 """Workflow Configuration versions this release runs (§2.1, ADR 0038).
 
 ``4`` keeps the flat GitHub ``target``; ``5`` splits it into ``code-host``
-and an optional GitHub ``tracker`` sharing the Code Host repository,
-credential and Agent Identity. Both resolve into the same Worker runtime.
+(``github`` or ``gitlab``) plus a tracker: omitted or explicit ``github``
+sharing the Code Host repository, credential and Agent Identity, or an
+explicit ``jira`` tracker paired with a ``gitlab`` Code Host with distinct
+credentials. Both resolve into the same Worker runtime.
 """
 
-TRACKER_KINDS: tuple[str, ...] = ("github",)
+TRACKER_KINDS: tuple[str, ...] = ("github", "jira")
 """Allowed ``target.tracker.kind`` values on ``version: 5`` (§2.1).
 
-GitHub-only in this release: an omitted tracker means issues come from the
-Code Host; an explicit ``{kind: github}`` tracker uses the Code Host
-repository and token reference. A future Jira tracker is decided but not
-accepted (ADR 0038).
+An omitted tracker means issues come from the Code Host (the GitHub
+arrangement); an explicit ``{kind: github}`` tracker shares the Code Host
+repository, credential and Agent Identity; an explicit ``{kind: jira}``
+tracker pins one Jira Cloud project and pairs only with a ``gitlab``
+Code Host on distinct credentials (ADR 0038).
 """
 
 EFFORTS: tuple[str, ...] = ("low", "medium", "high")
@@ -507,7 +510,14 @@ class TargetRepository:
 
 @dataclass(frozen=True)
 class TargetCodeHost:
-    """The ``version: 5`` Code Host block (§2.1, ADR 0038)."""
+    """The ``version: 5`` Code Host block (§2.1, ADR 0038).
+
+    ``github`` carries ``repository`` (``OWNER/REPO``) plus the optional
+    ``api-url``/``api-url-env`` pair; ``gitlab`` carries ``repository`` (the
+    full namespace/project path, subgroups allowed) plus exactly one of
+    ``instance-url``/``instance-url-env``. The two URL families are
+    mutually exclusive across kinds.
+    """
 
     kind: str = described(
         "kind",
@@ -528,7 +538,7 @@ class TargetCodeHost:
         "token-env",
         "nonempty_str",
         required=True,
-        description="The environment-variable name holding the GitHub token.",
+        description="The environment-variable name holding the Code Host credential.",
         label="'target.code-host.token-env'",
     )
     api_url: str | None = described(
@@ -538,7 +548,7 @@ class TargetCodeHost:
         description=(
             "The GitHub REST API base URL (for a fake sidecar). "
             "Where both this and 'api-url-env' are absent the public API "
-            "is used."
+            "is used. GitHub Code Hosts only."
         ),
         label="'target.code-host.api-url'",
         schema={"type": "string", "minLength": 1},
@@ -550,9 +560,33 @@ class TargetCodeHost:
         required=False,
         description=(
             "The environment-variable name holding the GitHub REST API "
-            "base URL (resolved at `run` startup)."
+            "base URL (resolved at `run` startup). GitHub Code Hosts only."
         ),
         label="'target.code-host.api-url-env'",
+        default=None,
+    )
+    instance_url: str | None = described(
+        "instance-url",
+        "custom",
+        required=False,
+        description=(
+            "The GitLab instance root URL (https, no userinfo, query or "
+            "fragment). GitLab Code Hosts only: exactly one of "
+            "'instance-url' or 'instance-url-env' is required."
+        ),
+        label="'target.code-host.instance-url'",
+        schema={"type": "string", "minLength": 1},
+        default=None,
+    )
+    instance_url_env: str | None = described(
+        "instance-url-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the GitLab instance "
+            "root URL (resolved at `run` startup). GitLab Code Hosts only."
+        ),
+        label="'target.code-host.instance-url-env'",
         default=None,
     )
 
@@ -561,9 +595,11 @@ class TargetCodeHost:
 class TargetTracker:
     """The ``version: 5`` Issue Tracker block (§2.1, ADR 0038).
 
-    GitHub-only: an explicit tracker carries only ``kind: github`` and uses
-    the Code Host repository and token reference, so both roles share one
-    repository, credential and Agent Identity.
+    ``github`` carries only ``kind`` and shares the Code Host repository,
+    credential and Agent Identity; ``jira`` pins one Jira Cloud project
+    (``site-url``, ``cloud-id``, ``project-key``) plus distinct ``email-env``
+    and ``token-env`` credential references, and pairs only with a
+    ``gitlab`` Code Host.
     """
 
     kind: str = described(
@@ -573,6 +609,56 @@ class TargetTracker:
         description="The Issue Tracker kind.",
         label="'target.tracker.kind'",
         schema={"enum": sorted(TRACKER_KINDS)},
+    )
+    site_url: str | None = described(
+        "site-url",
+        "custom",
+        required=False,
+        description=(
+            "The Jira Cloud site root URL (https, no userinfo, query or "
+            "fragment). Jira trackers only."
+        ),
+        label="'target.tracker.site-url'",
+        schema={"type": "string", "minLength": 1},
+        default=None,
+    )
+    cloud_id: str | None = described(
+        "cloud-id",
+        "nonempty_str",
+        required=False,
+        description="The Jira Cloud site id. Jira trackers only.",
+        label="'target.tracker.cloud-id'",
+        default=None,
+    )
+    project_key: str | None = described(
+        "project-key",
+        "nonempty_str",
+        required=False,
+        description="The pinned Jira project key. Jira trackers only.",
+        label="'target.tracker.project-key'",
+        default=None,
+    )
+    email_env: str | None = described(
+        "email-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the Jira account email "
+            "(Basic authentication). Jira trackers only."
+        ),
+        label="'target.tracker.email-env'",
+        default=None,
+    )
+    token_env: str | None = described(
+        "token-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the Jira API token. "
+            "Jira trackers only; must differ from the Code Host token."
+        ),
+        label="'target.tracker.token-env'",
+        default=None,
     )
 
 

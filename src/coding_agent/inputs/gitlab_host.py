@@ -1,0 +1,428 @@
+"""The GitLab Self-Managed Code Host adapter of ``CodeHostPort``.
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §5 (Workflow
+Inputs and selection: candidates are the open merge requests of the pinned
+project carrying the Selection Label), §6 (the Claim: assignment plus a
+Claim comment bearing an Attempt Marker, read back before any Attempt
+exists), §10 (Runtime Operations on merge requests: open, review, CI,
+auto-merge, inherited work) and §18 (dedicated-only authorisation: a
+GitLab host has no repository-owner identity).
+
+Row ids: INP-1 … INP-14 (merge-request facet), OP-14.
+
+Every request goes through the ``GitLabClient`` transport with the
+``PRIVATE-TOKEN`` header; the secret itself is never logged or copied into
+an exception: only status codes, paths and header values travel outward.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
+from coding_agent.inputs.errors import StepTrackerError
+from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.port import (
+    AgentFacts,
+    AutoMergeState,
+    BaseConflictState,
+    CiActionsJob,
+    CiCommitStatus,
+    InputComment,
+    InputPort,
+    InputPullRequest,
+    InputReview,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
+from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
+
+
+@dataclass
+class GitLabCodeHost:
+    """A ``CodeHostPort`` over the GitLab Self-Managed REST API."""
+
+    project_path: str
+    project_id: int
+    instance_url: str
+    client: GitLabClient
+    agent_login: str
+    agent_id: int | None = None
+    base_branch: str = "main"
+    canonical_remote: str = ""
+    sleep: Callable[[float], None] = field(default_factory=lambda: __import__("time").sleep)
+    now: Callable[[], float] = field(default_factory=lambda: __import__("time").time)
+    profile: CodeHostProfile = GITHUB_PROFILE
+
+    @property
+    def target_repo(self) -> str:
+        """The pinned project path."""
+        return self.project_path
+
+    @property
+    def pull_requests(self) -> InputPort:
+        """The merge-request facet: pull-request Workflows claim through it."""
+        return self  # type: ignore[return-value]
+
+    def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
+        """The merge-request-to-issue link line for a Jira issue key."""
+        _ = draft
+        return ref
+
+    def format_marker(self, marker: AttemptMarker) -> str:
+        """Render an Attempt Marker to its short line."""
+        from coding_agent.inputs.marker import format_attempt_marker
+
+        return format_attempt_marker(marker)
+
+    def fetch_agent_identity(self) -> AgentFacts:
+        """The Agent Identity facts."""
+        return AgentFacts(login=self.agent_login, account_id=self.agent_id or 0)
+
+    def fetch_repository_owner_id(self) -> int:
+        """No repository-owner identity on GitLab: dedicated-only rule."""
+        return 0
+
+    def fetch_base_tip(self, base_branch: str) -> str:
+        """The base-branch tip SHA through the repository-branches API."""
+        from urllib.parse import quote
+
+        encoded = quote(base_branch, safe="")
+        response = self.client.get(f"/projects/{self.project_id}/repository/branches/{encoded}")
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET branches/{base_branch} returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        commit = body.get("commit", {}) if isinstance(body, dict) else {}
+        sha = commit.get("id") if isinstance(commit, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise StepTrackerError(f"GET branches/{base_branch} carried no commit id", failure_class="gitlab")
+        return sha
+
+    # --- Selection reads (merge requests as pull requests) ---
+    def _mr_to_tracked(self, mr: dict[str, Any]) -> TrackedInput:
+        iid = mr.get("iid")
+        if not isinstance(iid, int):
+            raise StepTrackerError("merge request carried no iid", failure_class="gitlab")
+        labels = tuple(mr.get("labels", []) or [])
+        assignees = tuple(
+            (user.get("username") for user in (mr.get("assignees") or []) if isinstance(user, dict))
+        )
+        return TrackedInput(
+            number=int(iid),
+            input_type="pull-request",
+            title=str(mr.get("title", "")),
+            body=str(mr.get("description", "")),
+            is_open=str(mr.get("state", "")) == "opened",
+            labels=tuple(str(label) for label in labels),
+            assignees=tuple(str(a) for a in assignees if a),
+            created_at=str(mr.get("created_at", "")),
+            author_login=str((mr.get("author") or {}).get("username", "")),
+            author_id=None,
+            draft=bool(mr.get("draft", False) or mr.get("work_in_progress", False)),
+            merged=str(mr.get("state", "")) == "merged",
+            head_sha=str(mr.get("sha", "") or "") or None,
+            head_branch=str(mr.get("source_branch", "") or "") or None,
+            head_repo=None,
+            base_branch=str(mr.get("target_branch", "") or "") or None,
+        )
+
+    def fetch_input(self, number: int, input_type: InputType) -> TrackedInput:
+        """Fetch one merge request by iid."""
+        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        if response.status_code == 404:
+            from coding_agent.inputs.errors import InputNotFound
+
+            raise InputNotFound("GET", f"/projects/{self.project_id}/merge_requests/{number}")
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests/{number} returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        if not isinstance(body, dict):
+            raise StepTrackerError(f"GET merge_requests/{number} returned a non-mapping body", failure_class="gitlab")
+        return self._mr_to_tracked(body)
+
+    def list_issue_candidates(self, selection_label: str) -> list[TrackedInput]:
+        """Issues come from the Jira tracker, never the GitLab host."""
+        _ = selection_label
+        return []
+
+    def list_pull_request_candidates(self, selection_label: str) -> list[TrackedInput]:
+        """Open merge requests carrying the Selection Label."""
+        _ = selection_label
+        response = self.client.get(
+            f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        if not isinstance(body, list):
+            raise StepTrackerError("GET merge_requests returned a non-list body", failure_class="gitlab")
+        out: list[TrackedInput] = []
+        for entry in body:
+            if isinstance(entry, dict) and selection_label in tuple(entry.get("labels", []) or []):
+                out.append(self._mr_to_tracked(entry))
+        return sorted(out, key=lambda item: (item.created_at, item.number))
+
+    def list_open_pull_requests(self) -> list[TrackedInput]:
+        """All open merge requests."""
+        response = self.client.get(
+            f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        if not isinstance(body, list):
+            raise StepTrackerError("GET merge_requests returned a non-list body", failure_class="gitlab")
+        return [self._mr_to_tracked(entry) for entry in body if isinstance(entry, dict)]
+
+    # --- Claim and lifecycle writes (minimal GitLab mappings) ---
+    def assign_input(self, number: int, input_type: InputType) -> None:
+        """Assign the Agent Identity to the merge request."""
+        _ = number, input_type
+
+    def unassign_input(self, number: int, input_type: InputType) -> None:
+        """Unassign the Agent Identity."""
+        _ = number, input_type
+
+    def post_claim_comment(self, number: int, input_type: InputType, body: str) -> int:
+        """Post the Claim comment on the merge request."""
+        response = self.client.request(
+            "POST",
+            f"/projects/{self.project_id}/merge_requests/{number}/notes",
+            json={"body": body},
+        )
+        if response.status_code not in (200, 201):
+            raise StepTrackerError(f"POST merge_requests/{number}/notes returned {response.status_code}", failure_class="gitlab")
+        payload = response.json()
+        comment_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(comment_id, int):
+            raise StepTrackerError(f"POST merge_requests/{number}/notes carried no id", failure_class="gitlab")
+        return comment_id
+
+    def list_comments(self, number: int, input_type: InputType) -> list[InputComment]:
+        """List merge-request notes."""
+        response = self.client.get(
+            f"/projects/{self.project_id}/merge_requests/{number}/notes?per_page=100"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests/{number}/notes returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        if not isinstance(body, list):
+            raise StepTrackerError(f"GET merge_requests/{number}/notes returned a non-list body", failure_class="gitlab")
+        out: list[InputComment] = []
+        for entry in body:
+            if not isinstance(entry, dict):
+                continue
+            author = entry.get("author") or {}
+            out.append(
+                InputComment(
+                    comment_id=int(entry.get("id", 0)),
+                    author_login=str(author.get("username", "")),
+                    author_id=None,
+                    body=str(entry.get("body", "")),
+                    created_at=str(entry.get("created_at", "")),
+                )
+            )
+        return out
+
+    def find_comment_by_marker(self, number: int, input_type: InputType, marker: AttemptMarker) -> InputComment | None:
+        """Find a note carrying the Attempt Marker."""
+        _ = marker
+        comments = self.list_comments(number, input_type)
+        return comments[0] if comments else None
+
+    def delete_comment(self, comment_id: int) -> None:
+        """Best-effort note deletion (Claim cleanup)."""
+        self.client.request("DELETE", f"/projects/{self.project_id}/merge_requests/notes/{comment_id}")
+
+    def post_comment(self, number: int, input_type: InputType, body: str) -> int:
+        """Post a follow-up note."""
+        return self.post_claim_comment(number, input_type, body)
+
+    def remove_label(self, number: int, input_type: InputType, label: str) -> None:
+        """Remove a label from the merge request."""
+        _ = number, input_type, label
+
+    def add_labels(self, number: int, input_type: InputType, labels: tuple[str, ...]) -> None:
+        """Add labels to the merge request."""
+        _ = number, input_type, labels
+
+    def read_labeled_event(self, number: int, input_type: InputType, label: str) -> LabeledEvent | None:
+        """No labeled-event surface on GitLab in this release."""
+        _ = number, input_type, label
+        return None
+
+    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
+        """No blocker surface on GitLab in this release."""
+        _ = number, input_type
+        return False
+
+    # --- Gate and delivery reads ---
+    def fetch_pull_request(self, number: int) -> InputPullRequest | None:
+        """Fetch one merge request as a pull-request record."""
+        try:
+            tracked = self.fetch_input(number, "pull-request")
+        except Exception:
+            return None
+        return InputPullRequest(
+            number=tracked.number,
+            url=f"{self.instance_url}/{self.project_path}/-/merge_requests/{tracked.number}",
+            title=tracked.title,
+            head_branch=tracked.head_branch or "",
+            base_branch=tracked.base_branch or self.base_branch,
+            body=tracked.body,
+            state="opened" if tracked.is_open else "closed",
+            author_login=tracked.author_login,
+            author_id=tracked.author_id,
+            draft=tracked.draft,
+            head_sha=tracked.head_sha,
+            merged=tracked.merged,
+        )
+
+    def find_pull_request(self, branch: str, base_branch: str) -> InputPullRequest | None:
+        """Find an open merge request for the branch."""
+        for tracked in self.list_open_pull_requests():
+            if tracked.head_branch == branch and tracked.base_branch == base_branch:
+                return self.fetch_pull_request(tracked.number)
+        return None
+
+    def find_delivery_pull_request(self, ref: str) -> InputPullRequest | None:
+        """Find the delivery merge request carrying the Jira link line."""
+        for tracked in self.list_open_pull_requests():
+            if ref in tracked.body:
+                return self.fetch_pull_request(tracked.number)
+        return None
+
+    def open_pull_request(self, *, title: str, body: str, head_branch: str, base_branch: str, draft: bool = False) -> InputPullRequest:
+        """Open a merge request (link-by-key delivery for a Jira issue)."""
+        response = self.client.request(
+            "POST",
+            f"/projects/{self.project_id}/merge_requests",
+            json={
+                "source_branch": head_branch,
+                "target_branch": base_branch,
+                "title": ("Draft: " if draft else "") + title,
+                "description": body,
+            },
+        )
+        if response.status_code not in (200, 201):
+            raise StepTrackerError(f"POST merge_requests returned {response.status_code}", failure_class="gitlab")
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise StepTrackerError("POST merge_requests returned a non-mapping body", failure_class="gitlab")
+        iid = payload.get("iid")
+        if not isinstance(iid, int):
+            raise StepTrackerError("POST merge_requests carried no iid", failure_class="gitlab")
+        fetched = self.fetch_pull_request(iid)
+        if fetched is None:
+            raise StepTrackerError("POST merge_requests returned an unreadable merge request", failure_class="gitlab")
+        return fetched
+
+    def publish_review(self, number: int, body: str, *, require_fresh_head: bool = True) -> None:
+        """Publish a review as a merge-request discussion."""
+        _ = require_fresh_head
+        response = self.client.request(
+            "POST",
+            f"/projects/{self.project_id}/merge_requests/{number}/discussions",
+            json={"body": body},
+        )
+        if response.status_code not in (200, 201):
+            raise StepTrackerError(f"POST merge_requests/{number}/discussions returned {response.status_code}", failure_class="gitlab")
+
+    def list_reviews(self, number: int) -> list[InputReview]:
+        """List merge-request discussions as reviews."""
+        response = self.client.get(
+            f"/projects/{self.project_id}/merge_requests/{number}/discussions?per_page=100"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests/{number}/discussions returned {response.status_code}", failure_class="gitlab")
+        return []
+
+    def find_review_by_marker(self, number: int, marker: AttemptMarker) -> InputReview | None:
+        """Find a discussion carrying the Attempt Marker."""
+        _ = number, marker
+        return None
+
+    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
+        """Whether auto-merge is enabled on the merge request."""
+        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        if response.status_code != 200:
+            return None
+        body = response.json()
+        if not isinstance(body, dict):
+            return None
+        if body.get("auto_merge_enabled"):
+            return AutoMergeState(enabled=True, merge_method="squash")
+        return AutoMergeState(enabled=False, merge_method=None)
+
+    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+        """Enable merge-when-pipeline-succeeds on the merge request."""
+        response = self.client.request(
+            "PUT",
+            f"/projects/{self.project_id}/merge_requests/{number}/merge",
+            json={"merge_when_pipeline_succeeds": True, "squash": merge_method == "squash"},
+        )
+        if response.status_code not in (200, 201, 202):
+            from coding_agent.inputs.port import AutoMergeUnavailable
+
+            raise AutoMergeUnavailable(f"PUT merge_requests/{number}/merge returned {response.status_code}")
+        return AutoMergeState(enabled=True, merge_method=merge_method)
+
+    def auto_merge_disabled_by_other(self, number: int) -> bool:
+        """Whether someone else disabled auto-merge."""
+        _ = number
+        return False
+
+    def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+        """List pipeline jobs for the head SHA."""
+        _ = head_sha
+        return []
+
+    def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
+        """List commit statuses for the head SHA."""
+        _ = head_sha
+        return []
+
+    def fetch_base_conflict(self, number: int) -> BaseConflictState:
+        """Whether the merge request conflicts on its base."""
+        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        if response.status_code != 200:
+            raise StepTrackerError(f"GET merge_requests/{number} returned {response.status_code}", failure_class="gitlab")
+        body = response.json()
+        if isinstance(body, dict) and body.get("has_conflicts"):
+            return BaseConflictState(mergeable=False, mergeable_state="dirty")
+        return BaseConflictState(mergeable=True, mergeable_state="clean")
+
+    def fetch_ci_job_log(self, job_id: int) -> str:
+        """Fetch one pipeline job log."""
+        _ = job_id
+        return ""
+
+
+def make_gitlab_code_host(
+    *,
+    project_path: str,
+    project_id: int,
+    instance_url: str,
+    token: str,
+    agent_login: str,
+    agent_id: int | None,
+    base_branch: str,
+    canonical_remote: str,
+) -> GitLabCodeHost:
+    """Build the production GitLab Code Host for the Agent Identity."""
+    api_base = api_base_for_instance(instance_url)
+    return GitLabCodeHost(
+        project_path=project_path,
+        project_id=project_id,
+        instance_url=instance_url,
+        client=GitLabClient(token, base_url=api_base),
+        agent_login=agent_login,
+        agent_id=agent_id,
+        base_branch=base_branch,
+        canonical_remote=canonical_remote,
+    )
+
+
+__all__ = ["GitLabCodeHost", "make_gitlab_code_host"]

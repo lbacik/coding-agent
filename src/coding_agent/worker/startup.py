@@ -4,11 +4,13 @@ Contract: ``docs/contract/step-workflow-runtime-contract.md`` §4 (startup in
 order — validate the Workflow Configuration, take the exclusive volume lock,
 open the operator store, load the Toolchain Matrix, check the
 instance-supplied Project Profile (ADR 0030), verify the Skill Bundle,
-check the selected secrets' presence, run the non-mutating GitHub checks of
-§18, run the Provider Capability Assertion, open the Run Ledger, then settle
+check the selected secrets' presence, run the non-mutating provider checks
+of §18 (GitHub, or Jira Cloud plus GitLab Self-Managed on ``version: 5``),
+run the Provider Capability Assertion, open the Run Ledger, then settle
 and finalise every unfinished Attempt; a refusal at any step exits non-zero
-with no Attempt opened and no GitHub write; startup recovery refuses on a
-legacy Attempt). Only ``version: 4`` runs: a ``version: 3`` file is refused with a migration diagnostic and a ``version: 2`` file is refused
+with no Attempt opened and no provider write; startup recovery refuses on a
+legacy Attempt). ``version: 4`` and ``version: 5`` run: a ``version: 3`` file
+is refused with a migration diagnostic and a ``version: 2`` file is refused
 at step 1 with a migration diagnostic, and a ``version: 1`` file with the
 drain instruction (§16.4).
 
@@ -109,6 +111,7 @@ from coding_agent.workflow.configuration import load_workflow_configuration
 from coding_agent.workflow.effective import (
     build_effective_configuration,
     build_verified_bindings,
+    build_verified_jira_gitlab_bindings,
     effective_config_version,
     prompt_texts_from_run_inputs,
     skill_names_for_workflow,
@@ -732,6 +735,21 @@ class _StartupState:
     unknown_static: Any = None
     volume_lock: Any = None
     workspace_dir: Path = None  # type: ignore[assignment]
+    tracker_token: str = None  # type: ignore[assignment]
+    tracker_token_env: str = None  # type: ignore[assignment]
+    tracker_email: str = None  # type: ignore[assignment]
+    tracker_email_env: str = None  # type: ignore[assignment]
+    gitlab_token: str = None  # type: ignore[assignment]
+    gitlab_token_env: str = None  # type: ignore[assignment]
+    instance_url: str = None  # type: ignore[assignment]
+    gitlab_project_path: str = None  # type: ignore[assignment]
+    jira_site_url: str = None  # type: ignore[assignment]
+    jira_cloud_id: str = None  # type: ignore[assignment]
+    jira_project_key: str = None  # type: ignore[assignment]
+    jira_identity: Any = None
+    jira_project: Any = None
+    gitlab_identity: Any = None
+    gitlab_project: Any = None
 
 
 def _startup_phase_configuration(state: _StartupState, config: Path, workflow: str | None) -> None:
@@ -774,13 +792,20 @@ def _startup_phase_configuration(state: _StartupState, config: Path, workflow: s
         f"(shutdown_grace_seconds={state.cfg.worker.shutdown_grace_seconds})",
         file=sys.stderr,
     )
-    state.owner, state.separator, state.repo = state.cfg.target.repository.partition("/")
-    if not state.separator or not state.owner or not state.repo:
-        raise StartupRefused(
-            "configuration",
-            f"{config}: target.repository must be OWNER/REPO, "
-            f"got {state.cfg.target.repository!r}",
-        )
+    if state.cfg.version == 5 and state.cfg.target.code_host.kind == "gitlab":
+        state.gitlab_project_path = state.cfg.target.repository
+        # Filesystem sharding only: the verified Git remote (pinned at
+        # Claim time) is the write address, never a reconstruction.
+        safe_repo = state.gitlab_project_path.replace("/", "__")
+        state.owner, state.separator, state.repo = "gitlab", "/", safe_repo
+    else:
+        state.owner, state.separator, state.repo = state.cfg.target.repository.partition("/")
+        if not state.separator or not state.owner or not state.repo:
+            raise StartupRefused(
+                "configuration",
+                f"{config}: target.repository must be OWNER/REPO, "
+                f"got {state.cfg.target.repository!r}",
+            )
     _log_startup_phase_ok("configuration")
 
 
@@ -798,12 +823,25 @@ def _startup_phase_redaction_registry(state: _StartupState, config: Path) -> Non
     )
     state.model_decl = state.referenced_decls[0]
     try:
-        state.early_registry = SecretRegistry.from_environment(
-            credential_env_vars(
-                state.cfg.target.token_env,
-                *(decl.api_key_env for decl in state.referenced_decls),
+        if state.cfg.version == 5 and state.cfg.target.code_host.kind == "gitlab":
+            tracker = state.cfg.target.tracker
+            assert tracker is not None and tracker.token_env is not None
+            assert tracker.email_env is not None
+            state.early_registry = SecretRegistry.from_environment(
+                credential_env_vars(
+                    state.cfg.target.token_env,
+                    tracker.token_env,
+                    tracker.email_env,
+                    *(decl.api_key_env for decl in state.referenced_decls),
+                )
             )
-        )
+        else:
+            state.early_registry = SecretRegistry.from_environment(
+                credential_env_vars(
+                    state.cfg.target.token_env,
+                    *(decl.api_key_env for decl in state.referenced_decls),
+                )
+            )
     except Exception:
         state.early_registry = SecretRegistry({})
 
@@ -1054,11 +1092,36 @@ def _startup_phase_credentials(state: _StartupState, config: Path) -> None:
     )
     state.token_env = state.cfg.target.token_env
     state.api_key_env = state.model_decl.api_key_env
-    if not os.environ.get(state.token_env):
-        raise StartupRefused(
-            "credentials",
-            f"{config}: target.token-env: {state.token_env} is not set",
-        )
+    if state.cfg.version == 5 and state.cfg.target.code_host.kind == "gitlab":
+        tracker = state.cfg.target.tracker
+        assert tracker is not None
+        state.tracker_token_env = tracker.token_env
+        state.tracker_email_env = tracker.email_env
+        state.gitlab_token_env = state.cfg.target.token_env
+        assert state.tracker_token_env is not None
+        assert state.tracker_email_env is not None
+        assert state.gitlab_token_env is not None
+        if not os.environ.get(state.gitlab_token_env):
+            raise StartupRefused(
+                "credentials",
+                f"{config}: target.code-host.token-env: {state.gitlab_token_env} is not set",
+            )
+        if not os.environ.get(state.tracker_token_env):
+            raise StartupRefused(
+                "credentials",
+                f"{config}: target.tracker.token-env: {state.tracker_token_env} is not set",
+            )
+        if not os.environ.get(state.tracker_email_env):
+            raise StartupRefused(
+                "credentials",
+                f"{config}: target.tracker.email-env: {state.tracker_email_env} is not set",
+            )
+    else:
+        if not os.environ.get(state.token_env):
+            raise StartupRefused(
+                "credentials",
+                f"{config}: target.token-env: {state.token_env} is not set",
+            )
     # Every referenced pin's key must be present: a key used only by
     # another Workflow never blocks startup, but every pin the selected
     # Workflow references does (§4.1).
@@ -1073,11 +1136,17 @@ def _startup_phase_credentials(state: _StartupState, config: Path) -> None:
 
 
 def _startup_phase_github_checks(state: _StartupState, config: Path, ports: WorkerPorts) -> None:
-    """Run the non-mutating GitHub checks (step 4).
+    """Run the non-mutating provider checks (step 4).
 
-    One named phase of :func:`start`; raises :class:`StartupRefused`
-    to refuse startup exactly as the inline phase did.
+    GitHub on ``version: 4`` and the GitHub ``version: 5`` arrangement;
+    Jira Cloud plus GitLab Self-Managed on the ``version: 5`` Jira/GitLab
+    arrangement. One named phase of :func:`start`; raises
+    :class:`StartupRefused` to refuse startup exactly as the inline phase
+    did.
     """
+    if _is_jira_gitlab_arrangement(state):
+        _startup_phase_jira_gitlab_checks(state, config, ports)
+        return
     assert state.store is not None
     assert state.live is not None
     from coding_agent.operator.events import EVENT_STARTUP_CHECK
@@ -1182,6 +1251,298 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
     _log_startup_phase_ok("github-checks")
 
 
+def _is_jira_gitlab_arrangement(state: _StartupState) -> bool:
+    """Whether the validated configuration selects Jira plus GitLab (§2.11)."""
+    return state.cfg.version == 5 and state.cfg.target.code_host.kind == "gitlab"
+
+
+def _startup_phase_jira_gitlab_checks(
+    state: _StartupState, config: Path, ports: WorkerPorts
+) -> None:
+    """Run the non-mutating Jira Cloud and GitLab checks (§18).
+
+    Verifies one Jira Cloud project as the Issue Tracker and one GitLab
+    Self-Managed project as the Code Host through the normal ``version: 5``
+    Worker startup path. Reports the verified targets on success; a refusal
+    names the responsible role, provider, field or target, and the failure
+    category. No Attempt is opened and no provider write is performed.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    tracker_cfg = state.cfg.target.tracker
+    assert tracker_cfg is not None
+    assert tracker_cfg.site_url is not None
+    assert tracker_cfg.cloud_id is not None
+    assert tracker_cfg.project_key is not None
+    code_cfg = state.cfg.target.code_host
+
+    # --- Jira tracker checks (role: tracker, provider: jira) ---
+    _log_startup_phase_started("jira-checks")
+    state.live.set_startup_check("jira-checks")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="jira-checks",
+        registry=state.early_registry,
+        check="jira-checks",
+        result="started",
+    )
+    assert state.tracker_token_env is not None
+    assert state.tracker_email_env is not None
+    jira_token = os.environ.get(state.tracker_token_env)
+    if not jira_token:
+        raise StartupRefused(
+            "jira-checks",
+            f"{config}: target.tracker.token-env: {state.tracker_token_env} "
+            "is not set (role tracker, provider jira, category credential-failure)",
+        )
+    jira_email = os.environ.get(state.tracker_email_env)
+    if not jira_email:
+        raise StartupRefused(
+            "jira-checks",
+            f"{config}: target.tracker.email-env: {state.tracker_email_env} "
+            "is not set (role tracker, provider jira, category credential-failure)",
+        )
+    state.tracker_token = jira_token
+    state.tracker_email = jira_email
+    state.jira_site_url = tracker_cfg.site_url
+    state.jira_cloud_id = tracker_cfg.cloud_id
+    state.jira_project_key = tracker_cfg.project_key
+    try:
+        from coding_agent.jira.client import JiraClient
+        from coding_agent.jira.startup import (
+            StartupCheckFailed as JiraCheckFailed,
+        )
+        from coding_agent.jira.startup import (
+            run_jira_startup_checks,
+            scoped_base,
+        )
+
+        site_client = JiraClient(
+            jira_token, base_url=state.jira_site_url, email=jira_email
+        )
+        scoped_client = JiraClient(
+            jira_token, base_url=scoped_base(state.jira_cloud_id), email=jira_email
+        )
+        jira_result = run_jira_startup_checks(
+            site_client,
+            scoped_client,
+            site_url=state.jira_site_url,
+            cloud_id=state.jira_cloud_id,
+            project_key=state.jira_project_key,
+        )
+    except JiraCheckFailed as exc:
+        raise StartupRefused(
+            "jira-checks",
+            f"Jira startup check failed (role tracker, provider jira, "
+            f"target {state.jira_site_url} project {state.jira_project_key}): {exc}",
+        )
+    except requests.RequestException as exc:
+        raise StartupRefused(
+            "jira-checks",
+            f"Jira startup check failed (role tracker, provider jira, "
+            f"category infrastructure-failure): {exc}",
+        )
+    state.jira_identity = jira_result.identity
+    state.jira_project = jira_result.project
+    try:
+        from coding_agent.inputs.jira import make_issue_tracker
+
+        state.tracker = make_issue_tracker(
+            project=state.jira_project.key,
+            base_url=state.jira_site_url,
+            email=jira_email,
+            token=jira_token,
+            agent_login=jira_result.identity.display_name,
+            account_id=jira_result.identity.account_id,
+        )
+    except Exception as exc:
+        raise StartupRefused(
+            "jira-checks",
+            f"could not build the Jira tracker binding (role tracker, "
+            f"provider jira): {exc}",
+        )
+    _log_startup_phase_ok(
+        f"jira-checks (tracker jira project {state.jira_project.key} "
+        f"site {state.jira_site_url})"
+    )
+
+    # --- GitLab code-host checks (role: code_host, provider: gitlab) ---
+    _log_startup_phase_started("gitlab-checks")
+    state.live.set_startup_check("gitlab-checks")
+    _emit_startup_event(
+        state.store,
+        event_type=EVENT_STARTUP_CHECK,
+        text="gitlab-checks",
+        registry=state.early_registry,
+        check="gitlab-checks",
+        result="started",
+    )
+    assert state.gitlab_token_env is not None
+    gitlab_token = os.environ.get(state.gitlab_token_env)
+    if not gitlab_token:
+        raise StartupRefused(
+            "gitlab-checks",
+            f"{config}: target.code-host.token-env: {state.gitlab_token_env} "
+            "is not set (role code_host, provider gitlab, category credential-failure)",
+        )
+    state.gitlab_token = gitlab_token
+    state.token = gitlab_token
+    try:
+        from coding_agent.gitlab.startup import resolve_instance_url
+
+        state.instance_url = resolve_instance_url(code_cfg, os.environ)
+    except ValueError as exc:
+        raise StartupRefused(
+            "gitlab-checks",
+            f"{config}: {exc} (role code_host, provider gitlab, "
+            "field target.code-host.instance-url)",
+        )
+    try:
+        from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
+        from coding_agent.gitlab.startup import (
+            StartupCheckFailed as GitLabCheckFailed,
+        )
+        from coding_agent.gitlab.startup import run_gitlab_startup_checks
+
+        api_base = api_base_for_instance(state.instance_url)
+        gitlab_client = GitLabClient(gitlab_token, base_url=api_base)
+        gitlab_result = run_gitlab_startup_checks(
+            gitlab_client,
+            instance_url=state.instance_url,
+            project_path=state.gitlab_project_path,
+            base_branch=state.cfg.target.base_branch,
+        )
+    except GitLabCheckFailed as exc:
+        raise StartupRefused(
+            "gitlab-checks",
+            f"GitLab startup check failed (role code_host, provider gitlab, "
+            f"target {state.instance_url} "
+            f"project {state.gitlab_project_path}): {exc}",
+        )
+    except requests.RequestException as exc:
+        raise StartupRefused(
+            "gitlab-checks",
+            "GitLab startup check failed (role code_host, provider gitlab, "
+            f"category infrastructure-failure): {exc}",
+        )
+    state.gitlab_identity = gitlab_result.identity
+    state.gitlab_project = gitlab_result.project
+    # Role-specific authentication is verified above (each probe ran under
+    # its own credential); the verified HTTPS remote is pinned before any
+    # credential is attached to git.
+    state.canonical_remote = gitlab_result.project.http_url_to_repo
+    state.api_base_url = gitlab_result.api_base_url
+    try:
+        from coding_agent.inputs.gitlab_host import make_gitlab_code_host
+
+        state.code_host = make_gitlab_code_host(
+            project_path=gitlab_result.project.path_with_namespace,
+            project_id=gitlab_result.project.project_id,
+            instance_url=state.instance_url,
+            token=gitlab_token,
+            agent_login=gitlab_result.identity.username,
+            agent_id=gitlab_result.identity.account_id,
+            base_branch=state.cfg.target.base_branch,
+            canonical_remote=state.canonical_remote,
+        )
+    except Exception as exc:
+        raise StartupRefused(
+            "gitlab-checks",
+            "could not build the GitLab code-host binding "
+            f"(role code_host, provider gitlab): {exc}",
+        )
+    from coding_agent.inputs.authorisation import IdentityMode
+
+    state.identity_mode = IdentityMode("dedicated")
+    # The Git credential helper is scoped to the verified remote and
+    # supplies only the Code Host credential: the Jira credential never
+    # reaches git.
+    state.identity = gitlab_result.identity
+    try:
+        from coding_agent.runtime.ci_status import config_uses_ci_status
+
+        if config_uses_ci_status(state.cfg):
+            probe_response = gitlab_client.get(
+                f"/projects/{gitlab_result.project.project_id}/pipelines?per_page=1"
+            )
+            if probe_response.status_code == 401:
+                raise StartupRefused(
+                    "gitlab-checks",
+                    "GitLab CI permission probe failed (role code_host, "
+                    "provider gitlab, category permission-refusal)",
+                )
+            if probe_response.status_code == 403:
+                raise StartupRefused(
+                    "gitlab-checks",
+                    "GitLab CI permission probe failed (role code_host, "
+                    "provider gitlab, category permission-refusal)",
+                )
+    except StartupRefused:
+        raise
+    except Exception:
+        pass
+    _log_startup_phase_ok(
+        f"gitlab-checks (code_host gitlab project "
+        f"{gitlab_result.project.path_with_namespace} "
+        f"remote {state.canonical_remote})"
+    )
+
+
+def _read_gitlab_repository_profile(state: _StartupState) -> None:
+    """Read the Project Profile from the GitLab repository at the base tip."""
+    from coding_agent.profile.parser import parse_project_profile
+    from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
+
+    assert state.instance_url is not None
+    assert state.gitlab_token is not None
+    assert state.gitlab_project is not None
+    api_base = api_base_for_instance(state.instance_url)
+    client = GitLabClient(state.gitlab_token, base_url=api_base)
+    project_id = state.gitlab_project.project_id
+    tip_response = client.get(f"/projects/{project_id}/repository/branches/{state.cfg.target.base_branch}")
+    if tip_response.status_code != 200:
+        raise StartupRefused(
+            "project-profile",
+            f"cannot resolve the base tip of {state.gitlab_project_path} "
+            f"#{state.cfg.target.base_branch} to read {PROFILE_RELPATH} "
+            f"(role code_host, provider gitlab): GET returned {tip_response.status_code}",
+        )
+    try:
+        tip_body = tip_response.json()
+    except ValueError as exc:
+        raise StartupRefused(
+            "project-profile",
+            f"{state.gitlab_project_path} base tip returned no JSON body: {exc}",
+        )
+    commit = tip_body.get("commit", {}) if isinstance(tip_body, dict) else {}
+    tip = commit.get("id") if isinstance(commit, dict) else None
+    if not isinstance(tip, str) or not tip:
+        raise StartupRefused(
+            "project-profile",
+            f"cannot resolve the base tip of {state.gitlab_project_path}",
+        )
+    from urllib.parse import quote
+
+    encoded_path = quote(PROFILE_RELPATH, safe="")
+    file_response = client.get(
+        f"/projects/{project_id}/repository/files/{encoded_path}?ref={tip}"
+    )
+    if file_response.status_code == 404:
+        raise StartupRefused(
+            "project-profile",
+            f"{state.gitlab_project_path} has no {PROFILE_RELPATH} at revision {tip}",
+        )
+    if file_response.status_code != 200:
+        raise StartupRefused(
+            "project-profile",
+            f"cannot read {PROFILE_RELPATH} at revision {tip} "
+            f"on {state.gitlab_project_path}: GET returned {file_response.status_code}",
+        )
+
+
 def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerPorts) -> None:
     """Read the deferred Project Profile from the target repository.
 
@@ -1198,15 +1559,18 @@ def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerP
         # the searched path and the revision read; toolchain and
         # service fit stay in `check-readiness`.
         state.live.set_startup_check("project-profile")
-        read_target_repository_profile(
-            github=ports.github,
-            token=state.token,
-            code_host=state.code_host,
-            owner=state.owner,
-            repo=state.repo,
-            base_branch=state.cfg.target.base_branch,
-            base_url=state.api_base_url,
-        )
+        if _is_jira_gitlab_arrangement(state):
+            _read_gitlab_repository_profile(state)
+        else:
+            read_target_repository_profile(
+                github=ports.github,
+                token=state.token,
+                code_host=state.code_host,
+                owner=state.owner,
+                repo=state.repo,
+                base_branch=state.cfg.target.base_branch,
+                base_url=state.api_base_url,
+            )
         _log_startup_phase_ok("project-profile")
 
 
