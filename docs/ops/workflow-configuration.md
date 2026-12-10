@@ -1,6 +1,6 @@
 # Workflow Configuration: operator guide
 
-**Status: describes the running Worker (`version: 4`).** This is an operator
+**Status: describes the running Worker (`version: 4` and `version: 5`).** This is an operator
 guide to writing the Workflow Configuration YAML for step Workflows. It is
 never a second source of truth: behaviour is defined by [the step-workflow
 runtime contract](../contract/step-workflow-runtime-contract.md) alone, and
@@ -8,9 +8,12 @@ this guide restates only what an operator needs to write a valid file,
 linking the contract section wherever a rule is summarised. Where this guide
 and the contract disagree, the contract wins.
 
-**Upgrading.** This release runs only `version: 4` step-workflow files; a
+**Upgrading.** This release runs `version: 4` and `version: 5` step-workflow files, which resolve into the same Worker runtime (contract
+[§2](../contract/step-workflow-runtime-contract.md#2-workflow-configuration)); a
 `version: 3` file is refused with a migration diagnostic and there is no
-converter (`version: 2` keeps its own refusal). Upgrading is a coordinated operator sequence — drain with the
+converter (`version: 2` keeps its own refusal). Moving a deployment between `version: 4` and `version: 5` is a new declaration, not an upgrade: with the state volume held, an open Attempt, an unconfirmed Claim or unfinished lifecycle work pinned from the other version refuses startup before any provider write — drain or recover with the recorded version's YAML on the same Worker release first (contract
+[§16.4](../contract/step-workflow-runtime-contract.md#164-incompatible-records-drain-upgrade-and-rollback)).
+Upgrading is a coordinated operator sequence — drain with the
 compatible release, back up while stopped, upgrade and re-prepare — described
 in [Upgrading: drain, backup and rollback](#upgrading-drain-backup-and-rollback).
 The archived `version: 2` and `version: 3` shapes are historical and unsupported.
@@ -58,7 +61,7 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
 
 ## File-level fields
 
-- `version` must be `4`.
+- `version` must be `4` or `5`. `version: 4` keeps the flat GitHub `target` below; `version: 5` splits it into `target.code-host` plus an omitted or explicit GitHub `tracker`, with `base-branch` and `profile` staying at `target` level (see [The tracker and the Code Host](#the-tracker-and-the-code-host)).
 - `skills` is the optional configuration-wide Skill Bundle membership: a list
   of `{source, include, ref?}` entries. A missing field and `skills: []` both
   mean an empty bundle. Every `skill:` an agent step names must be declared in
@@ -337,32 +340,38 @@ There is no lifecycle-label setting at file level: the labels applied at the
 end of an Attempt are declared per Workflow in
 [`outcomes`](#terminal-outcomes-and-end-labels).
 
-### The tracker and the Code Host (decided, not yet in force)
+### The tracker and the Code Host
 
 The runtime distinguishes the **Issue Tracker** (holds inputs, selection
 labels, comments) from the **Code Host** (holds the repository, branches,
 diffs, pull-request refs), each reached only through its port (contract
-[§2.11](../contract/step-workflow-runtime-contract.md#211-the-tracker-and-the-code-host-decided-pending-the-version-5-migration),
+[§2.11](../contract/step-workflow-runtime-contract.md#211-the-tracker-and-the-code-host),
 [ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)).
-Today both are GitHub and the file above is the whole shape. The decided
-`version: 5` shape splits `target` accordingly:
+Both are GitHub in this release, and both file versions below describe the
+same Worker runtime. `version: 4` keeps the flat `target` from the file
+above. `version: 5` splits `target` accordingly:
 
 ```yaml
 version: 5
 target:
-  code_host: {kind: github, repository: OWNER/REPO, token-env: GITHUB_TOKEN}
-  tracker: {kind: jira, project: PROJ, token-env: JIRA_TOKEN}  # omitted = Code Host
+  code-host: {kind: github, repository: OWNER/REPO, token-env: GITHUB_TOKEN}
   base-branch: main
 ```
 
-An omitted `tracker` keeps today's meaning: issues come from the Code Host.
-A `jira` tracker pins exactly one project per configuration (the adapter
-maps `PROJ-N` to integer `N`, so Attempt ids stay `<workflow>#<N>/<n>`);
-work in another project is another Worker. Tracker and host credentials are
-separate secrets with separate startup checks, both registered in the single
-redaction registry. Until the `version: 5` migration lands as a build
-slice, this shape is decided but not accepted: `version: 4` files keep
-validating exactly as above. The word "Forge" is not used for this split:
+All `code-host` keys are kebab-case, as on `version: 4`: `kind`,
+`repository`, `token-env`, with the same optional `api-url` / `api-url-env`
+pair (mutually exclusive; both absent means the public API). An omitted
+`tracker` means issues come from the Code Host: the GitHub arrangement, and
+the default. An explicit `tracker: {kind: github}` means the same — it
+carries only `kind` and shares the Code Host repository, credential and
+Agent Identity, so no second secret is required and both roles pass the same
+startup checks. `base-branch` and `profile` stay at `target` level: they
+describe the code side. A `version: 5` file with a flat `target` is refused
+naming the `target` path, and a non-`github` tracker (for example `jira`)
+is refused naming the tracker: the Jira tracker keeps the seam above and
+stays future work — one pinned `project` per configuration, link-by-key
+delivery meanwhile — so work in another tracker is another Worker. The
+word "Forge" is not used for this split:
 Agent Forge names the external image builder
 ([below](#external-builders-the-agent-forge-sequence)).
 
@@ -1315,8 +1324,10 @@ Secrets appear only as environment-variable **names** (`token-env`,
 Validation prints names, never values. The model key is redacted from the
 transcript and stripped from every Validation Contract command, and the
 `shell` group is credential-free. Where the configuration names separate
-tracker and code-host credentials (the decided `version: 5` shape), both
-are required at startup and both are registered in the single redaction
+tracker and code-host credentials (a future second-vendor tracker; the
+implemented GitHub `version: 5` arrangement shares the one Code Host
+credential across both roles), each named credential
+is required at startup and all are registered in the single redaction
 registry — one choke point, however many secrets.
 
 `agent config validate --config <file> --workflow <id>` checks the whole file
@@ -1370,8 +1381,11 @@ are prefixed (`s_<step>`, `end_<category>`) so any valid step id — including
 ## Editor setup (JSON Schema)
 
 `agent config schema` prints a JSON Schema (draft 2020-12) for the
-`version: 4` file to stdout; the committed copy is
-[`schemas/workflow-v4.schema.json`](../../schemas/workflow-v4.schema.json).
+`version: 4` file to stdout (`--version 5` prints the `version: 5` schema
+instead); the committed copies are
+[`schemas/workflow-v4.schema.json`](../../schemas/workflow-v4.schema.json)
+and
+[`schemas/workflow-v5.schema.json`](../../schemas/workflow-v5.schema.json).
 It is generated from the validator's own vocabulary, so the two cannot drift
 apart. Point an editor running
 [yaml-language-server](https://github.com/redhat-developer/yaml-language-server)
@@ -1459,7 +1473,7 @@ was withdrawn meanwhile (contract
 
 ## Upgrading: drain, backup and rollback
 
-This release runs only `version: 4` files and refuses to recover records it
+This release runs `version: 4` and `version: 5` files and refuses to recover records it
 did not write, so upgrading is a coordinated operator sequence, not a
 restart. A `version: 3` file is refused with exit 1 and a migration
 diagnostic before installation, live calls, Claim or GitHub writes; the
@@ -1479,13 +1493,26 @@ release record with exact versions, source commits and evidence is
    alone does not prove finalisation is complete. Confirm the state is
    quiescent: no unfinished or unconfirmed Claim and no unsettled lifecycle
    work. Closed history stays listable, viewable and exportable throughout.
+   The same drain rule holds when moving a deployment between `version: 4`
+   and `version: 5` on one release: with the state volume held, a switch
+   with an open Attempt, an unconfirmed Claim or unfinished lifecycle work
+   pinned from the other version refuses startup before any provider write
+   — recover with the recorded version's YAML first, then switch the file
+   (contract [§16.4](../contract/step-workflow-runtime-contract.md#164-incompatible-records-drain-upgrade-and-rollback)).
+   Recovery of a `version: 5` Attempt reuses the archived Effective
+   Configuration and exact Effect Intent after Workflow or prompt edits; a
+   rotated credential proving the same GitHub binding recovers, while a
+   changed binding refuses before recovery lookups naming the Attempt, the
+   role and the field.
 3. **Back up while stopped.** Stop the Worker, then take a coordinated
    backup of the persistent state (the state volume: Run Ledger, mirror,
    workspaces, evidence) and the operator inputs (the Workflow
    Configuration, its prompt files, `skill-policy.json` and the prepared
    bundle records) together. A state backup without its inputs — or inputs
    without their state — is not a restore point.
-4. **Upgrade and re-prepare.** Change the YAML version to `4`: declare
+4. **Upgrade and re-prepare.** Change the YAML version to `4` (or `5`,
+   splitting `target` into `code-host` plus an optional GitHub `tracker`
+   as above): declare
    `context-window-tokens`, `context-threshold-tokens` and
    `output-cap-tokens` on every pin (direct pins newly — the old file
    has none) and rename `tokens` to `effective-tokens` in every
@@ -1575,8 +1602,8 @@ is:
    `/opt/coding-agent/generate-toolchain-matrix.py` from an explicit
    runtime selection (`--runtime <name>`, repeatable — e.g. `--runtime
    python` for a Python-only deployment, whose Matrix then contains only
-   Python), and bake one complete `version: 4` instruction package — the
-   Workflow Configuration, its prompt files and the reviewed
+   Python), and bake one complete instruction package — the
+   Workflow Configuration (`version: 4` or `5`), its prompt files and the reviewed
    `skill-policy.json`. Building `FROM` the reference deployment image is
    unsupported for production: it is a test fixture carrying the test
    toolchain set, not a production base.
@@ -1623,7 +1650,11 @@ context threshold and output cap. The Attempt records this identity in full
 as record `version: 4` (its own numbering, separate from the YAML
 `version`): the identity core has the sections
 `workflow`, `file`, `prompts`, `skill_bundle`, `activations` and
-`pinned_model`, and one SHA-256 digest covers the canonical core.
+`pinned_model`, and one SHA-256 digest covers the canonical core. On a
+`version: 5` file the record additionally carries `config_version: 5` with
+both verified tracker and Code Host bindings (contract
+[§2.10](../contract/step-workflow-runtime-contract.md#210-effective-configuration-and-pinning));
+`version: 4` records carry `config_version: 4` and no bindings.
 
 Excluded from the identity: relocation, image retags, producer versions,
 verification mode, unused reviews, unrelated store artifacts, absolute

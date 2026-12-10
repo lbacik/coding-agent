@@ -47,6 +47,7 @@ from coding_agent.workflow.checks.models import (
 )
 from coding_agent.workflow.checks.refs import (
     validate_target,
+    validate_target_v5,
 )
 from coding_agent.workflow.checks.thresholds import (
     check_step_thresholds,
@@ -60,6 +61,8 @@ from coding_agent.workflow.parser import (
 )
 from coding_agent.workflow.schema import (
     SkillBundleRequirement,
+    TargetRepository,
+    TargetV5,
     Workflow,
     WorkflowConfiguration,
     normalize_skill_source,
@@ -98,6 +101,8 @@ def check_graph_compilation(
 
 ROOT_FIELDS_V4 = frozenset({"version", "target", "models", "worker", "workflows", "skills"})
 ROOT_REQUIRED_V4 = frozenset({"version", "target", "models", "workflows"})
+ROOT_FIELDS_V5 = frozenset({"version", "target", "models", "worker", "workflows", "skills"})
+ROOT_REQUIRED_V5 = frozenset({"version", "target", "models", "workflows"})
 SKILLS_FIELDS = section_keys(SkillBundleRequirement)
 """Allowed `skills` entry keys, derived from its field descriptors."""
 SKILLS_REQUIRED = section_required(SkillBundleRequirement)
@@ -206,15 +211,22 @@ def validate_configuration_text(
     if not isinstance(data, dict):
         problems.add("(root)", "must be a YAML mapping at the top level")
         return None, problems.items
-    check_keys(problems, "", data, ROOT_FIELDS_V4, ROOT_REQUIRED_V4)
     version = data.get("version")
-    if type(version) is not int or version != 4:
-        problems.add("version", f"unsupported version {version!r}: must be 4")
+    if type(version) is not int or version not in (4, 5):
+        problems.add("version", f"unsupported version {version!r}: must be 4 or 5")
         return None, problems.items
+    if version == 5:
+        check_keys(problems, "", data, ROOT_FIELDS_V5, ROOT_REQUIRED_V5)
+    else:
+        check_keys(problems, "", data, ROOT_FIELDS_V4, ROOT_REQUIRED_V4)
 
     base = source.parent.resolve()
     skills, declared_names = validate_skills(problems, data)
-    target = validate_target(problems, data, base)
+    target: TargetRepository | TargetV5 | None
+    if version == 5:
+        target = validate_target_v5(problems, data, base)
+    else:
+        target = validate_target(problems, data, base)
     models = validate_models(problems, data)
     worker = validate_worker(problems, data)
 
@@ -401,7 +413,7 @@ def validate_configuration_text(
     if workflows_mapping is None or skills is None:
         return None, problems.items
     config = WorkflowConfiguration(
-        version=4,
+        version=version,
         target=target,
         models=models,
         worker=worker,

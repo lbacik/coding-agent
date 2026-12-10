@@ -12,8 +12,11 @@ from coding_agent.workflow._fields import (
     section_required,
 )
 from coding_agent.workflow.checks.core import (
+    CODE_HOST_FIELDS,
     ID_RE,
     TARGET_FIELDS,
+    TARGET_V5_FIELDS,
+    TRACKER_FIELDS,
     Problems,
     check_env_name,
     check_id,
@@ -34,12 +37,16 @@ from coding_agent.workflow.schema import (
     ROUND_HANDOFF_KINDS,
     SOFT_CONTEXT_RESULT,
     TARGET_KINDS,
+    TRACKER_KINDS,
     EnumType,
     FieldType,
     ListType,
     RoundHandoffAnnotation,
     RouteTarget,
+    TargetCodeHost,
     TargetRepository,
+    TargetTracker,
+    TargetV5,
 )
 
 # --- References ----------------------------------------------------------------
@@ -419,5 +426,157 @@ def validate_target(
         token_env=token_env,
         api_url=api_url,
         api_url_env=api_url_env,
+        profile=profile,
+    )
+
+
+def validate_target_v5(
+    problems: Problems, data: Mapping[str, Any], base: Path
+) -> TargetV5 | None:
+    """Validate the ``version: 5`` target block (ADR 0038).
+
+    ``target.code-host`` carries the GitHub repository, credential and
+    optional API base; ``target.tracker`` is omitted or exactly
+    ``{kind: github}`` using the Code Host repository and token reference;
+    ``target.base-branch`` and optional ``target.profile`` stay at target
+    level. Both roles share one repository, credential and Agent Identity.
+    """
+    from coding_agent.inputs.github import canonical_github_api_url
+
+    raw = data.get("target")
+    mapping = check_keys(
+        problems, "target", raw, TARGET_V5_FIELDS, section_required(TargetV5)
+    )
+    if mapping is None:
+        return None
+    # `code-host` is required.
+    code_raw = mapping.get("code-host")
+    code_mapping = check_keys(
+        problems,
+        "target.code-host",
+        code_raw,
+        CODE_HOST_FIELDS,
+        section_required(TargetCodeHost),
+    )
+    if code_mapping is None:
+        return None
+    code_descs = described_map(TargetCodeHost)
+    code_kind = nonempty_str_at(
+        code_mapping.get("kind"),
+        "target.code-host.kind",
+        problems,
+        "'target.code-host.kind'",
+    )
+    code_repository = check_leaf(
+        problems, code_mapping, "target.code-host", code_descs["repository"]
+    )
+    code_token_env = check_leaf(
+        problems, code_mapping, "target.code-host", code_descs["token-env"]
+    )
+    if code_kind is not None and code_kind not in TARGET_KINDS:
+        problems.add(
+            "target.code-host.kind",
+            f"unsupported target kind {code_kind!r}: must be 'github'",
+        )
+    code_token_env = check_env_name(
+        problems, "target.code-host.token-env", code_token_env
+    )
+    has_api_url = "api-url" in code_mapping
+    has_api_url_env = "api-url-env" in code_mapping
+    code_api_url: str | None = None
+    code_api_url_env: str | None = None
+    api_ok = True
+    if has_api_url and has_api_url_env:
+        problems.add(
+            "target.code-host",
+            "only one of 'api-url' or 'api-url-env' may be set",
+        )
+        api_ok = False
+    elif has_api_url:
+        raw_url = code_mapping.get("api-url")
+        if not isinstance(raw_url, str) or not raw_url:
+            problems.add(
+                "target.code-host.api-url",
+                "'target.code-host.api-url' must be a non-empty string",
+            )
+            api_ok = False
+        else:
+            try:
+                code_api_url = canonical_github_api_url(raw_url)
+            except ValueError as exc:
+                problems.add("target.code-host.api-url", str(exc))
+                api_ok = False
+    elif has_api_url_env:
+        raw_env = check_leaf(
+            problems, code_mapping, "target.code-host", code_descs["api-url-env"]
+        )
+        code_api_url_env = check_env_name(
+            problems, "target.code-host.api-url-env", raw_env
+        )
+        if code_api_url_env is None:
+            api_ok = False
+    # `tracker` is optional: omitted means issues come from the Code Host.
+    tracker: TargetTracker | None = None
+    if "tracker" in mapping:
+        tracker_raw = mapping.get("tracker")
+        tracker_mapping = check_keys(
+            problems,
+            "target.tracker",
+            tracker_raw,
+            TRACKER_FIELDS,
+            section_required(TargetTracker),
+        )
+        if tracker_mapping is None:
+            return None
+        tracker_kind = nonempty_str_at(
+            tracker_mapping.get("kind"),
+            "target.tracker.kind",
+            problems,
+            "'target.tracker.kind'",
+        )
+        if tracker_kind is not None and tracker_kind not in TRACKER_KINDS:
+            problems.add(
+                "target.tracker.kind",
+                f"unsupported tracker kind {tracker_kind!r}: must be 'github'",
+            )
+            return None
+        if tracker_kind is None:
+            return None
+        tracker = TargetTracker(kind=tracker_kind)
+    # `base-branch` and optional `profile` stay at target level.
+    v5_descs = described_map(TargetV5)
+    base_branch = check_leaf(problems, mapping, "target", v5_descs["base-branch"])
+    profile: str | None = None
+    profile_ok = True
+    if "profile" in mapping:
+        profile = check_leaf(problems, mapping, "target", v5_descs["profile"])
+        if profile is None:
+            profile_ok = False
+        else:
+            try:
+                read_instance_profile_text(base, profile)
+            except InstanceProfileError as exc:
+                problems.add("target.profile", str(exc))
+                profile_ok = False
+    if (
+        code_kind is None
+        or code_repository is None
+        or code_token_env is None
+        or base_branch is None
+        or not profile_ok
+        or not api_ok
+    ):
+        return None
+    code_host = TargetCodeHost(
+        kind=code_kind,
+        repository=code_repository,
+        token_env=code_token_env,
+        api_url=code_api_url,
+        api_url_env=code_api_url_env,
+    )
+    return TargetV5(
+        code_host=code_host,
+        tracker=tracker,
+        base_branch=base_branch,
         profile=profile,
     )

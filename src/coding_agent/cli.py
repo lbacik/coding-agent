@@ -62,7 +62,10 @@ from coding_agent.worker.supervisor import (
     run_worker,
 )
 from coding_agent.workflow.configuration import load_workflow_configuration
-from coding_agent.workflow.jsonschema import dump_workflow_json_schema
+from coding_agent.workflow.jsonschema import (
+    dump_workflow_json_schema,
+    dump_workflow_v5_json_schema,
+)
 
 
 def split_repo(value: str) -> tuple[str, str]:
@@ -408,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     config_subparsers = config.add_subparsers(dest="config_command", required=True)
     config_validate = config_subparsers.add_parser(
         "validate",
-        help="Validate a version: 4 Workflow Configuration "
+        help="Validate a version: 4 or 5 Workflow Configuration "
         "file offline (CFG-38, SKV3-01). Every refusal exits non-zero "
         "naming the YAML path.",
     )
@@ -427,11 +430,18 @@ def build_parser() -> argparse.ArgumentParser:
         "and the whole `skills` declaration always counts (SKV3-05). "
         "An unknown id lists the available ids.",
     )
-    config_subparsers.add_parser(
+    config_schema = config_subparsers.add_parser(
         "schema",
-        help="Print the draft 2020-12 JSON Schema for a version: 4 Workflow "
+        help="Print the draft 2020-12 JSON Schema for a Workflow "
         "Configuration file to stdout. Offline; an editor aid only, never a "
         "second validator.",
+    )
+    config_schema.add_argument(
+        "--version",
+        type=int,
+        choices=(4, 5),
+        default=4,
+        help="Print the schema for this Workflow Configuration version.",
     )
     config_graph = config_subparsers.add_parser(
         "graph",
@@ -965,14 +975,17 @@ def run_step_config_validate_v3_command(config: Path, workflow: str | None = Non
     return run_config_validate_command(config, workflow)
 
 
-def run_config_schema_command() -> int:
+def run_config_schema_command(*, version: int = 4) -> int:
     """Print the draft 2020-12 JSON Schema for a ``version: 4`` file.
 
     Offline and deterministic: the schema is built from the validator's own
     vocabulary, pretty-printed with stable key order. It is an editor aid
     only; contract §3 stays the authority.
     """
-    print(dump_workflow_json_schema(), end="")
+    if version == 5:
+        print(dump_workflow_v5_json_schema(), end="")
+    else:
+        print(dump_workflow_json_schema(), end="")
     return 0
 
 
@@ -1265,7 +1278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_command == "validate":
             return run_config_validate_command(args.config, args.workflow)
         if args.config_command == "schema":
-            return run_config_schema_command()
+            return run_config_schema_command(version=args.version)
         if args.config_command == "graph":
             return run_config_graph_command(
                 args.config,

@@ -93,6 +93,23 @@ TOP_LEVEL_KEYS: tuple[str, ...] = (
 )
 """Every top-level key a full Effective Configuration record carries."""
 
+BINDING_ROLES: tuple[str, ...] = ("tracker", "code_host")
+"""The two verified GitHub bindings a ``version: 5`` record pins (ADR 0038)."""
+
+BINDING_FIELDS: tuple[str, ...] = (
+    "provider",
+    "endpoint",
+    "repository",
+    "repository_id",
+    "owner_id",
+    "account_id",
+    "account_login",
+    "base_branch",
+    "token_env",
+    "write_address",
+)
+"""Every field one verified binding carries in the digested identity core."""
+
 
 class PinnedConfigurationRefused(Exception):
     """An unfinished Attempt's pinned record cannot be recovered from (§16).
@@ -637,6 +654,7 @@ def build_effective_configuration(
     prices: TokenPrices,
     advisor_pins: Mapping[str, PinnedModel] | None = None,
     advisor_prices: Mapping[str, TokenPrices] | None = None,
+    bindings: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """The full Effective Configuration record the Claim pins (§2.10, CFG-41).
 
@@ -739,6 +757,8 @@ def build_effective_configuration(
         gateway_url_source=gateway_url_source,
         project_profile=project_profile,
         advisor_pins=advisor_records or None,
+        bindings=dict(bindings) if bindings is not None else None,
+        config_version=config.version,
     )
 
 
@@ -757,6 +777,8 @@ def _effective_configuration_record(
     gateway_url_source: str | None = None,
     project_profile: dict[str, object] | None = None,
     advisor_pins: Mapping[str, dict[str, object]] | None = None,
+    bindings: Mapping[str, Mapping[str, object]] | None = None,
+    config_version: int | None = None,
 ) -> dict[str, object]:
     """The record itself, from already-derived identity inputs (CFG-41).
 
@@ -811,7 +833,96 @@ def _effective_configuration_record(
         record["advisor_pins"] = {
             pin_id: dict(section) for pin_id, section in sorted(advisor_pins.items())
         }
+    if bindings is not None:
+        record["bindings"] = {
+            role: dict(section) for role, section in sorted(bindings.items())
+        }
+    if config_version is not None:
+        record["config_version"] = config_version
     return record
+
+
+def build_verified_bindings(
+    *,
+    provider: str,
+    endpoint: str,
+    repository: str,
+    repository_id: int | None,
+    owner_id: int | None,
+    account_id: int,
+    account_login: str,
+    base_branch: str,
+    token_env: str,
+    tracker_write_address: str,
+    code_host_write_address: str,
+) -> dict[str, dict[str, object]]:
+    """Build the two verified GitHub bindings for a ``version: 5`` record.
+
+    Both roles share one repository, credential and Agent Identity (ADR
+    0038); only the write addresses differ (tracker issues API vs Code Host
+    credential-free remote). ``repository_id``/``owner_id`` are ``None``
+    where the startup probe carried no numeric id; the record still pins the
+    remaining identity and recovery compares what is pinned.
+    """
+    shared: dict[str, object] = {
+        "provider": provider,
+        "endpoint": endpoint,
+        "repository": repository,
+        "repository_id": repository_id,
+        "owner_id": owner_id,
+        "account_id": account_id,
+        "account_login": account_login,
+        "base_branch": base_branch,
+        "token_env": token_env,
+    }
+    tracker = dict(shared)
+    tracker["write_address"] = tracker_write_address
+    code_host = dict(shared)
+    code_host["write_address"] = code_host_write_address
+    return {"tracker": tracker, "code_host": code_host}
+
+
+def effective_config_version(record: Mapping[str, Any]) -> int:
+    """The Workflow Configuration version the record was pinned from.
+
+    ``4`` where the record carries no ``config_version`` (every record
+    pinned before the ``version: 5`` slice); otherwise the pinned integer.
+    """
+    version = record.get("config_version")
+    if type(version) is int and version in (4, 5):
+        return version
+    return 4
+
+
+def effective_bindings(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The pinned verified bindings, or ``None`` where the record pins none."""
+    bindings = record.get("bindings")
+    return bindings if isinstance(bindings, Mapping) else None
+
+
+def find_binding_mismatch(
+    archived: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> tuple[str, str, object, object] | None:
+    """The first binding difference, or ``None`` where bindings agree.
+
+    Compares role by role (``tracker``, ``code_host``), field by field in
+    :data:`BINDING_FIELDS` order. A rotated credential proving the same
+    binding agrees (the secret value is never pinned); a changed binding
+    returns ``(role, field, archived_value, current_value)`` for the refusal
+    naming the Attempt, role and field.
+    """
+    for role in BINDING_ROLES:
+        old_role = archived.get(role)
+        new_role = current.get(role)
+        if not isinstance(old_role, Mapping) or not isinstance(new_role, Mapping):
+            return (role, "binding", old_role, new_role)
+        for field in BINDING_FIELDS:
+            old_value = old_role.get(field)
+            new_value = new_role.get(field)
+            if old_value != new_value:
+                return (role, field, old_value, new_value)
+    return None
 
 
 def _is_valid_thresholds_section(value: object) -> bool:
@@ -1130,6 +1241,55 @@ def _is_valid_project_profile_section(value: object) -> bool:
     return _is_non_negative_int(value.get("size_bytes"))
 
 
+def _is_valid_binding_entry(value: object) -> bool:
+    """Whether one verified binding keeps its ``version: 5`` shape."""
+    if not isinstance(value, Mapping):
+        return False
+    if value.get("provider") != "github":
+        return False
+    if not _is_non_empty_string(value.get("endpoint")):
+        return False
+    if not _is_non_empty_string(value.get("repository")):
+        return False
+    repo_id = value.get("repository_id")
+    if repo_id is not None and not _is_non_negative_int(repo_id):
+        return False
+    owner_id = value.get("owner_id")
+    if owner_id is not None and not _is_non_negative_int(owner_id):
+        return False
+    if not _is_non_negative_int(value.get("account_id")):
+        return False
+    if not _is_non_empty_string(value.get("account_login")):
+        return False
+    if not _is_non_empty_string(value.get("base_branch")):
+        return False
+    if not _is_non_empty_string(value.get("token_env")):
+        return False
+    if not _is_non_empty_string(value.get("write_address")):
+        return False
+    return set(value.keys()) == set(BINDING_FIELDS)
+
+
+def _is_valid_bindings_section(value: object) -> bool:
+    """Whether the optional ``bindings`` section keeps its ``version: 5`` shape."""
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    if set(value.keys()) != set(BINDING_ROLES):
+        return False
+    return _is_valid_binding_entry(value.get("tracker")) and _is_valid_binding_entry(
+        value.get("code_host")
+    )
+
+
+def _is_valid_config_version(value: object) -> bool:
+    """Whether the optional ``config_version`` keeps its shape."""
+    if value is None:
+        return True
+    return type(value) is int and value in (4, 5)
+
+
 def is_full_effective_configuration(record: object) -> bool:
     """Whether ``record`` has the full CFG-41 shape (CFG-42).
 
@@ -1149,7 +1309,9 @@ def is_full_effective_configuration(record: object) -> bool:
 
     Structural checks run from ``_EFFECTIVE_REQUIRED_CHECKS`` and
     ``_EFFECTIVE_OPTIONAL_CHECKS``; only ``activations_cover_members``
-    spans several fields and keeps its name.
+    spans several fields and keeps its name. ``version: 5`` Workflow
+    Configurations pin ``config_version: 5`` plus both verified bindings;
+    ``version: 4`` records pin neither.
     """
     if not isinstance(record, Mapping):
         return False
@@ -1165,7 +1327,17 @@ def is_full_effective_configuration(record: object) -> bool:
     for key, check in _EFFECTIVE_OPTIONAL_CHECKS:
         if not check(typed.get(key)):
             return False
-    return _activations_cover_members(typed)
+    if not _activations_cover_members(typed):
+        return False
+    config_version = typed.get("config_version")
+    bindings = typed.get("bindings")
+    if config_version is None:
+        return bindings is None
+    if config_version == 5:
+        return isinstance(bindings, Mapping)
+    if config_version == 4:
+        return bindings is None
+    return False
 
 
 def _is_valid_pin_section(value: object) -> bool:
@@ -1226,6 +1398,8 @@ _EFFECTIVE_REQUIRED_CHECKS: tuple[tuple[str, Callable[[object], bool]], ...] = (
 _EFFECTIVE_OPTIONAL_CHECKS: tuple[tuple[str, Callable[[object], bool]], ...] = (
     ("advisor_pins", _is_valid_advisor_pins_section),
     ("project_profile", _is_valid_project_profile_section),
+    ("bindings", _is_valid_bindings_section),
+    ("config_version", _is_valid_config_version),
 )
 """One declarative row per optional Effective Configuration section."""
 

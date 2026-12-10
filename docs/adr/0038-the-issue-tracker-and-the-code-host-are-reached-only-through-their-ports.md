@@ -4,6 +4,15 @@ status: accepted
 
 # The Issue Tracker and the Code Host are reached only through their ports
 
+> Implementation note (issue [#829](https://github.com/lbacik/coding-agent/issues/829)):
+> the GitHub `version: 5` arrangement is implemented — a Worker runs
+> `version: 4` or `version: 5` on the same release, `version: 5` accepting
+> an omitted tracker or an explicit `{kind: github}` tracker sharing the
+> Code Host repository, credential and Agent Identity, with both verified
+> bindings pinned in the Effective Configuration. The decision below is
+> unchanged; only the Jira tracker (and further Code Hosts) remains a build
+> follow-up.
+
 Part of [#663](https://github.com/lbacik/coding-agent/issues/663). The domain
 language and the step-workflow runtime contract assume GitHub: `CONTEXT.md`
 defines the **Target Repository** as "the one GitHub repository",
@@ -110,8 +119,9 @@ startup and runtime ports, with transport owned in the adapter in both cases.
    migration diagnostic naming the moves, no converter and no dual engine —
    and the Effective Configuration record moves with it. Strict parsing is
    retained. The operator guide and contract §§2/5/6/14/18 describe the new
-   shape. The v5 code migration itself is a build follow-up; this ADR
-   decides the shape so that follow-up has a spec to implement.
+   shape. The GitHub `version: 5` migration is implemented (issue #829);
+   the Jira adapter remains a build follow-up; this ADR
+   decided the shape so that follow-up has a spec to implement.
 
 ## Considered options
 
@@ -162,5 +172,6 @@ startup and runtime ports, with transport owned in the adapter in both cases.
   redaction-registry membership) holds wherever tracker and host differ;
   the GitHub arrangement keeps one of each.
 - **No Jira adapter code is written under this ADR.** It is design and
-  contract only; the v5 migration and the adapters are build follow-ups
-  with their own acceptance rows.
+  contract only; the GitHub `version: 5` migration landed in #829, and the
+  Jira adapter is a build follow-up
+  with its own acceptance rows.

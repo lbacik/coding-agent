@@ -40,7 +40,9 @@ from coding_agent.workflow._checks import (
     MODEL_REQUIRED_COMMON,
     PRICES_FIELDS,
     ROOT_FIELDS_V4,
+    ROOT_FIELDS_V5,
     ROOT_REQUIRED_V4,
+    ROOT_REQUIRED_V5,
     STEP_FIELDS,
     STEP_REQUIRED,
     WITH_FIELDS,
@@ -64,6 +66,7 @@ from coding_agent.workflow.schema import (
     OPERATIONS,
     RESERVED_RESULTS,
     ROUND_HANDOFF_KINDS,
+    SUPPORTED_CONFIG_VERSIONS,
     TOOL_GROUPS,
     YAML_ENDS,
     AttemptCeiling,
@@ -73,7 +76,10 @@ from coding_agent.workflow.schema import (
     ModelPrices,
     RoundHandoffConfig,
     SkillBundleRequirement,
+    TargetCodeHost,
     TargetRepository,
+    TargetTracker,
+    TargetV5,
     WorkerSettings,
     Workflow,
     WorkflowStep,
@@ -1041,6 +1047,80 @@ def build_workflow_json_schema() -> dict[str, Any]:
     return schema
 
 
+def build_workflow_v5_json_schema() -> dict[str, Any]:
+    """Build the draft 2020-12 JSON Schema for a ``version: 5`` file.
+
+    Same shape as :func:`build_workflow_json_schema` except ``version`` is
+    ``5`` and ``target`` splits into ``code-host`` plus an optional GitHub
+    ``tracker`` sharing the Code Host repository and credential (ADR 0038).
+    """
+    from coding_agent.workflow._fields import schema_properties, section_required
+
+    schema = build_workflow_json_schema()
+    schema = json.loads(json.dumps(schema))
+    schema["$id"] = "https://example.invalid/schemas/workflow-v5.schema.json"
+    schema["title"] = "Workflow Configuration (version: 5)"
+    schema["description"] = (
+        "Editor aid for the `version: 5` Workflow Configuration file: "
+        "the target splits into Code Host and an optional GitHub tracker "
+        "sharing one repository, credential and Agent Identity. Structure "
+        "only; `agent config validate` remains required (contract §3). See "
+        f"{GUIDE}."
+    )
+    assert isinstance(schema["properties"], dict)
+    schema["properties"]["version"] = {
+        "const": 5,
+        "description": f"Must be `5`. See {GUIDE}.",
+    }
+    schema["properties"]["target"] = {
+        "type": "object",
+        "description": (
+            "The Target Repository split along the Issue Tracker / Code Host "
+            f"seam (ADR 0038). See {GUIDE}."
+        ),
+        "properties": {
+            "code-host": {
+                "type": "object",
+                "description": f"The Code Host binding. See {GUIDE}.",
+                "properties": schema_properties(TargetCodeHost),
+                "required": sorted(section_required(TargetCodeHost)),
+                "additionalProperties": False,
+            },
+            "tracker": {
+                "type": "object",
+                "description": (
+                    "The Issue Tracker binding. Omitted means issues come "
+                    "from the Code Host."
+                ),
+                "properties": schema_properties(TargetTracker),
+                "required": sorted(section_required(TargetTracker)),
+                "additionalProperties": False,
+            },
+            "base-branch": schema_properties(TargetV5)["base-branch"],
+            "profile": schema_properties(TargetV5)["profile"],
+        },
+        "required": ["code-host", "base-branch"],
+        "additionalProperties": False,
+    }
+    # Pin the v5 vocabulary so a rename breaks loudly instead of silently
+    # widening the schema.
+    assert set(schema["properties"]) == set(ROOT_FIELDS_V5)
+    assert schema["required"] == sorted(ROOT_REQUIRED_V5)
+    assert set(schema["properties"]["target"]["properties"]) == {
+        "code-host",
+        "tracker",
+        "base-branch",
+        "profile",
+    }
+    assert SUPPORTED_CONFIG_VERSIONS == (4, 5)
+    return dict(schema)
+
+
 def dump_workflow_json_schema() -> str:
     """The committed schema text: pretty-printed with stable key order."""
     return json.dumps(build_workflow_json_schema(), indent=2, sort_keys=True) + "\n"
+
+
+def dump_workflow_v5_json_schema() -> str:
+    """The committed v5 schema text: pretty-printed with stable key order."""
+    return json.dumps(build_workflow_v5_json_schema(), indent=2, sort_keys=True) + "\n"

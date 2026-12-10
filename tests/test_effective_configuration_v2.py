@@ -525,7 +525,11 @@ def test_digest_is_sha256_of_the_canonical_core() -> None:
 
 def test_core_carries_exactly_the_version_4_sections() -> None:
     """The record carries exactly the v4 sections, and the file section its
-    four settings groups: scope creep in either changes this test."""
+    four settings groups: scope creep in either changes this test.
+
+    A ``version: 4`` record pins ``config_version: 4`` and no bindings;
+    ``version: 5`` adds both bindings beside ``config_version: 5``.
+    """
     record = _effective_record()
     assert record["version"] == 4
     assert set(record.keys()) == {
@@ -536,7 +540,10 @@ def test_core_carries_exactly_the_version_4_sections() -> None:
         "skill_bundle",
         "activations",
         "pinned_model",
+        "config_version",
     }
+    assert record["config_version"] == 4
+    assert "bindings" not in record
     file_section = record["file"]
     assert isinstance(file_section, dict)
     assert set(file_section.keys()) == {"target", "model", "worker", "skills"}

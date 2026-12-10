@@ -24,11 +24,11 @@ from __future__ import annotations
 
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from coding_agent.inputs.pickup import PickupConfig
@@ -99,6 +99,7 @@ from coding_agent.workflow.effective import (
     effective_end_labels_for_all,
     effective_input_type,
     effective_selection_label,
+    find_binding_mismatch,
     require_full_effective_configuration,
 )
 from coding_agent.workflow.schema import Workflow
@@ -284,6 +285,15 @@ class WorkerLoopConfig:
 
     ``None`` where the running Workflow declares no ``ci-resume``.
     """
+    current_bindings: Mapping[str, Any] | None = None
+    """The verified GitHub bindings pinned by this Worker's startup (§2.10).
+
+    ``version: 5`` recovery compares each unfinished Attempt's archived
+    bindings against these before any lookup, replay or Claim cleanup; a
+    rotated credential proving the same binding recovers, a changed
+    binding refuses. ``None`` where the running configuration pins none
+    (``version: 4``) or where the caller drives recovery without startup.
+    """
 
 
 @dataclass(frozen=True)
@@ -394,6 +404,7 @@ def recover_unfinished_step_attempts(
     code_host: CodeHostPort,
     ledger: RunLedger,
     workflow: Workflow,
+    current_bindings: Mapping[str, Any] | None = None,
 ) -> StepRecoverySummary:
     """Settle every unfinished Attempt of the running Workflow (§4.1, §16.1).
 
@@ -426,10 +437,17 @@ def recover_unfinished_step_attempts(
     Raises :class:`LegacyAttemptRefused` for an unfinished legacy Attempt
     (§16.4), :class:`PinnedConfigurationRefused` (CFG-42) where an
     unfinished Attempt's pinned record is missing, unreadable or lacks the
-    full shape, and :class:`ArchiveRecoveryRefused` (SKV3-30/31) where the
+    full shape, :class:`BindingMismatchRefused` where a ``version: 5``
+    Attempt's archived bindings differ from the running Worker's verified
+    bindings, and :class:`ArchiveRecoveryRefused` (SKV3-30/31) where the
     pinned identity or its archived blobs are missing, corrupt, escaping,
     symlinked or incompatible; the caller turns each into the startup halt.
     No archive is ever created or converted here (SKV3-31).
+
+    The binding comparison runs before any recovery lookup, replay or
+    Claim cleanup for the Attempt: a rotated credential proving the same
+    binding recovers (the secret value is never pinned), while a changed
+    binding refuses naming the Attempt, the role and the field.
     """
     settled: list[str] = []
     pending: list[str] = []
@@ -459,6 +477,16 @@ def recover_unfinished_step_attempts(
             continue
         effective = require_full_effective_configuration(
             record.effective_configuration, record.attempt_id
+        )
+        # The binding gate runs before any recovery lookup, replay or
+        # Claim cleanup for this Attempt (ADR 0038): the archived bindings
+        # pinned before the first Claim are compared against the running
+        # Worker's verified bindings. A rotated credential proving the
+        # same binding recovers; a changed binding refuses here, naming
+        # the Attempt, the role and the field, before the archive is
+        # read, the gate is probed or an unconfirmed Claim is released.
+        _refuse_binding_mismatch(
+            record.attempt_id, effective, current_bindings
         )
         # The integrity gate runs before any settlement for this Attempt
         # (SKV3-30): a refused archive settles nothing, writes nothing and
@@ -553,6 +581,53 @@ class MalformedAttemptRefused(Exception):
     The ledger holds a row that is not an Attempt Id, so it identifies no
     Attempt; this never uses the "unfinished MVP Attempt" message.
     """
+
+
+class BindingMismatchRefused(Exception):
+    """An unfinished Attempt's archived binding differs from current (ADR 0038).
+
+    The ``version: 5`` Attempt pinned its verified bindings before the
+    first Claim; the running Worker's bindings identify a different
+    provider, endpoint, repository, account, branch, credential reference
+    or write address. The diagnostic names the Attempt, the role and the
+    field. A rotated credential proving the same binding never raises:
+    the secret value is not pinned.
+    """
+
+
+def _refuse_binding_mismatch(
+    attempt_id: str,
+    effective: Mapping[str, Any],
+    current_bindings: Mapping[str, Any] | None,
+) -> None:
+    """Refuse recovery where the archived bindings differ from current.
+
+    ``version: 4`` records pin no bindings and always pass. Where the
+    archived record pins bindings, the running Worker must carry the same
+    bindings: missing current bindings (a version switch startup should
+    already have refused) or any field difference refuses before recovery
+    lookups, replay or Claim cleanup.
+    """
+    archived = effective.get("bindings")
+    if not isinstance(archived, Mapping):
+        return
+    if not isinstance(current_bindings, Mapping):
+        raise BindingMismatchRefused(
+            f"{attempt_id}: the Attempt pins version 5 bindings but the "
+            "running configuration pins none; recover with the existing "
+            "version 5 YAML on the same Worker release "
+            "(binding role tracker, field binding)"
+        )
+    mismatch = find_binding_mismatch(archived, current_bindings)
+    if mismatch is None:
+        return
+    role, field, _old_value, _new_value = mismatch
+    raise BindingMismatchRefused(
+        f"{attempt_id}: the archived {role} binding differs from the "
+        f"running configuration (field {field!r}); recover with the "
+        "configuration whose binding matches the Attempt, or restore the "
+        "changed binding before recovery"
+    )
 
 
 POLL_SLEEP_SLICE_SECONDS = 0.5
@@ -759,6 +834,7 @@ def _poll_handle_unfinished_attempts(state: _PollState) -> _PollSweepDecision | 
                 code_host=state.code_host,
                 ledger=state.ledger,
                 workflow=state.loop_config.workflow,
+                current_bindings=state.loop_config.current_bindings,
             )
         except LegacyAttemptRefused as exc:
             print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
@@ -777,6 +853,14 @@ def _poll_handle_unfinished_attempts(state: _PollState) -> _PollSweepDecision | 
             )
             return 1
         except PinnedConfigurationRefused as exc:
+            print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
+            _record_loop_halt(
+                state.ledger,
+                reason=HALT_RECOVERY_REFUSED,
+                detail=f"recovery refused ({exc}); halting",
+            )
+            return 1
+        except BindingMismatchRefused as exc:
             print(f"run: recovery refused ({exc}); halting", file=sys.stderr)
             _record_loop_halt(
                 state.ledger,
@@ -1457,6 +1541,7 @@ __all__ = [
     "INFRASTRUCTURE_PREFIX",
     "MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES",
     "ArchiveRecoveryRefused",
+    "BindingMismatchRefused",
     "LegacyAttemptRefused",
     "MalformedAttemptRefused",
     "PinnedConfigurationRefused",
