@@ -100,6 +100,48 @@ class GitLabCodeHost:
             raise StepTrackerError(f"GET branches/{base_branch} carried no commit id", failure_class="gitlab")
         return sha
 
+    def fetch_branch_sha(self, branch: str) -> str | None:
+        """The live source-branch SHA without a workspace; ``None`` where missing.
+
+        ``None`` on a 404 (the ref is gone, so a pending create cannot be
+        repeated). Any other non-200, a transport failure, a non-mapping
+        body or a missing commit id raises, preserving the unsettled
+        intent for a later restart.
+        """
+        from urllib.parse import quote
+
+        encoded = quote(branch, safe="")
+        try:
+            response = self.client.get(
+                f"/projects/{self.project_id}/repository/branches/{encoded}"
+            )
+        except Exception as exc:
+            raise StepTrackerError(
+                f"GET branches/{branch!r} failed: {exc!r}",
+                failure_class="gitlab",
+            ) from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET branches/{branch!r} returned {response.status_code}",
+                failure_class="gitlab",
+            )
+        body = response.json()
+        if not isinstance(body, dict):
+            raise StepTrackerError(
+                f"GET branches/{branch!r} returned a non-mapping body",
+                failure_class="gitlab",
+            )
+        commit = body.get("commit", {})
+        sha = commit.get("id") if isinstance(commit, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise StepTrackerError(
+                f"GET branches/{branch!r} carried no commit id",
+                failure_class="gitlab",
+            )
+        return sha
+
     # --- Selection reads (merge requests as pull requests) ---
     def _mr_to_tracked(self, mr: dict[str, Any]) -> TrackedInput:
         iid = mr.get("iid")
@@ -283,23 +325,27 @@ class GitLabCodeHost:
         )
 
     def find_pull_request(self, head_branch: str, marker: AttemptMarker) -> InputPullRequest | None:
-        """Find our open merge request by source branch and Attempt Marker (§14).
+        """Find our merge request by source branch and Attempt Marker (§14).
 
         Lists the pinned project's complete paginated merge-request list with
         ``scope=all``, ``state=all`` and the exact source branch, then returns
         the one match whose source and target project IDs are the pinned
         project, whose source branch is exact, whose numeric GitLab author ID
         is the Agent Identity and whose raw description carries the full
-        Effect Intent marker. Open preferred: only an open match can return
-        ``already-open`` — a closed or merged match is ignored so a later
-        source branch reuse can open anew. A failed page, a non-list body or
-        multiple open matches raises, preserving the unsettled intent.
+        Effect Intent marker. Open preferred: an open match returns
+        ``already-open``; a closed or merged match recovers the original
+        IID, URL and observed state (retargeting recorded by the caller,
+        human closure reported as a reversal) so it is never re-created,
+        even after its source ref moves or disappears. A failed page, a
+        non-list body or multiple matches raises, preserving the unsettled
+        intent.
         """
         from urllib.parse import quote as _quote
 
         rendered = self.format_marker(marker)
         page = 1
         open_matches: list[dict[str, Any]] = []
+        closed_matches: list[dict[str, Any]] = []
         while True:
             encoded_branch = _quote(head_branch, safe="")
             path = (
@@ -340,6 +386,8 @@ class GitLabCodeHost:
                     continue
                 if str(entry.get("state", "")) == "opened":
                     open_matches.append(entry)
+                else:
+                    closed_matches.append(entry)
             # A complete empty page ends pagination; a full page may hide a
             # later match, so only an empty list stops the scan.
             page += 1
@@ -351,13 +399,158 @@ class GitLabCodeHost:
                 f"{head_branch!r} returned multiple matches",
                 failure_class="gitlab",
             )
-        if not open_matches:
+        if open_matches:
+            matched = open_matches[0]
+            iid = matched.get("iid")
+            if not isinstance(iid, int):
+                raise StepTrackerError("merge request carried no iid", failure_class="gitlab")
+            return self._pull_request_from_raw(matched)
+        if len(closed_matches) > 1:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned multiple matches",
+                failure_class="gitlab",
+            )
+        if not closed_matches:
             return None
-        matched = open_matches[0]
+        matched = closed_matches[0]
         iid = matched.get("iid")
         if not isinstance(iid, int):
             raise StepTrackerError("merge request carried no iid", failure_class="gitlab")
         return self._pull_request_from_raw(matched)
+
+    def find_open_collision(
+        self, head_branch: str, base_branch: str, marker: AttemptMarker
+    ) -> InputPullRequest | None:
+        """First open merge request on the branch pair that is not our receipt.
+
+        A copied marker under another account (same marker, different author)
+        and a missing or different marker under the pinned account (same
+        author, no marker) are both foreign: neither is our Effect Intent
+        receipt. The caller reports the foreign IID and URL through the
+        operation error path and preserves the foreign merge request.
+        """
+        from urllib.parse import quote as _quote
+
+        rendered = self.format_marker(marker)
+        page = 1
+        while True:
+            encoded_branch = _quote(head_branch, safe="")
+            path = (
+                f"/projects/{self.project_id}/merge_requests?scope=all&state=all"
+                f"&source_branch={encoded_branch}&per_page=100&page={page}"
+            )
+            try:
+                response = self.client.get(path)
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} failed: {exc!r}",
+                    failure_class="gitlab",
+                ) from exc
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned {response.status_code}",
+                    failure_class="gitlab",
+                )
+            batch = response.json()
+            if not isinstance(batch, list):
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned a non-list body",
+                    failure_class="gitlab",
+                )
+            if not batch:
+                break
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise StepTrackerError(
+                        f"GET projects/{self.project_id}/merge_requests for branch "
+                        f"{head_branch!r} returned a non-mapping entry",
+                        failure_class="gitlab",
+                    )
+                if str(entry.get("state", "")) != "opened":
+                    continue
+                if entry.get("source_branch") != head_branch:
+                    continue
+                if entry.get("target_branch") != base_branch:
+                    continue
+                if entry.get("source_project_id") != self.project_id:
+                    continue
+                if entry.get("target_project_id") != self.project_id:
+                    continue
+                if self._is_own_merge_request(entry, head_branch, rendered):
+                    continue
+                return self._pull_request_from_raw(entry)
+            page += 1
+            if len(batch) < 100:
+                break
+        return None
+
+    def find_open_on_branch_pair(
+        self, head_branch: str, base_branch: str
+    ) -> InputPullRequest | None:
+        """First open merge request on the branch pair, any author or marker.
+
+        The settlement lookup already proved our own receipt absent, so any
+        open match here is foreign. Used as a marker-free precondition that
+        stops publication with the foreign IID and URL while preserving it.
+        """
+        from urllib.parse import quote as _quote
+
+        page = 1
+        while True:
+            encoded_branch = _quote(head_branch, safe="")
+            path = (
+                f"/projects/{self.project_id}/merge_requests?scope=all&state=all"
+                f"&source_branch={encoded_branch}&per_page=100&page={page}"
+            )
+            try:
+                response = self.client.get(path)
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} failed: {exc!r}",
+                    failure_class="gitlab",
+                ) from exc
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned {response.status_code}",
+                    failure_class="gitlab",
+                )
+            batch = response.json()
+            if not isinstance(batch, list):
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned a non-list body",
+                    failure_class="gitlab",
+                )
+            if not batch:
+                break
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise StepTrackerError(
+                        f"GET projects/{self.project_id}/merge_requests for branch "
+                        f"{head_branch!r} returned a non-mapping entry",
+                        failure_class="gitlab",
+                    )
+                if str(entry.get("state", "")) != "opened":
+                    continue
+                if entry.get("source_branch") != head_branch:
+                    continue
+                if entry.get("target_branch") != base_branch:
+                    continue
+                if entry.get("source_project_id") != self.project_id:
+                    continue
+                if entry.get("target_project_id") != self.project_id:
+                    continue
+                return self._pull_request_from_raw(entry)
+            page += 1
+            if len(batch) < 100:
+                break
+        return None
 
     def _is_own_merge_request(
         self, mr: dict[str, Any], head_branch: str, rendered_marker: str
@@ -423,7 +616,6 @@ class GitLabCodeHost:
         marker: AttemptMarker,
     ) -> InputPullRequest:
         """Open a merge request (link-by-key delivery for a Jira issue)."""
-        _ = marker
         try:
             response = self.client.request(
                 "POST",
@@ -443,6 +635,43 @@ class GitLabCodeHost:
                 f"{head_branch!r} failed: {exc!r}",
                 failure_class="gitlab",
             ) from exc
+        if response.status_code == 409:
+            # The create raced an existing merge request: run receipt lookup
+            # again. An own match recovers the original write with no second
+            # merge request; an open collision on the intended branch pair is
+            # foreign and preserved, reported with its IID and URL.
+            try:
+                own = self.find_pull_request(head_branch, marker)
+            except Exception:
+                raise StepTrackerError(
+                    f"POST projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned 409",
+                    failure_class="gitlab",
+                )
+            if own is not None:
+                return own
+            try:
+                foreign = self.find_open_collision(head_branch, base_branch, marker)
+            except Exception:
+                raise StepTrackerError(
+                    f"POST projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned 409",
+                    failure_class="gitlab",
+                )
+            if foreign is not None:
+                raise StepTrackerError(
+                    f"POST projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned 409: an open merge request "
+                    f"!{foreign.number} ({foreign.url}) already exists for "
+                    f"{head_branch!r} -> {base_branch!r}; the foreign merge "
+                    "request is preserved",
+                    failure_class="gitlab",
+                )
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned 409",
+                failure_class="gitlab",
+            )
         if response.status_code not in (200, 201):
             raise StepTrackerError(
                 f"POST projects/{self.project_id}/merge_requests for branch "

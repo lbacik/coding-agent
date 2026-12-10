@@ -1676,23 +1676,46 @@ def run_open_pull_request(
         pull: InputPullRequest = outcome.effect
         if is_gitlab_delivery:
             if isinstance(outcome, Landed) and pull.state != "opened":
+                # A matching merge request closed, merged or retargeted
+                # recovers its IID, URL and observed state, even after its
+                # source ref moves or disappears. Retargeting is recorded;
+                # human closure (closed without merge) is a reversal. The
+                # observed result is preserved: nothing is re-created.
+                retargeted = bool(pull.base_branch) and pull.base_branch != base_branch
+                reversal = pull.state == "closed" and not pull.merged
+                facts: dict[str, object] = {
+                    "tree_id": tree,
+                    "branch": head_branch,
+                    "revision": revision,
+                    "pull_number": pull.number,
+                    "pull_url": pull.url,
+                    "pull_state": pull.state,
+                    "merged": pull.merged,
+                    "base_branch": pull.base_branch,
+                    "expected_base": base_branch,
+                    **inherited_facts,
+                }
+                if pull.head_sha is not None:
+                    facts["head_sha"] = pull.head_sha
+                if retargeted:
+                    facts["retargeted"] = True
+                if reversal:
+                    facts["reversal"] = True
+                detail = (
+                    f"already-open: merge request #{pull.number} already carries "
+                    f"this Attempt ({pull.state}"
+                    + (", merged" if pull.merged else "")
+                    + (", retargeted" if retargeted else "")
+                    + (", reversal" if reversal else "")
+                    + ")"
+                )
                 return OpenPullRequestOutcome(
-                    result="error",
+                    result="already-open",
                     revision=revision,
                     pull_number=pull.number,
                     pull_url=pull.url,
-                    facts={
-                        "tree_id": tree,
-                        "branch": head_branch,
-                        "revision": revision,
-                        "pull_number": pull.number,
-                        "pull_url": pull.url,
-                        "pull_state": pull.state,
-                    },
-                    detail=(
-                        "error: only an open merge request can return already-open; "
-                        f"merge request #{pull.number} is {pull.state}"
-                    ),
+                    facts=facts,
+                    detail=detail,
                 )
             if gitlab_link and gitlab_link not in (pull.body or ""):
                 return OpenPullRequestOutcome(
@@ -1746,21 +1769,28 @@ def run_open_pull_request(
                     ),
                 )
         if isinstance(outcome, Landed):
+            landed_facts: dict[str, object] = {
+                "tree_id": tree,
+                "branch": head_branch,
+                "revision": revision,
+                "pull_number": pull.number,
+                "pull_url": pull.url,
+                "pull_state": pull.state,
+                **inherited_facts,
+            }
+            landed_detail = f"already-open: pull request #{pull.number} already carries this Attempt"
+            if is_gitlab_delivery and bool(pull.base_branch) and pull.base_branch != base_branch:
+                landed_facts["retargeted"] = True
+                landed_facts["base_branch"] = pull.base_branch
+                landed_facts["expected_base"] = base_branch
+                landed_detail += f" (retargeted to {pull.base_branch!r})"
             return OpenPullRequestOutcome(
                 result="already-open",
                 revision=revision,
                 pull_number=pull.number,
                 pull_url=pull.url,
-                facts={
-                    "tree_id": tree,
-                    "branch": head_branch,
-                    "revision": revision,
-                    "pull_number": pull.number,
-                    "pull_url": pull.url,
-                    "pull_state": pull.state,
-                    **inherited_facts,
-                },
-                detail=f"already-open: pull request #{pull.number} already carries this Attempt",
+                facts=landed_facts,
+                detail=landed_detail,
             )
         return OpenPullRequestOutcome(
             result="opened",
