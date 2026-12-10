@@ -117,6 +117,7 @@ def run_worker(
     if isinstance(started, StartupRefusal):
         return 1
     ready: Ready = started
+    push_remote_sha, push_ref = _push_settlement_probes(ready)
     with ready:
         if workflow_runner is None:
             run_one_attempt = functools.partial(run_attempt, ready)
@@ -151,6 +152,8 @@ def run_worker(
                 relay_config=ready.relay_config,
                 resume_config=ready.resume_config,
                 current_bindings=_current_bindings(ready),
+                push_remote_sha=push_remote_sha,
+                push_ref=push_ref,
             ),
             run_one_attempt=run_one_attempt,
             sleep=sleep,
@@ -173,6 +176,24 @@ def _current_bindings(ready: Ready) -> dict[str, dict[str, object]] | None:
     if bindings is None:
         return None
     return {role: dict(section) for role, section in bindings.items()}
+
+
+def _push_settlement_probes(
+    ready: Ready,
+) -> tuple[Callable[[str], str | None], Callable[[str, str], None]]:
+    """The restart push-settlement probes for the poll loop (§14.2).
+
+    Settles an in-flight push from the Target Repository mirror: the remote
+    ref is read live with no workspace, the recorded fast-forward is
+    repeated from the mirror where the expected prior still holds. The
+    mirror authenticates with the Code Host credential through the
+    credential helper; each read or repeat holds its own short-lived
+    helper, so no token outlives the call (§18).
+    """
+    mirror = TargetMirror(
+        ready.mirror_dir, ready.canonical_remote, ready.token, ready.registry
+    )
+    return mirror.push_settlement_probes()
 
 
 def _verified_pickup_config(ready: Ready) -> PickupConfig | None:

@@ -29,6 +29,7 @@ import yaml
 from conftest import init_origin_repo
 from support.fake_step_tracker import FakeStepTracker
 from support.scripted_model import ScriptedModel
+from test_worker_run import _remote_head
 from worker_fakes import make_worker_ports
 
 from coding_agent import agentctl
@@ -417,6 +418,7 @@ def test_status_active_while_model_blocked(
         )
 
     tracker = _tracker_with_issue()
+    tracker.base_tip = _remote_head(_bare_remote)
     thread, _ = _run_in_background(
         short_work_dir,
         monkeypatch,

@@ -20,7 +20,7 @@ helper that closes on return.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +36,9 @@ from coding_agent.runtime.git import (
     is_ancestor,
     merge_base_of,
     remote_ref_sha,
+)
+from coding_agent.runtime.git import (
+    push_ref as _push_ref,
 )
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
@@ -87,13 +90,11 @@ class TargetMirror:
         self._credential_host = credential_host
 
     @contextmanager
-    def _fresh(self) -> Iterator[GitCredentialHelper]:
-        """The mirror refreshed under its own short-lived helper (§7.2, §18).
+    def _helper(self) -> Iterator[GitCredentialHelper]:
+        """One short-lived credential helper for exactly one remote call (§18).
 
-        Clones where the state volume holds no mirror yet, fetches where one
-        already exists. Yielding the helper lets the caller run its
-        authenticated remote reads under the same lifetime; the helper file
-        is removed when the call returns.
+        The token never outlives the call: the helper file is removed when
+        the call returns.
         """
         host = self._credential_host
         if host is None:
@@ -108,6 +109,18 @@ class TargetMirror:
         else:
             helper_ctx = temporary_git_credential_helper(self._token)
         with helper_ctx as helper:
+            yield helper
+
+    @contextmanager
+    def _fresh(self) -> Iterator[GitCredentialHelper]:
+        """The mirror refreshed under its own short-lived helper (§7.2, §18).
+
+        Clones where the state volume holds no mirror yet, fetches where one
+        already exists. Yielding the helper lets the caller run its
+        authenticated remote reads under the same lifetime; the helper file
+        is removed when the call returns.
+        """
+        with self._helper() as helper:
             ensure_mirror(
                 self._mirror_dir,
                 self._canonical_remote,
@@ -193,6 +206,44 @@ class TargetMirror:
             and sync.remote_sha == offer.work_commit
             and sync.ancestor
         )
+
+    def push_settlement_probes(
+        self,
+    ) -> tuple[Callable[[str], str | None], Callable[[str, str], None]]:
+        """Remote access settling an in-flight push at restart (§14.2).
+
+        Returns the ``(remote_sha, push_ref)`` probes
+        :func:`settle_open_push_effects` replays one recorded push intent
+        through: ``remote_sha`` answers what the remote serves at one
+        branch ref (``None`` where absent) straight from the live remote —
+        no workspace and no mirror checkout — while ``push_ref`` repeats
+        the recorded fast-forward write from the refreshed mirror. Each
+        call holds its own short-lived credential helper, so no token
+        outlives the read or the write (§18). The repeat stays
+        fast-forward only: no force flag is ever passed.
+        """
+
+        def remote_sha(branch: str) -> str | None:
+            with self._helper() as helper:
+                return remote_ref_sha(
+                    self._canonical_remote,
+                    branch,
+                    redact=self._registry,
+                    helper=helper,
+                )
+
+        def push_ref(revision: str, branch: str) -> None:
+            with self._fresh() as helper:
+                _push_ref(
+                    self._mirror_dir,
+                    self._canonical_remote,
+                    revision,
+                    branch,
+                    redact=self._registry,
+                    helper=helper,
+                )
+
+        return remote_sha, push_ref
 
     def open_workspace(
         self,

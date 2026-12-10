@@ -40,6 +40,7 @@ from support.skill_bundle import (
 from test_worker_run import (
     _assert_no_attempt_opened,
     _bare_remote,
+    _remote_head,
     _tracker_with,
     _write_run_matrix,
 )
@@ -604,6 +605,7 @@ def test_run_prepared_end_to_end_registry_activation_and_effective_config(
 
     tracker = _tracker_with((40, "2026-10-01T00:00:00Z"))
     remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
 
     exit_code, fakes = _run_prepared(
         tmp_path,

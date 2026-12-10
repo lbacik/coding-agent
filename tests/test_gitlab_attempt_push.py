@@ -935,3 +935,186 @@ def test_push_intent_key_travels_with_remote_ref(tmp_path: Path) -> None:
         )["not-performed"] == 1
     finally:
         ledger.close()
+
+
+# --- 5. Production probes: the mirror settles the recorded push ----------------
+
+
+def test_mirror_probes_settle_landed_push_without_workspace(tmp_path: Path) -> None:
+    """The mirror's probes settle an accepted push with no workspace."""
+    upstream = _init_bare(tmp_path / "upstream.git")
+    seed = tmp_path / "seed"
+    head = _init_repo(seed)
+    branch = "agent/implement/42/1-greet"
+    _git("push", "-q", str(upstream), f"{head}:refs/heads/{branch}", cwd=seed)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=upstream)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        ledger.open_attempt(
+            "implement#42/1", effective_configuration={"workflow": "implement"}
+        )
+        ledger.record_step_effect_intent(
+            "implement#42/1",
+            "push",
+            1,
+            0,
+            rendered_payload=f"commit-and-push implement#42/1: push {head} to {branch}",
+            expected_target={
+                "operation": "commit-and-push",
+                "branch": branch,
+                "revision": head,
+                "expected_head": "",
+                "remote_ref": f"refs/heads/{branch}",
+            },
+        )
+        # The mirror checkout was never created: settlement reads the remote
+        # ref alone.
+        mirror = TargetMirror(
+            tmp_path / "mirror", str(upstream), "token", SecretRegistry({})
+        )
+        assert not (tmp_path / "mirror").exists()
+        remote_sha, push_ref = mirror.push_settlement_probes()
+        assert remote_sha(branch) == head
+        intent = ledger.get_step_effect("implement#42/1", "push", 1, 0)
+        assert intent is not None
+        assert (
+            settle_push_intent(
+                ledger=ledger,
+                intent=intent,
+                remote_sha=remote_sha,
+                push_ref=push_ref,
+            )
+            == "receipt"
+        )
+        settled = ledger.get_step_effect("implement#42/1", "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == head
+    finally:
+        ledger.close()
+
+
+def test_mirror_probes_repeat_recorded_fast_forward(tmp_path: Path) -> None:
+    """The mirror's probes repeat the recorded push once, fast-forward only."""
+    upstream = _init_bare(tmp_path / "upstream.git")
+    seed = tmp_path / "seed"
+    first = _init_repo(seed)
+    _git("push", "-q", str(upstream), f"{first}:refs/heads/main", cwd=seed)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=upstream)
+    branch = "agent/implement/42/1-greet"
+    _git("push", "-q", str(upstream), f"{first}:refs/heads/{branch}", cwd=seed)
+    mirror = TargetMirror(
+        tmp_path / "mirror", str(upstream), "token", SecretRegistry({})
+    )
+    work = tmp_path / "work"
+    opened = mirror.open_workspace(work, branch="main")
+    assert opened.base_revision == first
+    (work / "greet.txt").write_text("hi\n", encoding="utf-8")
+    _git("add", "-A", cwd=work)
+    _git("commit", "-qm", "greet", cwd=work)
+    second = _git("rev-parse", "HEAD", cwd=work)
+    assert second != first
+    # The commit object reaches the mirror without touching the remote ref.
+    _git(
+        "push", "-q", str(tmp_path / "mirror"), f"{second}:refs/heads/tmp-greet",
+        cwd=work,
+    )
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        ledger.open_attempt(
+            "implement#42/1", effective_configuration={"workflow": "implement"}
+        )
+        ledger.record_step_effect_intent(
+            "implement#42/1",
+            "push",
+            1,
+            0,
+            rendered_payload=f"commit-and-push implement#42/1: push {second} to {branch}",
+            expected_target={
+                "operation": "commit-and-push",
+                "branch": branch,
+                "revision": second,
+                "expected_head": first,
+                "remote_ref": f"refs/heads/{branch}",
+            },
+        )
+        remote_sha, push_ref = mirror.push_settlement_probes()
+        assert remote_sha(branch) == first
+        intent = ledger.get_step_effect("implement#42/1", "push", 1, 0)
+        assert intent is not None
+        assert (
+            settle_push_intent(
+                ledger=ledger,
+                intent=intent,
+                remote_sha=remote_sha,
+                push_ref=push_ref,
+            )
+            == "performed"
+        )
+        assert remote_sha(branch) == second
+        settled = ledger.get_step_effect("implement#42/1", "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == second
+    finally:
+        ledger.close()
+
+
+def test_recovery_settles_landed_push_through_recorded_effects(
+    tmp_path: Path,
+) -> None:
+    """Restart recovery settles a landed push with no MR, steps or model."""
+    from support.effective_config import full_effective_configuration as _full3
+    from support.fake_step_tracker import FakeStepTracker
+
+    from coding_agent.worker.run import recover_unfinished_step_attempts
+
+    upstream = _init_bare(tmp_path / "upstream.git")
+    seed = tmp_path / "seed"
+    head = _init_repo(seed)
+    branch = "agent/implement/42/1-greet"
+    _git("push", "-q", str(upstream), f"{head}:refs/heads/{branch}", cwd=seed)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=upstream)
+    tracker = FakeStepTracker(agent_id=1001)
+    host = _FakeGitLabHost()
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        ledger.open_attempt(
+            "implement#42/1",
+            effective_configuration=_full3(_workflow_for_recovery()),
+        )
+        ledger.set_attempt_state("implement#42/1", "claim-confirmed")
+        ledger.record_step_effect_intent(
+            "implement#42/1",
+            "push",
+            1,
+            0,
+            rendered_payload=f"commit-and-push implement#42/1: push {head} to {branch}",
+            expected_target={
+                "operation": "commit-and-push",
+                "branch": branch,
+                "revision": head,
+                "expected_head": "",
+                "remote_ref": f"refs/heads/{branch}",
+            },
+        )
+        mirror = TargetMirror(
+            tmp_path / "mirror", str(upstream), "token", SecretRegistry({})
+        )
+        remote_sha, push_ref = mirror.push_settlement_probes()
+        summary = recover_unfinished_step_attempts(
+            inputs=tracker,
+            code_host=host,  # type: ignore[arg-type]
+            ledger=ledger,
+            workflow=_workflow_for_recovery(),
+            push_remote_sha=remote_sha,
+            push_ref=push_ref,
+        )
+        assert summary.settled == ("implement#42/1",)
+        settled = ledger.get_step_effect("implement#42/1", "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == head
+        assert host.mr_creates == 0
+    finally:
+        ledger.close()

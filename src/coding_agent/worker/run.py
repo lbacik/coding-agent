@@ -294,6 +294,19 @@ class WorkerLoopConfig:
     binding refuses. ``None`` where the running configuration pins none
     (``version: 4``) or where the caller drives recovery without startup.
     """
+    push_remote_sha: Callable[[str], str | None] | None = None
+    """What the remote serves at one Attempt-branch ref at restart (§14.2).
+
+    Production reads it live from the Target Repository; ``None`` where the
+    caller drives recovery without remote access (unit tests). An open push
+    intent then stays open for the next start.
+    """
+    push_ref: Callable[[str, str], None] | None = None
+    """The recorded fast-forward repeat at restart (§14.2).
+
+    Production repeats it from the Worker's mirror, fast-forward only;
+    ``None`` where the caller drives recovery without remote access.
+    """
 
 
 @dataclass(frozen=True)
@@ -405,6 +418,8 @@ def recover_unfinished_step_attempts(
     ledger: RunLedger,
     workflow: Workflow,
     current_bindings: Mapping[str, Any] | None = None,
+    push_remote_sha: Callable[[str], str | None] | None = None,
+    push_ref: Callable[[str, str], None] | None = None,
 ) -> StepRecoverySummary:
     """Settle every unfinished Attempt of the running Workflow (§4.1, §16.1).
 
@@ -532,6 +547,8 @@ def recover_unfinished_step_attempts(
                 selection_label=selection_label,
                 end_labels_for=effective_end_labels_for_all(effective),
                 gate=gate,
+                push_remote_sha=push_remote_sha,
+                push_ref=push_ref,
             )
             settled.append(record.attempt_id)
             continue
@@ -566,6 +583,8 @@ def recover_unfinished_step_attempts(
             end_labels_for=effective_end_labels_for_all(effective),
             gate=pre_gate,
             decision=attempt_decision,
+            push_remote_sha=push_remote_sha,
+            push_ref=push_ref,
         )
         settled.append(record.attempt_id)
     return StepRecoverySummary(settled=tuple(settled), pending=tuple(pending))
@@ -835,6 +854,8 @@ def _poll_handle_unfinished_attempts(state: _PollState) -> _PollSweepDecision | 
                 ledger=state.ledger,
                 workflow=state.loop_config.workflow,
                 current_bindings=state.loop_config.current_bindings,
+                push_remote_sha=state.loop_config.push_remote_sha,
+                push_ref=state.loop_config.push_ref,
             )
         except LegacyAttemptRefused as exc:
             print(f"run: recovery refused ({exc}); halting", file=sys.stderr)

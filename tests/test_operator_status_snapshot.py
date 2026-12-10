@@ -791,6 +791,7 @@ def test_status_shows_current_attempt_while_model_blocked(
         _tracker_with_issue,
         _wait_for_socket,
     )
+    from test_worker_run import _remote_head
 
     from coding_agent.ledger.store import RunLedger as _RunLedger
     from coding_agent.runtime.graph.workflow_graph import (
@@ -819,6 +820,7 @@ def test_status_shows_current_attempt_while_model_blocked(
         )
 
     tracker = _tracker_with_issue()
+    tracker.base_tip = _remote_head(_blocked_remote)
     thread, _ = _run_in_background(
         tmp_path,
         monkeypatch,
