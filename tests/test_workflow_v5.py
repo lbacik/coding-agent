@@ -15,6 +15,7 @@ cleanup.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path
@@ -163,6 +164,26 @@ workflows:
 def _write_config(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "workflows.yaml"
     path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _write_run_matrix(tmp_path: Path) -> Path:
+    """A minimal toolchain matrix the startup toolchain phase accepts."""
+    path = tmp_path / "toolchain-matrix.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "toolchains": {
+                    "python": {
+                        "version": "3.13.9",
+                        "package_managers": {"uv": {"version": "0.12.8"}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -367,7 +388,7 @@ def _open_state(
         workflow="implement",
         state_dir=state_dir,
         skill_deployment=_deployment(tmp_path),
-        toolchain_matrix_path=None,
+        toolchain_matrix_path=_write_run_matrix(tmp_path),
         ports=fakes.ports,
         stack=stack,
     )
@@ -383,7 +404,7 @@ def _run_prefix_through_provider(
     _startup_phase_operator_store(
         state, state_dir=state.state_dir, stack=state.stack
     )
-    _startup_phase_toolchain_matrix(state, toolchain_matrix_path=None)
+    _startup_phase_toolchain_matrix(state, toolchain_matrix_path=state.toolchain_matrix_path)
     _startup_phase_project_profile(state, config=config)
     _startup_phase_skill_bundle(
         state, skill_deployment=state.skill_deployment, ports=state.ports
