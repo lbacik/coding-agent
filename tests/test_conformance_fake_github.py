@@ -134,3 +134,31 @@ def test_unavailable_tracker_fails_selection() -> None:
     fake_github.apply_set_tracker(path, "ok")
     with fake_github.serve(port=0, state_path=path) as server:
         assert [entry.number for entry in _tracker(server.url).list_issue_candidates(LABEL)] == [321]
+
+
+def test_init_state_file_reports_the_fixture_tip(tmp_path: Path) -> None:
+    """The harness stores the Git fixture's real ``HEAD`` so REST and Git agree."""
+    real_tip = "e" * 40
+    path = tmp_path / "fake-github.json"
+    fake_github.init_state_file(
+        REPOSITORY,
+        selection_label=LABEL,
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        path=path,
+        base_tip=real_tip,
+    )
+    with fake_github.serve(port=0, state_path=path) as server:
+        tracker = _tracker(server.url)
+        assert tracker.fetch_base_tip("main") == real_tip
+
+
+def test_default_state_keeps_the_placeholder_tip_without_a_fixture() -> None:
+    """Without a fixture the fake keeps its long-standing placeholder tip."""
+    state = fake_github.default_state(
+        REPOSITORY,
+        selection_label=LABEL,
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+    )
+    assert state["base_tip"] == fake_github.BASE_TIP

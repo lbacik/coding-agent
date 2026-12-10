@@ -56,6 +56,7 @@ def default_state(
     selection_label: str,
     agent_login: str,
     agent_id: int,
+    base_tip: str | None = None,
 ) -> dict[str, Any]:
     """A fresh fake-tracker state: whole reads, no issues.
 
@@ -73,7 +74,7 @@ def default_state(
         "tracker": {"state": "ok"},
         "issues": {},
         "next_comment_id": 1000,
-        "base_tip": BASE_TIP,
+        "base_tip": base_tip if base_tip is not None else BASE_TIP,
     }
 
 
@@ -84,6 +85,7 @@ def init_state_file(
     agent_login: str,
     agent_id: int,
     path: Path | None = None,
+    base_tip: str | None = None,
 ) -> Path:
     """Write a fresh state file and return its path (a temp file by default)."""
     target = path if path is not None else Path(tempfile.mkstemp(prefix="fake-github-")[1])
@@ -94,6 +96,7 @@ def init_state_file(
                 selection_label=selection_label,
                 agent_login=agent_login,
                 agent_id=agent_id,
+                base_tip=base_tip,
             ),
             indent=1,
         )

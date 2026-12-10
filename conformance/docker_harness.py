@@ -22,10 +22,16 @@ Verbs:
   configuration; the Worker container joins the instance network
   with the fake ``GITHUB_TOKEN`` and model key in its environment, so Worker
   startup passes and the Probe (which inherits the container's networks and
-  environment) can read the queue. No Run Ledger and no instance row are
+  environment) can read the queue. The volume also receives a bare Git
+  fixture (``git-fixture/<owner>/<repo>.git`` with one ``main`` commit);
+  the Worker's Git transport is wired to it through git's
+  ``url.<base>.insteadOf`` (``GIT_CONFIG_*``), so clone and fetch rewrite
+  the canonical Code Host remote to the volume's file fixture without
+  contacting public GitHub, and the fake tracker reports the fixture's real
+  ``HEAD`` as its base-branch tip. No Run Ledger and no instance row are
   pre-created. ``started: false`` creates the containers without starting the
-  Worker (an Unstarted Instance); the sidecars still run, so the Probe can
-  read. Otherwise the Worker runs detached.
+  Worker (an Unstarted Instance); the sidecars and the fixture still exist,
+  so the Probe can read. Otherwise the Worker runs detached.
 - ``teardown`` removes the Worker, both sidecars, the network, the volume and
   the host sidecar directory of the last ``setup``.
 - ``start-container`` starts that Worker's container.
@@ -37,11 +43,14 @@ Verbs:
 - ``set-tracker`` switches the fake tracker between whole (``ok``) and
   failing (``unavailable``) reads; ``partial`` is ``unsupported``
   (``tracker-state``): the engine cannot cut a queue read short.
-- ``release`` is a no-op answering ``released: true``: the harness holds no
-  pauses, so there is nothing to clear and the engine's own recovery is left
-  to the suite's reads.
-- ``grow-archive`` appends bytes to the Attempt archive's ``transcript.jsonl``
-  inside the Worker, so the next export carries a torn read.
+- ``release`` answers ``released: true``: the harness holds no pauses. Where
+  the fake tracker holds an eligible issue and Intake is open it first waits
+  for the Claim (polling ``status`` for ``current_attempt``), so the suite's
+  immediate read after ``release`` does not race the Worker's poll loop;
+  where Intake is already closed or nothing is eligible it returns at once.
+- ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
+  appear inside the Worker, then appends bytes, so the next export carries
+  a torn read without racing workspace setup.
 - ``hold`` is ``unsupported`` (``hold-point``), ``finish-attempt`` is
   ``unsupported`` (``native-outcome``), and ``hold-lock``, ``halt``,
   ``defer-publication`` and ``fail-finalization`` are ``unsupported``
@@ -64,7 +73,9 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -155,6 +166,20 @@ FAKE_GITHUB_TOKEN = "github_pat_conformance_fake_000000000000000000000001"
 MODEL_KEY_ENV = "CONFORMANCE_MODEL_KEY"
 MODEL_KEY = "conformance-test-gateway-key"
 """The fake gateway credential name and value the Worker container carries."""
+
+GIT_FIXTURE_DIR = f"{STATE_DIR}/git-fixture"
+"""The state-volume directory holding the per-instance bare Git fixture."""
+
+GIT_INSTEADOF_BASE = f"file://{GIT_FIXTURE_DIR}/"
+"""The ``url.<base>`` the Worker rewrites Code Host remotes to (file fixture)."""
+
+GIT_INSTEADOF_MATCH = "https://github.com/"
+"""The Code Host prefix the fixture replaces (the canonical remote root)."""
+
+GIT_CONFIG_COUNT_KEY = "GIT_CONFIG_COUNT"
+GIT_CONFIG_KEY_KEY = "GIT_CONFIG_KEY_0"
+GIT_CONFIG_VALUE_KEY = "GIT_CONFIG_VALUE_0"
+"""The ``git config --global url.<base>.insteadOf`` trio carried on the Worker."""
 
 AGENT_LOGIN = "conformance-agent"
 AGENT_ID = 4242
@@ -400,6 +425,89 @@ def sidecar_model_argv(docker: str, image: str, container: str, host_dir: Path) 
     ]
 
 
+def git_fixture_bare_path(repository: str) -> str:
+    """The container path of the bare fixture repo for ``repository`` (``o/r``)."""
+    return f"{GIT_FIXTURE_DIR}/{repository}.git"
+
+
+def git_fixture_script(repository: str) -> str:
+    """A ``sh -c`` script that creates the bare fixture and prints its ``HEAD``.
+
+    The fixture lives in the state volume, so it is isolated per instance
+    and removed with the volume on teardown. One commit on ``main`` is
+    enough: the Worker only clones and checks out the base branch, and the
+    Workflow needs no Validation Contract (``workspace-read`` only), so no
+    profile file is required. The script prints the new ``HEAD`` SHA, which
+    the harness stores as the fake tracker's ``base_tip`` so the REST and
+    Git fixtures agree.
+    """
+    quoted_repo = shlex.quote(repository)
+    quoted_fixture = shlex.quote(git_fixture_bare_path(repository))
+    return (
+        "set -eu\n"
+        f"repo={quoted_repo}\n"
+        f"fixture={quoted_fixture}\n"
+        'mkdir -p "$(dirname "$fixture")"\n'
+        'work="$(mktemp -d)"\n'
+        'git init -q --bare "$fixture"\n'
+        'git -C "$work" init -q -b main\n'
+        'git -C "$work" config user.email "conformance@example.com"\n'
+        'git -C "$work" config user.name "conformance"\n'
+        'printf \'# conformance fixture for %s\\n\' "$repo" > "$work/README.md"\n'
+        'git -C "$work" add README.md\n'
+        'git -C "$work" commit -qm "conformance fixture"\n'
+        'git -C "$work" remote add origin "$fixture"\n'
+        'git -C "$work" push -q origin main\n'
+        'git --git-dir="$fixture" rev-parse HEAD\n'
+        'rm -rf "$work"\n'
+    )
+
+
+def git_fixture_create_argv(docker: str, image: str, volume: str, repository: str) -> list[str]:
+    """A throwaway container that creates the Git fixture in the volume."""
+    return [
+        docker,
+        "run",
+        "--rm",
+        "--mount",
+        _volume_mount(volume),
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        git_fixture_script(repository),
+    ]
+
+
+def parse_git_fixture_sha(output: str) -> str:
+    """Validate the fixture's printed ``HEAD`` SHA (40 hex chars)."""
+    sha = output.strip().splitlines()[-1].strip() if output.strip() else ""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise HarnessError("failed", f"the git fixture reported no commit SHA: {output.strip()!r}")
+    return sha
+
+
+def git_config_env_args() -> list[str]:
+    """The ``-e`` argv wiring the Worker's Git transport to the fixture.
+
+    Production Git still derives its remote from the Code Host
+    (``https://github.com/<owner>/<repo>.git``); git's
+    ``url.<base>.insteadOf`` transparently rewrites that prefix to the
+    volume's file fixture, so clone and fetch never contact public GitHub
+    and need no real credentials. The redirect is harness wiring, not a
+    Worker seam: the image reads only production inputs.
+    """
+    key = f"url.{GIT_INSTEADOF_BASE}.insteadOf"
+    return [
+        "-e",
+        f"{GIT_CONFIG_COUNT_KEY}=1",
+        "-e",
+        f"{GIT_CONFIG_KEY_KEY}={key}",
+        "-e",
+        f"{GIT_CONFIG_VALUE_KEY}={GIT_INSTEADOF_MATCH}",
+    ]
+
+
 def instance_argv(docker: str, image: str, instance: Instance, *, started: bool) -> list[str]:
     """``docker run -d`` (or ``docker create``) for the ``worker``-shaped container."""
     subcommand = ["run", "-d"] if started else ["create"]
@@ -413,6 +521,9 @@ def instance_argv(docker: str, image: str, instance: Instance, *, started: bool)
         f"GITHUB_TOKEN={FAKE_GITHUB_TOKEN}",
         "-e",
         f"{MODEL_KEY_ENV}={MODEL_KEY}",
+    ]
+    argv += git_config_env_args()
+    argv += [
         "--read-only",
         "--tmpfs",
         "/tmp",
@@ -460,6 +571,25 @@ def grow_archive_argv(docker: str, container: str, transcript_path: str, append_
         "sh",
         "-c",
         f"printf '%{append_bytes}s' '' >> '{transcript_path}'",
+    ]
+
+
+def status_argv(docker: str, container: str) -> list[str]:
+    """The online ``status`` read, as the producer suite sends it."""
+    return [docker, "exec", "--user", EXEC_USER, container, AGENTCTL, "--contract", "1", "status"]
+
+
+def transcript_exists_argv(docker: str, container: str, transcript_path: str) -> list[str]:
+    """Probe whether the Attempt archive's ``transcript.jsonl`` exists yet."""
+    return [
+        docker,
+        "exec",
+        "--user",
+        EXEC_USER,
+        container,
+        "test",
+        "-f",
+        transcript_path,
     ]
 
 
@@ -670,9 +800,10 @@ class Harness:
         self._save(instance)
         host_dir = self._host_dir(name)
         try:
-            self._prepare_host_dir(host_dir, repository)
             self._docker(network_create_argv(self.docker, network_name(name)))
             self._docker(volume_create_argv(self.docker, instance.volume))
+            fixture_sha = self._create_git_fixture(instance.volume, repository)
+            self._prepare_host_dir(host_dir, repository, base_tip=fixture_sha)
             self._docker(
                 write_configuration_argv(self.docker, self.image, instance.volume),
                 stdin=workflow_configuration(repository),
@@ -773,7 +904,8 @@ class Harness:
         return {"state": state}
 
     def release(self) -> dict[str, Any]:
-        self._require_instance("there is no instance to release; run setup first")
+        instance = self._require_instance("there is no instance to release; run setup first")
+        self._wait_for_claim(instance.container)
         return {"released": True}
 
     def grow_archive(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -795,6 +927,7 @@ class Harness:
             transcript = str(archive_dir_for(Path(STATE_DIR), repository, attempt_id) / "transcript.jsonl")
         except ValueError as exc:
             raise HarnessError("failed", f"malformed attempt id {attempt_id!r}: {exc}") from exc
+        self._wait_for_transcript(instance.container, transcript)
         self._docker(grow_archive_argv(self.docker, instance.container, transcript, append_bytes))
         return {"path": "transcript.jsonl", "appended_bytes": append_bytes}
 
@@ -835,13 +968,102 @@ class Harness:
                 )
             self.sleep(SETTLE_POLL_S)
 
+    def _wait_for_claim(self, container: str) -> None:
+        """Observe the Claim boundary before answering ``release``.
+
+        Where the fake tracker holds no eligible issue there is nothing to
+        wait for (the suite's settle passes and stop-during-starting keeps
+        its closed Intake). Where Intake is already closed there is no Claim
+        to wait for either. Otherwise poll ``status`` until a
+        ``current_attempt`` appears, so the suite's immediate read after
+        ``release`` does not race the Worker's poll loop. A timeout still
+        answers ``released``: the suite then reports the missing Claim.
+        """
+        if not self._has_eligible_issue(container):
+            return
+        deadline = self.clock() + self.settle_timeout
+        while True:
+            snapshot = self._status_snapshot(container)
+            if snapshot is None:
+                return
+            current_attempt_id, intake_state = snapshot
+            if current_attempt_id is not None:
+                return
+            if intake_state == "closed":
+                return
+            if self.clock() >= deadline:
+                return
+            self.sleep(SETTLE_POLL_S)
+
+    def _has_eligible_issue(self, container: str) -> bool:
+        """Whether the fake tracker currently holds an eligible open issue."""
+        try:
+            state = json.loads(self._fake_state_path(container).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        issues = state.get("issues")
+        if not isinstance(issues, dict):
+            return False
+        for stored in issues.values():
+            if not isinstance(stored, dict):
+                continue
+            if stored.get("state") != "open":
+                continue
+            labels = stored.get("labels")
+            if isinstance(labels, list) and SELECTION_LABEL in labels:
+                return True
+        return False
+
+    def _status_snapshot(self, container: str) -> tuple[str | None, str | None] | None:
+        """Read ``current_attempt`` and ``intake.state`` from online ``status``.
+
+        Returns ``None`` where the read itself fails, so the caller answers
+        ``released`` and leaves the verdict to the suite.
+        """
+        answered = self.run(status_argv(self.docker, container), None)
+        if answered.exit_code != 0:
+            return None
+        try:
+            document = json.loads(answered.stdout)
+        except ValueError:
+            return None
+        result = document.get("result") if isinstance(document, dict) else None
+        if not isinstance(result, dict):
+            return None
+        current = result.get("current_attempt")
+        attempt_id: str | None = None
+        if isinstance(current, dict):
+            raw_attempt = current.get("attempt_id")
+            if isinstance(raw_attempt, str) and raw_attempt:
+                attempt_id = raw_attempt
+        intake_state: str | None = None
+        intake = result.get("intake")
+        if isinstance(intake, dict):
+            raw_state = intake.get("state")
+            if isinstance(raw_state, str):
+                intake_state = raw_state
+        return attempt_id, intake_state
+
+    def _wait_for_transcript(self, container: str, transcript_path: str) -> None:
+        """Wait until the Attempt archive's transcript exists before growing it."""
+        deadline = self.clock() + self.settle_timeout
+        while True:
+            if self.run(transcript_exists_argv(self.docker, container, transcript_path), None).exit_code == 0:
+                return
+            if self.clock() >= deadline:
+                raise HarnessError(
+                    "failed",
+                    f"the archive for the attempt never appeared: {transcript_path}",
+                )
+            self.sleep(SETTLE_POLL_S)
+
     def _host_dir(self, container: str) -> Path:
         return host_dir_for(container, self.host_base)
 
     def _fake_state_path(self, container: str) -> Path:
         return self._host_dir(container) / FAKE_GITHUB_STATE_FILENAME
 
-    def _prepare_host_dir(self, host_dir: Path, repository: str) -> None:
+    def _prepare_host_dir(self, host_dir: Path, repository: str, *, base_tip: str) -> None:
         """Bind-mount sources and a fresh fake-tracker state for ``repository``."""
         try:
             host_dir.mkdir(parents=True, exist_ok=True)
@@ -857,9 +1079,17 @@ class Harness:
                 agent_login=AGENT_LOGIN,
                 agent_id=AGENT_ID,
                 path=host_dir / FAKE_GITHUB_STATE_FILENAME,
+                base_tip=base_tip,
             )
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot write the fake tracker state: {exc}") from exc
+
+    def _create_git_fixture(self, volume: str, repository: str) -> str:
+        """Create the bare Git fixture in ``volume`` and return its ``HEAD`` SHA."""
+        answered = self._docker(
+            git_fixture_create_argv(self.docker, self.image, volume, repository)
+        )
+        return parse_git_fixture_sha(answered.stdout)
 
     def _require_instance(self, message: str) -> Instance:
         instance = self._load()
