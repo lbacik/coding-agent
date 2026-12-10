@@ -39,6 +39,8 @@ MODEL_SIDECAR = f"{CONTAINER}-model"
 IMAGE = "coding-agent:base"
 IMAGE_ID = "sha256:" + "ab" * 32
 STATE = "/var/lib/coding-agent"
+FIXTURE_SHA = "a" * 40
+"""The fake fixture HEAD SHA the recording docker answers with."""
 
 
 # ``conformance/`` is not a package: import the harness module by path.
@@ -55,6 +57,12 @@ class FakeDocker:
     """Answers of successive ``{{.State.Running}}`` reads; ``false`` once spent."""
     identity_exits: list[int] = field(default_factory=list)
     """Exit codes of successive ``identity`` execs; ``6`` once spent."""
+    status_outputs: list[str] = field(default_factory=list)
+    """Successive ``status`` stdout documents; ``{"result": ...}`` once spent."""
+    transcript_exits: list[int] = field(default_factory=list)
+    """Exit codes of successive transcript ``test -f`` probes; ``0`` once spent."""
+    fixture_sha: str = FIXTURE_SHA
+    """The ``HEAD`` SHA the fixture-creation throwaway answers with."""
     exit_code: str = "1"
     """The ``{{.State.ExitCode}}`` answer once the container has exited."""
     logs_stdout: str = "startup-check-refused: requirements do not match"
@@ -74,11 +82,20 @@ class FakeDocker:
             return harness.DockerResult(0, (self.running.pop(0) if self.running else "true") + "\n", "")
         if argv[1:2] == ["logs"]:
             return harness.DockerResult(0, self.logs_stdout + "\n", "")
+        if argv[1:2] == ["run"] and "sh" in argv and "-c" in argv:
+            return harness.DockerResult(0, self.fixture_sha + "\n", "")
         if argv[1:2] == ["exec"]:
             if "identity" in argv:
                 return harness.DockerResult(
                     self.identity_exits.pop(0) if self.identity_exits else 0, "", ""
                 )
+            if "status" in argv:
+                if self.status_outputs:
+                    return harness.DockerResult(0, self.status_outputs.pop(0), "")
+                return harness.DockerResult(0, "", "")
+            if "test" in argv and "-f" in argv:
+                code = self.transcript_exits.pop(0) if self.transcript_exits else 0
+                return harness.DockerResult(code, "", "")
             return harness.DockerResult(0, "", "")
         return harness.DockerResult(0, "", "")
 
@@ -162,6 +179,17 @@ def _assert_valid(reply: dict[str, Any], code: int) -> None:
         assert code == documents.HARNESS_EXIT_CODES[reply["error"]["code"]]
 
 
+def _git_env() -> list[str]:
+    return [
+        "-e",
+        f"{harness.GIT_CONFIG_COUNT_KEY}=1",
+        "-e",
+        f"{harness.GIT_CONFIG_KEY_KEY}=url.{harness.GIT_INSTEADOF_BASE}.insteadOf",
+        "-e",
+        f"{harness.GIT_CONFIG_VALUE_KEY}={harness.GIT_INSTEADOF_MATCH}",
+    ]
+
+
 def _instance_argv(subcommand: list[str]) -> list[str]:
     return [
         "docker",
@@ -182,6 +210,7 @@ def _instance_argv(subcommand: list[str]) -> list[str]:
         f"GITHUB_TOKEN={harness.FAKE_GITHUB_TOKEN}",
         "-e",
         f"{harness.MODEL_KEY_ENV}={harness.MODEL_KEY}",
+        *_git_env(),
         "--read-only",
         "--tmpfs",
         "/tmp",
@@ -308,11 +337,18 @@ PREPARE = [
 ]
 
 
-def _setup_argvs(subcommand: list[str], host_dir: Path) -> list[list[str]]:
+def _fixture_argv(repository: str = "o/r") -> list[str]:
+    return harness.git_fixture_create_argv("docker", IMAGE, VOLUME, repository)  # type: ignore[no-any-return]
+
+
+def _setup_argvs(
+    subcommand: list[str], host_dir: Path, repository: str = "o/r"
+) -> list[list[str]]:
     settle = [RUNNING, IDENTITY] if subcommand == ["run", "-d"] else []
     return [
         ["docker", "network", "create", NETWORK],
         ["docker", "volume", "create", VOLUME],
+        _fixture_argv(repository),
         [
             "docker",
             "run",
@@ -803,7 +839,18 @@ def test_grow_archive_appends_to_the_attempt_transcript(
     )
     _assert_valid(reply, code)
     assert reply["result"] == {"path": "transcript.jsonl", "appended_bytes": 64}
+    transcript = "/var/lib/coding-agent/evidence/acme/widgets/implement/114/1/transcript.jsonl"
     assert docker.argvs == [
+        [
+            "docker",
+            "exec",
+            "--user",
+            "agent",
+            CONTAINER,
+            "test",
+            "-f",
+            transcript,
+        ],
         [
             "docker",
             "exec",
@@ -812,9 +859,115 @@ def test_grow_archive_appends_to_the_attempt_transcript(
             CONTAINER,
             "sh",
             "-c",
-            "printf '%64s' '' >> '/var/lib/coding-agent/evidence/acme/widgets/implement/114/1/transcript.jsonl'",
-        ]
+            f"printf '%64s' '' >> '{transcript}'",
+        ],
     ]
+
+
+def test_setup_provisions_a_git_fixture_with_its_real_tip(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """The fake tracker reports the volume fixture's real ``HEAD`` as the tip."""
+    custom_sha = "c" * 40
+    docker.fixture_sha = custom_sha
+    _invoke(make, "setup", {"repository": "acme/widgets", "started": False})
+    state = json.loads(_fake_state_path(tmp_path).read_text(encoding="utf-8"))
+    assert state["repository"] == "acme/widgets"
+    assert state["base_tip"] == custom_sha
+    fixture_argvs = [argv for argv, _ in docker.calls if "sh" in argv and "-c" in argv]
+    assert len(fixture_argvs) == 1
+    assert "git-fixture/acme/widgets.git" in fixture_argvs[0][-1]
+    assert "rev-parse HEAD" in fixture_argvs[0][-1]
+
+
+def test_setup_wires_the_worker_git_transport_to_the_fixture(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """Clone and fetch rewrite the Code Host remote to the volume fixture."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    instance_calls = [argv for argv, _ in docker.calls if argv[1:2] == ["create"]]
+    assert len(instance_calls) == 1
+    env = instance_calls[0]
+    assert f"{harness.GIT_CONFIG_COUNT_KEY}=1" in env
+    key = f"url.{harness.GIT_INSTEADOF_BASE}.insteadOf"
+    assert f"{harness.GIT_CONFIG_KEY_KEY}={key}" in env
+    assert f"{harness.GIT_CONFIG_VALUE_KEY}={harness.GIT_INSTEADOF_MATCH}" in env
+    assert harness.git_fixture_bare_path("o/r") == f"{harness.GIT_FIXTURE_DIR}/o/r.git"
+
+
+def test_git_fixture_script_creates_a_bare_main_and_prints_its_sha() -> None:
+    script = harness.git_fixture_script("o/r")
+    assert 'git init -q --bare' in script
+    assert 'init -q -b main' in script
+    assert 'rev-parse HEAD' in script
+    assert "o/r" in script
+
+
+def test_parse_git_fixture_sha_rejects_a_non_sha() -> None:
+    with pytest.raises(harness.HarnessError):
+        harness.parse_git_fixture_sha("not-a-sha\n")
+    assert harness.parse_git_fixture_sha(("d" * 40) + "\n") == "d" * 40
+
+
+def _status_document(attempt_id: str | None, intake: str) -> str:
+    return json.dumps(
+        {
+            "ok": True,
+            "result": {
+                "current_attempt": {"attempt_id": attempt_id} if attempt_id else None,
+                "intake": {"state": intake},
+            },
+        }
+    )
+
+
+def test_release_waits_for_the_claim_when_an_issue_is_eligible(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """The suite's read after ``release`` sees the active Attempt, not a race."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 42, "eligible": True})
+    docker.calls.clear()
+    docker.status_outputs = [
+        _status_document(None, "open"),
+        _status_document("implement#42/1", "open"),
+    ]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert clock.sleeps, "release must poll status until the claim appears"
+    assert any("status" in argv for argv in docker.argvs)
+
+
+def test_release_returns_at_once_when_intake_is_closed(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A stop that closed Intake never waits for a Claim that cannot open."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 103, "eligible": True})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [_status_document(None, "closed")]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert clock.sleeps == []
+
+
+def test_grow_archive_waits_for_the_transcript(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """Growing the archive does not race workspace setup."""
+    _invoke(make, "setup", {"repository": "acme/widgets"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.transcript_exits = [1, 0]
+    reply, code = _invoke(
+        make, "grow-archive", {"attempt_id": "implement#114/1", "append_bytes": 64}
+    )
+    _assert_valid(reply, code)
+    assert reply["result"] == {"path": "transcript.jsonl", "appended_bytes": 64}
+    assert clock.sleeps, "grow-archive must poll until the transcript appears"
 
 
 @pytest.mark.parametrize(
