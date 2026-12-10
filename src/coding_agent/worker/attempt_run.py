@@ -391,7 +391,9 @@ def run_attempt(
         working_branch = pin_facts.head_branch
     else:
         working_branch = branch
-    with temporary_git_credential_helper(ready.token) as helper:
+    with temporary_git_credential_helper(
+        ready.token, remote_url=canonical_remote
+    ) as helper:
         start_commit = head_revision(workspace.path)
         evidence_dir = (
             ready.state_dir

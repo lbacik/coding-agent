@@ -347,7 +347,7 @@ labels, comments) from the **Code Host** (holds the repository, branches,
 diffs, pull-request refs), each reached only through its port (contract
 [§2.11](../contract/step-workflow-runtime-contract.md#211-the-tracker-and-the-code-host),
 [ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)).
-Both are GitHub in this release, and both file versions below describe the
+Two arrangements run in this release, and both file versions below describe the
 same Worker runtime. `version: 4` keeps the flat `target` from the file
 above. `version: 5` splits `target` accordingly:
 
@@ -367,10 +367,39 @@ carries only `kind` and shares the Code Host repository, credential and
 Agent Identity, so no second secret is required and both roles pass the same
 startup checks. `base-branch` and `profile` stay at `target` level: they
 describe the code side. A `version: 5` file with a flat `target` is refused
-naming the `target` path, and a non-`github` tracker (for example `jira`)
-is refused naming the tracker: the Jira tracker keeps the seam above and
-stays future work — one pinned `project` per configuration, link-by-key
-delivery meanwhile — so work in another tracker is another Worker. The
+naming the `target` path. The second arrangement pairs an explicit Jira
+tracker with a GitLab Code Host:
+
+```yaml
+version: 5
+target:
+  code-host:
+    kind: gitlab
+    repository: GROUP/SUBGROUP/PROJECT
+    token-env: GITLAB_TOKEN
+    instance-url: https://gitlab.example.com
+  tracker:
+    kind: jira
+    site-url: https://example.atlassian.net
+    cloud-id: "00000000-0000-0000-0000-000000000000"
+    project-key: PROJ
+    email-env: JIRA_EMAIL
+    token-env: JIRA_TOKEN
+  base-branch: main
+```
+
+The GitLab `repository` is the full namespace/project path (subgroups
+allowed); exactly one of `instance-url` / `instance-url-env` is required
+(https only, no userinfo, query or fragment). The Jira tracker pins one
+Cloud project (`site-url`, `cloud-id`, `project-key`) with distinct
+`email-env` / `token-env` references: the Jira and GitLab credentials must
+differ, both values plus the Jira email are registered for redaction before
+use, and git receives only the Code Host credential through a helper scoped
+to the verified remote. Startup verifies both targets without writes and
+pins both verified identities plus the canonical project key, site URL,
+GitLab path and verified Git remote before the first Claim; recovery on the
+proven binding uses the same state volume, while a different target needs
+its own state volume — drain the proven binding first (contract §16.4). The
 word "Forge" is not used for this split:
 Agent Forge names the external image builder
 ([below](#external-builders-the-agent-forge-sequence)).

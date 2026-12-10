@@ -94,7 +94,7 @@ TOP_LEVEL_KEYS: tuple[str, ...] = (
 """Every top-level key a full Effective Configuration record carries."""
 
 BINDING_ROLES: tuple[str, ...] = ("tracker", "code_host")
-"""The two verified GitHub bindings a ``version: 5`` record pins (ADR 0038)."""
+"""The two verified bindings a ``version: 5`` record pins (ADR 0038)."""
 
 BINDING_FIELDS: tuple[str, ...] = (
     "provider",
@@ -882,6 +882,63 @@ def build_verified_bindings(
     return {"tracker": tracker, "code_host": code_host}
 
 
+def build_verified_jira_gitlab_bindings(
+    *,
+    tracker_endpoint: str,
+    tracker_project_key: str,
+    tracker_project_id: int | str | None,
+    tracker_cloud_id: str,
+    tracker_account_id: str,
+    tracker_account_login: str,
+    tracker_token_env: str,
+    tracker_write_address: str,
+    code_host_endpoint: str,
+    code_host_repository: str,
+    code_host_repository_id: int | None,
+    code_host_account_id: int,
+    code_host_account_login: str,
+    code_host_token_env: str,
+    code_host_write_address: str,
+    base_branch: str,
+) -> dict[str, dict[str, object]]:
+    """Build the verified Jira tracker and GitLab Code Host bindings.
+
+    The Jira/GitLab arrangement (ADR 0038): the tracker pins the Jira Cloud
+    site (endpoint), the canonical project key, the stable numeric project
+    id and cloud id, and the opaque Agent Identity; the Code Host pins the
+    GitLab instance endpoint, the full namespace/project path, its numeric
+    project id and the numeric Agent Identity. Credentials never enter the
+    record (only their env names); a rotated credential proving the same
+    binding recovers while any change in provider, endpoint, account,
+    target id or write address refuses before any recovery lookup.
+    """
+    tracker: dict[str, object] = {
+        "provider": "jira",
+        "endpoint": tracker_endpoint,
+        "repository": tracker_project_key,
+        "repository_id": tracker_project_id,
+        "owner_id": tracker_cloud_id,
+        "account_id": tracker_account_id,
+        "account_login": tracker_account_login,
+        "base_branch": base_branch,
+        "token_env": tracker_token_env,
+        "write_address": tracker_write_address,
+    }
+    code_host: dict[str, object] = {
+        "provider": "gitlab",
+        "endpoint": code_host_endpoint,
+        "repository": code_host_repository,
+        "repository_id": code_host_repository_id,
+        "owner_id": None,
+        "account_id": code_host_account_id,
+        "account_login": code_host_account_login,
+        "base_branch": base_branch,
+        "token_env": code_host_token_env,
+        "write_address": code_host_write_address,
+    }
+    return {"tracker": tracker, "code_host": code_host}
+
+
 def effective_config_version(record: Mapping[str, Any]) -> int:
     """The Workflow Configuration version the record was pinned from.
 
@@ -1245,19 +1302,24 @@ def _is_valid_binding_entry(value: object) -> bool:
     """Whether one verified binding keeps its ``version: 5`` shape."""
     if not isinstance(value, Mapping):
         return False
-    if value.get("provider") != "github":
+    if value.get("provider") not in ("github", "jira", "gitlab"):
         return False
     if not _is_non_empty_string(value.get("endpoint")):
         return False
     if not _is_non_empty_string(value.get("repository")):
         return False
     repo_id = value.get("repository_id")
-    if repo_id is not None and not _is_non_negative_int(repo_id):
+    if repo_id is not None and not (
+        _is_non_negative_int(repo_id) or _is_non_empty_string(repo_id)
+    ):
         return False
     owner_id = value.get("owner_id")
-    if owner_id is not None and not _is_non_negative_int(owner_id):
+    if owner_id is not None and not (
+        _is_non_negative_int(owner_id) or _is_non_empty_string(owner_id)
+    ):
         return False
-    if not _is_non_negative_int(value.get("account_id")):
+    account_id = value.get("account_id")
+    if not (_is_non_negative_int(account_id) or _is_non_empty_string(account_id)):
         return False
     if not _is_non_empty_string(value.get("account_login")):
         return False

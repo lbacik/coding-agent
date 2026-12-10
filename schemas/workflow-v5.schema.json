@@ -2,7 +2,7 @@
   "$id": "https://example.invalid/schemas/workflow-v5.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Editor aid for the `version: 5` Workflow Configuration file: the target splits into Code Host and an optional GitHub tracker sharing one repository, credential and Agent Identity. Structure only; `agent config validate` remains required (contract \u00a73). See docs/ops/workflow-configuration.md.",
+  "description": "Editor aid for the `version: 5` Workflow Configuration file: the target splits into Code Host and tracker. The GitHub arrangement shares one repository, credential and Agent Identity; the Jira/GitLab arrangement pairs one Jira project with one GitLab project on distinct credentials. Structure only; `agent config validate` remains required (contract \u00a73). See docs/ops/workflow-configuration.md.",
   "properties": {
     "models": {
       "additionalProperties": {
@@ -291,19 +291,30 @@
           "description": "The Code Host binding. See docs/ops/workflow-configuration.md.",
           "properties": {
             "api-url": {
-              "description": "The GitHub REST API base URL (for a fake sidecar). Where both this and 'api-url-env' are absent the public API is used.",
+              "description": "The GitHub REST API base URL (for a fake sidecar). Where both this and 'api-url-env' are absent the public API is used. GitHub Code Hosts only.",
               "minLength": 1,
               "type": "string"
             },
             "api-url-env": {
-              "description": "The environment-variable name holding the GitHub REST API base URL (resolved at `run` startup).",
+              "description": "The environment-variable name holding the GitHub REST API base URL (resolved at `run` startup). GitHub Code Hosts only.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "instance-url": {
+              "description": "The GitLab instance root URL (https, no userinfo, query or fragment). GitLab Code Hosts only: exactly one of 'instance-url' or 'instance-url-env' is required.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "instance-url-env": {
+              "description": "The environment-variable name holding the GitLab instance root URL (resolved at `run` startup). GitLab Code Hosts only.",
               "minLength": 1,
               "type": "string"
             },
             "kind": {
               "description": "The Code Host kind.",
               "enum": [
-                "github"
+                "github",
+                "gitlab"
               ]
             },
             "repository": {
@@ -312,7 +323,7 @@
               "type": "string"
             },
             "token-env": {
-              "description": "The environment-variable name holding the GitHub token.",
+              "description": "The environment-variable name holding the Code Host credential.",
               "minLength": 1,
               "type": "string"
             }
@@ -333,11 +344,37 @@
           "additionalProperties": false,
           "description": "The Issue Tracker binding. Omitted means issues come from the Code Host.",
           "properties": {
+            "cloud-id": {
+              "description": "The Jira Cloud site id. Jira trackers only.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "email-env": {
+              "description": "The environment-variable name holding the Jira account email (Basic authentication). Jira trackers only.",
+              "minLength": 1,
+              "type": "string"
+            },
             "kind": {
               "description": "The Issue Tracker kind.",
               "enum": [
-                "github"
+                "github",
+                "jira"
               ]
+            },
+            "project-key": {
+              "description": "The pinned Jira project key. Jira trackers only.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "site-url": {
+              "description": "The Jira Cloud site root URL (https, no userinfo, query or fragment). Jira trackers only.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "token-env": {
+              "description": "The environment-variable name holding the Jira API token. Jira trackers only; must differ from the Code Host token.",
+              "minLength": 1,
+              "type": "string"
             }
           },
           "required": [

@@ -1062,8 +1062,10 @@ def build_workflow_v5_json_schema() -> dict[str, Any]:
     schema["title"] = "Workflow Configuration (version: 5)"
     schema["description"] = (
         "Editor aid for the `version: 5` Workflow Configuration file: "
-        "the target splits into Code Host and an optional GitHub tracker "
-        "sharing one repository, credential and Agent Identity. Structure "
+        "the target splits into Code Host and tracker. The GitHub arrangement "
+        "shares one repository, credential and Agent Identity; the Jira/GitLab "
+        "arrangement pairs one Jira project with one GitLab project on distinct "
+        "credentials. Structure "
         "only; `agent config validate` remains required (contract §3). See "
         f"{GUIDE}."
     )

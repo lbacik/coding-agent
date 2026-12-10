@@ -351,7 +351,7 @@ def validate_target(
     repository = check_leaf(problems, mapping, "target", descs["repository"])
     base_branch = check_leaf(problems, mapping, "target", descs["base-branch"])
     token_env = check_leaf(problems, mapping, "target", descs["token-env"])
-    if kind is not None and kind not in TARGET_KINDS:
+    if kind is not None and kind != "github":
         problems.add(
             "target.kind", f"unsupported target kind {kind!r}: must be 'github'"
         )
@@ -430,16 +430,83 @@ def validate_target(
     )
 
 
+def _canonical_https_provider_url(raw: str, subject: str) -> str:
+    """Canonicalise a literal provider root URL (Jira site, GitLab instance).
+
+    ``https`` only with a host, an optional port and an optional path
+    prefix (GitLab sub-directory deployments). Userinfo, a query or a
+    fragment is refused, as is any other scheme or a missing host. The
+    canonical form lowercases the scheme and host and drops a trailing
+    ``/``, so two spellings of one URL produce the same record.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError(f"{subject} does not parse: {exc}") from exc
+    scheme = parts.scheme.lower()
+    if scheme != "https":
+        raise ValueError(f"{subject} must use 'https'")
+    if parts.username or parts.password:
+        raise ValueError(f"{subject} must not include userinfo")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError(f"{subject} must include a host")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{subject} has a bad port: {exc}") from None
+    if parts.query:
+        raise ValueError(f"{subject} must not include a query")
+    if parts.fragment:
+        raise ValueError(f"{subject} must not include a fragment")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+_GITLAB_PATH_SEGMENT = __import__("re").compile(r"[A-Za-z0-9_.\-]+")
+_JIRA_PROJECT_KEY = __import__("re").compile(r"[A-Z][A-Z0-9_]*")
+_JIRA_CLOUD_ID = __import__("re").compile(r"[A-Za-z0-9\-_]+")
+
+
+def _is_valid_gitlab_repository(path: str) -> bool:
+    """Whether ``path`` is a full namespace/project path (subgroups allowed)."""
+    if not path or path.startswith("/") or path.endswith("/") or "//" in path:
+        return False
+    if any(ch.isspace() for ch in path):
+        return False
+    segments = path.split("/")
+    if len(segments) < 2:
+        return False
+    for segment in segments:
+        if not segment or len(segment) > 255:
+            return False
+        if segment in (".", ".."):
+            return False
+        if _GITLAB_PATH_SEGMENT.fullmatch(segment) is None:
+            return False
+        if segment.startswith(".") or segment.endswith("."):
+            return False
+    return True
+
+
 def validate_target_v5(
     problems: Problems, data: Mapping[str, Any], base: Path
 ) -> TargetV5 | None:
     """Validate the ``version: 5`` target block (ADR 0038).
 
-    ``target.code-host`` carries the GitHub repository, credential and
-    optional API base; ``target.tracker`` is omitted or exactly
-    ``{kind: github}`` using the Code Host repository and token reference;
-    ``target.base-branch`` and optional ``target.profile`` stay at target
-    level. Both roles share one repository, credential and Agent Identity.
+    Two arrangements are accepted: the GitHub arrangement (``github``
+    Code Host with an omitted or explicit ``{kind: github}`` tracker
+    sharing one repository, credential and Agent Identity) and the
+    Jira/GitLab arrangement (an explicit ``jira`` tracker pinning one Jira
+    Cloud project paired with a ``gitlab`` Code Host on distinct
+    credentials). ``target.base-branch`` and optional ``target.profile``
+    stay at target level. Every fault names its YAML path; provider calls
+    never run here.
     """
     from coding_agent.inputs.github import canonical_github_api_url
 
@@ -476,47 +543,132 @@ def validate_target_v5(
     if code_kind is not None and code_kind not in TARGET_KINDS:
         problems.add(
             "target.code-host.kind",
-            f"unsupported target kind {code_kind!r}: must be 'github'",
+            f"unsupported target kind {code_kind!r}: must be one of "
+            f"{', '.join(sorted(TARGET_KINDS))}",
         )
     code_token_env = check_env_name(
         problems, "target.code-host.token-env", code_token_env
     )
     has_api_url = "api-url" in code_mapping
     has_api_url_env = "api-url-env" in code_mapping
+    has_instance_url = "instance-url" in code_mapping
+    has_instance_url_env = "instance-url-env" in code_mapping
     code_api_url: str | None = None
     code_api_url_env: str | None = None
+    code_instance_url: str | None = None
+    code_instance_url_env: str | None = None
     api_ok = True
-    if has_api_url and has_api_url_env:
-        problems.add(
-            "target.code-host",
-            "only one of 'api-url' or 'api-url-env' may be set",
-        )
-        api_ok = False
-    elif has_api_url:
-        raw_url = code_mapping.get("api-url")
-        if not isinstance(raw_url, str) or not raw_url:
+    if code_kind == "github" or (code_kind is None):
+        if has_api_url and has_api_url_env:
             problems.add(
-                "target.code-host.api-url",
-                "'target.code-host.api-url' must be a non-empty string",
+                "target.code-host",
+                "only one of 'api-url' or 'api-url-env' may be set",
             )
             api_ok = False
-        else:
-            try:
-                code_api_url = canonical_github_api_url(raw_url)
-            except ValueError as exc:
-                problems.add("target.code-host.api-url", str(exc))
+        elif has_api_url:
+            raw_url = code_mapping.get("api-url")
+            if not isinstance(raw_url, str) or not raw_url:
+                problems.add(
+                    "target.code-host.api-url",
+                    "'target.code-host.api-url' must be a non-empty string",
+                )
                 api_ok = False
-    elif has_api_url_env:
-        raw_env = check_leaf(
-            problems, code_mapping, "target.code-host", code_descs["api-url-env"]
-        )
-        code_api_url_env = check_env_name(
-            problems, "target.code-host.api-url-env", raw_env
-        )
-        if code_api_url_env is None:
+            else:
+                try:
+                    code_api_url = canonical_github_api_url(raw_url)
+                except ValueError as exc:
+                    problems.add("target.code-host.api-url", str(exc))
+                    api_ok = False
+        elif has_api_url_env:
+            raw_env = check_leaf(
+                problems, code_mapping, "target.code-host", code_descs["api-url-env"]
+            )
+            code_api_url_env = check_env_name(
+                problems, "target.code-host.api-url-env", raw_env
+            )
+            if code_api_url_env is None:
+                api_ok = False
+        if has_instance_url or has_instance_url_env:
+            problems.add(
+                "target.code-host",
+                "'instance-url' is a GitLab Code Host capability: "
+                "a 'github' code-host must not set it",
+            )
             api_ok = False
-    # `tracker` is optional: omitted means issues come from the Code Host.
+        if code_repository is not None:
+            owner, sep, repo = code_repository.partition("/")
+            if not sep or not owner or not repo or "/" in repo:
+                problems.add(
+                    "target.code-host.repository",
+                    "'target.code-host.repository' must be OWNER/REPO",
+                )
+                api_ok = False
+    elif code_kind == "gitlab":
+        if has_api_url or has_api_url_env:
+            problems.add(
+                "target.code-host",
+                "'api-url' is a GitHub Code Host capability: "
+                "a 'gitlab' code-host must use 'instance-url'",
+            )
+            api_ok = False
+        if has_instance_url and has_instance_url_env:
+            problems.add(
+                "target.code-host",
+                "only one of 'instance-url' or 'instance-url-env' may be set",
+            )
+            api_ok = False
+        elif has_instance_url:
+            raw_url = code_mapping.get("instance-url")
+            if not isinstance(raw_url, str) or not raw_url:
+                problems.add(
+                    "target.code-host.instance-url",
+                    "'target.code-host.instance-url' must be a non-empty string",
+                )
+                api_ok = False
+            else:
+                try:
+                    code_instance_url = _canonical_https_provider_url(
+                        raw_url, f"target.code-host.instance-url {raw_url!r}"
+                    )
+                except ValueError as exc:
+                    problems.add("target.code-host.instance-url", str(exc))
+                    api_ok = False
+        elif has_instance_url_env:
+            raw_env = check_leaf(
+                problems,
+                code_mapping,
+                "target.code-host",
+                code_descs["instance-url-env"],
+            )
+            code_instance_url_env = check_env_name(
+                problems, "target.code-host.instance-url-env", raw_env
+            )
+            if code_instance_url_env is None:
+                api_ok = False
+        else:
+            problems.add(
+                "target.code-host",
+                "a 'gitlab' code-host requires 'instance-url' or 'instance-url-env'",
+            )
+            api_ok = False
+        if code_repository is not None and not _is_valid_gitlab_repository(
+            code_repository
+        ):
+            problems.add(
+                "target.code-host.repository",
+                "'target.code-host.repository' must be the full "
+                "namespace/project path (subgroups allowed)",
+            )
+            api_ok = False
+    # `tracker`: omitted means issues come from the Code Host (GitHub only).
     tracker: TargetTracker | None = None
+    tracker_kind: str | None = None
+    tracker_site_url: str | None = None
+    tracker_cloud_id: str | None = None
+    tracker_project_key: str | None = None
+    tracker_email_env: str | None = None
+    tracker_token_env: str | None = None
+    tracker_ok = True
     if "tracker" in mapping:
         tracker_raw = mapping.get("tracker")
         tracker_mapping = check_keys(
@@ -537,12 +689,180 @@ def validate_target_v5(
         if tracker_kind is not None and tracker_kind not in TRACKER_KINDS:
             problems.add(
                 "target.tracker.kind",
-                f"unsupported tracker kind {tracker_kind!r}: must be 'github'",
+                f"unsupported tracker kind {tracker_kind!r}: must be one of "
+                f"{', '.join(sorted(TRACKER_KINDS))}",
             )
             return None
         if tracker_kind is None:
             return None
-        tracker = TargetTracker(kind=tracker_kind)
+        if tracker_kind == "github":
+            for extra in ("site-url", "cloud-id", "project-key", "email-env", "token-env"):
+                if extra in tracker_mapping:
+                    problems.add(
+                        "target.tracker",
+                        f"'{extra}' is a Jira tracker capability: "
+                        "a 'github' tracker carries only 'kind'",
+                    )
+                    tracker_ok = False
+            tracker = TargetTracker(kind=tracker_kind)
+        elif tracker_kind == "jira":
+            tracker_descs = described_map(TargetTracker)
+            raw_site = tracker_mapping.get("site-url")
+            if raw_site is None:
+                problems.add(
+                    "target.tracker.site-url", "missing required field 'site-url'"
+                )
+                tracker_ok = False
+            elif not isinstance(raw_site, str) or not raw_site:
+                problems.add(
+                    "target.tracker.site-url",
+                    "'target.tracker.site-url' must be a non-empty string",
+                )
+                tracker_ok = False
+            else:
+                try:
+                    tracker_site_url = _canonical_https_provider_url(
+                        raw_site, f"target.tracker.site-url {raw_site!r}"
+                    )
+                except ValueError as exc:
+                    problems.add("target.tracker.site-url", str(exc))
+                    tracker_ok = False
+            if "cloud-id" not in tracker_mapping:
+                problems.add(
+                    "target.tracker.cloud-id", "missing required field 'cloud-id'"
+                )
+                tracker_ok = False
+                tracker_cloud_id = None
+            else:
+                tracker_cloud_id = check_leaf(
+                    problems, tracker_mapping, "target.tracker", tracker_descs["cloud-id"]
+                )
+                if tracker_cloud_id is None:
+                    tracker_ok = False
+                elif _JIRA_CLOUD_ID.fullmatch(tracker_cloud_id) is None:
+                    problems.add(
+                        "target.tracker.cloud-id",
+                        "'target.tracker.cloud-id' must be a cloud id",
+                    )
+                    tracker_ok = False
+                    tracker_cloud_id = None
+            if "project-key" not in tracker_mapping:
+                problems.add(
+                    "target.tracker.project-key",
+                    "missing required field 'project-key'",
+                )
+                tracker_ok = False
+                tracker_project_key = None
+            else:
+                tracker_project_key = check_leaf(
+                    problems,
+                    tracker_mapping,
+                    "target.tracker",
+                    tracker_descs["project-key"],
+                )
+                if tracker_project_key is None:
+                    tracker_ok = False
+                elif _JIRA_PROJECT_KEY.fullmatch(tracker_project_key) is None:
+                    problems.add(
+                        "target.tracker.project-key",
+                        "'target.tracker.project-key' must be an uppercase "
+                        "Jira project key",
+                    )
+                    tracker_ok = False
+                    tracker_project_key = None
+            if "email-env" not in tracker_mapping:
+                problems.add(
+                    "target.tracker.email-env",
+                    "missing required field 'email-env'",
+                )
+                tracker_ok = False
+                tracker_email_env = None
+            else:
+                raw_email_env = check_leaf(
+                    problems,
+                    tracker_mapping,
+                    "target.tracker",
+                    tracker_descs["email-env"],
+                )
+                tracker_email_env = check_env_name(
+                    problems, "target.tracker.email-env", raw_email_env
+                )
+                if tracker_email_env is None:
+                    tracker_ok = False
+            if "token-env" not in tracker_mapping:
+                problems.add(
+                    "target.tracker.token-env",
+                    "missing required field 'token-env'",
+                )
+                tracker_ok = False
+                tracker_token_env = None
+            else:
+                raw_tracker_token = check_leaf(
+                    problems,
+                    tracker_mapping,
+                    "target.tracker",
+                    tracker_descs["token-env"],
+                )
+                tracker_token_env = check_env_name(
+                    problems, "target.tracker.token-env", raw_tracker_token
+                )
+                if tracker_token_env is None:
+                    tracker_ok = False
+            if (
+                tracker_email_env is not None
+                and tracker_token_env is not None
+                and tracker_email_env == tracker_token_env
+            ):
+                problems.add(
+                    "target.tracker",
+                    "'email-env' and 'token-env' must name different variables",
+                )
+                tracker_ok = False
+            if not tracker_ok:
+                return None
+            tracker = TargetTracker(
+                kind=tracker_kind,
+                site_url=tracker_site_url,
+                cloud_id=tracker_cloud_id,
+                project_key=tracker_project_key,
+                email_env=tracker_email_env,
+                token_env=tracker_token_env,
+            )
+    # Pairing rules: github<->github, gitlab<->jira.
+    pairing_ok = True
+    if code_kind == "gitlab":
+        if tracker is None:
+            problems.add(
+                "target.tracker",
+                "a 'gitlab' code-host requires an explicit Jira tracker",
+            )
+            pairing_ok = False
+        elif tracker_kind != "jira":
+            problems.add(
+                "target.tracker",
+                "unsupported pairing: a 'gitlab' code-host pairs only "
+                "with a 'jira' tracker",
+            )
+            pairing_ok = False
+        if (
+            tracker_token_env is not None
+            and code_token_env is not None
+            and tracker_token_env == code_token_env
+        ):
+            problems.add(
+                "target.tracker.token-env",
+                "the Jira and GitLab credentials must differ: "
+                "'target.tracker.token-env' must not equal "
+                "'target.code-host.token-env'",
+            )
+            pairing_ok = False
+    elif code_kind == "github" and tracker_kind == "jira":
+        problems.add(
+            "target.tracker",
+            "unsupported pairing: a 'jira' tracker pairs only "
+            "with a 'gitlab' code-host",
+        )
+        pairing_ok = False
     # `base-branch` and optional `profile` stay at target level.
     v5_descs = described_map(TargetV5)
     base_branch = check_leaf(problems, mapping, "target", v5_descs["base-branch"])
@@ -565,6 +885,8 @@ def validate_target_v5(
         or base_branch is None
         or not profile_ok
         or not api_ok
+        or not tracker_ok
+        or not pairing_ok
     ):
         return None
     code_host = TargetCodeHost(
@@ -573,6 +895,8 @@ def validate_target_v5(
         token_env=code_token_env,
         api_url=code_api_url,
         api_url_env=code_api_url_env,
+        instance_url=code_instance_url,
+        instance_url_env=code_instance_url_env,
     )
     return TargetV5(
         code_host=code_host,

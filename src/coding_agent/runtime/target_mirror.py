@@ -78,11 +78,13 @@ class TargetMirror:
         canonical_remote: str,
         token: str,
         registry: SecretRegistry,
+        credential_host: str | None = None,
     ) -> None:
         self._mirror_dir = mirror_dir
         self._canonical_remote = canonical_remote
         self._token = token
         self._registry = registry
+        self._credential_host = credential_host
 
     @contextmanager
     def _fresh(self) -> Iterator[GitCredentialHelper]:
@@ -93,7 +95,19 @@ class TargetMirror:
         authenticated remote reads under the same lifetime; the helper file
         is removed when the call returns.
         """
-        with temporary_git_credential_helper(self._token) as helper:
+        host = self._credential_host
+        if host is None:
+            try:
+                from coding_agent.runtime.redaction import credential_host_for_remote
+
+                host = credential_host_for_remote(self._canonical_remote)
+            except ValueError:
+                host = None
+        if host is not None:
+            helper_ctx = temporary_git_credential_helper(self._token, host=host)
+        else:
+            helper_ctx = temporary_git_credential_helper(self._token)
+        with helper_ctx as helper:
             ensure_mirror(
                 self._mirror_dir,
                 self._canonical_remote,

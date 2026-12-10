@@ -662,6 +662,7 @@ def test_jira_host_literal_lives_only_in_the_adapter() -> None:
             _SRC_ROOT / "jira" / "__init__.py",
             _SRC_ROOT / "jira" / "client.py",
             _SRC_ROOT / "jira" / "errors.py",
+            _SRC_ROOT / "jira" / "startup.py",
             _SRC_ROOT / "inputs" / "jira.py",
         }
         and _HOST_LITERAL_RE.search(path.read_text(encoding="utf-8")) is not None
