@@ -1107,18 +1107,24 @@ _EngineMalformed = _sources.EngineMalformed
 """The engine answered, but the answer is not a usable result."""
 
 _ENGINE_TIMEOUT_SECONDS = _sources.ENGINE_TIMEOUT_SECONDS
+_ENGINE_QUEUE_TIMEOUT_SECONDS = _sources.ENGINE_QUEUE_TIMEOUT_SECONDS
 _ENGINE_MAX_REPLY_BYTES = _sources.ENGINE_MAX_REPLY_BYTES
 
 
-def _query_engine(request_body: dict[str, Any]) -> dict[str, Any]:
+def _query_engine(
+    request_body: dict[str, Any], timeout_seconds: float | None = None
+) -> dict[str, Any]:
     """Ask the live Worker over the operator Unix socket (#248, #249).
 
     Canonical implementation lives in
     :mod:`coding_agent.operator.sources`; this alias keeps the historic
     ``agentctl._query_engine`` seam (in-process tests stub it) routing to
     the same socket code the :class:`LiveSource` adapter uses.
+    ``timeout_seconds`` overrides the wait; where omitted, ``queue`` ops
+    wait the queue timeout (#854) and every other op waits the ordinary
+    timeout.
     """
-    return _sources.query_engine(request_body)
+    return _sources.query_engine(request_body, timeout_seconds=timeout_seconds)
 
 
 def _valid_identity(result: dict[str, Any]) -> bool:
