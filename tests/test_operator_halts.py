@@ -229,6 +229,24 @@ def test_status_starting_while_startup_check_held(tmp_path: Path) -> None:
         ledger.close()
 
 
+def test_status_starting_without_named_check_reports_valid_check(
+    tmp_path: Path,
+) -> None:
+    """``starting`` always names a ``startup_check``, even unnamed (#848)."""
+    ledger, store = _ledger_with_instance(tmp_path)
+    try:
+        live = LiveView(process_started_at=_started_at())
+        assert not live.is_ready()
+        assert live.get_startup_check() is None
+        result = _status(ledger.path, live)
+        assert result["instance"]["state"] == "starting"
+        check = result["instance"]["startup_check"]
+        assert isinstance(check, str) and len(check) >= 1
+    finally:
+        store.close()
+        ledger.close()
+
+
 def test_status_recovering_while_unfinished_attempt_settled(tmp_path: Path) -> None:
     """An unfinished Attempt from an earlier process reads ``recovering``."""
     ledger, store = _ledger_with_instance(tmp_path)

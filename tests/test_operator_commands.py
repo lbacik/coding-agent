@@ -277,7 +277,7 @@ def test_resume_reopens_and_supersedes_pending_stop(tmp_path: Path) -> None:
 
 
 def test_resume_with_intake_open_and_nothing_pending(tmp_path: Path) -> None:
-    """An idle ``resume`` completes with a detail saying so; starts nothing."""
+    """A fresh ``resume`` with Intake open is ``rejected`` and stores nothing."""
     ledger, store = _ledger_with_instance(tmp_path)
     try:
         reply = _answer(
@@ -287,8 +287,14 @@ def test_resume_with_intake_open_and_nothing_pending(tmp_path: Path) -> None:
             ),
         )
         assert reply is not None
-        assert reply["command"]["acknowledgement"] == "completed"
-        assert reply["command"]["detail"] == "intake already open"
+        assert reply.get("error_code") == "rejected"
+        assert "command" not in reply
+        missing = _answer(
+            ledger.path,
+            _request("command", request_id="req-resume-7"),
+        )
+        assert missing is not None
+        assert missing.get("error_code") == "not_found"
         assert ledger.unfinished_attempts() == ()
         assert ledger.has_attempt("#40/1") is False
     finally:
@@ -414,7 +420,7 @@ def test_sequence_increases_strictly_in_commit_order(tmp_path: Path) -> None:
     ledger, store = _ledger_with_instance(tmp_path)
     try:
         ids = ["req-seq-1", "req-seq-2", "req-seq-3"]
-        kinds = ["resume", "stop", "resume"]
+        kinds = ["stop", "resume", "stop"]
         sequences: list[int] = []
         for request_id, kind in zip(ids, kinds, strict=True):
             reply = _answer(
@@ -820,6 +826,33 @@ def test_agentctl_mutation_internal_stored_false(
     assert envelope["error"]["code"] == "internal"
     assert envelope["error"]["details"] == {"stored": False}
     assert envelope["error"]["retryable"] is True
+
+
+def test_agentctl_resume_rejected_when_intake_already_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh ``resume`` with Intake open exits 1 with ``rejected`` (#848)."""
+    monkeypatch.setattr(
+        agentctl,
+        "_query_engine",
+        _engine_reply({"error_code": "rejected"}),
+    )
+    code, envelope = _run_agentctl(
+        [
+            "--contract",
+            "1",
+            "resume",
+            "--request-id",
+            "req-3f1c9a2b7d10",
+            "--expect-repo",
+            "example-owner/example-repo",
+        ],
+        capsys,
+    )
+    assert code == 1
+    assert envelope["error"]["code"] == "rejected"
+    assert envelope["error"]["request_id"] == "req-3f1c9a2b7d10"
+    assert envelope["error"]["retryable"] is False
 
 
 def test_agentctl_command_lookup_shapes(
