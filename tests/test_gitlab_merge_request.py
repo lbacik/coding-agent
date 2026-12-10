@@ -816,7 +816,7 @@ def test_recovery_finds_match_on_later_page(tmp_path: Path) -> None:
 
 
 def test_only_open_match_returns_already_open(tmp_path: Path) -> None:
-    """A closed match never returns already-open."""
+    """A closed match recovers its IID, URL and observed state as a reversal."""
     repo = tmp_path / "repo"
     bare = tmp_path / "remote.git"
     head = _init_repo(repo)
@@ -836,9 +836,10 @@ def test_only_open_match_returns_already_open(tmp_path: Path) -> None:
         outcome = run_open_pull_request(
             **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
         )
-        # A closed match is ignored: a fresh MR opens anew.
-        assert outcome.result == "opened"
-        assert outcome.pull_number != 9
+        # A closed match is a receipt and is never re-created.
+        assert outcome.result == "already-open"
+        assert outcome.pull_number == 9
+        assert host.client.posts == 0
     finally:
         ledger.close()
 

@@ -508,6 +508,34 @@ class PullRequestEffect:
                     f"{target.project_path!r} differs from the pinned project "
                     f"{live_path!r}"
                 )
+        is_gitlab_target = target.project_id is not None or bool(target.project_path)
+        if is_gitlab_target and target.head_branch and target.revision:
+            fetch = getattr(code_host, "fetch_branch_sha", None)
+            if callable(fetch):
+                live_sha = fetch(target.head_branch)
+                if live_sha is None:
+                    return (
+                        "unavailable-revision: the source ref is missing; "
+                        "the intent stays durable as not-performed"
+                    )
+                if live_sha != target.revision:
+                    return (
+                        "unavailable-revision: the source ref moved; "
+                        "the intent stays durable as not-performed"
+                    )
+        if is_gitlab_target and target.head_branch and target.base_branch:
+            find_any = getattr(code_host, "find_open_on_branch_pair", None)
+            if callable(find_any):
+                foreign = find_any(target.head_branch, target.base_branch)
+                if foreign is not None:
+                    number = getattr(foreign, "number", "?")
+                    url = getattr(foreign, "url", "")
+                    return (
+                        f"error: an open merge request !{number} ({url}) already "
+                        f"exists for {target.head_branch!r} -> "
+                        f"{target.base_branch!r}; the foreign merge request "
+                        "is preserved"
+                    )
         if not target.inherited:
             return None
         if not target.claimed_ref:
