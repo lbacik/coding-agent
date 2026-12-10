@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -14,15 +15,16 @@ from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.port import InputPullRequest
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.step_publication import (
+    ClaimedRevision,
     PublicationContext,
     PullRequestBranches,
-    ClaimedRevision,
     run_open_pull_request,
 )
-from coding_agent.runtime.step_recovery import settle_step_effect
+from coding_agent.runtime.step_recovery import recover_attempt, settle_step_effect
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
-from coding_agent.runtime.step_operations import ValidationRegistry
-import subprocess
+
+if TYPE_CHECKING:
+    from coding_agent.inputs.gitlab_host import GitLabCodeHost
 
 ATTEMPT = "implement#42/1"
 WORKFLOW_ID = "implement"
@@ -128,7 +130,7 @@ class _FakeGitLabClient:
             return _FakeResponse(self.post_status, {"message": "conflict"})
         self.posts += 1
         iid = max([int(m.get("iid", 0)) for m in self.mrs] + [0]) + 1
-        mr: dict[str, Any] = {
+        new_mr: dict[str, Any] = {
             "iid": iid,
             "id": 1000 + iid,
             "project_id": self.project_id,
@@ -146,11 +148,11 @@ class _FakeGitLabClient:
             "draft": False,
             "work_in_progress": False,
         }
-        self.mrs.append(mr)
-        return _FakeResponse(201, dict(mr))
+        self.mrs.append(new_mr)
+        return _FakeResponse(201, dict(new_mr))
 
 
-def _prod_host(host: _FakeGitLabHost) -> Any:
+def _prod_host(host: _FakeGitLabHost) -> GitLabCodeHost:
     from coding_agent.inputs.gitlab_host import GitLabCodeHost
 
     return GitLabCodeHost(
@@ -602,7 +604,7 @@ def test_binding_mismatch_prevents_create(tmp_path: Path) -> None:
 
 def test_conflict_reveals_original_write(tmp_path: Path) -> None:
     """A 409 that reveals our own write recovers it with no second MR."""
-    tracker = _FakeJiraTracker()
+
     host = _FakeGitLabHost()
     marker_text = _marker_text()
     _seed_mr(host, branch="agent/implement/42/1-work", marker_text=marker_text, iid=7)
@@ -703,7 +705,7 @@ def test_copied_marker_under_other_account_is_foreign(tmp_path: Path) -> None:
 
 def test_different_marker_under_pinned_account_is_foreign(tmp_path: Path) -> None:
     """A different marker under the pinned account is not our receipt."""
-    tracker = _FakeJiraTracker()
+
     host = _FakeGitLabHost()
     other = format_attempt_marker(
         AttemptMarker(
@@ -871,5 +873,194 @@ def test_closed_forward_reports_reversal_and_preserves(tmp_path: Path) -> None:
         assert outcome.facts.get("reversal") is True
         assert host.client.posts == 0
         assert len(host.client.mrs) == 1
+    finally:
+        ledger.close()
+
+
+# --- 4. Startup settlement outside the Workflow graph ---
+
+
+def _workflow_for_recovery() -> Any:
+    from coding_agent.workflow.schema import (
+        Agent,
+        AttemptCeiling,
+        InputDecl,
+        RouteTarget,
+        Workflow,
+        WorkflowStep,
+    )
+
+    return Workflow(
+        id="implement",
+        model="sonnet",
+        input=InputDecl(type="issue", label="agent:implement"),
+        ceiling=AttemptCeiling(
+            cost_usd=20,
+            effective_tokens=1000,
+            tool_calls=10,
+            wall_clock_minutes=5,
+        ),
+        start="work",
+        defaults_routes={
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+        steps={
+            "work": WorkflowStep(
+                id="work",
+                agent=Agent(results={"done": {}}),
+                max_executions=1,
+                routes={"done": RouteTarget(end="completed")},
+            ),
+        },
+    )
+
+
+def _seed_archived_intent(ledger: RunLedger, body: str, revision: str) -> None:
+    """Seed the exact forward intent under the archived configuration."""
+    from support.effective_config import full_effective_configuration
+
+    ledger.open_attempt(
+        ATTEMPT,
+        effective_configuration=full_effective_configuration(_workflow_for_recovery()),
+    )
+    ledger.set_attempt_state(ATTEMPT, "claim-confirmed")
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        "open-pr",
+        1,
+        0,
+        rendered_payload=f"open-pull-request {ATTEMPT}: Add a greeting from {revision}\n{body}",
+        expected_target={
+            "operation": "open-pull-request",
+            "base_branch": BASE_BRANCH,
+            "head_branch": "agent/implement/42/1-work",
+            "revision": revision,
+            "draft": False,
+            "title": "Add a greeting",
+            "project_id": GITLAB_PROJECT_ID,
+            "project_path": GITLAB_PROJECT_PATH,
+            "description": body,
+        },
+    )
+
+
+def test_startup_settlement_finalises_safe_replay_outside_graph(tmp_path: Path) -> None:
+    """Restart settles a safe create and finalises with no graph, steps or model."""
+    from support.fake_step_tracker import FakeStepTracker
+
+    tracker = FakeStepTracker(agent_id=1001)
+    host = _FakeGitLabHost()
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        revision = "c" * 40
+        _seed_archived_intent(ledger, "doc", revision)
+        _seed_branch(host, "agent/implement/42/1-work", revision)
+        recovered = recover_attempt(
+            inputs=tracker,
+            code_host=host,  # type: ignore[arg-type]
+            ledger=ledger,
+            attempt_id=ATTEMPT,
+            number=42,
+            input_type="issue",
+            selection_label="agent:implement",
+            end_labels_for={},
+        )
+        assert recovered.finished is True
+        assert (recovered.outcome, recovered.reason) == ("interrupted", "process-loss")
+        assert host.client.posts == 1
+        record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        assert record.status == "receipt"
+        assert record.remote_id is not None
+        assert ledger.get_attempt(ATTEMPT).state == "finished"
+        # A repeated restart replays the receipt: the write never repeats.
+        repeated = recover_attempt(
+            inputs=tracker,
+            code_host=host,  # type: ignore[arg-type]
+            ledger=ledger,
+            attempt_id=ATTEMPT,
+            number=42,
+            input_type="issue",
+            selection_label="agent:implement",
+            end_labels_for={},
+        )
+        assert repeated.finished is True
+        assert host.client.posts == 1
+    finally:
+        ledger.close()
+
+
+def test_uncertain_dispatch_stays_unresolved_across_restarts(tmp_path: Path) -> None:
+    """A transport failure after possible dispatch leaves the intent open twice."""
+    from support.fake_step_tracker import FakeStepTracker
+
+    tracker = FakeStepTracker(agent_id=1001)
+    host = _FakeGitLabHost()
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        revision = "d" * 40
+        _seed_archived_intent(ledger, "doc", revision)
+        _seed_branch(host, "agent/implement/42/1-work", revision)
+        original_request = host.client.request
+
+        def _fail_once(method: str, path: str, **kwargs: Any) -> Any:
+            _ = (method, path, kwargs)
+            raise ConnectionError("in-flight request")
+
+        host.client.request = _fail_once  # type: ignore[method-assign]
+        for _ in range(2):
+            with pytest.raises(Exception, match="in-flight"):
+                recover_attempt(
+                    inputs=tracker,
+                    code_host=host,  # type: ignore[arg-type]
+                    ledger=ledger,
+                    attempt_id=ATTEMPT,
+                    number=42,
+                    input_type="issue",
+                    selection_label="agent:implement",
+                    end_labels_for={},
+                )
+            pending = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+            assert pending is not None
+            assert pending.status == "intent"
+            assert ledger.get_attempt(ATTEMPT).state == "claim-confirmed"
+            assert ledger.get_outcome(ATTEMPT) is None
+        assert host.client.posts == 0
+        host.client.request = original_request  # type: ignore[method-assign]
+    finally:
+        ledger.close()
+
+
+def test_incomplete_lookup_stays_unresolved_across_restarts(tmp_path: Path) -> None:
+    """A failed receipt-lookup page leaves the intent open across restarts."""
+    from support.fake_step_tracker import FakeStepTracker
+
+    tracker = FakeStepTracker(agent_id=1001)
+    host = _FakeGitLabHost()
+    host.client.fail_pages = {1}
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        revision = "e" * 40
+        _seed_archived_intent(ledger, "doc", revision)
+        _seed_branch(host, "agent/implement/42/1-work", revision)
+        for _ in range(2):
+            with pytest.raises(Exception, match="500"):
+                recover_attempt(
+                    inputs=tracker,
+                    code_host=host,  # type: ignore[arg-type]
+                    ledger=ledger,
+                    attempt_id=ATTEMPT,
+                    number=42,
+                    input_type="issue",
+                    selection_label="agent:implement",
+                    end_labels_for={},
+                )
+            pending = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+            assert pending is not None
+            assert pending.status == "intent"
+            assert ledger.get_attempt(ATTEMPT).state == "claim-confirmed"
+            assert ledger.get_outcome(ATTEMPT) is None
+        assert host.client.posts == 0
     finally:
         ledger.close()

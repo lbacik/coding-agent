@@ -114,6 +114,7 @@ class _FakeResponse:
 class _FakeGitLabClient:
     project_id: int = GITLAB_PROJECT_ID
     mrs: list[dict[str, Any]] = field(default_factory=list)
+    branches: dict[str, str] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
     fail_pages: set[int] = field(default_factory=set)
     incomplete_page: int | None = None
@@ -130,6 +131,12 @@ class _FakeGitLabClient:
         _ = kwargs
         self.calls.append(f"GET {path}")
         _, query = self._parse(path)
+        if path.startswith(f"/projects/{self.project_id}/repository/branches/"):
+            tail = path.split("/repository/branches/")[1].split("?")[0]
+            branch = urllib.parse.unquote(tail)
+            if branch not in self.branches:
+                return _FakeResponse(404, {"message": "404 Branch Not Found"})
+            return _FakeResponse(200, {"name": branch, "commit": {"id": self.branches[branch]}})
         if path.startswith(f"/projects/{self.project_id}/merge_requests/") and "?" not in path.split("/merge_requests/")[1][:1]:
             # Single MR fetch by IID: /projects/{id}/merge_requests/{iid}
             tail = path.split("/merge_requests/")[1]
@@ -251,6 +258,52 @@ class _FakeGitLabHost:
         )
         return prod.find_pull_request(head_branch, marker)
 
+    def find_open_collision(
+        self, head_branch: str, base_branch: str, marker: AttemptMarker
+    ) -> InputPullRequest | None:
+        from coding_agent.inputs.gitlab_host import GitLabCodeHost
+
+        prod = GitLabCodeHost(
+            project_path=self.project_path,
+            project_id=self.project_id,
+            instance_url=self.instance_url,
+            client=self.client,  # type: ignore[arg-type]
+            agent_login=self.agent_login,
+            agent_id=self.agent_id,
+            base_branch=self.base_branch,
+        )
+        return prod.find_open_collision(head_branch, base_branch, marker)
+
+    def find_open_on_branch_pair(
+        self, head_branch: str, base_branch: str
+    ) -> InputPullRequest | None:
+        from coding_agent.inputs.gitlab_host import GitLabCodeHost
+
+        prod = GitLabCodeHost(
+            project_path=self.project_path,
+            project_id=self.project_id,
+            instance_url=self.instance_url,
+            client=self.client,  # type: ignore[arg-type]
+            agent_login=self.agent_login,
+            agent_id=self.agent_id,
+            base_branch=self.base_branch,
+        )
+        return prod.find_open_on_branch_pair(head_branch, base_branch)
+
+    def fetch_branch_sha(self, branch: str) -> str | None:
+        from coding_agent.inputs.gitlab_host import GitLabCodeHost
+
+        prod = GitLabCodeHost(
+            project_path=self.project_path,
+            project_id=self.project_id,
+            instance_url=self.instance_url,
+            client=self.client,  # type: ignore[arg-type]
+            agent_login=self.agent_login,
+            agent_id=self.agent_id,
+            base_branch=self.base_branch,
+        )
+        return prod.fetch_branch_sha(branch)
+
     def open_pull_request(
         self,
         *,
@@ -341,11 +394,14 @@ def _open_kwargs(
 ) -> dict[str, Any]:
     _seed_document(ledger, text)
     # Push the validated revision to the Attempt branch so the source-ref
-    # check sees a live ref serving exactly the validated SHA.
+    # check sees a live ref serving exactly the validated SHA. Seed the
+    # GitLab branches API too: the settlement precondition replays the
+    # persisted target against the live source SHA without a workspace.
     try:
         _push_to_bare(repo, bare, revision, branch)
     except AssertionError:
         pass
+    host.client.branches[branch] = revision
     return {
         "context": PublicationContext(
             attempt_id=ATTEMPT,
@@ -845,7 +901,7 @@ def test_only_open_match_returns_already_open(tmp_path: Path) -> None:
 
 
 def test_recovery_checks_project_author_branch_and_marker(tmp_path: Path) -> None:
-    """Foreign project, author, branch or marker never recovers."""
+    """Foreign project, branch or marker never recovers; a foreign author blocks."""
     repo = tmp_path / "repo"
     bare = tmp_path / "remote.git"
     head = _init_repo(repo)
@@ -854,7 +910,6 @@ def test_recovery_checks_project_author_branch_and_marker(tmp_path: Path) -> Non
     foreign_cases: list[dict[str, Any]] = [
         {"source_project_id": 999},
         {"target_project_id": 999},
-        {"author": {"id": 9999, "username": "other"}},
         {"source_branch": "other-branch"},
     ]
     for foreign in foreign_cases:
@@ -880,6 +935,44 @@ def test_recovery_checks_project_author_branch_and_marker(tmp_path: Path) -> Non
             assert outcome.pull_number != 11
         finally:
             ledger.close()
+
+
+def test_foreign_author_on_pair_blocks_with_iid_and_url(tmp_path: Path) -> None:
+    """An open MR by another author on the intended pair stops publication."""
+    repo = tmp_path / "repo"
+    bare = tmp_path / "remote.git"
+    head = _init_repo(repo)
+    _init_bare(bare)
+    _git("push", "-q", str(bare), f"{head}:refs/heads/main", cwd=repo)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        tracker = _FakeJiraTracker()
+        host = _FakeGitLabHost()
+        marker = format_attempt_marker(
+            AttemptMarker(
+                attempt=ATTEMPT, kind="open-pull-request", step="open-pr", execution_number=1, ordinal=0
+            )
+        )
+        _seed_open_mr(
+            host,
+            branch="agent/implement/42/1-work",
+            marker_text=marker,
+            iid=11,
+            head_sha=head,
+            author_id=9999,
+        )
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, tracker, host, ledger, "doc", revision=head)
+        )
+        assert outcome.result == "error"
+        assert outcome.pull_number is None
+        assert "!11" in outcome.detail
+        assert "/-/merge_requests/11" in outcome.detail
+        assert host.client.posts == 0
+        assert len(host.client.mrs) == 1
+    finally:
+        ledger.close()
 
 
 # --- 4. Ambiguous dispatch ----------------------------------------------------
@@ -976,6 +1069,7 @@ def test_empty_list_after_possible_dispatch_makes_no_retry(tmp_path: Path) -> No
         tracker = _FakeJiraTracker()
         host = _FakeGitLabHost()
         _durable_intent(tmp_path, ledger, "body", "a" * 40)
+        host.client.branches["agent/implement/42/1-work"] = "a" * 40
         intent = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
         assert intent is not None
         # Settlement with an empty list would perform once; simulate a
