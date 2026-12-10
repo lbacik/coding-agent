@@ -477,7 +477,7 @@ def test_offline_export_streams_through_pipe(
 def test_offline_mutations_answer_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Offline ``stop``, ``resume``, ``stop --after`` and ``next`` are refused."""
+    """Offline mutations are refused with ``details.mode: offline`` (#848)."""
     ledger, store = _ledger_with_instance(tmp_path)
     try:
         cases = [
@@ -501,11 +501,35 @@ def test_offline_mutations_answer_unsupported(
                 "--expect-repo",
                 REPO,
             ],
+            ["handoff", "now", "--request-id", "req-m5", "--expect-repo", REPO],
+            [
+                "recovery",
+                "retry",
+                "attempt-1",
+                "--request-id",
+                "req-m6",
+                "--expect-repo",
+                REPO,
+            ],
+            [
+                "recovery",
+                "release",
+                "attempt-1",
+                "--saved-at",
+                "somewhere",
+                "--request-id",
+                "req-m7",
+                "--expect-repo",
+                REPO,
+            ],
+            ["errors", "reset", "--request-id", "req-m8", "--expect-repo", REPO],
         ]
         for argv in cases:
             code, out = _run_offline(list(argv), tmp_path, monkeypatch, capsys)
             assert code == 3
-            assert _parse_envelope(out)["error"]["code"] == "unsupported"
+            envelope = _parse_envelope(out)
+            assert envelope["error"]["code"] == "unsupported"
+            assert envelope["error"]["details"] == {"mode": "offline"}
     finally:
         store.close()
         ledger.close()
@@ -514,7 +538,7 @@ def test_offline_mutations_answer_unsupported(
 def test_offline_locked_dir_answers_instance_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Every offline call against a running Worker's lock is rejected."""
+    """Supported offline reads against a running Worker's lock are rejected."""
     ledger, store = _ledger_with_instance(tmp_path)
     try:
         ledger.open_attempt("#7/5", effective_configuration=_effective_config())
@@ -581,6 +605,28 @@ def test_offline_locked_dir_answers_instance_running(
                 assert envelope["error"]["details"] == {
                     "reason": "instance_running"
                 }, argv
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+    finally:
+        store.close()
+        ledger.close()
+
+
+def test_offline_queue_list_when_running_is_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A valid offline ``queue list`` is ``unsupported`` even while running (#848)."""
+    ledger, store = _ledger_with_instance(tmp_path)
+    try:
+        fd = _hold_exclusive_lock(tmp_path)
+        try:
+            assert offline_reader.instance_running(tmp_path) is True
+            code, out = _run_offline(["queue", "list"], tmp_path, monkeypatch, capsys)
+            assert code == 3
+            envelope = _parse_envelope(out)
+            assert envelope["error"]["code"] == "unsupported"
+            assert envelope["error"]["details"] == {"mode": "offline"}
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)

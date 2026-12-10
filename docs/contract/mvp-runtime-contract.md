@@ -270,7 +270,10 @@ with every volume mounted read-only and no network. It serves `identity`,
 
 - **Lock probe:** it never takes the volume lock and never writes. It first
   probes the lock with a non-blocking shared lock. If a live Worker holds
-  it, the call answers `rejected` with `details.reason: "instance_running"`.
+  it, a supported offline read answers `rejected` with
+  `details.reason: "instance_running"`. A `queue list` with `--offline`
+  is never served offline (§6.1, §12): it answers `unsupported` with
+  `details.mode: "offline"` even when the Worker is running.
 - **Ledger:** it is read through the ledger copy: the database file and any
   `-wal` file are copied to a private temporary directory and the copy is
   opened, so an uncheckpointed WAL left by a Worker that did not shut down
@@ -286,7 +289,7 @@ with every volume mounted read-only and no network. It serves `identity`,
   same archive code path as online; `attempts list` pages the same
   AttemptSummaries.
 - **Mutations:** offline `stop`, `resume`, `stop --after` and `next issue`
-  answer `unsupported`.
+  answer `unsupported` with `details.mode: "offline"`.
 
 Every offline call leaves the state directory unchanged.
 

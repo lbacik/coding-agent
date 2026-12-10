@@ -908,6 +908,10 @@ def _startup_phase_operator_store(state: _StartupState, state_dir: Path, stack: 
         process_started_at=state.operator_started_at,
     )
     state.live = LiveView(process_started_at=state.operator_started_at)
+    # The listener is already serving ``status``: report ``starting`` with
+    # a valid ``startup_check`` until readiness (contract §7.2 requires a
+    # non-null check while ``starting``).
+    state.live.set_startup_check("operator-store")
     _emit_startup_event(
         state.store,
         event_type=EVENT_PROCESS_STARTED,
@@ -1601,7 +1605,6 @@ def _startup_phase_provider_capability(state: _StartupState, config: Path, ports
             f" {state.pin.key!r}",
         )
     _log_startup_phase_ok("provider-capability")
-    state.live.set_startup_check(None)
 
 
 def _unfinished_pinned_from_other_version(
@@ -1652,6 +1655,8 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
     # §16.1), so recovery precedes the first Claim and a failed
     # recovery write is retried on the next poll cycle.
     _log_startup_phase_started("run-ledger")
+    assert state.live is not None
+    state.live.set_startup_check("run-ledger")
     state.ceilings = configured_ceilings(state.selected)
     assert state.early_registry is not None
     state.registry = state.early_registry
@@ -1826,6 +1831,8 @@ def _startup_phase_archive_repair(state: _StartupState, state_dir: Path) -> None
     # selects), best-effort: a failure repairs nothing and never
     # refuses startup or stops the sweep.
     _log_startup_phase_started("archive-repair")
+    assert state.live is not None
+    state.live.set_startup_check("archive-repair")
     try:
         from coding_agent.operator import archive as attempt_archives
 
@@ -1851,6 +1858,7 @@ def _startup_phase_startup_recovery(state: _StartupState) -> None:
     assert state.live is not None
     from coding_agent.operator.events import EVENT_READY
     _log_startup_phase_started("startup-recovery")
+    state.live.set_startup_check("startup-recovery")
     if state.unfinished:
         print(
             "run: the Run Ledger holds unfinished Attempts: "
