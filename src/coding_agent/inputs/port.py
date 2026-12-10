@@ -104,7 +104,9 @@ class LabeledEvent:
     The Claim read-back tests its actor under the detected identity mode;
     the actor, the time and the mode are recorded with the Attempt. ``None``
     where no such event exists: without an event there is no authorisation
-    to test, so the Claim is refused.
+    to test, so the Claim is refused. Jira authors carry the opaque
+    ``actor_account_id`` and the verified ``actor_account_type``; GitHub
+    authors leave both ``None``.
     """
 
     label: str
@@ -112,6 +114,8 @@ class LabeledEvent:
     actor_id: int | None
     actor_type: str
     created_at: str
+    actor_account_id: str | None = None
+    actor_account_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -322,8 +326,8 @@ class InputPort(AgentIdentityPort, Protocol):
 
         The GitHub adapter reads the ``labeled`` timeline event; another
         tracker's adapter sources the same shape from its own record (a
-        Jira ``labels`` changelog entry, falling back to the relevant
-        status-transition actor where labels are automation-set).
+        Jira ``labels`` changelog entry with direct addition evidence
+        only and no status-transition fallback).
         ``None`` where no such event exists: the Claim is refused, because
         there is no authorisation to test.
         """
