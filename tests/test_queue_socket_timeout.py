@@ -106,7 +106,6 @@ def test_queue_list_waits_past_ordinary_timeout(
     """A queue reply after the ordinary timeout still reaches agentfleet."""
     monkeypatch.setattr(sources, "ENGINE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(sources, "ENGINE_QUEUE_TIMEOUT_SECONDS", 1.0)
-    monkeypatch.setattr(agentctl, "_ENGINE_TIMEOUT_SECONDS", 0.05)
     sock_path = tmp_path / "agent.sock"
     monkeypatch.setenv(operator_paths.OPERATOR_SOCKET_ENV_VAR, str(sock_path))
     queue_reply = _partial_queue_reply()
