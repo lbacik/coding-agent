@@ -545,7 +545,8 @@ def test_a_start_reports_the_exited_worker_with_its_status_and_logs(
     assert reply["error"]["code"] == "failed"
     assert "exited 1" in reply["error"]["message"]
     assert "startup-check-refused" in reply["error"]["message"]
-    assert docker.argvs[-(7 + 5) : -5] == [
+    assert f"sidecar {GITHUB_SIDECAR} logs" in reply["error"]["message"]
+    assert docker.argvs[-(8 + 5) : -5] == [
         RUNNING,
         IDENTITY,
         RUNNING,
@@ -553,6 +554,7 @@ def test_a_start_reports_the_exited_worker_with_its_status_and_logs(
         RUNNING,
         EXIT_CODE,
         LOGS,
+        ["docker", "logs", "--tail", "50", GITHUB_SIDECAR],
     ]
     assert docker.argvs[-5:] == _remove_argvs()
     assert not state_file.exists()
@@ -628,7 +630,45 @@ def test_start_container_reports_an_exited_worker_with_status_and_logs(
     assert reply["error"]["code"] == "failed"
     assert "exited 1" in reply["error"]["message"]
     assert "startup-check-refused" in reply["error"]["message"]
-    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, EXIT_CODE, LOGS]
+    assert f"sidecar {GITHUB_SIDECAR} logs" in reply["error"]["message"]
+    assert docker.argvs == [
+        ["docker", "start", CONTAINER],
+        RUNNING,
+        EXIT_CODE,
+        LOGS,
+        ["docker", "logs", "--tail", "50", GITHUB_SIDECAR],
+    ]
+
+
+def test_setup_sidecar_directory_is_world_writable(
+    make: Callable[[], Any], tmp_path: Path
+) -> None:
+    """The bind-mounted sidecar directory survives a host UID differing from agent UID."""
+    import stat
+
+    _invoke(make, "setup", {"repository": "acme/widgets", "started": False})
+    host_dir = tmp_path / f"{CONTAINER}-sidecars"
+    assert stat.S_IMODE(host_dir.stat().st_mode) == 0o777
+    state_path = host_dir / "fake-github.json"
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o666
+
+
+def test_exited_worker_failure_includes_sidecar_logs(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """An exited Worker before identity reports the fake tracker sidecar logs too."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    docker.running = ["false"]
+    docker.exit_code = "1"
+    docker.logs_stdout = "worker-logs"
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    github_logs = ["docker", "logs", "--tail", "50", GITHUB_SIDECAR]
+    assert github_logs in docker.argvs
+    assert "worker-logs" in reply["error"]["message"]
+
 
 
 def test_start_container_without_an_instance_fails(make: Callable[[], Any]) -> None:

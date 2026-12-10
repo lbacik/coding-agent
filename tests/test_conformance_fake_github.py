@@ -115,6 +115,8 @@ def test_claim_receipts_round_trip() -> None:
 
 def test_unavailable_tracker_fails_selection() -> None:
     """``set-tracker unavailable`` fails the read the queue maps to ``tracker_unreachable``."""
+    import time as _time
+
     from coding_agent.inputs.github import StepTrackerError
     from coding_agent.inputs.queue import tracker_error_reason
 
@@ -125,12 +127,73 @@ def test_unavailable_tracker_fails_selection() -> None:
     fake_github.apply_set_tracker(path, "unavailable", "tracker_unreachable")
     with fake_github.serve(port=0, state_path=path) as server:
         tracker = _tracker(server.url)
+        started = _time.monotonic()
         try:
             tracker.list_issue_candidates(LABEL)
         except StepTrackerError as exc:
             assert tracker_error_reason(exc) == "tracker_unreachable"
         else:
             raise AssertionError("expected the unavailable tracker to fail")
+        assert _time.monotonic() - started < 20.0
     fake_github.apply_set_tracker(path, "ok")
     with fake_github.serve(port=0, state_path=path) as server:
         assert [entry.number for entry in _tracker(server.url).list_issue_candidates(LABEL)] == [321]
+
+
+def test_state_file_is_world_writable_for_cross_uid_sidecar(tmp_path: Path) -> None:
+    """The bind-mounted state survives a host UID differing from the image agent UID."""
+    import stat
+
+    path = tmp_path / "fake-github.json"
+    returned = fake_github.init_state_file(
+        REPOSITORY, selection_label=LABEL, agent_login=AGENT_LOGIN, agent_id=AGENT_ID, path=path
+    )
+    assert returned == path
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666
+    fake_github.apply_set_issue(path, 322, True, LABEL, title="cross-uid")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666
+    stored = fake_github.load_state(path)
+    assert "322" in stored.get("issues", {})
+
+
+def test_rate_limited_tracker_answers_rate_limit(tmp_path: Path) -> None:
+    """``set-tracker unavailable/rate_limited`` reads as ``unavailable``/``rate_limited``."""
+    import time as _time
+    import urllib.request
+
+    from coding_agent.inputs.errors import RateLimitExhausted
+    from coding_agent.inputs.queue import tracker_error_reason
+
+    path = fake_github.init_state_file(
+        REPOSITORY, selection_label=LABEL, agent_login=AGENT_LOGIN, agent_id=AGENT_ID
+    )
+    fake_github.apply_set_issue(path, 323, True, LABEL, title="waiting")
+    fake_github.apply_set_tracker(path, "unavailable", "rate_limited")
+    with fake_github.serve(port=0, state_path=path) as server:
+        import urllib.error as _urlerror
+
+        try:
+            with urllib.request.urlopen(
+                f"{server.url}/repos/{OWNER}/{REPO}/issues?labels={LABEL}&state=open"
+            ) as response:
+                raise AssertionError(f"expected 403, got {response.status}")
+        except _urlerror.HTTPError as exc:
+            assert exc.code == 403
+            assert exc.headers.get("x-ratelimit-remaining") == "0"
+        started = _time.monotonic()
+        try:
+            _tracker(server.url).list_issue_candidates(LABEL)
+        except RateLimitExhausted as exc:
+            assert tracker_error_reason(exc) == "rate_limited"
+            from coding_agent.operator.probe import (
+                _tracker_error_reason as _probe_reason,
+            )
+
+            assert _probe_reason(exc) == "rate_limited"
+        else:
+            raise AssertionError("expected the rate-limited tracker to fail")
+        assert _time.monotonic() - started < 20.0
+    fake_github.apply_set_tracker(path, "ok")
+    with fake_github.serve(port=0, state_path=path) as server:
+        assert [entry.number for entry in _tracker(server.url).list_issue_candidates(LABEL)] == [323]
+
