@@ -1055,6 +1055,47 @@ def run_startup_checks(
     )
 
 
+def verify_tracker_at_startup(
+    *,
+    site_url: str,
+    cloud_id: str,
+    project_key: str,
+    email: str,
+    token: str,
+) -> tuple[JiraTracker, Any, Any]:
+    """Run the scoped Jira Cloud startup probes and build the tracker (§18).
+
+    Adapter-owned transport: builds the site and scoped clients, verifies
+    the site and cloud id, resolves the opaque Agent Identity, confirms
+    the canonical project key and stable id, and checks the Claim
+    permissions. Returns the bound tracker plus the verified identity and
+    project. Raises the startup-check failures the transport reports;
+    the caller maps them to its refusal.
+    """
+    from coding_agent.jira.client import JiraClient as _JiraClient
+    from coding_agent.jira.startup import run_jira_startup_checks as _run_checks
+    from coding_agent.jira.startup import scoped_base as _scoped_base
+
+    site_client = _JiraClient(token, base_url=site_url, email=email)
+    scoped_client = _JiraClient(token, base_url=_scoped_base(cloud_id), email=email)
+    result = _run_checks(
+        site_client,
+        scoped_client,
+        site_url=site_url,
+        cloud_id=cloud_id,
+        project_key=project_key,
+    )
+    tracker = make_issue_tracker(
+        project=result.project.key,
+        base_url=site_url,
+        email=email,
+        token=token,
+        agent_login=result.identity.display_name,
+        account_id=result.identity.account_id,
+    )
+    return tracker, result.identity, result.project
+
+
 def make_probe_transport(
     *, base_url: str, email: str | None, token: str
 ) -> JiraClient:
@@ -1077,4 +1118,5 @@ __all__ = [
     "make_probe_transport",
     "marker_property_value",
     "run_startup_checks",
+    "verify_tracker_at_startup",
 ]

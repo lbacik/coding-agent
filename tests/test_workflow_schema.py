@@ -183,13 +183,20 @@ def test_shared_enum_constants_are_used_by_validator_and_generator() -> None:
     assert EFFORTS == ("low", "medium", "high")
     assert INPUT_DRAFTS == ("include", "exclude")
     assert INPUT_TYPES == ("issue", "pull-request")
-    assert TARGET_KINDS == ("github",)
+    assert TARGET_KINDS == ("github", "gitlab")
 
     # The generator reads the same vocabulary objects the validator enforces.
+    # ``version: 4`` stays GitHub-only; the second kind lives in the v5
+    # target split (Code Host) and tracker.
+    from coding_agent.workflow.jsonschema import build_workflow_v5_json_schema
+
     schema = build_workflow_json_schema()
     text = json.dumps(schema)
-    for value in (*EFFORTS, *INPUT_DRAFTS, *INPUT_TYPES, *TARGET_KINDS):
+    for value in (*EFFORTS, *INPUT_DRAFTS, *INPUT_TYPES, "github"):
         assert value in text
+    v5_text = json.dumps(build_workflow_v5_json_schema())
+    for value in TARGET_KINDS:
+        assert value in v5_text
 
     assert not (set(TOOL_GROUPS) & set(ALWAYS_PRESENT_TOOLS))
 

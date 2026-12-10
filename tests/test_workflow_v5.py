@@ -490,7 +490,7 @@ def test_v5_with_flat_target_is_refused(
 def test_v5_rejects_non_github_tracker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``version: 5`` only accepts the GitHub tracker: ``jira`` is refused."""
+    """A bare ``jira`` tracker without its required fields is refused."""
     _without_env(monkeypatch)
     text = _v5_text().replace(
         "  base-branch: main\n",

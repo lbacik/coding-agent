@@ -445,7 +445,7 @@ class TargetRepository:
         required=True,
         description="The target kind.",
         label="'target.kind'",
-        schema={"enum": sorted(TARGET_KINDS)},
+        schema={"enum": ["github"]},
     )
     repository: str = described(
         "repository",

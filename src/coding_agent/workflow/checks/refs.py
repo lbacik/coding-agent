@@ -351,7 +351,7 @@ def validate_target(
     repository = check_leaf(problems, mapping, "target", descs["repository"])
     base_branch = check_leaf(problems, mapping, "target", descs["base-branch"])
     token_env = check_leaf(problems, mapping, "target", descs["token-env"])
-    if kind is not None and kind not in TARGET_KINDS:
+    if kind is not None and kind != "github":
         problems.add(
             "target.kind", f"unsupported target kind {kind!r}: must be 'github'"
         )

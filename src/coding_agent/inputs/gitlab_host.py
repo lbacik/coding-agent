@@ -400,6 +400,151 @@ class GitLabCodeHost:
         return ""
 
 
+def resolve_code_host_instance_url(target: Any, env: Any) -> str:
+    """Resolve the configured GitLab instance root URL (literal or env)."""
+    from coding_agent.gitlab.startup import resolve_instance_url as _resolve
+
+    return _resolve(target, env)
+
+
+def verify_code_host_at_startup(
+    *,
+    instance_url: str,
+    project_path: str,
+    base_branch: str,
+    token: str,
+) -> tuple[GitLabCodeHost, Any, Any, str]:
+    """Run the GitLab startup probes and build the Code Host binding (§18).
+
+    Adapter-owned transport: resolves the numeric Agent Identity and the
+    repository path, uses the numeric project id for project calls, and
+    verifies repository, merge-request and base-branch access plus the
+    API-returned HTTPS remote against the configured instance. Returns the
+    bound Code Host plus the verified identity and project.
+    """
+    from coding_agent.gitlab.client import GitLabClient as _GitLabClient
+    from coding_agent.gitlab.client import api_base_for_instance as _api_base
+    from coding_agent.gitlab.startup import run_gitlab_startup_checks as _run_checks
+
+    api_base = _api_base(instance_url)
+    client = _GitLabClient(token, base_url=api_base)
+    result = _run_checks(
+        client,
+        instance_url=instance_url,
+        project_path=project_path,
+        base_branch=base_branch,
+    )
+    code_host = make_gitlab_code_host(
+        project_path=result.project.path_with_namespace,
+        project_id=result.project.project_id,
+        instance_url=instance_url,
+        token=token,
+        agent_login=result.identity.username,
+        agent_id=result.identity.account_id,
+        base_branch=base_branch,
+        canonical_remote=result.project.http_url_to_repo,
+    )
+    return code_host, result.identity, result.project, result.api_base_url
+
+
+def probe_code_host_ci_permissions(
+    *, instance_url: str, token: str, project_id: int
+) -> None:
+    """Probe pipeline read permission; permission refusals raise (§18)."""
+    from coding_agent.gitlab.client import GitLabClient as _GitLabClient
+    from coding_agent.gitlab.client import api_base_for_instance as _api_base
+    from coding_agent.gitlab.startup import StartupCheckFailed as _CheckFailed
+
+    client = _GitLabClient(token, base_url=_api_base(instance_url))
+    response = client.get(f"/projects/{project_id}/pipelines?per_page=1")
+    if response.status_code in (401, 403):
+        raise _CheckFailed(
+            "GitLab CI permission probe failed (role code_host, "
+            "provider gitlab, category permission-refusal)"
+        )
+
+
+def fetch_code_host_profile_text(
+    *, instance_url: str, token: str, project_id: int, base_branch: str
+) -> str:
+    """Fetch and validate the Project Profile from the GitLab repository."""
+    import base64 as _b64
+    from urllib.parse import quote as _quote
+
+    from coding_agent.gitlab.client import GitLabClient as _GitLabClient
+    from coding_agent.gitlab.client import api_base_for_instance as _api_base
+    from coding_agent.gitlab.startup import StartupCheckFailed as _CheckFailed
+    from coding_agent.profile.parser import (
+        InvalidProfile as _InvalidProfile,
+    )
+    from coding_agent.profile.parser import (
+        MissingReadinessFacts as _MissingFacts,
+    )
+    from coding_agent.profile.parser import (
+        UnknownSchema as _UnknownSchema,
+    )
+    from coding_agent.profile.parser import parse_profile_yaml as _parse_yaml
+    from coding_agent.profile.schema import ProjectProfile as _ProjectProfile
+    from coding_agent.runtime.step_operations import PROFILE_RELPATH
+
+    client = _GitLabClient(token, base_url=_api_base(instance_url))
+    tip_response = client.get(
+        f"/projects/{project_id}/repository/branches/{base_branch}"
+    )
+    if tip_response.status_code != 200:
+        raise _CheckFailed(
+            f"cannot resolve the base tip #{base_branch}: "
+            f"GET returned {tip_response.status_code}"
+        )
+    try:
+        tip_body = tip_response.json()
+    except ValueError as exc:
+        raise _CheckFailed(f"base tip returned no JSON body: {exc}") from exc
+    commit = tip_body.get("commit", {}) if isinstance(tip_body, dict) else {}
+    tip = commit.get("id") if isinstance(commit, dict) else None
+    if not isinstance(tip, str) or not tip:
+        raise _CheckFailed("cannot resolve the base tip of the project")
+    encoded_path = _quote(PROFILE_RELPATH, safe="")
+    file_response = client.get(
+        f"/projects/{project_id}/repository/files/{encoded_path}?ref={tip}"
+    )
+    if file_response.status_code != 200:
+        raise _CheckFailed(
+            f"cannot read {PROFILE_RELPATH} at revision {tip}: "
+            f"GET returned {file_response.status_code}"
+        )
+    try:
+        payload = file_response.json()
+    except ValueError as exc:
+        raise _CheckFailed(
+            f"{PROFILE_RELPATH} at revision {tip} returned no JSON body: {exc}"
+        ) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+        raise _CheckFailed(f"{PROFILE_RELPATH} at revision {tip} is not readable")
+    try:
+        text = _b64.b64decode(payload["content"]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise _CheckFailed(
+            f"{PROFILE_RELPATH} at revision {tip} does not decode: {exc}"
+        ) from exc
+    outcome = _parse_yaml(text)
+    if isinstance(outcome, _ProjectProfile):
+        return text
+    if isinstance(outcome, _UnknownSchema):
+        detail = f"declared schema {outcome.declared!r} is not one this image understands"
+    elif isinstance(outcome, _MissingFacts):
+        detail = "missing Readiness Facts: " + "; ".join(outcome.missing)
+    elif isinstance(outcome, _InvalidProfile):
+        detail = outcome.detail
+    else:  # pragma: no cover - closed outcome set
+        raise AssertionError(  # noqa: TRY004 -- closed outcome set
+            f"unexpected profile outcome {type(outcome).__name__}"
+        )
+    raise _CheckFailed(
+        f"{PROFILE_RELPATH} at revision {tip} is not a valid contract: {detail}"
+    )
+
+
 def make_gitlab_code_host(
     *,
     project_path: str,
@@ -425,4 +570,11 @@ def make_gitlab_code_host(
     )
 
 
-__all__ = ["GitLabCodeHost", "make_gitlab_code_host"]
+__all__ = [
+    "GitLabCodeHost",
+    "fetch_code_host_profile_text",
+    "make_gitlab_code_host",
+    "probe_code_host_ci_permissions",
+    "resolve_code_host_instance_url",
+    "verify_code_host_at_startup",
+]
