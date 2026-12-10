@@ -13,7 +13,10 @@ Probe touch:
   delete and the base-branch tip;
 - the harness-driven tracker states: ``ok`` serves every read while
   ``unavailable`` fails them, which the queue maps to
-  ``tracker_unreachable`` (like a real transport failure).
+  ``tracker_unreachable`` (like a real transport failure), except
+  ``reason: rate_limited`` which answers the GitHub rate-limit response
+  (``403`` with zero ``x-ratelimit-remaining``) the queue and the Probe map
+  to ``unavailable``/``rate_limited``.
 
 State lives in a JSON file the harness edits between invocations (one
 document, written atomically); the server re-reads it per request, so no
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tempfile
 import time
 from collections.abc import Iterator
@@ -103,6 +107,10 @@ def init_state_file(
         + "\n",
         encoding="utf-8",
     )
+    # The host harness (one UID) and the sidecar (the image agent UID) share
+    # this bind-mounted file across a UID boundary: leave it world-writable
+    # so either side can atomically replace it through the directory.
+    os.chmod(target, 0o666)
     return target
 
 
@@ -115,7 +123,12 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     """Write the state file atomically, so readers never see a torn document."""
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1) + "\n", encoding="utf-8")
+    # The replacement needs directory write permission, not file permission,
+    # but the fresh file must stay world-writable so the other UID can
+    # replace it next: the harness and the sidecar run as different users.
+    os.chmod(tmp, 0o666)
     tmp.replace(path)
+    os.chmod(path, 0o666)
 
 
 def apply_set_issue(
@@ -510,11 +523,33 @@ class _Handler(BaseHTTPRequestHandler):
         tracker = state.get("tracker") or {}
         if tracker.get("state") != "unavailable":
             return False
+        reason = tracker.get("reason") or "tracker_unreachable"
+        if reason == "rate_limited":
+            # A real GitHub rate-limit answer: 403 with zero remaining headroom
+            # retried in place (§14.4) until ``RateLimitExhausted``, which the
+            # queue maps to ``unavailable``/``rate_limited``. ``GET /user`` stays
+            # whole so the Probe identity read succeeds and the queue read carries
+            # the reason; a zero reset keeps the in-place retry within the suite
+            # timeout. Every other reason stays an immediate 404.
+            if segments == ["user"]:
+                return False
+            if not segments or segments[0] in ("repos", "user"):
+                reset = str(int(time.time()))
+                self._send_json(
+                    403,
+                    {"message": "API rate limit exceeded"},
+                    extra_headers={
+                        "x-ratelimit-limit": "5000",
+                        "x-ratelimit-remaining": "0",
+                        "x-ratelimit-reset": reset,
+                    },
+                )
+                return True
+            return False
         if not segments or segments[0] in ("repos", "user"):
             # An immediate, non-transient failure: 5xx would be retried
             # in place as a transient (§14.4) and surface as rate-limited,
             # while this must answer ``unavailable``/``tracker_unreachable``.
-            reason = tracker.get("reason") or "tracker_unreachable"
             self._send_json(404, {"message": reason})
             return True
         return False

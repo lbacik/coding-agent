@@ -3,8 +3,8 @@
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §5 (Workflow
 Inputs and selection: candidates are the open issues of the pinned project
 carrying its Selection Label; selection writes nothing), §5.1 (the
-``labels`` changelog entry for the Selection Label, falling back to the
-relevant status-transition actor where labels are automation-set), §6 (the
+``labels`` changelog entry for the Selection Label with direct addition
+evidence only and no status-transition fallback), §6 (the
 Claim: the Agent Identity's assignment plus a Claim Comment bearing an
 Attempt Marker with ``kind=claim``, read back before any Attempt exists),
 §7 (Gate re-reads), §14 (Effect Intent keys travel in Attempt Markers;
@@ -72,7 +72,7 @@ _PAGE_SIZE = 50
 MARKER_PROPERTY_KEY = "attempt-marker"
 """The comment-property key carrying the authoritative Attempt Marker."""
 
-_CANDIDATE_FIELDS = "summary,description,status,labels,assignee,created,creator,reporter"
+_CANDIDATE_FIELDS = "summary,description,status,labels,assignee,created,creator,reporter,project"
 """The minimal issue fields a candidate or input read needs."""
 
 _STATUS_DONE = "done"
@@ -307,6 +307,32 @@ def _display_name(user: Any, fallback: str = "") -> str:
     return fallback
 
 
+def jira_label_authorised(
+    event: LabeledEvent | None,
+    *,
+    agent_account_id: str,
+) -> bool:
+    """Whether a Jira Selection Label application is authorised (§5.1).
+
+    Direct label evidence only: ``None`` (no effective addition), a
+    missing opaque ``actor_account_id``, or a missing/unverified
+    ``actor_account_type`` is refused. Only a verified human account type
+    authorises, and the Agent Identity's own account never does —
+    automation, customer accounts and unverifiable actors are excluded.
+    Display names decide nothing: two eligible humans sharing one display
+    name are distinguished by account id, and an eligible second human
+    needs no Worker allowlist.
+    """
+    if event is None:
+        return False
+    account_id = event.actor_account_id
+    if not account_id:
+        return False
+    if event.actor_account_type != "atlassian":
+        return False
+    return account_id != agent_account_id
+
+
 @dataclass(frozen=True)
 class JiraStartupResult:
     """What the Jira startup checks resolve (§18, ADR 0038).
@@ -427,13 +453,31 @@ class JiraTracker:
             "apply the dedicated-only rule (ADR 0038)"
         )
 
-    @staticmethod
     def _input_from_issue_payload(
-        number: int, payload: dict[str, Any]
+        self, number: int, payload: dict[str, Any]
     ) -> TrackedInput:
-        """Report one issue's guard and Gate facts from its JSON."""
+        """Report one issue's guard and Gate facts from its JSON.
+
+        The integer Attempt Id grammar and the Jira key-to-number mapping
+        are preserved: ``PROJ-42`` still reads as issue ``42``. An issue
+        whose key or ``fields.project.key`` names another project has left
+        the pinned project: it reads as closed with no labels, so both
+        selection and the Claim read-back refuse it without a provider
+        failure.
+        """
+        key = payload.get("key")
         fields = payload.get("fields")
         fields_map = fields if isinstance(fields, dict) else {}
+        project_field = fields_map.get("project")
+        project_key = (
+            project_field.get("key")
+            if isinstance(project_field, dict)
+            else None
+        )
+        expected_key = f"{self.project}-{number}"
+        moved = (isinstance(key, str) and key != expected_key) or (
+            isinstance(project_key, str) and project_key != self.project
+        )
         status = fields_map.get("status")
         labels = fields_map.get("labels") or []
         assignee = fields_map.get("assignee")
@@ -445,6 +489,19 @@ class JiraTracker:
             else (reporter if isinstance(reporter, dict) else None)
         )
         assignee_id = _account_id(assignee)
+        if moved:
+            return TrackedInput(
+                number=number,
+                input_type="issue",
+                title=_as_str(fields_map.get("summary")),
+                body=_adf_to_text(fields_map.get("description")),
+                is_open=False,
+                labels=(),
+                assignees=(assignee_id,) if assignee_id else (),
+                created_at=_as_str(fields_map.get("created")),
+                author_login=_display_name(author_source),
+                author_id=None,
+            )
         return TrackedInput(
             number=number,
             input_type="issue",
@@ -586,55 +643,120 @@ class JiraTracker:
         _ = selection_label
         return []
 
+    def _changelog_histories(self, number: int) -> list[dict[str, Any]] | None:
+        """Read the complete ordered ``labels`` changelog for one issue (§5.1).
+
+        Pages through the issue changelog (``expand=changelog`` with
+        ``startAt``/``maxResults``) oldest-first and returns every history
+        entry in order. ``None`` where the issue carries no changelog
+        shape at all: absent evidence, not a provider failure. A 404
+        stays ``InputNotFound``; any other non-200 is a provider read
+        failure.
+        """
+        histories: list[dict[str, Any]] = []
+        start_at = 0
+        page_size = 100
+        while True:
+            response = self._request(
+                "GET",
+                self._issue_path(number),
+                params={
+                    "fields": "labels",
+                    "expand": "changelog",
+                    "startAt": start_at,
+                    "maxResults": page_size,
+                },
+            )
+            if response.status_code == 404:
+                raise InputNotFound("GET", self._issue_path(number))
+            if response.status_code != 200:
+                raise _read_error("GET", self._issue_path(number), response)
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise StepTrackerError(
+                    f"GET {self._issue_path(number)} returned an unexpected body",
+                    method="GET",
+                    path=self._issue_path(number),
+                    status_code=200,
+                    failure_class="jira",
+                )
+            expected_key = f"{self.project}-{number}"
+            key = payload.get("key")
+            if isinstance(key, str) and key != expected_key:
+                return None
+            changelog = payload.get("changelog")
+            if not isinstance(changelog, dict):
+                return None
+            batch = changelog.get("histories")
+            if not isinstance(batch, list):
+                return None
+            for entry in batch:
+                if isinstance(entry, dict):
+                    histories.append(entry)
+            total = changelog.get("total")
+            if not isinstance(total, int):
+                if not batch or len(batch) < page_size:
+                    break
+                start_at += len(batch)
+                continue
+            start_at += len(batch)
+            if not batch or start_at >= total:
+                break
+        return histories
+
+    def _verified_account_type(
+        self, author_map: dict[str, Any], account_id: str
+    ) -> str | None:
+        """Resolve the author's verified ``accountType`` (§5.1).
+
+        The changelog ``accountType`` where recorded; otherwise a
+        ``GET /rest/api/3/user`` lookup by opaque ``accountId`` where the
+        credential permits. ``None`` where the type stays unverifiable:
+        the Claim is refused, never retried as a provider failure. A
+        provider failure from the lookup itself propagates.
+        """
+        raw_type = author_map.get("accountType")
+        if isinstance(raw_type, str) and raw_type:
+            return raw_type
+        response = self._request(
+            "GET", "/rest/api/3/user", params={"accountId": account_id}
+        )
+        if response.status_code != 200:
+            return None
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        resolved = payload.get("accountType")
+        if isinstance(resolved, str) and resolved:
+            return resolved
+        return None
+
     def read_labeled_event(
         self, number: int, input_type: InputType, label: str
     ) -> LabeledEvent | None:
-        """Read the latest ``labels``-add event for ``label`` (§5.1).
+        """Read the latest effective ``labels`` addition for ``label`` (§5.1).
 
-        Scans the issue changelog oldest-to-newest for entries adding the
-        Selection Label; the latest wins. Falls back to the latest
-        status-transition actor only where no labels entry exists (labels
-        set by automation). ``None`` where neither exists: without an
-        event there is no authorisation to test, so the Claim is refused.
+        Direct label evidence only: the complete ordered ``labels``
+        changelog decides, exact multi-label matching throughout. A later
+        removal revokes the addition; a re-addition after removal is a new
+        effective addition with its own actor and time. Unrelated label
+        edits and status transitions never authorise, and there is no
+        status-actor fallback. ``None`` where the label was never added,
+        was removed and never re-added, the issue left the pinned project,
+        or the effective addition carries no recorded opaque ``accountId``
+        or no verifiable ``accountType``: without verifiable direct
+        evidence there is no authorisation to test, so the Claim is
+        refused.
         """
         _ = input_type
-        response = self._request(
-            "GET",
-            self._issue_path(number),
-            params={"fields": "labels", "expand": "changelog"},
-        )
-        if response.status_code == 404:
-            raise InputNotFound("GET", self._issue_path(number))
-        if response.status_code != 200:
-            raise _read_error("GET", self._issue_path(number), response)
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise StepTrackerError(
-                f"GET {self._issue_path(number)} returned an unexpected body",
-                method="GET",
-                path=self._issue_path(number),
-                status_code=200,
-                failure_class="jira",
-            )
-        changelog = payload.get("changelog")
-        histories = (
-            changelog.get("histories")
-            if isinstance(changelog, dict)
-            else None
-        )
-        if not isinstance(histories, list):
-            raise StepTrackerError(
-                f"GET {self._issue_path(number)} returned no changelog",
-                method="GET",
-                path=self._issue_path(number),
-                status_code=200,
-                failure_class="jira",
-            )
-        latest_labels: tuple[str, dict[str, Any]] | None = None
-        latest_status: tuple[str, dict[str, Any]] | None = None
+        histories = self._changelog_histories(number)
+        if histories is None:
+            return None
+        effective: tuple[str, dict[str, Any]] | None = None
         for history in histories:
-            if not isinstance(history, dict):
-                continue
             created = history.get("created")
             created_at = created if isinstance(created, str) else ""
             author = history.get("author")
@@ -645,31 +767,35 @@ class JiraTracker:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                if item.get("field") == "labels":
-                    added = _label_set(item.get("toString")) - _label_set(
-                        item.get("fromString")
-                    )
-                    if label in added and (
-                        latest_labels is None or created_at >= latest_labels[0]
-                    ):
-                        latest_labels = (created_at, author_map)
-                elif item.get("field") == "status" and (
-                    latest_status is None or created_at >= latest_status[0]
-                ):
-                    latest_status = (created_at, author_map)
-        chosen = latest_labels if latest_labels is not None else latest_status
-        if chosen is None:
+                if item.get("field") != "labels":
+                    continue
+                added = _label_set(item.get("toString")) - _label_set(
+                    item.get("fromString")
+                )
+                removed = _label_set(item.get("fromString")) - _label_set(
+                    item.get("toString")
+                )
+                if label in added:
+                    effective = (created_at, author_map)
+                elif label in removed:
+                    effective = None
+        if effective is None:
             return None
-        created_at, author_map = chosen
-        account_type = author_map.get("accountType")
+        created_at, author_map = effective
+        account_id = _account_id(author_map)
+        if not account_id:
+            return None
+        account_type = self._verified_account_type(author_map, account_id)
+        if account_type is None:
+            return None
         return LabeledEvent(
             label=label,
-            actor_login=_display_name(author_map, _account_id(author_map)),
+            actor_login=_display_name(author_map, account_id),
             actor_id=None,
-            actor_type=(
-                "Bot" if isinstance(account_type, str) and account_type == "app" else "User"
-            ),
+            actor_type="User" if account_type == "atlassian" else "Bot",
             created_at=created_at,
+            actor_account_id=account_id,
+            actor_account_type=account_type,
         )
 
     @staticmethod

@@ -1633,6 +1633,11 @@ def build_status(reader: RunLedgerReader, live: LiveView) -> dict[str, Any]:
         instance_state = "active" if active else "idle"
     else:
         instance_state = "draining" if active else "paused"
+    if instance_state == "starting" and not startup_check:
+        # Contract §7.2 requires a non-null ``startup_check`` while
+        # ``starting``: a live view that has not named a check yet (or a
+        # phase that cleared it before readiness) still reports one.
+        startup_check = "startup"
     last_halt = read_last_halt(reader.connection)
     recent_events = _read_recent_events(reader, live.process_started_at_iso())
     try:

@@ -449,9 +449,15 @@ input:
   agent account, a label applied by that account is refused (contract
   [§5.1](../contract/step-workflow-runtime-contract.md#51-input-type-and-selection-label),
   [§18](../contract/step-workflow-runtime-contract.md#18-identity-and-authorization)).
-  On a future non-GitHub tracker the same event shape is sourced from the
-  tracker's own record (a Jira `labels` changelog entry) and only the
-  dedicated rule applies, since there is no repository-owner identity.
+  On a Jira tracker the same event shape is sourced from the tracker's
+  own record (a Jira `labels` changelog entry with direct addition evidence
+  only and no status-transition fallback) and only the dedicated rule
+  applies, since there is no repository-owner identity: the effective
+  addition must carry a recorded opaque `accountId` with a verified
+  `atlassian` account type distinct from the agent account. Operator
+  prerequisite: automated writers — including Jira automation rules, even
+  ones running under a regular Atlassian flow actor — must exclude this
+  label, so only an eligible human applies it.
   The label
   stays on the input for the whole Attempt; a human removing it withdraws
   the request. The Worker always removes it when the Attempt ends, so

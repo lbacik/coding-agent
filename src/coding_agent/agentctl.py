@@ -273,9 +273,12 @@ def _run(argv: list[str]) -> int:
     op = rest[0]
 
     # Offline Read probes the lock first (#257): a live Worker holding the
-    # volume lock means every offline call answers ``rejected`` with
+    # volume lock means a supported offline read answers ``rejected`` with
     # ``instance_running``, before grammar, values or capability checks.
-    if offline and _offline_is_running():
+    # A ``queue list`` with ``--offline`` is never served offline (§6.1,
+    # §12): it answers ``unsupported`` with ``details.mode: "offline"``
+    # even when the Worker is running, so it bypasses the probe.
+    if offline and op != "queue" and _offline_is_running():
         _emit_rejected_instance_running(_request_id_of(rest))
         return EXIT_FOR_CODE["rejected"]
 
@@ -550,14 +553,15 @@ def _run_stop(tokens: list[str], offline: bool) -> int:
             return EXIT_FOR_CODE["invalid_argument"]
         after_value = parsed
 
-    # Offline mutations answer unsupported (the lock probe in ``_run``
-    # already rejected a live holder with ``instance_running``).
+    # Offline mutations answer unsupported with the contract's
+    # ``details.mode: "offline"`` (queue list does the same; supported
+    # Offline Reads probe the lock for ``instance_running`` instead).
     if offline:
         _emit_error(
             "unsupported",
             "mutations are not available offline",
             request_id,
-            {"offline": True},
+            {"mode": "offline"},
         )
         return EXIT_FOR_CODE["unsupported"]
     return _serve_stop(request_id, expect_repo, after=after_value)
@@ -591,14 +595,14 @@ def _run_resume(tokens: list[str], offline: bool) -> int:
             request_id,
         )
         return EXIT_FOR_CODE["invalid_argument"]
-    # Offline mutations answer unsupported (the lock probe in ``_run``
-    # already rejected a live holder with ``instance_running``).
+    # Offline mutations answer unsupported with the contract's
+    # ``details.mode: "offline"``.
     if offline:
         _emit_error(
             "unsupported",
             "mutations are not available offline",
             request_id,
-            {"offline": True},
+            {"mode": "offline"},
         )
         return EXIT_FOR_CODE["unsupported"]
     return _serve_resume(request_id, expect_repo)
@@ -675,14 +679,14 @@ def _run_next(tokens: list[str], offline: bool) -> int:
         )
         return EXIT_FOR_CODE["invalid_argument"]
 
-    # Offline mutations answer unsupported (the lock probe in ``_run``
-    # already rejected a live holder with ``instance_running``).
+    # Offline mutations answer unsupported with the contract's
+    # ``details.mode: "offline"``.
     if offline:
         _emit_error(
             "unsupported",
             "mutations are not available offline",
             request_id,
-            {"offline": True},
+            {"mode": "offline"},
         )
         return EXIT_FOR_CODE["unsupported"]
     return _serve_next(request_id, expect_repo, issue_number)
@@ -740,7 +744,6 @@ def _run_queue(tokens: list[str], offline: bool) -> int:
 
 
 def _run_handoff(tokens: list[str], offline: bool = False) -> int:
-    _ = offline
     if len(tokens) < 1 or tokens[0] != "now":
         _emit_error("usage", "expected 'handoff now'")
         return EXIT_FOR_CODE["usage"]
@@ -755,6 +758,14 @@ def _run_handoff(tokens: list[str], offline: bool = False) -> int:
     if any(key not in ("request-id", "expect-repo") for key in flags):
         _emit_error("usage", "unexpected argument for 'handoff now'")
         return EXIT_FOR_CODE["usage"]
+    if offline:
+        _emit_error(
+            "unsupported",
+            "mutations are not available offline",
+            _request_id_of(tokens),
+            {"mode": "offline"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
     _emit_error(
         "unsupported",
         "this instance does not advertise operator-handoff",
@@ -765,7 +776,6 @@ def _run_handoff(tokens: list[str], offline: bool = False) -> int:
 
 
 def _run_recovery(tokens: list[str], offline: bool = False) -> int:
-    _ = offline
     if not tokens:
         _emit_error("usage", "expected 'recovery retry' or 'recovery release'")
         return EXIT_FOR_CODE["usage"]
@@ -785,6 +795,14 @@ def _run_recovery(tokens: list[str], offline: bool = False) -> int:
         if any(key not in ("request-id", "expect-repo") for key in flags):
             _emit_error("usage", "unexpected argument for 'recovery retry'")
             return EXIT_FOR_CODE["usage"]
+        if offline:
+            _emit_error(
+                "unsupported",
+                "mutations are not available offline",
+                _request_id_of(tokens),
+                {"mode": "offline"},
+            )
+            return EXIT_FOR_CODE["unsupported"]
         _emit_error(
             "unsupported",
             "this instance does not advertise recovery-retry",
@@ -810,6 +828,14 @@ def _run_recovery(tokens: list[str], offline: bool = False) -> int:
         if any(key not in ("request-id", "expect-repo", "saved-at") for key in flags):
             _emit_error("usage", "unexpected argument for 'recovery release'")
             return EXIT_FOR_CODE["usage"]
+        if offline:
+            _emit_error(
+                "unsupported",
+                "mutations are not available offline",
+                _request_id_of(tokens),
+                {"mode": "offline"},
+            )
+            return EXIT_FOR_CODE["unsupported"]
         _emit_error(
             "unsupported",
             "this instance does not advertise recovery-release",
@@ -822,7 +848,6 @@ def _run_recovery(tokens: list[str], offline: bool = False) -> int:
 
 
 def _run_errors_reset(tokens: list[str], offline: bool = False) -> int:
-    _ = offline
     if not tokens or tokens[0] != "reset":
         if not tokens:
             _emit_error("usage", "expected 'errors reset'")
@@ -840,6 +865,14 @@ def _run_errors_reset(tokens: list[str], offline: bool = False) -> int:
     if any(key not in ("request-id", "expect-repo") for key in flags):
         _emit_error("usage", "unexpected argument for 'errors reset'")
         return EXIT_FOR_CODE["usage"]
+    if offline:
+        _emit_error(
+            "unsupported",
+            "mutations are not available offline",
+            _request_id_of(tokens),
+            {"mode": "offline"},
+        )
+        return EXIT_FOR_CODE["unsupported"]
     _emit_error(
         "unsupported",
         "this instance does not advertise errors-reset",
@@ -1307,8 +1340,9 @@ def _serve_mutation_result(
 
     Exit 0 means the command is durably committed; ``replayed`` tells a
     retry it changed nothing. Guard failures map to the contract's error
-    codes: ``repository_mismatch``, ``payload_mismatch`` and
-    ``invalid_argument`` exit 1 and store nothing new, ``internal`` with
+    codes: ``repository_mismatch``, ``payload_mismatch``,
+    ``invalid_argument`` and ``rejected`` (a fresh ``resume`` with Intake
+    already open) exit 1 and store nothing new, ``internal`` with
     ``details.stored: false`` exits 7.
     """
     body: dict[str, Any] = {"op": op, "request_id": request_id, "expect_repo": expect_repo}
@@ -1368,6 +1402,13 @@ def _serve_mutation_result(
             request_id,
         )
         return EXIT_FOR_CODE["invalid_argument"]
+    if code == "rejected":
+        _emit_error(
+            "rejected",
+            "intake already open",
+            request_id,
+        )
+        return EXIT_FOR_CODE["rejected"]
     if code == "internal":
         _emit_error(
             "internal",

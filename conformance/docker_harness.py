@@ -879,6 +879,9 @@ class Harness:
                 SELECTION_LABEL,
                 title=title,
             )
+            # ``save_state`` already leaves the file world-writable; keep it so
+            # the sidecar can replace it next across the UID boundary.
+            os.chmod(self._fake_state_path(instance.container), 0o666)
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot set issue {issue}: {exc}") from exc
         return {"issue": issue, "eligible": eligible}
@@ -899,6 +902,8 @@ class Harness:
                 state,
                 reason=params.get("reason"),
             )
+            # Keep the state world-writable across the UID boundary (see above).
+            os.chmod(self._fake_state_path(instance.container), 0o666)
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot set tracker state {state}: {exc}") from exc
         return {"state": state}
@@ -953,6 +958,18 @@ class Harness:
                 diagnostic = (logs.stdout + "\n" + logs.stderr).strip()
                 if not diagnostic:
                     diagnostic = "(no logs)"
+                # A failed Claim write surfaces in the sidecar: the fake tracker
+                # logs its ``PermissionError`` traceback to stderr, which CI
+                # never captured. Include its logs so a fixture write is visible.
+                sidecar = github_container(container)
+                sidecar_logs = self.run(logs_argv(self.docker, sidecar), None)
+                sidecar_diagnostic = (
+                    sidecar_logs.stdout + "\n" + sidecar_logs.stderr
+                ).strip()
+                if sidecar_diagnostic:
+                    diagnostic = (
+                        f"{diagnostic}\nsidecar {sidecar} logs:\n{sidecar_diagnostic}"
+                    )
                 raise HarnessError(
                     "failed",
                     f"the Worker in {container} exited {exit_code} before serving identity: "
@@ -1067,6 +1084,12 @@ class Harness:
         """Bind-mount sources and a fresh fake-tracker state for ``repository``."""
         try:
             host_dir.mkdir(parents=True, exist_ok=True)
+            # The host user and the sidecar agent user (UID 1000) share this
+            # bind-mounted directory across a UID boundary: the atomic
+            # replacement in ``fake_github.save_state`` creates a sibling
+            # ``.tmp`` file, which needs directory write permission from either
+            # UID. Leave the directory world-writable.
+            os.chmod(host_dir, 0o777)
             for script in (FAKE_GITHUB_SCRIPT, FAKE_LITELLM_SCRIPT):
                 shutil.copy(self.conformance_dir / script, host_dir / script)
         except OSError as exc:
@@ -1081,6 +1104,9 @@ class Harness:
                 path=host_dir / FAKE_GITHUB_STATE_FILENAME,
                 base_tip=base_tip,
             )
+            # The state file itself must stay world-writable so the sidecar
+            # (a different UID) can replace it; the directory above already is.
+            os.chmod(host_dir / FAKE_GITHUB_STATE_FILENAME, 0o666)
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot write the fake tracker state: {exc}") from exc
 

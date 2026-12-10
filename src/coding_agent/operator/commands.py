@@ -67,7 +67,6 @@ KIND_NEXT = KIND_NEXT_ISSUE
 STOP_ACCEPTED_DETAIL = "finish the active attempt, then close intake"
 STOP_COMPLETED_DETAIL = "intake closed"
 RESUME_REOPENED_DETAIL = "intake reopened"
-RESUME_ALREADY_OPEN_DETAIL = "intake already open"
 
 NEXT_ACCEPTED_DETAIL = "priority recorded, tried first at the next claim boundary"
 NEXT_COMPLETED_DETAIL = "priority claimed first"
@@ -870,8 +869,9 @@ def commit_resume(
     """Commit a ``resume`` in this connection's write transaction.
 
     Reopens Intake and supersedes a pending ``stop``. With Intake
-    already open and nothing pending it completes with a detail saying
-    so. Never starts a process or resumes interrupted work: only the
+    already open and nothing pending it is ``rejected`` and stores
+    nothing, so a later ``command`` lookup answers ``not_found``.
+    Never starts a process or resumes interrupted work: only the
     Intake row and the command rows change.
     """
     if expect_repo.lower() != target_repository.lower():
@@ -892,35 +892,7 @@ def commit_resume(
     pending = intake.get("pending_stop")
     plan = intake.get("stop_plan")
     if intake.get("state") == INTAKE_OPEN and pending is None and plan is None:
-        record = _insert_command(
-            connection,
-            request_id=request_id,
-            kind=KIND_RESUME,
-            arguments=arguments,
-            repository=target_repository,
-            acknowledgement=ACK_COMPLETED,
-            detail=RESUME_ALREADY_OPEN_DETAIL,
-            now=now,
-        )
-        from coding_agent.operator import events as _events_resume
-
-        _emit_command_event(
-            connection,
-            event_type=_events_resume.EVENT_COMMAND_ACCEPTED,
-            request_id=request_id,
-            kind=KIND_RESUME,
-            acknowledgement=ACK_ACCEPTED,
-            registry=registry,
-        )
-        _emit_command_event(
-            connection,
-            event_type=_events_resume.EVENT_COMMAND_RESOLVED,
-            request_id=request_id,
-            kind=KIND_RESUME,
-            acknowledgement=ACK_COMPLETED,
-            registry=registry,
-        )
-        return (record, False, None)
+        return (None, False, {"code": "rejected"})
     superseded_resume_ids = _supersede_intake_commands(
         connection, intake, now=now
     )

@@ -527,6 +527,40 @@ def lane_readback_failure(
     return None
 
 
+def _is_jira_tracker(inputs: InputPort) -> bool:
+    """Whether ``inputs`` is the Jira tracker (opaque ``accountId`` identity)."""
+    return isinstance(getattr(inputs, "account_id", None), str)
+
+
+def _selection_authorised(
+    inputs: InputPort,
+    event: LabeledEvent | None,
+    config: ClaimConfig,
+    identity_mode: IdentityMode,
+) -> bool:
+    """Test the Selection Label actor for the tracker's own rule (§5.1).
+
+    The Jira tracker needs direct label evidence: a recorded opaque
+    account id with a verified human account type distinct from the Agent
+    Identity. Every other tracker uses the detected identity-mode rule.
+    """
+    account_id = getattr(inputs, "account_id", None)
+    if isinstance(account_id, str):
+        if event is None:
+            return False
+        if not event.actor_account_id:
+            return False
+        if event.actor_account_id == account_id:
+            return False
+        return event.actor_type == "User"
+    return label_authorised(
+        event,
+        agent_login=config.agent_login,
+        agent_id=config.agent_id,
+        identity_mode=identity_mode,
+    )
+
+
 def _guard_reason(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -550,12 +584,7 @@ def _guard_reason(
     event = inputs.read_labeled_event(
         candidate.number, candidate.input_type, config.selection_label
     )
-    authorised = label_authorised(
-        event,
-        agent_login=config.agent_login,
-        agent_id=config.agent_id,
-        identity_mode=identity_mode,
-    )
+    authorised = _selection_authorised(inputs, event, config, identity_mode)
     claim_agent_id = (
         config.agent_id if config.agent_id is not None else inputs.agent_id
     )
@@ -1241,20 +1270,25 @@ def _readback_failure(
     event = inputs.read_labeled_event(
         readback.number, readback.input_type, config.selection_label
     )
-    if not label_authorised(
-        event,
-        agent_login=config.agent_login,
-        agent_id=config.agent_id,
-        identity_mode=identity_mode,
-    ):
+    if not _selection_authorised(inputs, event, config, identity_mode):
         return ("label-authorisation", event)
-    others = tuple(
-        login for login in readback.assignees if login != config.agent_login
-    )
-    if others:
-        return ("assigned", event)
-    if config.agent_login not in readback.assignees:
-        return ("assignment-missing", event)
+    jira_account = getattr(inputs, "account_id", None)
+    if isinstance(jira_account, str):
+        others = tuple(
+            entry for entry in readback.assignees if entry != jira_account
+        )
+        if others:
+            return ("assigned", event)
+        if jira_account not in readback.assignees:
+            return ("assignment-missing", event)
+    else:
+        others = tuple(
+            login for login in readback.assignees if login != config.agent_login
+        )
+        if others:
+            return ("assigned", event)
+        if config.agent_login not in readback.assignees:
+            return ("assignment-missing", event)
     readback_agent_id = (
         config.agent_id if config.agent_id is not None else inputs.agent_id
     )
@@ -1278,12 +1312,19 @@ def _readback_failure(
             )
             is not None
         )
+    guard_assignees: tuple[str, ...]
+    if isinstance(jira_account, str):
+        guard_assignees = tuple(
+            entry for entry in readback.assignees if entry != jira_account
+        )
+    else:
+        guard_assignees = tuple(
+            login for login in readback.assignees if login != config.agent_login
+        )
     guard = exclusion_reason(
         replace(
             readback,
-            assignees=tuple(
-                login for login in readback.assignees if login != config.agent_login
-            ),
+            assignees=guard_assignees,
         ),
         selection_label=config.selection_label,
         label_authorised=True,
@@ -1396,6 +1437,8 @@ def sweep_and_claim(
         owner_id = inputs.fetch_repository_owner_id()
         agent = inputs.fetch_agent_identity()
         identity_mode = detect_identity_mode(agent.account_id, owner_id)
+    except NotImplementedError:
+        identity_mode = "dedicated"
     except Exception:
         return None
     if pickup is not None:
