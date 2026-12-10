@@ -25,6 +25,14 @@ from typing import Any, Protocol
 ENGINE_TIMEOUT_SECONDS = 5.0
 """Seconds to wait for one listener reply before giving up."""
 
+ENGINE_QUEUE_TIMEOUT_SECONDS = 25.0
+"""Seconds to wait for one ``queue list`` reply before giving up (#854).
+
+Covers the Worker's 20 s enumeration budget plus time to return the
+result inside agentfleet's default 30 s Docker-call timeout. Every other
+operator call keeps ``ENGINE_TIMEOUT_SECONDS``.
+"""
+
 ENGINE_MAX_REPLY_BYTES = 1024 * 1024
 """Largest accepted listener reply: one Status Snapshot caps at 256 KiB."""
 
@@ -37,7 +45,9 @@ class EngineMalformed(Exception):
     """The engine answered, but the answer is not a usable result."""
 
 
-def query_engine(request_body: dict[str, Any]) -> dict[str, Any]:
+def query_engine(
+    request_body: dict[str, Any], timeout_seconds: float | None = None
+) -> dict[str, Any]:
     """Ask the live Worker over the operator Unix socket.
 
     ``request_body`` carries the op and its fields; the engine answers one
@@ -45,14 +55,22 @@ def query_engine(request_body: dict[str, Any]) -> dict[str, Any]:
     listener. Raises :class:`EngineUnreachable` where the socket is
     missing, refused or closed without answering, and
     :class:`EngineMalformed` where the answer is not a usable result dict.
+    ``timeout_seconds`` overrides the wait; where omitted, ``queue`` ops
+    wait ``ENGINE_QUEUE_TIMEOUT_SECONDS`` (#854) and every other op waits
+    ``ENGINE_TIMEOUT_SECONDS``.
     """
     from coding_agent.operator.paths import client_socket_path
 
+    if timeout_seconds is None:
+        if request_body.get("op") == "queue":
+            timeout_seconds = ENGINE_QUEUE_TIMEOUT_SECONDS
+        else:
+            timeout_seconds = ENGINE_TIMEOUT_SECONDS
     path = client_socket_path()
     request = (json.dumps(request_body) + "\n").encode("utf-8")
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        client.settimeout(ENGINE_TIMEOUT_SECONDS)
+        client.settimeout(timeout_seconds)
         try:
             client.connect(str(path))
         except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
