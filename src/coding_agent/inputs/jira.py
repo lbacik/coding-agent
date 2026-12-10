@@ -382,6 +382,21 @@ class JiraTracker:
         """No numeric id: Jira identity is the opaque ``accountId`` string."""
         return None
 
+    @property
+    def site_url(self) -> str:
+        """The pinned Jira Cloud site root (no trailing slash)."""
+        return self.client.base_url.rstrip("/")
+
+    def issue_browse_url(self, key: str) -> str:
+        """The pinned-site browse URL for one Jira issue key."""
+        issue_key = key if key.startswith(f"{self.project}-") else f"{self.project}-{key}"
+        return f"{self.site_url}/browse/{issue_key}"
+
+    def issue_markdown_link(self, key: str) -> str:
+        """The explicit Markdown link labelled with the Jira issue key."""
+        issue_key = key if key.startswith(f"{self.project}-") else f"{self.project}-{key}"
+        return f"[{issue_key}]({self.site_url}/browse/{issue_key})"
+
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
         """The pull-request-to-issue link line for issue ``ref`` (§10.5).
 

@@ -122,6 +122,9 @@ class PullRequestTarget:
     claimed_work_commit: str = ""
     claimed_base_revision: str = ""
     inherited: bool = False
+    project_id: int | None = None
+    project_path: str = ""
+    description: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """Serialise to today's ``expected_target`` dict (§14.1)."""
@@ -138,6 +141,12 @@ class PullRequestTarget:
             base["claimed_work_commit"] = self.claimed_work_commit
             base["claimed_base_revision"] = self.claimed_base_revision
             base["inherited"] = True
+        if self.project_id is not None:
+            base["project_id"] = self.project_id
+        if self.project_path:
+            base["project_path"] = self.project_path
+        if self.description:
+            base["description"] = self.description
         return base
 
     @classmethod
@@ -152,6 +161,9 @@ class PullRequestTarget:
         claimed_work_commit = data.get("claimed_work_commit")
         claimed_base_revision = data.get("claimed_base_revision")
         inherited = data.get("inherited")
+        project_id = data.get("project_id")
+        project_path = data.get("project_path")
+        description = data.get("description")
         return cls(
             head_branch=head if isinstance(head, str) else "",
             base_branch=base if isinstance(base, str) else "main",
@@ -168,6 +180,9 @@ class PullRequestTarget:
                 else ""
             ),
             inherited=inherited if isinstance(inherited, bool) else False,
+            project_id=project_id if isinstance(project_id, int) else None,
+            project_path=project_path if isinstance(project_path, str) else "",
+            description=description if isinstance(description, str) else "",
         )
 
 
@@ -476,7 +491,23 @@ class PullRequestEffect:
         re-verification, which the wire ports cannot perform; this check
         is what settlement replays from the persisted target.
         """
-        _ = (inputs, code_host, ctx)
+        _ = (inputs, ctx)
+        if target.project_id is not None:
+            live_project = getattr(code_host, "project_id", None)
+            if isinstance(live_project, int) and live_project != target.project_id:
+                return (
+                    "not-performed: the persisted intent project "
+                    f"{target.project_id!r} differs from the pinned project "
+                    f"{live_project!r}"
+                )
+        if target.project_path:
+            live_path = getattr(code_host, "project_path", None)
+            if isinstance(live_path, str) and live_path and live_path != target.project_path:
+                return (
+                    "not-performed: the persisted intent project "
+                    f"{target.project_path!r} differs from the pinned project "
+                    f"{live_path!r}"
+                )
         if not target.inherited:
             return None
         if not target.claimed_ref:

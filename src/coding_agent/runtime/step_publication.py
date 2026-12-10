@@ -244,6 +244,142 @@ def provenance_footer(
     return "\n".join(lines)
 
 
+GITLAB_QUICK_ACTIONS: tuple[str, ...] = (
+    "/close",
+    "/reopen",
+    "/title",
+    "/assign",
+    "/unassign",
+    "/reviewer",
+    "/milestone",
+    "/remove_milestone",
+    "/label",
+    "/unlabel",
+    "/relabel",
+    "/weight",
+    "/clear_weight",
+    "/estimate",
+    "/spend",
+    "/remove_estimate",
+    "/remove_time_spent",
+    "/due",
+    "/remove_due_date",
+    "/subscribe",
+    "/unsubscribe",
+    "/lock",
+    "/unlock",
+    "/confidential",
+    "/epic",
+    "/iteration",
+    "/remove_iteration",
+    "/approve",
+    "/unapprove",
+    "/merge",
+    "/wip",
+    "/ready",
+    "/cc",
+    "/tableflip",
+    "/shrug",
+    "/tldr",
+)
+"""Active GitLab Quick Actions rejected before any create intent (§10.5)."""
+
+
+def _is_jira_gitlab_arrangement(inputs: object, code_host: object) -> bool:
+    """Whether the Attempt pairs a Jira tracker with a GitLab code host."""
+    project_id = getattr(code_host, "project_id", None)
+    tracker_project = getattr(inputs, "project", None)
+    return isinstance(project_id, int) and isinstance(tracker_project, str)
+
+
+def _jira_issue_key(inputs: object, input_number: int) -> str:
+    """The Jira issue key for ``input_number`` via the tracker port."""
+    delivery = getattr(inputs, "delivery_reference", None)
+    if callable(delivery):
+        try:
+            rendered = delivery(str(input_number))
+        except Exception:
+            rendered = None
+        if isinstance(rendered, str) and rendered:
+            return rendered
+    project = getattr(inputs, "project", "")
+    if isinstance(project, str) and project:
+        return f"{project}-{input_number}"
+    return str(input_number)
+
+
+def _jira_site_url(inputs: object) -> str | None:
+    """The pinned Jira site root, where the tracker exposes it."""
+    site = getattr(inputs, "site_url", None)
+    if isinstance(site, str) and site:
+        return site.rstrip("/")
+    client = getattr(inputs, "client", None)
+    base = getattr(client, "base_url", None)
+    if isinstance(base, str) and base:
+        return base.rstrip("/")
+    return None
+
+
+def _jira_markdown_link(inputs: object, input_number: int) -> tuple[str, str]:
+    """The issue key and its explicit pinned-site Markdown link."""
+    key = _jira_issue_key(inputs, input_number)
+    site = _jira_site_url(inputs)
+    if site:
+        return key, f"[{key}]({site}/browse/{key})"
+    return key, key
+
+
+def _reject_gitlab_quick_actions(document: str) -> str | None:
+    """Refuse a document carrying an active GitLab Quick Action."""
+    in_fence = False
+    for raw_line in document.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        lowered = stripped.lower()
+        for action in GITLAB_QUICK_ACTIONS:
+            if lowered == action or lowered.startswith(action + " "):
+                return f"error: the document carries an active GitLab Quick Action ({stripped!r})"
+    return None
+
+
+def _reject_jira_closing_directives(document: str, issue_key: str) -> str | None:
+    """Refuse a document carrying a Jira closing directive."""
+    import re as _re
+
+    project_prefix = issue_key.split("-")[0] if "-" in issue_key else ""
+    patterns = [
+        r"(?i)\b(?:closes?|fixes?|resolves?|implements?)\s+[A-Z][A-Z0-9_]+-\d+",
+        r"(?i)\b(?:closes?|fixes?|resolves?)\s+#\d+",
+        r"(?i)\b[A-Z][A-Z0-9_]+-\d+\s+#(?:close|done|resolve|closed|resolved)\b",
+    ]
+    for pattern in patterns:
+        match = _re.search(pattern, document)
+        if match:
+            # Only refuse where the directive names this project or a generic close.
+            if project_prefix and project_prefix in match.group(0):
+                return (
+                    "error: the document carries a Jira closing directive "
+                    f"({match.group(0)!r})"
+                )
+            if "#" in match.group(0):
+                return (
+                    "error: the document carries a Jira closing directive "
+                    f"({match.group(0)!r})"
+                )
+    # A bare GitHub-style closing keyword is also a closing directive here.
+    generic = _re.search(r"(?i)\bcloses\s+#\d+", document)
+    if generic:
+        return (
+            "error: the document carries a Jira closing directive "
+            f"({generic.group(0)!r})"
+        )
+    return None
+
+
 def truncate_document(
     document: str, *, artifact_ref: str, budget: int
 ) -> str:
@@ -1347,6 +1483,35 @@ def run_open_pull_request(
         execution_number=seq,
         ordinal=0,
     )
+    is_gitlab_delivery = _is_jira_gitlab_arrangement(inputs, code_host)
+    gitlab_issue_key = ""
+    gitlab_link = ""
+    if is_gitlab_delivery:
+        gitlab_issue_key, gitlab_link = _jira_markdown_link(inputs, input_number)
+        quick_refusal = _reject_gitlab_quick_actions(document)
+        if quick_refusal is not None:
+            return OpenPullRequestOutcome(
+                result="error",
+                revision=None,
+                pull_number=None,
+                pull_url=None,
+                facts={"tree_id": tree, "branch": head_branch, "revision": revision},
+                detail=quick_refusal,
+            )
+        closing_refusal = _reject_jira_closing_directives(document, gitlab_issue_key)
+        if closing_refusal is not None:
+            return OpenPullRequestOutcome(
+                result="error",
+                revision=None,
+                pull_number=None,
+                pull_url=None,
+                facts={"tree_id": tree, "branch": head_branch, "revision": revision},
+                detail=closing_refusal,
+            )
+        delivery_ref = gitlab_link
+    else:
+        delivery_ref = code_host.delivery_reference(str(input_number), draft=draft)
+    marker_text = code_host.format_marker(marker)
     title = pull_request_title_for_issue(issue_title)
     body = render_open_pull_request_body(
         document=document,
@@ -1355,13 +1520,20 @@ def run_open_pull_request(
         workflow_id=workflow_id,
         step_id=step_id,
         config_digest=config_digest,
-        delivery_reference=code_host.delivery_reference(
-            str(input_number), draft=draft
-        ),
+        delivery_reference=delivery_ref,
         base_revision=base_revision,
-        effect_marker=code_host.format_marker(marker),
+        effect_marker=marker_text,
         max_body_chars=code_host.profile.max_body_chars,
     )
+    if is_gitlab_delivery and (gitlab_link not in body or marker_text not in body):
+        return OpenPullRequestOutcome(
+            result="error",
+            revision=None,
+            pull_number=None,
+            pull_url=None,
+            facts={"tree_id": tree, "branch": head_branch, "revision": revision},
+            detail="error: the rendered merge-request body carries no link or marker",
+        )
     def _recheck() -> str | None:
         """Re-verify the inherited pin immediately before each write (§10.5).
 
@@ -1374,6 +1546,50 @@ def run_open_pull_request(
         attempted. ``None`` on the ordinary path: there is no pin to keep.
         """
         if not inherited:
+            if not is_gitlab_delivery:
+                return None
+            if not claim_active:
+                return "withdrawn: no active Claim for this Attempt"
+            if gate is not None:
+                verdict = gate()
+                if verdict.status != "ok":
+                    return f"{verdict.status}: {verdict.reason or verdict.status}"
+            try:
+                still_clean = git.is_clean()
+            except Exception as exc:
+                return f"unavailable-revision: could not read the working tree: {exc!r}"
+            if not still_clean:
+                return "unavailable-revision: the working tree is dirty"
+            try:
+                current_head = git.head_sha()
+            except Exception as exc:
+                return f"unavailable-revision: could not read HEAD: {exc!r}"
+            if current_head != revision:
+                return (
+                    "unavailable-revision: the workspace HEAD moved since validation"
+                )
+            try:
+                live_ref = git.remote_sha(head_branch)
+            except Exception as exc:
+                return f"unavailable-revision: could not read the source ref: {exc!r}"
+            if live_ref is None:
+                return (
+                    "unavailable-revision: the source ref is missing; "
+                    "the intent stays durable as not-performed"
+                )
+            if live_ref != revision:
+                return (
+                    "unavailable-revision: the source ref moved; "
+                    "the intent stays durable as not-performed"
+                )
+            try:
+                current_tree = tree_identity(git.workspace)
+            except Exception as exc:
+                return f"unavailable-revision: could not read the workspace tree: {exc!r}"
+            if with_requires and not registry.holds(with_requires, current_tree):
+                return (
+                    "requirement-unmet: no passed run-validation is bound to this tree"
+                )
             return None
         assert claimed_work_commit is not None
         assert claimed_ref is not None
@@ -1433,6 +1649,19 @@ def run_open_pull_request(
                 claimed_work_commit=claimed_work_commit or "",
                 claimed_base_revision=claimed_base_revision or "",
                 inherited=inherited,
+                project_id=(
+                    getattr(code_host, "project_id", None)
+                    if is_gitlab_delivery
+                    and isinstance(getattr(code_host, "project_id", None), int)
+                    else None
+                ),
+                project_path=(
+                    getattr(code_host, "project_path", "")
+                    if is_gitlab_delivery
+                    and isinstance(getattr(code_host, "project_path", ""), str)
+                    else ""
+                ),
+                description=body if is_gitlab_delivery else "",
             ),
             body=body,
             intent_payload=(
@@ -1445,6 +1674,77 @@ def run_open_pull_request(
     )
     if isinstance(outcome, (Landed, Performed)):
         pull: InputPullRequest = outcome.effect
+        if is_gitlab_delivery:
+            if isinstance(outcome, Landed) and pull.state != "opened":
+                return OpenPullRequestOutcome(
+                    result="error",
+                    revision=revision,
+                    pull_number=pull.number,
+                    pull_url=pull.url,
+                    facts={
+                        "tree_id": tree,
+                        "branch": head_branch,
+                        "revision": revision,
+                        "pull_number": pull.number,
+                        "pull_url": pull.url,
+                        "pull_state": pull.state,
+                    },
+                    detail=(
+                        "error: only an open merge request can return already-open; "
+                        f"merge request #{pull.number} is {pull.state}"
+                    ),
+                )
+            if gitlab_link and gitlab_link not in (pull.body or ""):
+                return OpenPullRequestOutcome(
+                    result="error",
+                    revision=revision,
+                    pull_number=pull.number,
+                    pull_url=pull.url,
+                    facts={
+                        "tree_id": tree,
+                        "branch": head_branch,
+                        "revision": revision,
+                        "pull_number": pull.number,
+                        "pull_url": pull.url,
+                    },
+                    detail="error: the stored merge request carries no issue link",
+                )
+            if marker_text not in (pull.body or ""):
+                return OpenPullRequestOutcome(
+                    result="error",
+                    revision=revision,
+                    pull_number=pull.number,
+                    pull_url=pull.url,
+                    facts={
+                        "tree_id": tree,
+                        "branch": head_branch,
+                        "revision": revision,
+                        "pull_number": pull.number,
+                        "pull_url": pull.url,
+                    },
+                    detail="error: the stored merge request carries no Attempt Marker",
+                )
+            if pull.head_sha is not None and pull.head_sha != revision:
+                return OpenPullRequestOutcome(
+                    result="error",
+                    revision=revision,
+                    pull_number=pull.number,
+                    pull_url=pull.url,
+                    facts={
+                        "tree_id": tree,
+                        "branch": head_branch,
+                        "revision": revision,
+                        "pull_number": pull.number,
+                        "pull_url": pull.url,
+                        "head_sha": pull.head_sha,
+                        "expected_sha": revision,
+                    },
+                    detail=(
+                        "error: the merge-request head "
+                        f"{pull.head_sha!r} differs from the validated SHA "
+                        f"{revision!r}; the original merge request is preserved"
+                    ),
+                )
         if isinstance(outcome, Landed):
             return OpenPullRequestOutcome(
                 result="already-open",

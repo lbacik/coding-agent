@@ -109,6 +109,8 @@ class GitLabCodeHost:
         assignees = tuple(
             (user.get("username") for user in (mr.get("assignees") or []) if isinstance(user, dict))
         )
+        author = mr.get("author") if isinstance(mr.get("author"), dict) else {}
+        raw_author_id = author.get("id") if isinstance(author, dict) else None
         return TrackedInput(
             number=int(iid),
             input_type="pull-request",
@@ -118,8 +120,8 @@ class GitLabCodeHost:
             labels=tuple(str(label) for label in labels),
             assignees=tuple(str(a) for a in assignees if a),
             created_at=str(mr.get("created_at", "")),
-            author_login=str((mr.get("author") or {}).get("username", "")),
-            author_id=None,
+            author_login=str(author.get("username", "")) if isinstance(author, dict) else "",
+            author_id=raw_author_id if isinstance(raw_author_id, int) else None,
             draft=bool(mr.get("draft", False) or mr.get("work_in_progress", False)),
             merged=str(mr.get("state", "")) == "merged",
             head_sha=str(mr.get("sha", "") or "") or None,
@@ -280,43 +282,194 @@ class GitLabCodeHost:
             merged=tracked.merged,
         )
 
-    def find_pull_request(self, branch: str, base_branch: str) -> InputPullRequest | None:
-        """Find an open merge request for the branch."""
-        for tracked in self.list_open_pull_requests():
-            if tracked.head_branch == branch and tracked.base_branch == base_branch:
-                return self.fetch_pull_request(tracked.number)
-        return None
+    def find_pull_request(self, head_branch: str, marker: AttemptMarker) -> InputPullRequest | None:
+        """Find our open merge request by source branch and Attempt Marker (§14).
 
-    def find_delivery_pull_request(self, ref: str) -> InputPullRequest | None:
-        """Find the delivery merge request carrying the Jira link line."""
-        for tracked in self.list_open_pull_requests():
-            if ref in tracked.body:
-                return self.fetch_pull_request(tracked.number)
-        return None
+        Lists the pinned project's complete paginated merge-request list with
+        ``scope=all``, ``state=all`` and the exact source branch, then returns
+        the one match whose source and target project IDs are the pinned
+        project, whose source branch is exact, whose numeric GitLab author ID
+        is the Agent Identity and whose raw description carries the full
+        Effect Intent marker. Open preferred: only an open match can return
+        ``already-open`` — a closed or merged match is ignored so a later
+        source branch reuse can open anew. A failed page, a non-list body or
+        multiple open matches raises, preserving the unsettled intent.
+        """
+        from urllib.parse import quote as _quote
 
-    def open_pull_request(self, *, title: str, body: str, head_branch: str, base_branch: str, draft: bool = False) -> InputPullRequest:
-        """Open a merge request (link-by-key delivery for a Jira issue)."""
-        response = self.client.request(
-            "POST",
-            f"/projects/{self.project_id}/merge_requests",
-            json={
-                "source_branch": head_branch,
-                "target_branch": base_branch,
-                "title": ("Draft: " if draft else "") + title,
-                "description": body,
-            },
+        rendered = self.format_marker(marker)
+        page = 1
+        open_matches: list[dict[str, Any]] = []
+        while True:
+            encoded_branch = _quote(head_branch, safe="")
+            path = (
+                f"/projects/{self.project_id}/merge_requests?scope=all&state=all"
+                f"&source_branch={encoded_branch}&per_page=100&page={page}"
+            )
+            try:
+                response = self.client.get(path)
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} failed: {exc!r}",
+                    failure_class="gitlab",
+                ) from exc
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned {response.status_code}",
+                    failure_class="gitlab",
+                )
+            batch = response.json()
+            if not isinstance(batch, list):
+                raise StepTrackerError(
+                    f"GET projects/{self.project_id}/merge_requests for branch "
+                    f"{head_branch!r} returned a non-list body",
+                    failure_class="gitlab",
+                )
+            if not batch:
+                break
+            for entry in batch:
+                if not isinstance(entry, dict):
+                    raise StepTrackerError(
+                        f"GET projects/{self.project_id}/merge_requests for branch "
+                        f"{head_branch!r} returned a non-mapping entry",
+                        failure_class="gitlab",
+                    )
+                if not self._is_own_merge_request(entry, head_branch, rendered):
+                    continue
+                if str(entry.get("state", "")) == "opened":
+                    open_matches.append(entry)
+            # A complete empty page ends pagination; a full page may hide a
+            # later match, so only an empty list stops the scan.
+            page += 1
+            if len(batch) < 100:
+                break
+        if len(open_matches) > 1:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned multiple matches",
+                failure_class="gitlab",
+            )
+        if not open_matches:
+            return None
+        matched = open_matches[0]
+        iid = matched.get("iid")
+        if not isinstance(iid, int):
+            raise StepTrackerError("merge request carried no iid", failure_class="gitlab")
+        return self._pull_request_from_raw(matched)
+
+    def _is_own_merge_request(
+        self, mr: dict[str, Any], head_branch: str, rendered_marker: str
+    ) -> bool:
+        """Whether one listed merge request is our Effect Intent receipt."""
+        if mr.get("source_branch") != head_branch:
+            return False
+        if mr.get("source_project_id") != self.project_id:
+            return False
+        if mr.get("target_project_id") != self.project_id:
+            return False
+        author = mr.get("author")
+        author_id = author.get("id") if isinstance(author, dict) else None
+        if not isinstance(author_id, int):
+            return False
+        if self.agent_id is not None and author_id != self.agent_id:
+            return False
+        description = mr.get("description")
+        if not isinstance(description, str):
+            return False
+        return rendered_marker in description
+
+    def _pull_request_from_raw(self, mr: dict[str, Any]) -> InputPullRequest:
+        """Build a pull-request record from one raw merge-request mapping."""
+        iid = mr.get("iid")
+        if not isinstance(iid, int):
+            raise StepTrackerError("merge request carried no iid", failure_class="gitlab")
+        description = str(mr.get("description", ""))
+        author = mr.get("author") if isinstance(mr.get("author"), dict) else {}
+        raw_author_id = author.get("id") if isinstance(author, dict) else None
+        state = str(mr.get("state", ""))
+        return InputPullRequest(
+            number=int(iid),
+            url=f"{self.instance_url}/{self.project_path}/-/merge_requests/{iid}",
+            title=str(mr.get("title", "")),
+            head_branch=str(mr.get("source_branch", "") or ""),
+            base_branch=str(mr.get("target_branch", "") or self.base_branch),
+            body=description,
+            state="opened" if state == "opened" else "closed",
+            author_login=str(author.get("username", "")) if isinstance(author, dict) else "",
+            author_id=raw_author_id if isinstance(raw_author_id, int) else None,
+            marker_present="[attempt-marker" in description,
+            draft=bool(mr.get("draft", False) or mr.get("work_in_progress", False)),
+            head_sha=str(mr.get("sha", "") or "") or None,
+            merged=state == "merged",
         )
+
+    def find_delivery_pull_request(self, head_branch: str) -> InputPullRequest | None:
+        """Find our open delivery merge request for ``head_branch`` (§10.9)."""
+        for tracked in self.list_open_pull_requests():
+            if tracked.head_branch == head_branch:
+                return self.fetch_pull_request(tracked.number)
+        return None
+
+    def open_pull_request(
+        self,
+        *,
+        title: str,
+        head_branch: str,
+        base_branch: str,
+        body: str,
+        draft: bool = False,
+        marker: AttemptMarker,
+    ) -> InputPullRequest:
+        """Open a merge request (link-by-key delivery for a Jira issue)."""
+        _ = marker
+        try:
+            response = self.client.request(
+                "POST",
+                f"/projects/{self.project_id}/merge_requests",
+                json={
+                    "source_branch": head_branch,
+                    "target_branch": base_branch,
+                    "title": ("Draft: " if draft else "") + title,
+                    "description": body,
+                },
+            )
+        except Exception as exc:
+            # A transport failure after possible dispatch never retries in place:
+            # the intent stays unsettled for paginated recovery (§14.4).
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} failed: {exc!r}",
+                failure_class="gitlab",
+            ) from exc
         if response.status_code not in (200, 201):
-            raise StepTrackerError(f"POST merge_requests returned {response.status_code}", failure_class="gitlab")
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned {response.status_code}",
+                failure_class="gitlab",
+            )
         payload = response.json()
         if not isinstance(payload, dict):
-            raise StepTrackerError("POST merge_requests returned a non-mapping body", failure_class="gitlab")
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned a non-mapping body",
+                failure_class="gitlab",
+            )
         iid = payload.get("iid")
         if not isinstance(iid, int):
-            raise StepTrackerError("POST merge_requests carried no iid", failure_class="gitlab")
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} carried no iid",
+                failure_class="gitlab",
+            )
         fetched = self.fetch_pull_request(iid)
         if fetched is None:
-            raise StepTrackerError("POST merge_requests returned an unreadable merge request", failure_class="gitlab")
+            raise StepTrackerError(
+                f"POST projects/{self.project_id}/merge_requests for branch "
+                f"{head_branch!r} returned an unreadable merge request",
+                failure_class="gitlab",
+            )
         return fetched
 
     def publish_review(self, number: int, body: str, *, require_fresh_head: bool = True) -> None:
