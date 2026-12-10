@@ -364,6 +364,23 @@ def _workflow_record(
     return record
 
 
+def probe_effective_configuration(
+    workflow: Workflow, config: WorkflowConfiguration
+) -> dict[str, object]:
+    """The Effective Configuration a read-only Probe reasons under (§22, §23).
+
+    The same ``workflow`` section the pinned record would carry — the Relay
+    ``relay_sources`` derived from every Workflow's ``relays`` edges and the
+    CI Resume ``ci_resume`` enablement — derived from the validated Workflow
+    Configuration, without the content-pinned blobs (prompts, Skill Bundle,
+    activations, pin, prices) a Probe never reads. A Probe pins nothing and
+    archives nothing; the guards that vouch the Relay and CI Resume
+    declarations read only this section, so the Probe and the running
+    Worker agree.
+    """
+    return {"workflow": _workflow_record(workflow, config)}
+
+
 def _requirements_record(config: WorkflowConfiguration) -> list[dict[str, object]]:
     """The normalized configuration-wide Skill Bundle Requirements (§2.10).
 

@@ -285,6 +285,7 @@ def load_probe_context(original_args: list[str]) -> ProbeContext:
 
     claim_config, pickup, relay, resume = _build_probe_lane_configs(
         selected,
+        cfg,
         base_branch=base_branch,
         agent_login=identity.login,
         agent_id=identity.account_id,
@@ -369,6 +370,7 @@ def _tracker_factory_for(
 
 def _build_probe_lane_configs(
     selected: Any,
+    config: Any,
     *,
     base_branch: str,
     agent_login: str,
@@ -379,8 +381,10 @@ def _build_probe_lane_configs(
     The same Workflow fields Worker startup reads — Selection Label and
     filters, drafts, CI status, the skip-open-agent-pr scan, the Round
     Handoff, Relay and CI Resume lane declarations — but with empty
-    prompt, activation and profile blobs and an empty Effective
-    Configuration: a Probe pins nothing and archives nothing.
+    prompt, activation and profile blobs and a declaration-only Effective
+    Configuration: a Probe pins nothing and archives nothing, while the
+    Relay and CI Resume guards still vouch their declarations through the
+    same ``workflow`` section derivation the pinned record carries.
     """
     from typing import cast
 
@@ -390,6 +394,9 @@ def _build_probe_lane_configs(
     from coding_agent.inputs.port import InputType
     from coding_agent.inputs.relay import RelayConfig
     from coding_agent.inputs.resume import ResumeConfig
+    from coding_agent.workflow.effective import probe_effective_configuration
+
+    effective_configuration = probe_effective_configuration(selected, config)
 
     claim_config = ClaimConfig(
         workflow_id=selected.id,
@@ -407,7 +414,7 @@ def _build_probe_lane_configs(
         base_branch=base_branch,
         agent_login=agent_login,
         agent_id=agent_id,
-        effective_configuration={},
+        effective_configuration=effective_configuration,
         prompt_texts={},
         activation_deliveries={},
         activation_components={},
@@ -424,7 +431,7 @@ def _build_probe_lane_configs(
             agent_login=agent_login,
             agent_id=agent_id,
             base_branch=base_branch,
-            effective_configuration={},
+            effective_configuration=effective_configuration,
             prompt_texts={},
             activation_deliveries={},
             activation_components={},
@@ -442,7 +449,7 @@ def _build_probe_lane_configs(
             agent_login=agent_login,
             agent_id=agent_id,
             base_branch=base_branch,
-            effective_configuration={},
+            effective_configuration=effective_configuration,
             prompt_texts={},
             activation_deliveries={},
             activation_components={},
@@ -458,7 +465,7 @@ def _build_probe_lane_configs(
             agent_login=agent_login,
             agent_id=agent_id,
             base_branch=base_branch,
-            effective_configuration={},
+            effective_configuration=effective_configuration,
             prompt_texts={},
             activation_deliveries={},
             activation_components={},
