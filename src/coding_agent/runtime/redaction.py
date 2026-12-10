@@ -320,23 +320,61 @@ class GitCredentialHelper:
         return ["-c", f"credential.helper=store --file {self.store_file}"]
 
 
+def credential_host_for_remote(remote_url: str) -> str:
+    """The credential-store host for one verified credential-free remote.
+
+    Contract: ``docs/contract/step-workflow-runtime-contract.md`` §18 (git
+    authenticates through a short-lived credential helper while the remote
+    URL stays the canonical credential-free form). The helper entry is
+    scoped to the verified remote's host (lowercased, with a non-default
+    port where present) so a GitHub entry never authenticates a GitLab
+    remote and vice versa.
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(remote_url)
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError(f"remote URL has no host: {remote_url!r}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"remote URL has a bad port: {exc}") from None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is not None:
+        return f"{host}:{port}"
+    return host
+
+
 @contextmanager
 def temporary_git_credential_helper(
-    token: str, *, profile: CodeHostProfile = GITHUB_PROFILE
+    token: str,
+    *,
+    profile: CodeHostProfile = GITHUB_PROFILE,
+    host: str | None = None,
+    remote_url: str | None = None,
 ) -> Iterator[GitCredentialHelper]:
     """Hold a short-lived git credential helper for one Attempt (§18).
 
     Writes the token to a ``0600`` store file outside the repository and
     yields the helper; the file is removed on exit. A token containing a
     newline is refused rather than written. The store entry host is the
-    profile's first redaction host, so the remote URL itself stays the
+    verified remote's host where ``host`` or ``remote_url`` is given, else
+    the profile's first redaction host, so the remote URL itself stays the
     canonical credential-free form.
     """
     if not token:
         raise ValueError("temporary_git_credential_helper needs a non-empty token")
     if "\n" in token or "\r" in token:
         raise ValueError("token must not contain a newline")
-    host = profile.redaction_hosts[0]
+    if remote_url is not None:
+        try:
+            host = credential_host_for_remote(remote_url)
+        except ValueError:
+            host = None
+    if host is None:
+        host = profile.redaction_hosts[0]
     descriptor, tmp_name = tempfile.mkstemp(prefix="coding-agent-git-credentials-")
     try:
         os.fchmod(descriptor, 0o600)

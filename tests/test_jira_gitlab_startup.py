@@ -240,20 +240,45 @@ workflows:
         agent:
           tools: [workspace-read]
           results:
-            done: {}
-        routes: {done: {end: completed}}
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        with: {report-inherited-work: true}
+        routes: {pushed: open-pr, no-changes: {end: completed}, no-changes-with-handoff: open-pr, unavailable-revision: {end: blocked}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: auto-merge, already-open: auto-merge, unavailable-revision: {end: blocked}}
+      auto-merge:
+        operation: enable-auto-merge
+        with: {method: squash}
+        routes: {enabled: {end: completed}, already-enabled: {end: completed}, unavailable: {end: completed}}
   review:
     model: sonnet
     input: {type: pull-request, label: agent:review, drafts: include}
     limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
-    start: ci
+    start: look
     defaults:
       max-executions: 1
       routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
     steps:
+      look:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: publish}
+      publish:
+        operation: publish-review
+        with: {body: look.reviewed.body}
+        routes: {published: ci, stale-head: {end: failed}}
       ci:
         operation: read-ci-status
-        routes: {red: {end: failed}, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}
+        routes: {red: {end: failed}, green: conflict, pending: {end: unfinished}, none: conflict}
+      conflict:
+        operation: read-base-conflict
+        routes: {conflicting: {end: failed}, clear: {end: completed}, unknown: {end: unfinished}}
 """
     config = _write(tmp_path, _jira_gitlab_target(), workflows=pr_workflows)
     cfg, faults = load_config(config)
@@ -263,9 +288,21 @@ workflows:
     assert selected.input.type == "pull-request"
     assert selected.input.drafts == "include"
     assert cfg.workflows["implement"].input.skip_open_agent_pr is True
-    # Review, auto-merge, inherited-work and skip-open-agent-pr are
-    # target-independent workflow/step options: the existing GitHub suite
-    # covers them and this arrangement preserves them.
+    # Review, CI, auto-merge, inherited-work and skip-open-agent-pr are
+    # target-independent workflow/step options: each operation above
+    # validates on the Jira/GitLab arrangement exactly as on GitHub.
+    assert cfg.workflows["review"].steps["publish"].operation == "publish-review"
+    assert cfg.workflows["review"].steps["ci"].operation == "read-ci-status"
+    assert (
+        cfg.workflows["review"].steps["conflict"].operation == "read-base-conflict"
+    )
+    assert (
+        cfg.workflows["implement"].steps["auto-merge"].operation
+        == "enable-auto-merge"
+    )
+    assert (
+        cfg.workflows["implement"].steps["push"].with_report_inherited_work is True
+    )
 
 
 def test_jira_probes_verify_site_cloud_identity_project_permissions(
@@ -497,4 +534,53 @@ def test_gitlab_code_host_port_hides_secret() -> None:
         canonical_remote=f"{INSTANCE}/{GITLAB_PATH}.git",
     )
     assert host.target_repo == GITLAB_PATH
+    assert "gitlab-secret-value" not in repr(host)
+
+
+def test_git_credential_helper_scoped_to_verified_remote() -> None:
+    """The helper store entry carries the verified remote host, not github."""
+    from coding_agent.runtime.redaction import (
+        credential_host_for_remote,
+        temporary_git_credential_helper,
+    )
+
+    assert (
+        credential_host_for_remote("https://gitlab.example.com/group/proj.git")
+        == "gitlab.example.com"
+    )
+    assert (
+        credential_host_for_remote("https://gitlab.example.com:8443/group/proj.git")
+        == "gitlab.example.com:8443"
+    )
+    remote = "https://gitlab.example.com/group/subgroup/project.git"
+    with temporary_git_credential_helper(
+        "gitlab-secret-value", remote_url=remote
+    ) as helper:
+        store_text = helper.store_file.read_text(encoding="utf-8")
+    assert "gitlab.example.com" in store_text
+    assert "github.com" not in store_text
+    assert "gitlab-secret-value" in store_text
+
+
+def test_gitlab_code_host_carries_instance_profile() -> None:
+    """The production Code Host scopes git auth to the instance host."""
+    from coding_agent.inputs.gitlab_host import gitlab_profile_for_instance
+    from coding_agent.inputs.gitlab_host import make_gitlab_code_host as _make_host
+
+    profile = gitlab_profile_for_instance("https://gitlab.example.com:8443/prefix")
+    assert profile.host == "gitlab.example.com:8443"
+    assert profile.redaction_hosts == ("gitlab.example.com:8443",)
+    host = _make_host(
+        project_path=GITLAB_PATH,
+        project_id=42,
+        instance_url="https://gitlab.example.com:8443/prefix",
+        token="gitlab-secret-value",
+        agent_login="agent",
+        agent_id=7,
+        base_branch="main",
+        canonical_remote=(
+            "https://gitlab.example.com:8443/prefix/" + GITLAB_PATH + ".git"
+        ),
+    )
+    assert host.profile.host == "gitlab.example.com:8443"
     assert "gitlab-secret-value" not in repr(host)

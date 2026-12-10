@@ -545,6 +545,46 @@ def fetch_code_host_profile_text(
     )
 
 
+def gitlab_profile_for_instance(instance_url: str) -> CodeHostProfile:
+    """The Code Host profile for one verified GitLab instance URL.
+
+    Contract: ``docs/contract/step-workflow-runtime-contract.md`` §18 (git
+    authenticates through a short-lived credential helper while the remote
+    URL stays the canonical credential-free form). The helper entry is
+    scoped to the instance host (lowercased, with an explicit port where
+    present); the workflows-path authorship refusal and body cap stay the
+    shared conservative values.
+    """
+    from urllib.parse import urlsplit
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    parts = urlsplit(instance_url)
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError(f"instance URL has no host: {instance_url!r}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"instance URL has a bad port: {exc}") from None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    store_host = f"{host}:{port}" if port is not None else host
+    return CodeHostProfile(
+        host_label="GitLab",
+        base_url=instance_url.rstrip("/"),
+        max_body_chars=GITHUB_PROFILE.max_body_chars,
+        workflows_path_prefix=GITHUB_PROFILE.workflows_path_prefix,
+        workflows_path_root=GITHUB_PROFILE.workflows_path_root,
+        closing_keyword=GITHUB_PROFILE.closing_keyword,
+        non_closing_keyword=GITHUB_PROFILE.non_closing_keyword,
+        marker_fence_open=GITHUB_PROFILE.marker_fence_open,
+        marker_fence_close=GITHUB_PROFILE.marker_fence_close,
+        host=store_host,
+        redaction_hosts=(store_host,),
+    )
+
+
 def make_gitlab_code_host(
     *,
     project_path: str,
@@ -567,12 +607,14 @@ def make_gitlab_code_host(
         agent_id=agent_id,
         base_branch=base_branch,
         canonical_remote=canonical_remote,
+        profile=gitlab_profile_for_instance(instance_url),
     )
 
 
 __all__ = [
     "GitLabCodeHost",
     "fetch_code_host_profile_text",
+    "gitlab_profile_for_instance",
     "make_gitlab_code_host",
     "probe_code_host_ci_permissions",
     "resolve_code_host_instance_url",
