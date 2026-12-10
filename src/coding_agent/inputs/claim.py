@@ -285,14 +285,119 @@ def claim_marker_for(attempt: str) -> AttemptMarker:
     )
 
 
-def attempt_finished_in_ledger(ledger: AttemptLookup, raw_attempt_id: str) -> bool:
+def _claim_comment_remote_id(
+    ledger: AttemptLookup, raw_attempt_id: str
+) -> int | None:
+    """The Claim Comment id this Worker posted for ``raw_attempt_id`` (§6.1).
+
+    The ledger records the Claim Comment receipt under the Claim write key
+    ``("", 0, 1)``; the receipt's ``remote_id`` is the posted comment id.
+    ``None`` where the Worker recorded no receipt — the Attempt never posted
+    through this ledger, the receipt is not yet written, or the ledger does
+    not expose step effects — so the caller cannot prove ownership.
+    """
+    getter = getattr(ledger, "get_step_effect", None)
+    if callable(getter):
+        try:
+            effect = getter(
+                raw_attempt_id, CLAIM_STEP, CLAIM_EXECUTION, CLAIM_COMMENT_ORDINAL
+            )
+        except Exception:
+            effect = None
+        if effect is not None:
+            remote = getattr(effect, "remote_id", None)
+            if remote is None:
+                return None
+            try:
+                return int(str(remote))
+            except (TypeError, ValueError):
+                return None
+        return None
+    lister = getattr(ledger, "list_step_effects", None)
+    if callable(lister):
+        try:
+            effects = lister(raw_attempt_id)
+        except Exception:
+            return None
+        if effects is None:
+            return None
+        for candidate in effects:
+            if (
+                getattr(candidate, "step_id", None) == CLAIM_STEP
+                and getattr(candidate, "execution_number", None)
+                == CLAIM_EXECUTION
+                and getattr(candidate, "ordinal", None) == CLAIM_COMMENT_ORDINAL
+            ):
+                remote = getattr(candidate, "remote_id", None)
+                if remote is None:
+                    return None
+                try:
+                    return int(str(remote))
+                except (TypeError, ValueError):
+                    return None
+        return None
+    return None
+
+
+def _ledger_ends_claim_comment(
+    ledger: AttemptLookup, raw_attempt_id: str, comment_id: int
+) -> bool:
+    """Whether ledger evidence ends this specific Claim Comment (§6.1).
+
+    The ledger's ``finished``/``released`` state or recorded outcome ends
+    only the Claim Comment whose id the ledger's Claim receipt carries.
+    A released record from one Worker — even with the same Attempt id —
+    leaves another Worker's live Claim in force. Where the ledger carries
+    no Claim receipt the owner cannot be identified, so the record keeps
+    its historical meaning and ends the comment.
+    """
+    try:
+        record = ledger.get_attempt(raw_attempt_id)
+    except AssertionError:
+        return False
+    except Exception:
+        return False
+    if record is None:
+        # The read-only ledger returns ``None`` where the writable ledger
+        # asserts: an unknown id stays in force either way (§6.4, §16.5).
+        return False
+    is_over = False
+    if getattr(record, "state", None) in ("finished", "released"):
+        is_over = True
+    else:
+        try:
+            outcome = ledger.get_outcome(raw_attempt_id)
+        except AssertionError:
+            outcome = None
+        except Exception:
+            outcome = None
+        if outcome is not None:
+            is_over = True
+    if not is_over:
+        return False
+    owned = _claim_comment_remote_id(ledger, raw_attempt_id)
+    if owned is None:
+        return True
+    return owned == comment_id
+
+
+def attempt_finished_in_ledger(
+    ledger: AttemptLookup, raw_attempt_id: str, comment_id: int | None = None
+) -> bool:
     """Whether an Attempt id parsed from a marker is over in the ledger (§6.1).
 
     A Claim Comment stops being in force when its Attempt ends: the state
     is ``finished`` or ``released``, or an outcome is recorded. Unknown ids
     — a ledger loss, another volume — stay in force: a human releases them
     (§6.4, §16.5).
+
+    Where ``comment_id`` is given, the ledger record ends only the Claim
+    Comment it belongs to: the recorded Claim receipt must carry that
+    comment id. A released record for the same Attempt id from another
+    Worker leaves this comment in force.
     """
+    if comment_id is not None:
+        return _ledger_ends_claim_comment(ledger, raw_attempt_id, comment_id)
     try:
         record = ledger.get_attempt(raw_attempt_id)
     except AssertionError:
@@ -335,7 +440,7 @@ def in_force_claim_comments(
             in_force.append(comment)
             continue
         raw_attempt_id = str(parsed)
-        if attempt_finished_in_ledger(ledger, raw_attempt_id):
+        if attempt_finished_in_ledger(ledger, raw_attempt_id, comment.comment_id):
             continue
         if raw_attempt_id in trusted:
             continue
@@ -1463,7 +1568,16 @@ def recover_unconfirmed_claim(
     own Claim Comment by key, removes the assignment if no other Claim is
     in force, and marks the record ``released`` — the shared path with the
     live read-back failure above.
+
+    The owned comment is the id the ledger's Claim receipt carries, so a
+    restart never deletes another Worker's Claim Comment with the same
+    Attempt id. Where the ledger carries no receipt the lookup falls back
+    to the marker search.
     """
+    owned_id = _claim_comment_remote_id(ledger, attempt)
+    if owned_id is not None:
+        release_claim(inputs, ledger, attempt, number, input_type, owned_id)
+        return
     own: InputComment | None = inputs.find_comment_by_marker(
         number, input_type, claim_marker_for(attempt)
     )
