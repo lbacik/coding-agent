@@ -52,7 +52,9 @@ Verbs:
   ``release`` does not race startup; where the fake tracker holds an eligible
   issue and Intake is open it then waits for the Claim (polling ``status`` for
   ``current_attempt``), so the suite's immediate read after ``release`` does
-  not race the Worker's poll loop either.
+  not race the Worker's poll loop either. A wait that never sees the Claim
+  fails ``release`` with the Worker and sidecar logs, the last ``status``
+  read and the eligible issues (#861).
 - ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
   appear inside the Worker, then appends bytes, so the next export carries
   a torn read without racing workspace setup.
@@ -1056,7 +1058,7 @@ class Harness:
                     f"the Worker in {container} exited {exit_code} before leaving starting: "
                     f"{diagnostic}",
                 )
-            snapshot = self._status_snapshot(container)
+            snapshot, _ = self._status_snapshot(container)
             if snapshot is None:
                 return None
             _, _, instance_state, startup_check = snapshot
@@ -1082,13 +1084,17 @@ class Harness:
         Intake is already closed there is no Claim to wait for either.
         Otherwise poll ``status`` until a ``current_attempt`` appears, so the
         suite's immediate read after ``release`` does not race the Worker's
-        poll loop. A timeout still answers ``released``: the suite then
-        reports the missing Claim.
+        poll loop. A wait that never sees the Claim fails ``release`` with
+        the Worker and sidecar logs, the last ``status`` read and the
+        eligible issues, so the CI failure names the guard that kept the
+        Claim from opening (#861).
         """
         deadline = self.clock() + self.settle_timeout
         ready = self._wait_for_ready(container, deadline)
-        if not self._has_eligible_issue(container):
+        eligible = self._eligible_issues(container)
+        if not eligible:
             return
+        last_status: str | None = None
         if ready is not None:
             current_attempt_id, intake_state, _, _ = ready
             if current_attempt_id is not None:
@@ -1096,59 +1102,107 @@ class Harness:
             if intake_state == "closed":
                 return
             if self.clock() >= deadline:
-                return
+                raise HarnessError(
+                    "failed", self._claim_timeout_message(container, eligible, last_status)
+                )
             self.sleep(SETTLE_POLL_S)
         while True:
-            snapshot = self._status_snapshot(container)
+            snapshot, raw_status = self._status_snapshot(container)
             if snapshot is None:
-                return
+                if raw_status is not None:
+                    last_status = raw_status
+                if self.clock() >= deadline:
+                    raise HarnessError(
+                        "failed", self._claim_timeout_message(container, eligible, last_status)
+                    )
+                self.sleep(SETTLE_POLL_S)
+                continue
             current_attempt_id, intake_state, _, _ = snapshot
             if current_attempt_id is not None:
                 return
             if intake_state == "closed":
                 return
+            if raw_status is not None:
+                last_status = raw_status
             if self.clock() >= deadline:
-                return
+                raise HarnessError(
+                    "failed", self._claim_timeout_message(container, eligible, last_status)
+                )
             self.sleep(SETTLE_POLL_S)
 
-    def _has_eligible_issue(self, container: str) -> bool:
-        """Whether the fake tracker currently holds an eligible open issue."""
+    def _eligible_issues(self, container: str) -> list[int]:
+        """The open eligible issue numbers in the fake tracker state."""
         try:
             state = json.loads(self._fake_state_path(container).read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
+            return []
         issues = state.get("issues")
         if not isinstance(issues, dict):
-            return False
+            return []
+        eligible: list[int] = []
         for stored in issues.values():
             if not isinstance(stored, dict):
                 continue
             if stored.get("state") != "open":
                 continue
             labels = stored.get("labels")
-            if isinstance(labels, list) and SELECTION_LABEL in labels:
-                return True
-        return False
+            if not (isinstance(labels, list) and SELECTION_LABEL in labels):
+                continue
+            number = stored.get("number")
+            if isinstance(number, int):
+                eligible.append(number)
+        return sorted(eligible)
+
+    def _has_eligible_issue(self, container: str) -> bool:
+        """Whether the fake tracker currently holds an eligible open issue."""
+        return bool(self._eligible_issues(container))
+
+    def _container_logs(self, container: str) -> str:
+        """The last ``docker logs`` lines of ``container``, never blank."""
+        answered = self.run(logs_argv(self.docker, container), None)
+        return (answered.stdout + "\n" + answered.stderr).strip() or "(no logs)"
+
+    def _claim_timeout_message(
+        self, container: str, eligible: list[int], last_status: str | None
+    ) -> str:
+        """The ``release`` failure naming why no Claim opened (#861)."""
+        worker_logs = self._container_logs(container)
+        sidecar = github_container(container)
+        sidecar_logs = self._container_logs(sidecar)
+        if last_status is None:
+            status_part = "no online status read succeeded"
+        else:
+            status_part = f"last status: {last_status.strip()}"
+        issues = ", ".join(str(number) for number in eligible)
+        return (
+            f"no Claim opened for the eligible issue(s) [{issues}] in {container} "
+            f"within {self.settle_timeout:g}s (Intake never closed); {status_part}; "
+            f"worker {container} logs:\n{worker_logs}\n"
+            f"sidecar {sidecar} logs:\n{sidecar_logs}"
+        )
 
     def _status_snapshot(
         self, container: str
-    ) -> tuple[str | None, str | None, str | None, str | None] | None:
+    ) -> tuple[tuple[str | None, str | None, str | None, str | None] | None, str | None]:
         """Read ``current_attempt``, ``intake.state`` and ``instance.state``.
 
-        Returns ``None`` where the read itself fails, so the caller answers
-        ``released`` and leaves the verdict to the suite.
+        Returns the ``(attempt_id, intake_state, instance_state,
+        startup_check)`` snapshot together with the raw ``status`` stdout for
+        the Claim-timeout diagnostic: the snapshot is ``None`` where the
+        ``status`` exec itself failed or the read cannot be parsed, and the
+        raw read is ``None`` where the exec itself failed.
         """
 
         answered = self.run(status_argv(self.docker, container), None)
         if answered.exit_code != 0:
-            return None
+            return None, None
         try:
             document = json.loads(answered.stdout)
         except ValueError:
-            return None
+            return None, answered.stdout
         result = document.get("result") if isinstance(document, dict) else None
         if not isinstance(result, dict):
-            return None
+            return None, answered.stdout
         current = result.get("current_attempt")
         attempt_id: str | None = None
         if isinstance(current, dict):
@@ -1171,7 +1225,7 @@ class Harness:
             raw_check = instance.get("startup_check")
             if isinstance(raw_check, str):
                 startup_check = raw_check
-        return attempt_id, intake_state, instance_state, startup_check
+        return (attempt_id, intake_state, instance_state, startup_check), answered.stdout
 
     def _wait_for_transcript(self, container: str, transcript_path: str) -> None:
         """Wait until the Attempt archive's transcript exists before growing it."""

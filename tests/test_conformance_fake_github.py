@@ -224,3 +224,50 @@ def test_rate_limited_tracker_answers_rate_limit(tmp_path: Path) -> None:
     fake_github.apply_set_tracker(path, "ok")
     with fake_github.serve(port=0, state_path=path) as server:
         assert [entry.number for entry in _tracker(server.url).list_issue_candidates(LABEL)] == [323]
+
+
+def test_rate_limited_tracker_keeps_startup_repository_read_whole() -> None:
+    """The Worker restart stays whole while the queue reads rate-limited (#861).
+
+    ``GET /repos/{owner}/{repo}`` is the startup push-permission and owner-id
+    read: it must still answer 200 while the tracker is ``rate_limited`` so
+    the stopped Worker restarts and serves ``identity``. The queue sweep
+    (``issues?labels=``) must still answer the 403 rate-limit response the
+    queue and the Probe map to ``unavailable``/``rate_limited``.
+    """
+    import urllib.request
+
+    from coding_agent.inputs.github import run_startup_checks
+
+    path = fake_github.init_state_file(
+        REPOSITORY, selection_label=LABEL, agent_login=AGENT_LOGIN, agent_id=AGENT_ID
+    )
+    fake_github.apply_set_tracker(path, "unavailable", "rate_limited")
+    with fake_github.serve(port=0, state_path=path) as server:
+        result = run_startup_checks(TOKEN, OWNER, REPO, base_url=server.url)
+        assert result.identity.login == AGENT_LOGIN
+        assert result.push_allowed is True
+        import urllib.error as _urlerror
+
+        try:
+            with urllib.request.urlopen(
+                f"{server.url}/repos/{OWNER}/{REPO}/issues?labels={LABEL}&state=open"
+            ) as response:
+                raise AssertionError(f"expected 403, got {response.status}")
+        except _urlerror.HTTPError as exc:
+            assert exc.code == 403
+            assert exc.headers.get("x-ratelimit-remaining") == "0"
+
+
+def test_unavailable_tracker_keeps_startup_repository_read_whole() -> None:
+    """The startup repository read stays whole for any simulated outage (#861)."""
+    from coding_agent.inputs.github import run_startup_checks
+
+    path = fake_github.init_state_file(
+        REPOSITORY, selection_label=LABEL, agent_login=AGENT_LOGIN, agent_id=AGENT_ID
+    )
+    fake_github.apply_set_tracker(path, "unavailable", "tracker_unreachable")
+    with fake_github.serve(port=0, state_path=path) as server:
+        result = run_startup_checks(TOKEN, OWNER, REPO, base_url=server.url)
+        assert result.identity.login == AGENT_LOGIN
+        assert result.push_allowed is True
