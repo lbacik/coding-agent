@@ -1,6 +1,6 @@
 """Producer conformance: every ``agentctl`` reply validates (issue #359).
 
-Contract: ``agent-operator-contract`` pinned at tag ``v1.4.0``. Schemas
+Contract: ``agent-operator-contract`` pinned at tag ``v1.4.1``. Schemas
 load from the installed package (no copied schemas); validation uses a
 full Draft 2020-12 validator. Each test takes one reply shape the
 in-process ``agentctl`` tests produce — success results and every error

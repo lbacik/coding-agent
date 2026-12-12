@@ -9,7 +9,7 @@ through the verb-protocol Conformance Harness `conformance/harness`
 (#813).
 
 **Pin.** `contract-pin.txt` holds the pinned `agent-operator-contract`
-tag (`v1.4.0`, contract 1.4) with its tag object and commit. The same
+tag (`v1.4.1`, contract 1.4) with its tag object and commit. The same
 tag is pinned in four places, which must agree
 (`tests/test_conformance_pin.py` checks them): this file, the
 repository-root `contract-pin.txt`, the `agent-operator-contract`
@@ -32,7 +32,7 @@ dependency in `pyproject.toml` / `uv.lock`, and `CONTRACT_PIN` in
 ## The verb-protocol harness (`conformance/harness`)
 
 `conformance/harness <verb> '<request-json>'` speaks harness protocol
-1.3 (the contract's `fixtures/harness/README.md`). Every invocation
+1.4 (the contract's `fixtures/harness/README.md`). Every invocation
 writes exactly one JSON document and a newline to stdout and exits 0,
 or 1 (`failed`), 2 (`usage`) or 3 (`unsupported`). A verb mismatch
 between argv and the document, bad JSON or an unknown parameter answers
@@ -86,16 +86,20 @@ package. Run it in the project environment (`uv run`).
   failing (`unavailable`, which answers `tracker_unreachable` like a real
   transport failure) reads; `partial` is `unsupported`
   (`tracker-state`).
-- **`release`** is a no-op answering `released: true`: the harness holds
-  no pauses, so there is nothing to clear. The model gate stays held across
+- **`release`** clears any `during-export` hold so a paused export resumes,
+  then answers `released: true`. The model gate stays held across
   `release` (#867), so the Claim stays observable for the suite's read or
   control operation.
 - **`grow-archive`** appends bytes to the Attempt archive's
-  `transcript.jsonl` inside the Worker, so the next export carries a torn
-  read.
+  `transcript.jsonl` inside the Worker. While a `during-export` hold pauses
+  the export, the growth lands between its manifest snapshot and its file
+  streaming, so the same export carries the torn read (1.4).
 - **`finish-attempt`** opens the model gate so the held Attempt finishes,
   waits for it and re-arms the hold (#867).
-- **`hold`**, **`hold-lock`**, **`halt`**,
+- **`hold`** at `during-export` pauses the next `attempts export` after its
+  manifest is determined (signalled with `export-manifest-ready` on stderr)
+  until `release`; any other point answers `unsupported` (`hold-point`).
+  **`hold-lock`**, **`halt`**,
   **`defer-publication`** and **`fail-finalization`** answer
   `unsupported`: the engine exposes no hook for them (see the table).
 
@@ -109,7 +113,7 @@ the container and volume between invocations.
 
 | Verb (or parameter) | `details.what` / `details.name` | Reason |
 | --- | --- | --- |
-| `hold` | `hold-point` / the requested `point` | The engine cannot pause at a hold point on harness demand. |
+| `hold` (any point but `during-export`) | `hold-point` / the requested `point` | The engine can only pause an export mid-stream, not Attempt progress. |
 | `crash` (any point but `now`) | `crash-point` / the requested `point` | The engine has no one-shot crash hook; only an immediate `SIGKILL` is possible. |
 | `hold-lock` | `verb` / `hold-lock` | The engine lock is held by the Worker itself; the harness cannot hold it without deadlocking the read it measures. |
 | `halt` | `verb` / `halt` | The engine cannot halt by harness decision. |

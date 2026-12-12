@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Conformance Harness executable for the pinned producer suite (#813).
 
-``conformance/harness <verb> '<request-json>'`` speaks harness protocol 1.3;
+``conformance/harness <verb> '<request-json>'`` speaks harness protocol 1.4;
 the logic lives in ``docker_harness.py`` beside this file. Run it inside the
 project environment (``uv run``), whose ``python3`` has ``coding_agent`` and
 ``agent_operator_contract`` installed.
