@@ -34,9 +34,14 @@ Verbs:
   so the Probe can read. Otherwise the Worker runs detached.
 - ``teardown`` removes the Worker, both sidecars, the network, the volume and
   the host sidecar directory of the last ``setup``.
-- ``start-container`` starts that Worker's container.
+- ``start-container`` waits for any old Worker to exit, starts that Worker's
+  container and waits for the fresh Worker to settle, so the next read sees
+  ``starting`` rather than the old ``draining`` Worker (#869).
 - ``stop-container`` stops it (``docker stop``).
-- ``terminate`` sends it ``SIGTERM`` (``docker kill -s TERM``).
+- ``terminate`` holds the model gate, sends it ``SIGTERM`` (``docker kill -s TERM``),
+  opens the gate so the blocked model returns promptly with the signal already
+  observed, waits for the old Worker to exit and re-holds the gate, so the next
+  start observes a fresh Worker (#869).
 - ``crash`` with ``point: now`` ``SIGKILL``s it; any other point is
   ``unsupported`` (``crash-point``): the engine has no one-shot crash hook.
 - ``set-issue`` plants or drops an issue in the fake tracker's state file.
@@ -890,8 +895,16 @@ class Harness:
 
     def start_container(self) -> dict[str, Any]:
         instance = self._require_instance("there is no instance to start; run setup first")
-        self._docker(start_argv(self.docker, instance.container))
-        self._settle(instance.container)
+        container = instance.container
+        # The previous shutdown (SIGTERM or stop) may still be exiting: wait for
+        # the old Worker to leave before starting, so the settle below observes
+        # the fresh Worker at ``starting`` instead of the old ``draining`` one.
+        self._wait_for_exit(container, context="before restart")
+        # Hold the gate across the restart so the next Claim after ``release``
+        # stays observable for the suite's read or control operation (#867).
+        self._ensure_gate_hold(container)
+        self._docker(start_argv(self.docker, container))
+        self._settle(container)
         return {"running": True}
 
     def stop_container(self) -> dict[str, Any]:
@@ -901,7 +914,18 @@ class Harness:
 
     def terminate(self) -> dict[str, Any]:
         instance = self._require_instance("there is no instance to terminate; run setup first")
-        self._docker(kill_argv(self.docker, instance.container, "TERM"))
+        container = instance.container
+        # Keep the Claim active until the signal lands: hold the gate so the
+        # in-flight model cannot finish as done before shutdown is observed.
+        self._ensure_gate_hold(container)
+        self._docker(kill_argv(self.docker, container, "TERM"))
+        # The signal is now sent, so let the blocked model return promptly: the
+        # Worker observes shutdown at the next stop point and finalises the live
+        # Attempt as interrupted instead of waiting out the gate timeout.
+        self._open_gate(container)
+        self._wait_for_exit(container, context="after SIGTERM")
+        # Re-arm the hold so the next Claim after the restart stays observable.
+        self._ensure_gate_hold(container)
         return {"signal": "SIGTERM"}
 
     def crash(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1086,6 +1110,50 @@ class Harness:
                     f" within {self.settle_timeout:g}s",
                 )
             self.sleep(SETTLE_POLL_S)
+
+    def _wait_for_exit(self, container: str, *, context: str) -> None:
+        """Wait until the old Worker process has exited (``Running`` is false).
+
+        ``context`` names the shutdown this exit belongs to (``"after SIGTERM"``
+        or ``"before restart"``) for the bounded failure. A container that is
+        already stopped returns at once; a Worker that never exits fails with
+        the Worker and sidecar logs plus the last ``status`` read, so the CI
+        failure names the shutdown that kept the old ``draining`` Worker alive
+        instead of letting the next start observe it (#869).
+        """
+        deadline = self.clock() + self.settle_timeout
+        last_status: str | None = None
+        while True:
+            running = self._docker(running_argv(self.docker, container)).stdout.strip()
+            if running != "true":
+                return
+            _, raw_status = self._status_snapshot(container)
+            if raw_status is not None:
+                last_status = raw_status
+            if self.clock() >= deadline:
+                raise HarnessError(
+                    "failed",
+                    self._exit_timeout_message(container, context, last_status),
+                )
+            self.sleep(SETTLE_POLL_S)
+
+    def _exit_timeout_message(
+        self, container: str, context: str, last_status: str | None
+    ) -> str:
+        """The bounded exit-wait failure for a shutdown that never finished (#869)."""
+        worker_logs = self._container_logs(container)
+        sidecar = github_container(container)
+        sidecar_logs = self._container_logs(sidecar)
+        if last_status is None:
+            status_part = "no online status read succeeded"
+        else:
+            status_part = f"last status: {last_status.strip()}"
+        return (
+            f"the old Worker in {container} did not exit within "
+            f"{self.settle_timeout:g}s {context}; {status_part}; "
+            f"worker {container} logs:\n{worker_logs}\n"
+            f"sidecar {sidecar} logs:\n{sidecar_logs}"
+        )
 
     def _wait_for_ready(
         self, container: str, deadline: float
