@@ -43,13 +43,16 @@ Verbs:
 - ``set-tracker`` switches the fake tracker between whole (``ok``) and
   failing (``unavailable``) reads; ``partial`` is ``unsupported``
   (``tracker-state``): the engine cannot cut a queue read short.
-- ``release`` answers ``released: true``: the harness holds no pauses. Where
-  the fake tracker holds an eligible issue and Intake is open it first waits
-  for the Claim (polling ``status`` for ``current_attempt``), so the suite's
-  immediate read after ``release`` does not race the Worker's poll loop;
-  where Intake is already closed or nothing is eligible it returns at once.
-  A wait that never sees the Claim fails ``release`` with the Worker and
-  sidecar logs, the last ``status`` read and the eligible issues (#861).
+- ``release`` answers ``released: true``: the harness holds no pauses. It first
+  waits for the Worker to leave ``starting`` (polling ``status`` for
+  ``instance.state``), even where Intake is already closed or nothing is
+  eligible, so the suite's immediate read after ``release`` does not race
+  startup; where the fake tracker holds an eligible issue and Intake is open
+  it then waits for the Claim (polling ``status`` for ``current_attempt``),
+  so the suite's immediate read after ``release`` does not race the Worker's
+  poll loop either. A wait that never sees the Claim fails ``release`` with
+  the Worker and sidecar logs, the last ``status`` read and the eligible
+  issues (#861).
 - ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
   appear inside the Worker, then appends bytes, so the next export carries
   a torn read without racing workspace setup.
@@ -60,7 +63,11 @@ Verbs:
 
 Whenever the harness starts the Worker it waits for the start to settle
 (:meth:`Harness._settle`): ``identity`` answers over ``docker exec``, or the
-container has exited.
+container has exited. A ``release`` then waits for the Worker to leave
+``starting`` (:meth:`Harness._wait_for_ready`), so the suite's readiness
+checks after a restart do not race startup even where Intake is closed or
+nothing is eligible; ``starting`` itself stays observable before ``release``,
+and ``recovering`` stays observable after it.
 
 Configuration comes from the environment, because the suite invokes the
 harness with no extra arguments: ``CONFORMANCE_HARNESS_IMAGE`` (the image tag,
@@ -987,26 +994,105 @@ class Harness:
                 )
             self.sleep(SETTLE_POLL_S)
 
-    def _wait_for_claim(self, container: str) -> None:
-        """Observe the Claim boundary before answering ``release``.
+    def _wait_for_ready(
+        self, container: str, deadline: float
+    ) -> tuple[str | None, str | None, str | None, str | None] | None:
+        """Wait until the Worker leaves ``starting`` before answering ``release``.
 
-        Where the fake tracker holds no eligible issue there is nothing to
-        wait for (the suite's settle passes and stop-during-starting keeps
-        its closed Intake). Where Intake is already closed there is no Claim
-        to wait for either. Otherwise poll ``status`` until a
-        ``current_attempt`` appears, so the suite's immediate read after
-        ``release`` does not race the Worker's poll loop. A timeout raises a
-        ``failed`` harness error carrying the Worker and sidecar logs, the
-        last ``status`` read and the eligible issues, so the CI failure names
-        the guard that kept the Claim from opening (#861).
+        Polls online ``status`` for ``instance.state``, even where Intake is
+        already closed or the tracker holds no eligible issue, so the suite's
+        readiness checks after a restart do not all land during
+        ``provider-capability``. A state other than ``starting`` — including
+        ``recovering``, ``paused`` and ``idle`` — is ready enough to return:
+        ``starting`` stays observable in the snapshot before ``release`` and
+        ``recovering`` stays observable in the snapshot after it. A read that
+        itself fails returns ``None`` at once, so an unreachable engine keeps
+        the suite's restart path; a container that exited raises an
+        actionable failure, as does a Worker stuck in ``starting`` past the
+        deadline.
         """
+        while True:
+            running = self._docker(running_argv(self.docker, container)).stdout.strip()
+            if running != "true":
+                exit_code = self._docker(exit_code_argv(self.docker, container)).stdout.strip()
+                logs = self._docker(logs_argv(self.docker, container))
+                diagnostic = (logs.stdout + "\n" + logs.stderr).strip()
+                if not diagnostic:
+                    diagnostic = "(no logs)"
+                sidecar = github_container(container)
+                sidecar_logs = self.run(logs_argv(self.docker, sidecar), None)
+                sidecar_diagnostic = (
+                    sidecar_logs.stdout + "\n" + sidecar_logs.stderr
+                ).strip()
+                if sidecar_diagnostic:
+                    diagnostic = (
+                        f"{diagnostic}\nsidecar {sidecar} logs:\n{sidecar_diagnostic}"
+                    )
+                raise HarnessError(
+                    "failed",
+                    f"the Worker in {container} exited {exit_code} before leaving starting: "
+                    f"{diagnostic}",
+                )
+            snapshot, _ = self._status_snapshot(container)
+            if snapshot is None:
+                return None
+            _, _, instance_state, startup_check = snapshot
+            if instance_state != "starting":
+                return snapshot
+            if self.clock() >= deadline:
+                check = f" (startup_check={startup_check!r})" if startup_check else ""
+                raise HarnessError(
+                    "failed",
+                    f"the Worker in {container} never left starting{check}"
+                    f" within {self.settle_timeout:g}s",
+                )
+            self.sleep(SETTLE_POLL_S)
+
+    def _wait_for_claim(self, container: str) -> None:
+        """Observe readiness and the Claim boundary before answering ``release``.
+
+        First waits for the Worker to leave ``starting`` (see
+        :meth:`Harness._wait_for_ready`), even where Intake is already closed
+        or nothing is eligible. Where the fake tracker holds no eligible
+        issue there is then nothing more to wait for (the suite's settle
+        passes and stop-during-starting keeps its closed Intake). Where
+        Intake is already closed there is no Claim to wait for either.
+        Otherwise poll ``status`` until a ``current_attempt`` appears, so the
+        suite's immediate read after ``release`` does not race the Worker's
+        poll loop. A wait that never sees the Claim fails ``release`` with
+        the Worker and sidecar logs, the last ``status`` read and the
+        eligible issues, so the CI failure names the guard that kept the
+        Claim from opening (#861).
+        """
+        deadline = self.clock() + self.settle_timeout
+        ready = self._wait_for_ready(container, deadline)
         eligible = self._eligible_issues(container)
         if not eligible:
             return
-        deadline = self.clock() + self.settle_timeout
         last_status: str | None = None
+        if ready is not None:
+            current_attempt_id, intake_state, _, _ = ready
+            if current_attempt_id is not None:
+                return
+            if intake_state == "closed":
+                return
+            if self.clock() >= deadline:
+                raise HarnessError(
+                    "failed", self._claim_timeout_message(container, eligible, last_status)
+                )
+            self.sleep(SETTLE_POLL_S)
         while True:
-            (current_attempt_id, intake_state), raw_status = self._status_snapshot(container)
+            snapshot, raw_status = self._status_snapshot(container)
+            if snapshot is None:
+                if raw_status is not None:
+                    last_status = raw_status
+                if self.clock() >= deadline:
+                    raise HarnessError(
+                        "failed", self._claim_timeout_message(container, eligible, last_status)
+                    )
+                self.sleep(SETTLE_POLL_S)
+                continue
+            current_attempt_id, intake_state, _, _ = snapshot
             if current_attempt_id is not None:
                 return
             if intake_state == "closed":
@@ -1072,24 +1158,26 @@ class Harness:
 
     def _status_snapshot(
         self, container: str
-    ) -> tuple[tuple[str | None, str | None], str | None]:
-        """Read ``current_attempt`` and ``intake.state`` from online ``status``.
+    ) -> tuple[tuple[str | None, str | None, str | None, str | None] | None, str | None]:
+        """Read ``current_attempt``, ``intake.state`` and ``instance.state``.
 
-        Returns the ``(attempt_id, intake_state)`` pair together with the raw
-        ``status`` stdout for the Claim-timeout diagnostic: the raw read is
-        ``None`` where the ``status`` exec itself failed, and the pair is
-        ``(None, None)`` where the read cannot be parsed.
+        Returns the ``(attempt_id, intake_state, instance_state,
+        startup_check)`` snapshot together with the raw ``status`` stdout for
+        the Claim-timeout diagnostic: the snapshot is ``None`` where the
+        ``status`` exec itself failed or the read cannot be parsed, and the
+        raw read is ``None`` where the exec itself failed.
         """
+
         answered = self.run(status_argv(self.docker, container), None)
         if answered.exit_code != 0:
-            return (None, None), None
+            return None, None
         try:
             document = json.loads(answered.stdout)
         except ValueError:
-            return (None, None), answered.stdout
+            return None, answered.stdout
         result = document.get("result") if isinstance(document, dict) else None
         if not isinstance(result, dict):
-            return (None, None), answered.stdout
+            return None, answered.stdout
         current = result.get("current_attempt")
         attempt_id: str | None = None
         if isinstance(current, dict):
@@ -1102,7 +1190,17 @@ class Harness:
             raw_state = intake.get("state")
             if isinstance(raw_state, str):
                 intake_state = raw_state
-        return (attempt_id, intake_state), answered.stdout
+        instance_state: str | None = None
+        startup_check: str | None = None
+        instance = result.get("instance")
+        if isinstance(instance, dict):
+            raw_instance = instance.get("state")
+            if isinstance(raw_instance, str):
+                instance_state = raw_instance
+            raw_check = instance.get("startup_check")
+            if isinstance(raw_check, str):
+                startup_check = raw_check
+        return (attempt_id, intake_state, instance_state, startup_check), answered.stdout
 
     def _wait_for_transcript(self, container: str, transcript_path: str) -> None:
         """Wait until the Attempt archive's transcript exists before growing it."""
