@@ -81,11 +81,15 @@ package. Run it in the project environment (`uv run`).
   transport failure) reads; `partial` is `unsupported`
   (`tracker-state`).
 - **`release`** is a no-op answering `released: true`: the harness holds
-  no pauses, so there is nothing to clear.
+  no pauses, so there is nothing to clear. The model gate stays held across
+  `release` (#867), so the Claim stays observable for the suite's read or
+  control operation.
 - **`grow-archive`** appends bytes to the Attempt archive's
   `transcript.jsonl` inside the Worker, so the next export carries a torn
   read.
-- **`hold`**, **`finish-attempt`**, **`hold-lock`**, **`halt`**,
+- **`finish-attempt`** opens the model gate so the held Attempt finishes,
+  waits for it and re-arms the hold (#867).
+- **`hold`**, **`hold-lock`**, **`halt`**,
   **`defer-publication`** and **`fail-finalization`** answer
   `unsupported`: the engine exposes no hook for them (see the table).
 
@@ -100,7 +104,6 @@ the container and volume between invocations.
 | Verb (or parameter) | `details.what` / `details.name` | Reason |
 | --- | --- | --- |
 | `hold` | `hold-point` / the requested `point` | The engine cannot pause at a hold point on harness demand. |
-| `finish-attempt` | `native-outcome` / the requested `native_outcome` | The engine has no native outcome to finish with; Attempts finish through the model loop. |
 | `crash` (any point but `now`) | `crash-point` / the requested `point` | The engine has no one-shot crash hook; only an immediate `SIGKILL` is possible. |
 | `hold-lock` | `verb` / `hold-lock` | The engine lock is held by the Worker itself; the harness cannot hold it without deadlocking the read it measures. |
 | `halt` | `verb` / `halt` | The engine cannot halt by harness decision. |

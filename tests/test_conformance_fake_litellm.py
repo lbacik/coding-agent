@@ -18,6 +18,8 @@ identity headers.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -164,3 +166,74 @@ def test_real_adapter_passes_capability_against_the_fake() -> None:
     assert by_check[CHECK_TOOL_CALL_AUTO].outcome == OUTCOME_PASSED
     assert by_check[CHECK_TOOL_CALL_FORCED].outcome == OUTCOME_PASSED
     assert by_check[CHECK_EFFORT].outcome == OUTCOME_PASSED
+
+
+def _workflow_body() -> dict[str, Any]:
+    return {
+        "model": "conformance",
+        "tools": [
+            {"type": "function", "name": "workspace_read"},
+            {"type": "function", "name": "report_step_result"},
+        ],
+    }
+
+
+def _probe_body() -> dict[str, Any]:
+    return {
+        "model": "conformance",
+        "tools": [{"type": "function", "name": "capability_probe"}],
+    }
+
+
+def test_workflow_step_waits_for_gate_proceed(tmp_path: Path) -> None:
+    """A held workflow step stays active until the fixture lets it proceed (#867)."""
+    gate = tmp_path / "model-gate"
+    gate.write_text("hold", encoding="utf-8")
+    with fake_litellm.serve(port=0, gate_file=gate, gate_timeout=5.0) as server:
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _call() -> None:
+            status, _, body = _post(server.port, _workflow_body())
+            outcome["status"] = status
+            outcome["body"] = body
+            done.set()
+
+        worker = threading.Thread(target=_call, daemon=True)
+        worker.start()
+        assert done.wait(timeout=0.4) is False, "held workflow step must stay active"
+        gate.write_text("proceed", encoding="utf-8")
+        assert done.wait(timeout=5.0) is True, "proceed must let the attempt finish"
+        worker.join(timeout=5.0)
+    assert outcome["status"] == 200
+    calls = [o for o in outcome["body"]["output"] if o.get("type") == "function_call"]
+    assert len(calls) == 1
+    assert calls[0]["name"] == "report_step_result"
+
+
+def test_probe_answers_immediately_while_gate_holds(tmp_path: Path) -> None:
+    """The startup probe never blocks on the workflow-step hold (#867)."""
+    gate = tmp_path / "model-gate"
+    gate.write_text("hold", encoding="utf-8")
+    with fake_litellm.serve(port=0, gate_file=gate, gate_timeout=5.0) as server:
+        started = time.monotonic()
+        status, _, body = _post(server.port, _probe_body())
+        elapsed = time.monotonic() - started
+    assert status == 200
+    assert elapsed < 2.0, "probe must not wait for the workflow-step gate"
+    calls = [o for o in body["output"] if o.get("type") == "function_call"]
+    assert [c["name"] for c in calls] == ["capability_probe"]
+
+
+def test_held_workflow_step_times_out_bounded(tmp_path: Path) -> None:
+    """A gate that never opens still answers within its timeout (#867)."""
+    gate = tmp_path / "model-gate"
+    gate.write_text("hold", encoding="utf-8")
+    with fake_litellm.serve(port=0, gate_file=gate, gate_timeout=0.3) as server:
+        started = time.monotonic()
+        status, _, body = _post(server.port, _workflow_body())
+        elapsed = time.monotonic() - started
+    assert status == 200
+    assert elapsed < 5.0, "a missing proceed must still finish bounded"
+    calls = [o for o in body["output"] if o.get("type") == "function_call"]
+    assert calls[0]["name"] == "report_step_result"
