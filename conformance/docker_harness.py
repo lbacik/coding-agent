@@ -44,15 +44,17 @@ Verbs:
   failing (``unavailable``) reads; ``partial`` is ``unsupported``
   (``tracker-state``): the engine cannot cut a queue read short.
 - ``release`` answers ``released: true``: the harness holds no pauses. It first
-  waits for the Worker to leave ``starting`` (polling ``status`` for
-  ``instance.state``), even where Intake is already closed or nothing is
-  eligible, so the suite's immediate read after ``release`` does not race
-  startup; where the fake tracker holds an eligible issue and Intake is open
-  it then waits for the Claim (polling ``status`` for ``current_attempt``),
-  so the suite's immediate read after ``release`` does not race the Worker's
-  poll loop either. A wait that never sees the Claim fails ``release`` with
-  the Worker and sidecar logs, the last ``status`` read and the eligible
-  issues (#861).
+  restarts a stopped Worker once (``docker start`` plus the start settle, #863)
+  so one scenario leaving the container stopped does not fail the next with
+  the suite's JSON error, then waits for the Worker to leave ``starting``
+  (polling ``status`` for ``instance.state``), even where Intake is already
+  closed or nothing is eligible, so the suite's immediate read after
+  ``release`` does not race startup; where the fake tracker holds an eligible
+  issue and Intake is open it then waits for the Claim (polling ``status`` for
+  ``current_attempt``), so the suite's immediate read after ``release`` does
+  not race the Worker's poll loop either. A wait that never sees the Claim
+  fails ``release`` with the Worker and sidecar logs, the last ``status``
+  read and the eligible issues (#861).
 - ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
   appear inside the Worker, then appends bytes, so the next export carries
   a torn read without racing workspace setup.
@@ -63,11 +65,12 @@ Verbs:
 
 Whenever the harness starts the Worker it waits for the start to settle
 (:meth:`Harness._settle`): ``identity`` answers over ``docker exec``, or the
-container has exited. A ``release`` then waits for the Worker to leave
-``starting`` (:meth:`Harness._wait_for_ready`), so the suite's readiness
-checks after a restart do not race startup even where Intake is closed or
-nothing is eligible; ``starting`` itself stays observable before ``release``,
-and ``recovering`` stays observable after it.
+container has exited. A ``release`` first restarts a stopped Worker once and
+then waits for the Worker to leave ``starting``
+(:meth:`Harness._wait_for_ready`), so the suite's readiness checks after a
+restart do not race startup even where Intake is closed or nothing is
+eligible; ``starting`` itself stays observable before ``release``, and
+``recovering`` stays observable after it.
 
 Configuration comes from the environment, because the suite invokes the
 harness with no extra arguments: ``CONFORMANCE_HARNESS_IMAGE`` (the image tag,
@@ -1009,11 +1012,33 @@ class Harness:
         itself fails returns ``None`` at once, so an unreachable engine keeps
         the suite's restart path; a container that exited raises an
         actionable failure, as does a Worker stuck in ``starting`` past the
-        deadline.
+        deadline. A stopped container is restarted once before that failure,
+        so one scenario leaving the Worker stopped does not fail the next
+        with the suite's JSON error (#863).
         """
+        restarted = False
         while True:
             running = self._docker(running_argv(self.docker, container)).stdout.strip()
             if running != "true":
+                if not restarted:
+                    restarted = True
+                    try:
+                        self._docker(start_argv(self.docker, container))
+                    except HarnessError as exc:
+                        raise HarnessError(
+                            "failed",
+                            f"could not restart the stopped Worker in {container}: "
+                            f"{exc.message}",
+                        ) from exc
+                    try:
+                        self._settle(container)
+                    except HarnessError as exc:
+                        raise HarnessError(
+                            "failed",
+                            f"the restarted Worker in {container} failed before "
+                            f"leaving starting: {exc.message}",
+                        ) from exc
+                    continue
                 exit_code = self._docker(exit_code_argv(self.docker, container)).stdout.strip()
                 logs = self._docker(logs_argv(self.docker, container))
                 diagnostic = (logs.stdout + "\n" + logs.stderr).strip()
