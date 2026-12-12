@@ -629,7 +629,7 @@ def test_producer_advertises_contract_1_4() -> None:
     assert operator_contract.CONTRACT_VERSION == "1.4"
     assert agentctl.CONTRACT_VERSION == "1.4"
     assert CONTRACT_VERSION == "1.4"
-    assert CONTRACT_PIN == "v1.4.0"
+    assert CONTRACT_PIN == "v1.4.1"
     kinds: tuple[str, ...] = ("tool_call", "tool_result", "model_output")
     for kind in kinds:
         assert kind in get_args(archive_mod.ManifestKind)

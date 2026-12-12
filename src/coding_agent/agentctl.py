@@ -1,6 +1,6 @@
 """The ``agentctl`` contract CLI: one JSON envelope on stdout, distinct exit codes.
 
-Contract: agent-operator-contract major 1 at ``v1.4.0``
+Contract: agent-operator-contract major 1 at ``v1.4.1``
 (``docs/spec.md`` §4, §4.1, §5, §6), ``examples/agentctl/`` fixtures at
 that revision as reference shapes. There is no legacy grammar: without
 ``--contract`` as the first argument the call answers ``usage``.
@@ -1028,6 +1028,17 @@ def _serve_attempts_export(
         attempt=dict(attempt_summary),
         files=list(filtered),
     )
+    if not offline and attempt_archives.is_export_hold_armed(state_dir):
+        # Harness protocol 1.4 ``during-export``: the manifest is determined,
+        # a single flushed readiness line goes to stderr, then the export
+        # pauses before reading file entries until ``release`` clears the
+        # hold. Offline (read-only volume) never honours the hold.
+        try:
+            sys.stderr.write(attempt_archives.EXPORT_READY_LINE + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        attempt_archives.wait_for_export_release(state_dir)
     if not offline:
         archive_dir = None
         try:

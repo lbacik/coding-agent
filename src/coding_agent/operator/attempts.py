@@ -30,6 +30,33 @@ from coding_agent.operator.store import read_instance_repository
 DEFAULT_LIST_LIMIT = 20
 """``attempts list`` page size without ``--limit``."""
 
+EXPORT_HOLD_FILENAME = "during-export.hold"
+"""The state-volume flag the harness arms to pause the next export (harness 1.4)."""
+
+EXPORT_READY_LINE = "export-manifest-ready"
+"""The single stderr line a held export emits once its manifest is determined."""
+
+
+def export_hold_path(state_dir: Path) -> Path:
+    """Where the ``during-export`` hold flag lives on ``state_dir``."""
+    return Path(state_dir) / EXPORT_HOLD_FILENAME
+
+
+def is_export_hold_armed(state_dir: Path) -> bool:
+    """Whether a ``during-export`` hold is armed on ``state_dir``."""
+    try:
+        return export_hold_path(state_dir).is_file()
+    except OSError:
+        return False
+
+
+def wait_for_export_release(state_dir: Path, *, poll_seconds: float = 0.05) -> None:
+    """Block until the ``during-export`` hold clears (suite ``release``)."""
+    import time
+
+    while is_export_hold_armed(state_dir):
+        time.sleep(poll_seconds)
+
 
 def list_attempts_page(
     ledger_path: Path, *, limit: int = DEFAULT_LIST_LIMIT, before: str | None = None

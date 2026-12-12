@@ -1,11 +1,12 @@
 """The verb-protocol Conformance Harness, without a Docker daemon (issues #813, #816).
 
-``conformance/harness`` speaks harness protocol 1.3 to the pinned producer
+``conformance/harness`` speaks harness protocol 1.4 to the pinned producer
 suite: ``setup`` (also with ``started: false``), ``teardown``,
 ``start-container``, ``stop-container``, ``terminate``, ``crash`` (now),
-``set-issue``, ``set-tracker`` (ok/unavailable), ``release`` and
-``grow-archive`` drive ``docker`` and the fake sidecars' host state; the
-remaining verbs answer ``unsupported`` with the contract's ``what``/``name``.
+``set-issue``, ``set-tracker`` (ok/unavailable), ``release``,
+``grow-archive`` and ``hold`` at ``during-export`` drive ``docker`` and the
+fake sidecars' host state; the remaining verbs answer ``unsupported`` with
+the contract's ``what``/``name``.
 These tests replace ``docker`` with a recording fake, so they assert the
 exact argv the harness builds, and validate every reply it can produce
 against the pinned ``harness-reply.schema.json`` together with the exit code
@@ -1678,3 +1679,111 @@ def test_start_container_fails_bounded_when_old_worker_never_exits(
     assert reply["error"]["code"] == "failed"
     assert "did not exit" in reply["error"]["message"]
     assert ["docker", "start", CONTAINER] not in docker.argvs
+
+
+def test_hold_during_export_arms_the_export_pause(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """``hold`` at ``during-export`` arms the pause the torn-read needs (1.4)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    docker.status_outputs = [_status_document("implement#42/1", "open", "idle")]
+    reply, code = _invoke(make, "hold", {"point": "during-export", "scope": "active"})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"point": "during-export", "attempt_id": "implement#42/1"}
+    assert harness.EXPORT_HOLD_PATH in docker.argvs[-1][-1]
+
+
+def test_hold_during_export_with_active_scope_needs_an_attempt(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """An ``active`` export hold with no Attempt fails instead of arming."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    docker.status_outputs = [_status_document(None, "open", "idle")]
+    reply, code = _invoke(make, "hold", {"point": "during-export", "scope": "active"})
+    _assert_valid(reply, code)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+
+
+def test_release_clears_the_during_export_hold(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """``release`` resumes a paused export before waiting for the Claim."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 42, "eligible": True})
+    docker.calls.clear()
+    docker.status_outputs = [
+        _status_document("implement#42/1", "open", "idle"),
+        _status_document("implement#42/1", "open", "idle"),
+    ]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert any(harness.EXPORT_HOLD_PATH in " ".join(argv) for argv in docker.argvs)
+
+
+def test_grow_archive_stays_servable_while_export_is_paused(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """``grow-archive`` appends while the export hold is armed (1.4)."""
+    _invoke(make, "setup", {"repository": "acme/widgets"})
+    docker.status_outputs = [_status_document("implement#114/1", "open", "idle")]
+    hold_reply, hold_code = _invoke(
+        make, "hold", {"point": "during-export", "scope": "active"}
+    )
+    _assert_valid(hold_reply, hold_code)
+    assert hold_reply["ok"] is True
+    docker.calls.clear()
+    reply, code = _invoke(
+        make, "grow-archive", {"attempt_id": "implement#114/1", "append_bytes": 64}
+    )
+    _assert_valid(reply, code)
+    assert reply["result"] == {"path": "transcript.jsonl", "appended_bytes": 64}
+    docker.calls.clear()
+    docker.status_outputs = [_status_document("implement#114/1", "open", "idle")]
+    release_reply, release_code = _invoke(make, "release", {})
+    _assert_valid(release_reply, release_code)
+    assert release_reply["result"] == {"released": True}
+    assert any(harness.EXPORT_HOLD_PATH in " ".join(argv) for argv in docker.argvs)
+
+
+def test_hold_during_export_phase_is_a_usage_error(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """``phase`` is allowed only at ``native-phase``, not at ``during-export``."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    reply, code = _invoke(
+        make, "hold", {"point": "during-export", "phase": "claim", "scope": "active"}
+    )
+    _assert_valid(reply, code)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "usage"
+
+
+def test_teardown_after_during_export_hold_still_cleans_up(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """A paused export does not strand the instance: teardown removes it."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.status_outputs = [_status_document("implement#42/1", "open", "idle")]
+    hold_reply, hold_code = _invoke(
+        make, "hold", {"point": "during-export", "scope": "active"}
+    )
+    _assert_valid(hold_reply, hold_code)
+    assert hold_reply["ok"] is True
+    docker.calls.clear()
+    reply, code = _invoke(make, "teardown", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"removed": True}
+    # The volume removal drops the hold flag with the volume; no export-hold
+    # argv is needed beyond the instance removal.
+    assert docker.argvs[-5:] == [
+        ["docker", "rm", "-f", CONTAINER],
+        ["docker", "rm", "-f", GITHUB_SIDECAR],
+        ["docker", "rm", "-f", MODEL_SIDECAR],
+        ["docker", "network", "rm", NETWORK],
+        ["docker", "volume", "rm", "-f", VOLUME],
+    ]

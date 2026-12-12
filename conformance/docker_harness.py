@@ -3,7 +3,7 @@
 The pinned producer suite (``python -m agent_operator_contract.producer_suite
 --harness conformance/harness``) drives the engine only through this harness:
 ``<harness> <verb> '<request-json>'``, one JSON reply and a newline on stdout,
-harness protocol 1.3. It runs on the host and is not part of the image or the
+harness protocol 1.4. It runs on the host and is not part of the image or the
 installed package.
 
 Verbs:
@@ -48,7 +48,8 @@ Verbs:
 - ``set-tracker`` switches the fake tracker between whole (``ok``) and
   failing (``unavailable``) reads; ``partial`` is ``unsupported``
   (``tracker-state``): the engine cannot cut a queue read short.
-- ``release`` answers ``released: true``: the harness holds no pauses. It first
+- ``release`` answers ``released: true`` and clears any ``during-export``
+  hold so a paused export resumes. It first
   restarts a stopped Worker once (``docker start`` plus the start settle, #863)
   so one scenario leaving the container stopped does not fail the next with
   the suite's JSON error, then waits for the Worker to leave ``starting``
@@ -63,13 +64,18 @@ Verbs:
   that never sees the Claim fails ``release`` with the Worker and sidecar
   logs, the last ``status`` read and the eligible issues (#861).
 - ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
-  appear inside the Worker, then appends bytes, so the next export carries
-  a torn read without racing workspace setup.
+  appear inside the Worker, then appends bytes; while a ``during-export``
+  hold pauses the export the growth lands between its manifest snapshot and
+  its file streaming, so the same export carries the torn read (1.4).
+- ``hold`` at ``during-export`` pauses the next ``attempts export`` after its
+  manifest is determined (signalled with ``export-manifest-ready`` on stderr)
+  until ``release``; any other point is ``unsupported`` (``hold-point``).
 - ``finish-attempt`` opens the model gate so the held Attempt finishes, waits
   for it to finish and re-arms the hold for the next Claim (#867); it reports
   the finished ``attempt_id`` with the requested ``native_outcome``, or the
   already-finished ``last_finished`` id where the Attempt finished between
-  polls. ``hold`` is ``unsupported`` (``hold-point``), and ``hold-lock``,
+  polls.
+  ``hold-lock``,
   ``halt``, ``defer-publication`` and ``fail-finalization`` are
   ``unsupported`` (``verb``): the engine exposes no hook for them.
 
@@ -121,6 +127,15 @@ DEFAULT_IMAGE = "coding-agent:deployment"
 
 STATE_DIR = "/var/lib/coding-agent"
 """Where the image keeps the Worker's state; the instance's volume mounts here."""
+
+EXPORT_HOLD_PATH = f"{STATE_DIR}/during-export.hold"
+"""The state-volume flag an armed ``during-export`` hold creates (harness 1.4).
+
+``attempts export`` in the Worker checks this flag: with it present the
+export determines its manifest, emits ``export-manifest-ready`` to stderr
+and waits before reading archive files until ``release`` removes the flag.
+Offline exports (read-only volume) never honour it.
+"""
 
 CONFIG_PATH = f"{STATE_DIR}/workflows.yaml"
 BUNDLE_DIR = f"{STATE_DIR}/skill-bundle"
@@ -635,6 +650,33 @@ def grow_archive_argv(docker: str, container: str, transcript_path: str, append_
     ]
 
 
+def export_hold_argv(docker: str, container: str) -> list[str]:
+    """Arm the ``during-export`` pause inside ``container`` (harness 1.4)."""
+    return [
+        docker,
+        "exec",
+        "--user",
+        EXEC_USER,
+        container,
+        "touch",
+        EXPORT_HOLD_PATH,
+    ]
+
+
+def export_release_argv(docker: str, container: str) -> list[str]:
+    """Clear the ``during-export`` pause inside ``container`` (harness 1.4)."""
+    return [
+        docker,
+        "exec",
+        "--user",
+        EXEC_USER,
+        container,
+        "rm",
+        "-f",
+        EXPORT_HOLD_PATH,
+    ]
+
+
 def status_argv(docker: str, container: str) -> list[str]:
     """The online ``status`` read, as the producer suite sends it."""
     return [docker, "exec", "--user", EXEC_USER, container, AGENTCTL, "--contract", "1", "status"]
@@ -791,6 +833,8 @@ class Harness:
             return self.grow_archive(params)
         if verb == "hold":
             point = params.get("point")
+            if point == "during-export":
+                return self.hold_during_export(params)
             raise HarnessError(
                 "unsupported",
                 f"this engine cannot pause at hold point {point!r}",
@@ -985,9 +1029,37 @@ class Harness:
 
     def release(self) -> dict[str, Any]:
         instance = self._require_instance("there is no instance to release; run setup first")
+        # Resume a paused export first (best effort): the ``during-export``
+        # hold file lives on the volume, so a stopped container leaves it
+        # behind for the restart below to clear again.
+        with contextlib.suppress(HarnessError):
+            self._docker(export_release_argv(self.docker, instance.container))
         self._ensure_gate_hold(instance.container)
         self._wait_for_claim(instance.container)
+        with contextlib.suppress(HarnessError):
+            self._docker(export_release_argv(self.docker, instance.container))
         return {"released": True}
+
+    def hold_during_export(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Arm the ``during-export`` pause the torn-read needs (harness 1.4)."""
+        if "phase" in params:
+            raise HarnessError(
+                "usage", "harness 'hold' phase is allowed only at native-phase"
+            )
+        scope = params.get("scope")
+        if scope is not None and scope not in ("next", "active"):
+            raise HarnessError(
+                "usage", "harness 'hold' scope must be 'next' or 'active'"
+            )
+        instance = self._require_instance("there is no instance to hold; run setup first")
+        container = instance.container
+        snapshot, _ = self._status_snapshot(container)
+        active_id: str | None = snapshot[0] if snapshot is not None else None
+        effective = scope if scope is not None else ("active" if active_id else "next")
+        if effective == "active" and not active_id:
+            raise HarnessError("failed", "no active attempt to hold")
+        self._docker(export_hold_argv(self.docker, container))
+        return {"point": "during-export", "attempt_id": active_id}
 
     def finish_attempt(self, params: dict[str, Any]) -> dict[str, Any]:
         """Let a held Attempt finish and report it, so the suite stays green (#867).
