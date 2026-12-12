@@ -609,6 +609,22 @@ def test_a_start_settles_once_identity_answers(
     assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, IDENTITY, RUNNING, IDENTITY]
 
 
+def test_start_container_leaves_starting_observable_for_release(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """Start returns on identity so the pre-release snapshot still sees starting."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    docker.running = ["true"]
+    docker.identity_exits = [0]
+    docker.status_outputs = [_status_document(None, "open", "starting")]
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"running": True}
+    assert not any("status" in argv for argv in docker.argvs)
+    assert docker.status_outputs, "status must stay unread so release can observe starting"
+
+
 def test_a_start_that_never_settles_fails_and_setup_cleans_up(
     make: Callable[[], Any], docker: FakeDocker, state_file: Path
 ) -> None:
@@ -818,15 +834,19 @@ def test_set_tracker_partial_answers_unsupported_tracker_state(
     assert docker.calls == []
 
 
-def test_release_answers_released_true_without_touching_docker(
-    make: Callable[[], Any], docker: FakeDocker
+def test_release_checks_readiness_even_without_eligible_issue(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
 ) -> None:
+    """Release still polls readiness with no eligible issue, returning fast when ready."""
     _invoke(make, "setup", {"repository": "o/r"})
     docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [_status_document(None, "open", "idle")]
     reply, code = _invoke(make, "release", {})
     _assert_valid(reply, code)
     assert reply["result"] == {"released": True}
-    assert docker.calls == []
+    assert any("status" in argv for argv in docker.argvs)
+    assert clock.sleeps == []
 
 
 def test_grow_archive_appends_to_the_attempt_transcript(
@@ -945,16 +965,16 @@ def test_parse_git_fixture_sha_rejects_a_non_sha() -> None:
     assert harness.parse_git_fixture_sha(("d" * 40) + "\n") == "d" * 40
 
 
-def _status_document(attempt_id: str | None, intake: str) -> str:
-    return json.dumps(
-        {
-            "ok": True,
-            "result": {
-                "current_attempt": {"attempt_id": attempt_id} if attempt_id else None,
-                "intake": {"state": intake},
-            },
-        }
-    )
+def _status_document(
+    attempt_id: str | None, intake: str, instance: str | None = None
+) -> str:
+    result: dict[str, Any] = {
+        "current_attempt": {"attempt_id": attempt_id} if attempt_id else None,
+        "intake": {"state": intake},
+    }
+    if instance is not None:
+        result["instance"] = {"state": instance, "startup_check": "provider-capability"}
+    return json.dumps({"ok": True, "result": result})
 
 
 def test_release_waits_for_the_claim_when_an_issue_is_eligible(
@@ -988,6 +1008,91 @@ def test_release_returns_at_once_when_intake_is_closed(
     _assert_valid(reply, code)
     assert reply["result"] == {"released": True}
     assert clock.sleeps == []
+
+
+def test_release_waits_for_readiness_when_intake_closed(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """Restart with closed Intake still waits until status leaves starting."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 103, "eligible": True})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [
+        _status_document(None, "closed", "starting"),
+        _status_document(None, "closed", "paused"),
+    ]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert clock.sleeps, "release must poll status until it leaves starting"
+
+
+def test_release_waits_for_readiness_without_eligible_issue(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """Restart with no eligible issue still waits until status leaves starting."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [
+        _status_document(None, "open", "starting"),
+        _status_document(None, "open", "idle"),
+    ]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert clock.sleeps, "release must poll status until it leaves starting"
+
+
+def test_release_leaves_recovering_observable(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """Release waits out starting but does not wait past recovering."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [_status_document(None, "open", "recovering")]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert clock.sleeps == []
+
+
+def test_release_reports_exit_before_leaving_starting(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """A Worker that exits during startup is an actionable harness failure."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    docker.running = ["true", "false"]
+    docker.exit_code = "1"
+    docker.logs_stdout = "worker-logs"
+    docker.status_outputs = [_status_document(None, "open", "starting")]
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    docker.calls.clear()
+    docker.status_outputs = [_status_document(None, "open", "starting")]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "exited 1" in reply["error"]["message"]
+    assert "starting" in reply["error"]["message"]
+
+
+def test_release_reports_worker_stuck_in_starting(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A Worker that never leaves starting fails instead of timing out silently."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.running = ["true"] * 100
+    docker.status_outputs = [_status_document(None, "open", "starting")] * 100
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "never left starting" in reply["error"]["message"]
 
 
 def test_grow_archive_waits_for_the_transcript(
