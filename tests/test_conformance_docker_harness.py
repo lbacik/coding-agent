@@ -897,10 +897,46 @@ def test_setup_wires_the_worker_git_transport_to_the_fixture(
 
 def test_git_fixture_script_creates_a_bare_main_and_prints_its_sha() -> None:
     script = harness.git_fixture_script("o/r")
-    assert 'git init -q --bare' in script
-    assert 'init -q -b main' in script
-    assert 'rev-parse HEAD' in script
+    assert "git init -q --bare -b main" in script
+    assert "init -q -b main" in script
+    assert "rev-parse HEAD" in script
     assert "o/r" in script
+
+
+def test_git_fixture_script_resolves_head_when_default_branch_is_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fixture script reports the bare repo's HEAD with ``master`` default (issue #859)."""
+    monkeypatch.setattr(harness, "GIT_FIXTURE_DIR", str(tmp_path / "git-fixture"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.defaultBranch")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "master")
+    script = harness.git_fixture_script("o/r")
+    assert "git init -q --bare -b main" in script
+    completed = subprocess.run(
+        ["sh", "-c", script], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    sha = harness.parse_git_fixture_sha(completed.stdout)
+    bare = tmp_path / "git-fixture" / "o" / "r.git"
+    head = subprocess.run(
+        ["git", f"--git-dir={bare}", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert head.returncode == 0, head.stderr
+    assert head.stdout.strip() == sha
+    main = subprocess.run(
+        ["git", f"--git-dir={bare}", "rev-parse", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert main.returncode == 0, main.stderr
+    assert main.stdout.strip() == sha
 
 
 def test_parse_git_fixture_sha_rejects_a_non_sha() -> None:
