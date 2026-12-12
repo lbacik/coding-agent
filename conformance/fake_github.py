@@ -233,6 +233,21 @@ def _comment_payload(comment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_startup_check(segments: list[str]) -> bool:
+    """Whether ``segments`` is a Worker startup check that stays whole (#861).
+
+    ``GET /user`` is the Probe and startup identity read; the bare
+    ``GET /repos/{owner}/{repo}`` is the startup push-permission and
+    owner-id read. Both must still answer 200 while the tracker is
+    simulated unavailable so a stopped Worker restarts and serves
+    ``identity``; every deeper tracker read (issues, pulls, comments,
+    events, branches) still answers the simulated failure.
+    """
+    if segments == ["user"]:
+        return True
+    return len(segments) == 3 and segments[0] == "repos"
+
+
 class _Handler(BaseHTTPRequestHandler):
     """Serve the tracker's REST subset from the state file on every request."""
 
@@ -524,15 +539,22 @@ class _Handler(BaseHTTPRequestHandler):
         if tracker.get("state") != "unavailable":
             return False
         reason = tracker.get("reason") or "tracker_unreachable"
+        if _is_startup_check(segments):
+            # The startup identity and repository reads stay whole while the
+            # tracker is simulated unavailable (#861): the stopped Worker must
+            # still restart and serve ``identity`` while the queue sweep
+            # (``issues?labels=``, pulls, comments, branches) still answers
+            # the simulated failure. ``GET /user`` already stayed whole for
+            # ``rate_limited`` so the Probe identity read succeeds; the bare
+            # repository read is the startup push-permission and owner-id
+            # check the restart needs.
+            return False
         if reason == "rate_limited":
             # A real GitHub rate-limit answer: 403 with zero remaining headroom
             # retried in place (§14.4) until ``RateLimitExhausted``, which the
-            # queue maps to ``unavailable``/``rate_limited``. ``GET /user`` stays
-            # whole so the Probe identity read succeeds and the queue read carries
-            # the reason; a zero reset keeps the in-place retry within the suite
-            # timeout. Every other reason stays an immediate 404.
-            if segments == ["user"]:
-                return False
+            # queue maps to ``unavailable``/``rate_limited``. A zero reset keeps
+            # the in-place retry within the suite timeout. Every other reason
+            # stays an immediate 404.
             if not segments or segments[0] in ("repos", "user"):
                 reset = str(int(time.time()))
                 self._send_json(
