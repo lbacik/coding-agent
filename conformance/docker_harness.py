@@ -52,16 +52,21 @@ Verbs:
   ``release`` does not race startup; where the fake tracker holds an eligible
   issue and Intake is open it then waits for the Claim (polling ``status`` for
   ``current_attempt``), so the suite's immediate read after ``release`` does
-  not race the Worker's poll loop either. A wait that never sees the Claim
-  fails ``release`` with the Worker and sidecar logs, the last ``status``
-  read and the eligible issues (#861).
+  not race the Worker's poll loop either. The model gate stays held across
+  ``release`` (#867), so an immediately responding model still leaves the
+  active Attempt observable for the suite's read or control operation. A wait
+  that never sees the Claim fails ``release`` with the Worker and sidecar
+  logs, the last ``status`` read and the eligible issues (#861).
 - ``grow-archive`` waits for the Attempt archive's ``transcript.jsonl`` to
   appear inside the Worker, then appends bytes, so the next export carries
   a torn read without racing workspace setup.
-- ``hold`` is ``unsupported`` (``hold-point``), ``finish-attempt`` is
-  ``unsupported`` (``native-outcome``), and ``hold-lock``, ``halt``,
-  ``defer-publication`` and ``fail-finalization`` are ``unsupported``
-  (``verb``): the engine exposes no hook for them.
+- ``finish-attempt`` opens the model gate so the held Attempt finishes, waits
+  for it to finish and re-arms the hold for the next Claim (#867); it reports
+  the finished ``attempt_id`` with the requested ``native_outcome``, or the
+  already-finished ``last_finished`` id where the Attempt finished between
+  polls. ``hold`` is ``unsupported`` (``hold-point``), and ``hold-lock``,
+  ``halt``, ``defer-publication`` and ``fail-finalization`` are
+  ``unsupported`` (``verb``): the engine exposes no hook for them.
 
 Whenever the harness starts the Worker it waits for the start to settle
 (:meth:`Harness._settle`): ``identity`` answers over ``docker exec``, or the
@@ -171,6 +176,21 @@ FAKE_GITHUB_SCRIPT = "fake_github.py"
 FAKE_LITELLM_SCRIPT = "fake_litellm.py"
 FAKE_GITHUB_STATE_FILENAME = "fake-github.json"
 """The fake sidecars' DNS names, ports and bind-mount point inside the sidecars."""
+
+MODEL_GATE_FILENAME = "model-gate"
+MODEL_GATE_HOLD = "hold"
+MODEL_GATE_PROCEED = "proceed"
+MODEL_GATE_TIMEOUT_S = 25.0
+"""The workflow-step hold keeping the Claim observable, and its bound (#867).
+
+The model sidecar blocks its ``report_step_result`` answer while the gate
+file says ``hold`` and proceeds when it says ``proceed`` (or after the
+timeout, so a missing gate never hangs the Worker). ``setup`` creates the
+gate held; ``release`` re-arms the hold before waiting for the Claim so an
+immediately responding model still leaves the active Attempt observable for
+the suite's read or control operation; ``finish-attempt`` opens the gate to
+let the held Attempt finish and re-arms it afterwards.
+"""
 
 FAKE_GITHUB_TOKEN = "github_pat_conformance_fake_000000000000000000000001"
 """The fake tracker credential the Worker container carries (a ``github_pat_`` value)."""
@@ -434,6 +454,10 @@ def sidecar_model_argv(docker: str, image: str, container: str, host_dir: Path) 
         str(MODEL_PORT),
         "--host",
         "0.0.0.0",
+        "--gate-file",
+        f"{SIDECAR_DIR}/{MODEL_GATE_FILENAME}",
+        "--gate-timeout",
+        f"{MODEL_GATE_TIMEOUT_S:g}",
     ]
 
 
@@ -497,6 +521,26 @@ def parse_git_fixture_sha(output: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise HarnessError("failed", f"the git fixture reported no commit SHA: {output.strip()!r}")
     return sha
+
+
+def _parse_last_finished(raw_status: str | None) -> str | None:
+    """The ``last_finished`` attempt id in a ``status`` read, if any (#867)."""
+    if raw_status is None:
+        return None
+    try:
+        document = json.loads(raw_status)
+    except ValueError:
+        return None
+    result = document.get("result") if isinstance(document, dict) else None
+    if not isinstance(result, dict):
+        return None
+    finished = result.get("last_finished")
+    if not isinstance(finished, dict):
+        return None
+    raw_attempt = finished.get("attempt_id")
+    if isinstance(raw_attempt, str) and raw_attempt:
+        return raw_attempt
+    return None
 
 
 def git_config_env_args() -> list[str]:
@@ -748,12 +792,7 @@ class Harness:
                 {"what": "hold-point", "name": point},
             )
         if verb == "finish-attempt":
-            outcome = params.get("native_outcome")
-            raise HarnessError(
-                "unsupported",
-                f"this engine has no native outcome {outcome!r}",
-                {"what": "native-outcome", "name": outcome},
-            )
+            return self.finish_attempt(params)
         if verb == "hold-lock":
             raise HarnessError(
                 "unsupported",
@@ -922,8 +961,59 @@ class Harness:
 
     def release(self) -> dict[str, Any]:
         instance = self._require_instance("there is no instance to release; run setup first")
+        self._ensure_gate_hold(instance.container)
         self._wait_for_claim(instance.container)
         return {"released": True}
+
+    def finish_attempt(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Let a held Attempt finish and report it, so the suite stays green (#867).
+
+        The model gate keeps the Claim active for the suite's read or control
+        operation; once the scenario is ready (its ``finish-attempt`` call),
+        the fixture opens the gate and waits for the Attempt to finish, then
+        re-arms the hold for the next Claim. An Attempt that already finished
+        between polls reports its ``last_finished`` id; with neither an active
+        nor a finished Attempt the verb fails bounded with diagnostics.
+        """
+        instance = self._require_instance("there is no attempt to finish; run setup first")
+        native_outcome = params.get("native_outcome")
+        if not isinstance(native_outcome, str) or not native_outcome:
+            raise HarnessError("failed", "finish-attempt needs a native_outcome")
+        container = instance.container
+        snapshot, raw_status = self._status_snapshot(container)
+        current_id: str | None = None
+        if snapshot is not None:
+            current_id = snapshot[0]
+        last_id = _parse_last_finished(raw_status)
+        if current_id is None:
+            if last_id is not None:
+                self._ensure_gate_hold(container)
+                return {"attempt_id": last_id, "native_outcome": native_outcome}
+            raise HarnessError(
+                "failed",
+                self._finish_missing_message(container, raw_status),
+            )
+        attempt_id = current_id
+        self._open_gate(container)
+        deadline = self.clock() + self.settle_timeout
+        last_status: str | None = raw_status
+        while True:
+            snapshot, raw_status = self._status_snapshot(container)
+            if snapshot is not None:
+                current_now = snapshot[0]
+                if current_now is None or current_now != attempt_id:
+                    self._ensure_gate_hold(container)
+                    return {"attempt_id": attempt_id, "native_outcome": native_outcome}
+                if raw_status is not None:
+                    last_status = raw_status
+            elif raw_status is not None:
+                last_status = raw_status
+            if self.clock() >= deadline:
+                raise HarnessError(
+                    "failed",
+                    self._finish_timeout_message(container, attempt_id, last_status),
+                )
+            self.sleep(SETTLE_POLL_S)
 
     def grow_archive(self, params: dict[str, Any]) -> dict[str, Any]:
         from coding_agent.operator.archive import archive_dir_for
@@ -1181,6 +1271,40 @@ class Harness:
             f"sidecar {sidecar} logs:\n{sidecar_logs}"
         )
 
+    def _finish_missing_message(self, container: str, last_status: str | None) -> str:
+        """The ``finish-attempt`` failure when there is no Attempt to finish (#867)."""
+        worker_logs = self._container_logs(container)
+        sidecar = github_container(container)
+        sidecar_logs = self._container_logs(sidecar)
+        if last_status is None:
+            status_part = "no online status read succeeded"
+        else:
+            status_part = f"last status: {last_status.strip()}"
+        return (
+            f"no active attempt to finish in {container} "
+            f"within {self.settle_timeout:g}s; {status_part}; "
+            f"worker {container} logs:\n{worker_logs}\n"
+            f"sidecar {sidecar} logs:\n{sidecar_logs}"
+        )
+
+    def _finish_timeout_message(
+        self, container: str, attempt_id: str, last_status: str | None
+    ) -> str:
+        """The ``finish-attempt`` failure when a held Attempt never finishes (#867)."""
+        worker_logs = self._container_logs(container)
+        sidecar = github_container(container)
+        sidecar_logs = self._container_logs(sidecar)
+        if last_status is None:
+            status_part = "no online status read succeeded"
+        else:
+            status_part = f"last status: {last_status.strip()}"
+        return (
+            f"attempt {attempt_id} in {container} never finished "
+            f"within {self.settle_timeout:g}s after opening the gate; {status_part}; "
+            f"worker {container} logs:\n{worker_logs}\n"
+            f"sidecar {sidecar} logs:\n{sidecar_logs}"
+        )
+
     def _status_snapshot(
         self, container: str
     ) -> tuple[tuple[str | None, str | None, str | None, str | None] | None, str | None]:
@@ -1246,6 +1370,27 @@ class Harness:
     def _fake_state_path(self, container: str) -> Path:
         return self._host_dir(container) / FAKE_GITHUB_STATE_FILENAME
 
+    def _gate_path(self, container: str) -> Path:
+        """The host path of the model gate bind-mounted into the model sidecar."""
+        return self._host_dir(container) / MODEL_GATE_FILENAME
+
+    def _write_gate(self, container: str, value: str) -> None:
+        """Hold or proceed the workflow step; best effort, never fails a verb."""
+        try:
+            path = self._gate_path(container)
+            path.write_text(value + "\n", encoding="utf-8")
+            os.chmod(path, 0o666)
+        except OSError:
+            pass
+
+    def _ensure_gate_hold(self, container: str) -> None:
+        """Re-arm the hold so the next Attempt stays observable after ``release``."""
+        self._write_gate(container, MODEL_GATE_HOLD)
+
+    def _open_gate(self, container: str) -> None:
+        """Let a held Attempt proceed once its scenario is ready."""
+        self._write_gate(container, MODEL_GATE_PROCEED)
+
     def _prepare_host_dir(self, host_dir: Path, repository: str, *, base_tip: str) -> None:
         """Bind-mount sources and a fresh fake-tracker state for ``repository``."""
         try:
@@ -1273,6 +1418,12 @@ class Harness:
             # The state file itself must stay world-writable so the sidecar
             # (a different UID) can replace it; the directory above already is.
             os.chmod(host_dir / FAKE_GITHUB_STATE_FILENAME, 0o666)
+            # The workflow-step gate starts held so the first Claim stays
+            # active for the suite's read or control operation (#867). The
+            # model sidecar only reads it, but leave it world-writable like
+            # the tracker state for the same UID-boundary reason.
+            (host_dir / MODEL_GATE_FILENAME).write_text(MODEL_GATE_HOLD + "\n", encoding="utf-8")
+            os.chmod(host_dir / MODEL_GATE_FILENAME, 0o666)
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot write the fake tracker state: {exc}") from exc
 

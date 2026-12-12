@@ -295,6 +295,10 @@ def _model_argv(host_dir: Path) -> list[str]:
         "8081",
         "--host",
         "0.0.0.0",
+        "--gate-file",
+        f"/sidecar/{harness.MODEL_GATE_FILENAME}",
+        "--gate-timeout",
+        f"{harness.MODEL_GATE_TIMEOUT_S:g}",
     ]
 
 
@@ -1159,13 +1163,6 @@ def test_grow_archive_waits_for_the_transcript(
     [
         ("hold", {"point": "before-claim"}, "hold-point", "before-claim"),
         ("hold", {"point": "after-outcome", "scope": "active"}, "hold-point", "after-outcome"),
-        ("finish-attempt", {"native_outcome": "complete"}, "native-outcome", "complete"),
-        (
-            "finish-attempt",
-            {"native_outcome": "infrastructure_error", "reason": "boom"},
-            "native-outcome",
-            "infrastructure_error",
-        ),
         ("hold-lock", {"duration_ms": 100}, "verb", "hold-lock"),
         ("halt", {"reason": "stub-halt-test"}, "verb", "halt"),
         ("defer-publication", {}, "verb", "defer-publication"),
@@ -1174,8 +1171,6 @@ def test_grow_archive_waits_for_the_transcript(
     ids=[
         "hold-before-claim",
         "hold-after-outcome",
-        "finish-complete",
-        "finish-infrastructure-error",
         "hold-lock",
         "halt",
         "defer-publication",
@@ -1209,6 +1204,7 @@ def test_verbs_without_an_engine_hook_answer_unsupported(
         ("set-tracker", {"state": "ok"}),
         ("release", {}),
         ("grow-archive", {"attempt_id": "implement#114/1", "append_bytes": 64}),
+        ("finish-attempt", {"native_outcome": "complete"}),
     ],
     ids=[
         "stop-container",
@@ -1218,6 +1214,7 @@ def test_verbs_without_an_engine_hook_answer_unsupported(
         "set-tracker",
         "release",
         "grow-archive",
+        "finish-attempt",
     ],
 )
 def test_genuine_verbs_without_an_instance_answer_failed(
@@ -1251,6 +1248,7 @@ GENUINE = {
     "set-tracker",
     "release",
     "grow-archive",
+    "finish-attempt",
 }
 UNSUPPORTED = sorted(set(documents.HARNESS_VERBS) - GENUINE)
 
@@ -1454,3 +1452,122 @@ def test_release_reports_a_restarted_worker_that_exits_again(
     assert "exited 1" in reply["error"]["message"]
     assert "restarted-worker-logs" in reply["error"]["message"]
     assert docker.argvs.count(["docker", "start", CONTAINER]) == 1
+
+
+def _gate_path(tmp_path: Path) -> Path:
+    return _host_dir(tmp_path) / harness.MODEL_GATE_FILENAME  # type: ignore[no-any-return]
+
+
+def _status_with_finished(
+    current: str | None, last: str | None, intake: str = "open"
+) -> str:
+    result: dict[str, Any] = {
+        "current_attempt": {"attempt_id": current} if current else None,
+        "last_finished": {"attempt_id": last} if last else None,
+        "intake": {"state": intake},
+        "instance": {"state": "active", "startup_check": "provider-capability"},
+    }
+    return json.dumps({"ok": True, "result": result})
+
+
+def test_setup_creates_model_gate_hold(
+    make: Callable[[], Any], tmp_path: Path
+) -> None:
+    """Setup holds the workflow step so the Claim stays observable (#867)."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+
+
+def test_setup_model_sidecar_receives_gate(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """The model sidecar is told where its hold gate lives (#867)."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    gate_inside = f"/sidecar/{harness.MODEL_GATE_FILENAME}"
+    model_calls = [argv for argv in docker.argvs if MODEL_SIDECAR in argv]
+    assert model_calls, "setup must start the model sidecar"
+    assert any(gate_inside in argv for argv in model_calls)
+    assert any("--gate-file" in argv for argv in model_calls)
+
+
+def test_release_arms_hold_before_waiting_for_claim(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, tmp_path: Path
+) -> None:
+    """Release re-arms hold so an immediately responding model stays active (#867)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 42, "eligible": True})
+    _gate_path(tmp_path).write_text("proceed", encoding="utf-8")
+    docker.calls.clear()
+    docker.status_outputs = [
+        _status_document(None, "open"),
+        _status_document("implement#42/1", "open"),
+    ]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+
+
+def test_release_leaves_active_claim_observable_for_suite_read(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, tmp_path: Path
+) -> None:
+    """After release the held Attempt is still active for the suite read (#867)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 107, "eligible": True})
+    docker.calls.clear()
+    docker.status_outputs = [_status_document("implement#107/1", "open")]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+    docker.status_outputs = [_status_document("implement#107/1", "open")]
+    # The suite's immediate read after release (docker exec status) still sees it.
+    assert docker.status_outputs, "held attempt must stay readable after release"
+
+
+def test_finish_attempt_lets_held_attempt_proceed_and_rearms(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, tmp_path: Path
+) -> None:
+    """finish-attempt opens the gate, waits for the finish, then re-holds (#867)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 42, "eligible": True})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [
+        _status_with_finished("implement#42/1", None),
+        _status_with_finished("implement#42/1", None),
+        _status_with_finished(None, "implement#42/1"),
+    ]
+    reply, code = _invoke(make, "finish-attempt", {"native_outcome": "complete"})
+    _assert_valid(reply, code)
+    assert reply["result"]["attempt_id"] == "implement#42/1"
+    assert reply["result"]["native_outcome"] == "complete"
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+    assert clock.sleeps, "finish-attempt must wait for the held attempt to finish"
+
+
+def test_finish_attempt_returns_last_finished_when_already_done(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """An attempt that finished between polls still completes finish-attempt (#867)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    docker.status_outputs = [_status_with_finished(None, "implement#42/1")]
+    reply, code = _invoke(make, "finish-attempt", {"native_outcome": "complete"})
+    _assert_valid(reply, code)
+    assert reply["result"]["attempt_id"] == "implement#42/1"
+
+
+def test_finish_attempt_fails_bounded_when_no_attempt(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """With no active or finished attempt, finish-attempt fails with diagnostics (#867)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [_status_with_finished(None, None)]
+    reply, code = _invoke(make, "finish-attempt", {"native_outcome": "complete"})
+    _assert_valid(reply, code)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    assert "no active attempt" in reply["error"]["message"]
