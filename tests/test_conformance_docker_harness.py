@@ -990,6 +990,47 @@ def test_release_returns_at_once_when_intake_is_closed(
     assert clock.sleeps == []
 
 
+def test_release_fails_with_worker_diagnostics_when_no_claim_opens(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A missing Claim fails ``release`` with the Worker's reason, not silence (#861)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 103, "eligible": True})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.status_outputs = [_status_document(None, "open")] * 20
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert clock.sleeps, "release must wait for the claim before failing"
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    message = reply["error"]["message"]
+    assert "103" in message
+    assert "startup-check-refused" in message
+    assert GITHUB_SIDECAR in message
+    assert "open" in message
+
+
+def test_release_fails_with_diagnostics_when_status_never_reads(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """An unreadable ``status`` still fails ``release`` with diagnostics (#861)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 103, "eligible": True})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.failures = {"exec": "boom"}
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert clock.sleeps, "release must wait for the claim before failing"
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    message = reply["error"]["message"]
+    assert "103" in message
+    assert "no online status read succeeded" in message
+    assert "startup-check-refused" in message
+
+
 def test_grow_archive_waits_for_the_transcript(
     make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
 ) -> None:
