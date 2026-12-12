@@ -449,7 +449,7 @@ def git_fixture_script(repository: str) -> str:
         f"fixture={quoted_fixture}\n"
         'mkdir -p "$(dirname "$fixture")"\n'
         'work="$(mktemp -d)"\n'
-        'git init -q --bare "$fixture"\n'
+        'git init -q --bare -b main "$fixture"\n'
         'git -C "$work" init -q -b main\n'
         'git -C "$work" config user.email "conformance@example.com"\n'
         'git -C "$work" config user.name "conformance"\n'
