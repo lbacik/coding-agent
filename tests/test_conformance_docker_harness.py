@@ -1072,12 +1072,14 @@ def test_release_reports_exit_before_leaving_starting(
     reply, code = _invoke(make, "start-container", {})
     _assert_valid(reply, code)
     docker.calls.clear()
+    docker.running = ["false", "false"]
     docker.status_outputs = [_status_document(None, "open", "starting")]
     reply, code = _invoke(make, "release", {})
     _assert_valid(reply, code)
     assert reply["error"]["code"] == "failed"
     assert "exited 1" in reply["error"]["message"]
     assert "starting" in reply["error"]["message"]
+    assert ["docker", "start", CONTAINER] in docker.argvs
 
 
 def test_release_reports_worker_stuck_in_starting(
@@ -1356,3 +1358,58 @@ def test_expect_fail_lists_only_known_scenarios_each_with_a_reason_and_816() -> 
         assert "#816" in reason and len(reason.replace("#816", "").strip(" ;,")) > 10, line
     assert len(entries) == len(set(entries))
     assert "unstarted-offline-reads" not in entries
+
+
+def test_release_restarts_a_stopped_worker_between_scenarios(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A clean stop between scenarios restarts on release, independently of #861."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    reply, code = _invoke(make, "stop-container", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"running": False}
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.exit_code = "0"
+    docker.running = ["false", "true", "true"]
+    docker.status_outputs = [_status_document(None, "open", "idle")]
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert ["docker", "start", CONTAINER] in docker.argvs
+
+
+def test_release_reports_when_restart_of_a_stopped_worker_fails(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A restart that cannot start keeps the actionable Docker cause (#863)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "stop-container", {})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.running = ["false"]
+    docker.failures = {"start": "Error: No such container: missing"}
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "restart" in reply["error"]["message"]
+    assert "No such container" in reply["error"]["message"]
+
+
+def test_release_reports_a_restarted_worker_that_exits_again(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A restarted Worker that exits again fails once with its logs (#863)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "stop-container", {})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.running = ["false", "true", "false"]
+    docker.exit_code = "1"
+    docker.logs_stdout = "restarted-worker-logs"
+    reply, code = _invoke(make, "release", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "exited 1" in reply["error"]["message"]
+    assert "restarted-worker-logs" in reply["error"]["message"]
+    assert docker.argvs.count(["docker", "start", CONTAINER]) == 1
