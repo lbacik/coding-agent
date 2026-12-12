@@ -67,10 +67,16 @@ package. Run it in the project environment (`uv run`).
 - **`teardown`** removes the Worker, both sidecars, the network, the
   volume and the host sidecar directory of the last `setup`, and succeeds
   (`removed: false`) when there is nothing to remove.
-- **`start-container`** starts the instance's container (an Unstarted
-  Instance's first start) and waits for it to settle the same way.
+- **`start-container`** waits for any old Worker to exit, starts the
+  instance's container (an Unstarted Instance's first start) and waits for
+  the fresh Worker to settle the same way, so the next read sees
+  `starting` rather than the old `draining` Worker (#869).
 - **`stop-container`** stops the Worker's container (`docker stop`).
-- **`terminate`** sends it `SIGTERM` (`docker kill -s TERM`).
+- **`terminate`** holds the model gate, sends `SIGTERM`
+  (`docker kill -s TERM`), opens the gate so the blocked model returns
+  promptly with the signal already observed, waits for the old Worker to
+  exit and re-holds the gate, so the next start observes a fresh Worker
+  (#869).
 - **`crash`** with `point: now` `SIGKILL`s the Worker; any other point is
   `unsupported` (`crash-point`).
 - **`set-issue`** plants or drops an issue in the fake tracker's state

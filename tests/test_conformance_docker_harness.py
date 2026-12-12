@@ -563,10 +563,11 @@ def test_start_container_starts_the_instance_container(
 ) -> None:
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
+    docker.running = ["false", "true"]
     reply, code = _invoke(make, "start-container", {})
     _assert_valid(reply, code)
     assert reply["result"] == {"running": True}
-    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, IDENTITY]
+    assert docker.argvs == [RUNNING, ["docker", "start", CONTAINER], RUNNING, IDENTITY]
 
 
 # --- settling a started Worker -------------------------------------------------
@@ -606,11 +607,11 @@ def test_a_start_settles_once_identity_answers(
 ) -> None:
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
-    docker.running = ["true", "true"]
+    docker.running = ["false", "true", "true"]
     docker.identity_exits = [6, 0]
     reply, code = _invoke(make, "start-container", {})
     _assert_valid(reply, code)
-    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, IDENTITY, RUNNING, IDENTITY]
+    assert docker.argvs == [RUNNING, ["docker", "start", CONTAINER], RUNNING, IDENTITY, RUNNING, IDENTITY]
 
 
 def test_start_container_leaves_starting_observable_for_release(
@@ -619,7 +620,7 @@ def test_start_container_leaves_starting_observable_for_release(
     """Start returns on identity so the pre-release snapshot still sees starting."""
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
-    docker.running = ["true"]
+    docker.running = ["false", "true"]
     docker.identity_exits = [0]
     docker.status_outputs = [_status_document(None, "open", "starting")]
     reply, code = _invoke(make, "start-container", {})
@@ -678,7 +679,7 @@ def test_start_container_reports_an_exited_worker_with_status_and_logs(
     """Starting an Unstarted Instance whose Worker exits is a harness failure."""
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
-    docker.running = ["false"]
+    docker.running = ["false", "false"]
     docker.exit_code = "1"
     docker.logs_stdout = "startup-check-refused: requirements do not match"
     reply, code = _invoke(make, "start-container", {})
@@ -688,6 +689,7 @@ def test_start_container_reports_an_exited_worker_with_status_and_logs(
     assert "startup-check-refused" in reply["error"]["message"]
     assert f"sidecar {GITHUB_SIDECAR} logs" in reply["error"]["message"]
     assert docker.argvs == [
+        RUNNING,
         ["docker", "start", CONTAINER],
         RUNNING,
         EXIT_CODE,
@@ -715,7 +717,7 @@ def test_exited_worker_failure_includes_sidecar_logs(
     """An exited Worker before identity reports the fake tracker sidecar logs too."""
     _invoke(make, "setup", {"repository": "o/r", "started": False})
     docker.calls.clear()
-    docker.running = ["false"]
+    docker.running = ["false", "false"]
     docker.exit_code = "1"
     docker.logs_stdout = "worker-logs"
     reply, code = _invoke(make, "start-container", {})
@@ -737,6 +739,7 @@ def test_start_container_docker_failure_fails(
     make: Callable[[], Any], docker: FakeDocker
 ) -> None:
     _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.running = ["false"]
     docker.failures["start"] = "boom"
     reply, code = _invoke(make, "start-container", {})
     _assert_valid(reply, code)
@@ -762,10 +765,15 @@ def test_terminate_sends_sigterm_to_the_instance_container(
 ) -> None:
     _invoke(make, "setup", {"repository": "o/r"})
     docker.calls.clear()
+    docker.running = ["true", "false"]
     reply, code = _invoke(make, "terminate", {})
     _assert_valid(reply, code)
     assert reply["result"] == {"signal": "SIGTERM"}
-    assert docker.argvs == [["docker", "kill", "-s", "TERM", CONTAINER]]
+    kill = ["docker", "kill", "-s", "TERM", CONTAINER]
+    assert kill in docker.argvs
+    assert docker.argvs.count(RUNNING) >= 2
+    # The kill must come before the exit wait observes the stopped container.
+    assert docker.argvs.index(kill) < len(docker.argvs) - 1
 
 
 def test_crash_now_sigkills_the_instance_container(
@@ -1571,3 +1579,102 @@ def test_finish_attempt_fails_bounded_when_no_attempt(
     assert reply["ok"] is False
     assert reply["error"]["code"] == "failed"
     assert "no active attempt" in reply["error"]["message"]
+
+
+def test_terminate_coordinates_gate_and_waits_for_exit(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, tmp_path: Path
+) -> None:
+    """SIGTERM is delivered while the Claim is held, then the model is let through (#869)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    _invoke(make, "set-issue", {"issue": 102, "eligible": True})
+    _gate_path(tmp_path).write_text("proceed", encoding="utf-8")
+    docker.calls.clear()
+    clock.sleeps.clear()
+    # The old Worker is still running on the first poll, then exits.
+    docker.running = ["true", "false"]
+    built = make()
+    gate_at_kill: list[str] = []
+    gate_during_wait: list[str] = []
+    original_run = built.run
+
+    def tracking_run(argv: list[str], stdin: str | None = None) -> Any:
+        if argv == ["docker", "kill", "-s", "TERM", CONTAINER]:
+            try:
+                gate_at_kill.append(_gate_path(tmp_path).read_text(encoding="utf-8").strip())
+            except OSError:
+                gate_at_kill.append("<missing>")
+        if argv == RUNNING:
+            try:
+                gate_during_wait.append(_gate_path(tmp_path).read_text(encoding="utf-8").strip())
+            except OSError:
+                gate_during_wait.append("<missing>")
+        return original_run(argv, stdin)
+
+    built.run = tracking_run
+    request = json.dumps({"verb": "terminate", "params": {}})
+    reply, code = built.handle(["terminate", request])
+    _assert_valid(reply, code)
+    assert reply["result"] == {"signal": "SIGTERM"}
+    assert ["docker", "kill", "-s", "TERM", CONTAINER] in docker.argvs
+    # The exit wait must poll Running until the container stops.
+    assert docker.argvs.count(RUNNING) >= 2
+    # The gate is held when TERM is sent, opened so the blocked model returns
+    # promptly (signal before model proceeds), then re-held for the next Claim.
+    assert gate_at_kill == ["hold"]
+    assert gate_during_wait, "terminate must poll for the exit while coordinating the gate"
+    assert "proceed" in gate_during_wait
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+
+
+def test_terminate_fails_bounded_when_worker_never_exits(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A Worker that ignores SIGTERM fails terminate with diagnostics (#869)."""
+    _invoke(make, "setup", {"repository": "o/r"})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.running = ["true"] * 20
+    docker.logs_stdout = "still draining"
+    reply, code = _invoke(make, "terminate", {})
+    _assert_valid(reply, code)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    assert "did not exit" in reply["error"]["message"]
+    assert clock.sleeps, "the exit wait must be bounded by the settle timeout"
+
+
+def test_start_container_waits_for_old_worker_before_start(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, tmp_path: Path
+) -> None:
+    """A restart after SIGTERM observes the fresh Worker at starting, not draining (#869)."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    # Old Worker still running from the interrupted Attempt, then exits.
+    docker.running = ["true", "false", "true"]
+    docker.identity_exits = [0]
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    assert reply["result"] == {"running": True}
+    start_index = docker.argvs.index(["docker", "start", CONTAINER])
+    assert docker.argvs.count(RUNNING) >= 3
+    # The start must happen only after the old Worker exited (a false Running).
+    assert docker.argvs[:start_index].count(RUNNING) >= 2
+    assert _gate_path(tmp_path).read_text(encoding="utf-8").strip() == "hold"
+
+
+def test_start_container_fails_bounded_when_old_worker_never_exits(
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+) -> None:
+    """A lingering old Worker fails the restart with diagnostics instead of draining (#869)."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    clock.sleeps.clear()
+    docker.running = ["true"] * 20
+    docker.logs_stdout = "still draining"
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    assert "did not exit" in reply["error"]["message"]
+    assert ["docker", "start", CONTAINER] not in docker.argvs
