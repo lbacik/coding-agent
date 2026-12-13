@@ -9,7 +9,7 @@ through the verb-protocol Conformance Harness `conformance/harness`
 (#813).
 
 **Pin.** `contract-pin.txt` holds the pinned `agent-operator-contract`
-tag (`v1.4.1`, contract 1.4) with its tag object and commit. The same
+tag (`v1.4.2`, contract 1.4) with its tag object and commit. The same
 tag is pinned in four places, which must agree
 (`tests/test_conformance_pin.py` checks them): this file, the
 repository-root `contract-pin.txt`, the `agent-operator-contract`

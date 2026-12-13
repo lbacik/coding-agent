@@ -7,8 +7,8 @@ resolution-markers = [
 
 [[package]]
 name = "agent-operator-contract"
-version = "1.4.1"
-source = { git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.1#0b147d43ef1a9f2b6012eaf6d17a5cacb3a0a278" }
+version = "1.4.2"
+source = { git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.2#3b43f0280e96ead8f03558fe470dc2479edb1fba" }
 
 [[package]]
 name = "annotated-types"
@@ -287,7 +287,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "agent-operator-contract", git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.1" },
+    { name = "agent-operator-contract", git = "https://github.com/lbacik/agent-operator-contract?rev=v1.4.2" },
     { name = "jsonschema", specifier = "==4.25.1" },
     { name = "mypy", specifier = ">=1.11" },
     { name = "pytest", specifier = ">=8.3" },

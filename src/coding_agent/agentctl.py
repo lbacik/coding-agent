@@ -1,6 +1,6 @@
 """The ``agentctl`` contract CLI: one JSON envelope on stdout, distinct exit codes.
 
-Contract: agent-operator-contract major 1 at ``v1.4.1``
+Contract: agent-operator-contract major 1 at ``v1.4.2``
 (``docs/spec.md`` §4, §4.1, §5, §6), ``examples/agentctl/`` fixtures at
 that revision as reference shapes. There is no legacy grammar: without
 ``--contract`` as the first argument the call answers ``usage``.
