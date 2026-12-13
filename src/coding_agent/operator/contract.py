@@ -1,4 +1,4 @@
-"""Shared operator-contract field shapes (contract major 1, minor 4, ``v1.4.1``).
+"""Shared operator-contract field shapes (contract major 1, minor 4, ``v1.4.2``).
 
 The published ``agent-operator-contract`` schemas are the source of truth
 for every ``agentctl`` reply. This module holds the small shared pieces

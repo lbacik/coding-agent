@@ -1,3 +1,3 @@
-v1.4.1
-tag-object: e439329a6e6a116e94fbd5801f8ec21f976cacfb
-commit: 0b147d43ef1a9f2b6012eaf6d17a5cacb3a0a278
+v1.4.2
+tag-object: eadc1b46048c264d7604ff648fb9ec0f40c6351f
+commit: 3b43f0280e96ead8f03558fe470dc2479edb1fba
