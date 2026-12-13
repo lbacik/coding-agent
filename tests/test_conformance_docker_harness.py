@@ -55,21 +55,31 @@ class FakeDocker:
     """Answers of successive ``{{.State.Running}}`` reads; ``false`` once spent."""
     identity_exits: list[int] = field(default_factory=list)
     """Exit codes of successive ``identity`` execs; ``6`` once spent."""
+    exit_codes: list[str] = field(default_factory=list)
+    """Answers of successive ``{{.State.ExitCode}}`` reads; ``"1"`` once spent."""
+    container_logs: str = "startup-check-refused: requirements do not match"
+    """Combined ``docker logs`` output returned when the Worker has exited."""
 
     def __call__(self, argv: list[str], stdin: str | None = None) -> Any:
         self.calls.append((list(argv), stdin))
-        key = " ".join(argv[1:3])
+        key = " ".join(argv[1:])
         for prefix, stderr in self.failures.items():
             if key.startswith(prefix):
                 return harness.DockerResult(1, "", stderr)
         if argv[1:2] == ["inspect"] and "{{.Image}}" in argv:
             return harness.DockerResult(0, IMAGE_ID + "\n", "")
+        if argv[1:2] == ["inspect"] and "{{.State.ExitCode}}" in argv:
+            return harness.DockerResult(
+                0, (self.exit_codes.pop(0) if self.exit_codes else "1") + "\n", ""
+            )
+        if argv[1:2] == ["logs"]:
+            return harness.DockerResult(0, self.container_logs + "\n", "")
         if argv[1:2] == ["inspect"]:
-            return harness.DockerResult(0, (self.running.pop(0) if self.running else "false") + "\n", "")
+            return harness.DockerResult(0, (self.running.pop(0) if self.running else "true") + "\n", "")
         if argv[1:2] == ["exec"]:
             if "identity" in argv:
                 return harness.DockerResult(
-                    self.identity_exits.pop(0) if self.identity_exits else 6, "", ""
+                    self.identity_exits.pop(0) if self.identity_exits else 0, "", ""
                 )
             return harness.DockerResult(0, "", "")
         return harness.DockerResult(0, "", "")
@@ -201,8 +211,34 @@ def _instance_argv(subcommand: list[str]) -> list[str]:
         "--policy",
         "/etc/coding-agent/skill-policy.json",
         "--bundle-dir",
-        "/opt/coding-agent/skill-bundle",
+        f"{STATE}/skill-bundle",
         "--skill-home",
+        "/home/agent",
+    ]
+
+
+def _prepare_argv() -> list[str]:
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        f"type=volume,src={VOLUME},dst={STATE}",
+        "--entrypoint",
+        "agent",
+        IMAGE,
+        "prepare-skill-bundle",
+        "--mode",
+        "installed",
+        "--config",
+        f"{STATE}/workflows.yaml",
+        "--policy",
+        "/etc/coding-agent/skill-policy.json",
+        "--bundle-dir",
+        f"{STATE}/skill-bundle",
+        "--home",
         "/home/agent",
     ]
 
@@ -262,6 +298,8 @@ def _model_argv(host_dir: Path) -> list[str]:
 
 
 RUNNING = ["docker", "inspect", "--format", "{{.State.Running}}", CONTAINER]
+EXIT_CODE = ["docker", "inspect", "--format", "{{.State.ExitCode}}", CONTAINER]
+CONTAINER_LOGS = ["docker", "logs", CONTAINER]
 IDENTITY = [
     "docker",
     "exec",
@@ -276,7 +314,7 @@ IDENTITY = [
 
 
 def _setup_argvs(subcommand: list[str], host_dir: Path) -> list[list[str]]:
-    settle = [RUNNING] if subcommand == ["run", "-d"] else []
+    settle = [RUNNING, IDENTITY] if subcommand == ["run", "-d"] else []
     return [
         ["docker", "network", "create", NETWORK],
         ["docker", "volume", "create", VOLUME],
@@ -294,6 +332,7 @@ def _setup_argvs(subcommand: list[str], host_dir: Path) -> list[list[str]]:
             IMAGE,
             f"{STATE}/workflows.yaml",
         ],
+        _prepare_argv(),
         _github_argv(host_dir),
         _model_argv(host_dir),
         _instance_argv(subcommand),
@@ -343,6 +382,54 @@ def test_setup_started_runs_the_container_detached(
     reply, code = _invoke(make, "setup", {"repository": "o/r", **params})
     _assert_valid(reply, code)
     assert docker.argvs == _setup_argvs(["run", "-d"], _host_dir(tmp_path))
+
+
+def test_setup_prepares_a_matching_skill_bundle_in_the_volume(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """The Worker gets a bundle prepared for the generated configuration (#842)."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    assert _prepare_argv() in docker.argvs
+    prepare = next(argv for argv in docker.argvs if "prepare-skill-bundle" in argv)
+    assert prepare[prepare.index("--mode") + 1] == "installed"
+    assert prepare[prepare.index("--config") + 1] == f"{STATE}/workflows.yaml"
+    assert prepare[prepare.index("--bundle-dir") + 1] == f"{STATE}/skill-bundle"
+    assert prepare[prepare.index("--policy") + 1] == "/etc/coding-agent/skill-policy.json"
+    assert prepare[prepare.index("--home") + 1] == "/home/agent"
+    assert docker.calls[docker.argvs.index(prepare)][1] is None
+    worker = _instance_argv(["create"])
+    assert worker[worker.index("--bundle-dir") + 1] == f"{STATE}/skill-bundle"
+
+
+def test_setup_prepare_failure_cleans_up(
+    make: Callable[[], Any], docker: FakeDocker, state_file: Path, tmp_path: Path
+) -> None:
+    docker.failures["run --rm --network none --mount"] = "prepare failed"
+    reply, code = _invoke(make, "setup", {"repository": "o/r", "started": False})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "prepare failed" in reply["error"]["message"]
+    assert docker.argvs[-5:] == _remove_argvs()
+    assert not state_file.exists()
+    assert not _host_dir(tmp_path).exists()
+
+
+def test_start_container_reports_an_exited_worker(
+    make: Callable[[], Any], docker: FakeDocker
+) -> None:
+    """A Worker that exits before ``identity`` fails the start with its diagnostic."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.calls.clear()
+    docker.running = ["false"]
+    docker.exit_codes = ["1"]
+    docker.container_logs = "startup-check-refused: requirements do not match"
+    reply, code = _invoke(make, "start-container", {})
+    _assert_valid(reply, code)
+    assert reply["error"]["code"] == "failed"
+    assert "exited before serving identity" in reply["error"]["message"]
+    assert "exit 1" in reply["error"]["message"]
+    assert "startup-check-refused" in reply["error"]["message"]
+    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, EXIT_CODE, CONTAINER_LOGS]
 
 
 def test_setup_writes_only_a_workflow_configuration_naming_the_repository(
@@ -492,21 +579,39 @@ def test_start_container_starts_the_instance_container(
     reply, code = _invoke(make, "start-container", {})
     _assert_valid(reply, code)
     assert reply["result"] == {"running": True}
-    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING]
+    assert docker.argvs == [["docker", "start", CONTAINER], RUNNING, IDENTITY]
 
 
 # --- settling a started Worker -------------------------------------------------
 
 
 def test_a_start_waits_until_the_refused_worker_has_exited(
-    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock
+    make: Callable[[], Any], docker: FakeDocker, clock: FakeClock, state_file: Path
 ) -> None:
-    """Running and unreachable, then exited: the reply comes once the container stopped."""
+    """An exited Worker fails the start with its exit status and startup diagnostic."""
     docker.running = ["true", "true", "false"]
+    docker.identity_exits = [6, 6]
+    docker.exit_codes = ["1"]
+    docker.container_logs = "startup-check-refused: requirements do not match"
     reply, code = _invoke(make, "setup", {"repository": "o/r"})
     _assert_valid(reply, code)
-    assert docker.argvs[-5:] == [RUNNING, IDENTITY, RUNNING, IDENTITY, RUNNING]
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "failed"
+    assert "exited before serving identity" in reply["error"]["message"]
+    assert "exit 1" in reply["error"]["message"]
+    assert "startup-check-refused" in reply["error"]["message"]
+    assert docker.argvs[-12:-5] == [
+        RUNNING,
+        IDENTITY,
+        RUNNING,
+        IDENTITY,
+        RUNNING,
+        EXIT_CODE,
+        CONTAINER_LOGS,
+    ]
     assert clock.sleeps == [harness.SETTLE_POLL_S, harness.SETTLE_POLL_S]
+    assert docker.argvs[-5:] == _remove_argvs()
+    assert not state_file.exists()
 
 
 def test_a_start_settles_once_identity_answers(
@@ -525,6 +630,7 @@ def test_a_start_that_never_settles_fails_and_setup_cleans_up(
     make: Callable[[], Any], docker: FakeDocker, state_file: Path
 ) -> None:
     docker.running = ["true"] * 100
+    docker.identity_exits = [6] * 100
     reply, code = _invoke(make, "setup", {"repository": "o/r"})
     _assert_valid(reply, code)
     assert reply["error"]["code"] == "failed"
@@ -906,6 +1012,7 @@ def test_worker_command_is_the_compose_one_with_the_config_in_the_volume() -> No
     command = list(compose["services"]["worker"]["command"])
     command[command.index("--config") + 1] = f"{STATE}/workflows.yaml"
     command[command.index("--workflow") + 1] = "implement"
+    command[command.index("--bundle-dir") + 1] = f"{STATE}/skill-bundle"
     assert list(harness.WORKER_COMMAND) == command
 
 

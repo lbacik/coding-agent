@@ -9,8 +9,8 @@ installed package.
 Verbs:
 
 - ``setup`` creates a Managed Instance shaped like the reference deployment's
-  ``worker`` service (``compose.yaml``): its Worker command (only ``--config``
-  points into the volume), the discovery labels, ``--read-only`` with a
+  ``worker`` service (``compose.yaml``): its Worker command (``--config`` and
+  ``--bundle-dir`` point into the volume), the discovery labels, ``--read-only`` with a
   ``/tmp`` tmpfs, the operator socket tmpfs, ``--init``, the stop grace period,
   the ``agent`` exec user and a fresh state volume. The instance also gets a
   per-instance docker network and two sidecars on it: a fake GitHub API
@@ -18,7 +18,10 @@ Verbs:
   from bind-mounted host files so the base image needs no install. The volume
   receives a Workflow Configuration naming the requested ``repository``,
   pointing ``target.api-url`` at the fake tracker and the ``conformance``
-  model at the fake gateway; the Worker container joins the instance network
+  model at the fake gateway; the harness prepares the volume's Skill Bundle
+  for that generated configuration (``prepare-skill-bundle --mode installed``,
+  empty bundle offline), so the Worker's startup verification sees a matching
+  pair instead of the reference bundle; the Worker container joins the instance network
   with the fake ``GITHUB_TOKEN`` and model key in its environment, so Worker
   startup passes and the Probe (which inherits the container's networks and
   environment) can read the queue. No Run Ledger and no instance row are
@@ -47,8 +50,8 @@ Verbs:
   (``verb``): the engine exposes no hook for them.
 
 Whenever the harness starts the Worker it waits for the start to settle
-(:meth:`Harness._settle`): ``identity`` answers over ``docker exec``, or the
-container has exited.
+(:meth:`Harness._settle`): ``identity`` answers over ``docker exec``; a Worker
+that exits first fails the start with its exit status and startup diagnostic.
 
 Configuration comes from the environment, because the suite invokes the
 harness with no extra arguments: ``CONFORMANCE_HARNESS_IMAGE`` (the image tag,
@@ -89,6 +92,18 @@ STATE_DIR = "/var/lib/coding-agent"
 """Where the image keeps the Worker's state; the instance's volume mounts here."""
 
 CONFIG_PATH = f"{STATE_DIR}/workflows.yaml"
+BUNDLE_PATH = f"{STATE_DIR}/skill-bundle"
+"""The instance volume's Skill Bundle, prepared for the generated configuration."""
+
+POLICY_PATH = "/etc/coding-agent/skill-policy.json"
+"""The baked skill policy the generated (skill-free) configuration is checked against."""
+
+SKILL_HOME = "/home/agent"
+"""The runtime user's home whose managed store an empty bundle needs no writes from."""
+
+TOOLCHAIN_PATH = "/opt/coding-agent/toolchain-matrix.json"
+"""The baked toolchain matrix the Worker reads."""
+
 WORKFLOW = "implement"
 WORKER_COMMAND: tuple[str, ...] = (
     "run",
@@ -99,19 +114,23 @@ WORKER_COMMAND: tuple[str, ...] = (
     "--state-dir",
     STATE_DIR,
     "--toolchain-matrix",
-    "/opt/coding-agent/toolchain-matrix.json",
+    TOOLCHAIN_PATH,
     "--policy",
-    "/etc/coding-agent/skill-policy.json",
+    POLICY_PATH,
     "--bundle-dir",
-    "/opt/coding-agent/skill-bundle",
+    BUNDLE_PATH,
     "--skill-home",
-    "/home/agent",
+    SKILL_HOME,
 )
 """``agent`` arguments of the ``worker`` service, after the ``agent`` entrypoint.
 
-Only ``--config`` differs from ``compose.yaml``: the Workflow Configuration
-lives in the instance's volume so it can name the requested repository and
-point at the instance's fake sidecars.
+``--config`` and ``--bundle-dir`` differ from ``compose.yaml``: the Workflow
+Configuration lives in the instance's volume so it can name the requested
+repository and point at the instance's fake sidecars, and the Skill Bundle is
+prepared in that same volume for the generated configuration (the harness
+workflow declares no skills, so ``prepare-skill-bundle --mode installed``
+publishes the empty bundle offline). Startup verification stays on: the
+Worker checks the volume bundle against the volume configuration.
 """
 
 AGENTCTL = "/usr/local/bin/agentctl"
@@ -301,6 +320,40 @@ def write_configuration_argv(docker: str, image: str, volume: str) -> list[str]:
     ]
 
 
+def prepare_bundle_argv(docker: str, image: str, volume: str) -> list[str]:
+    """A throwaway container that prepares the volume's Skill Bundle offline.
+
+    The generated harness configuration declares no skills, so ``--mode
+    installed`` publishes the empty bundle without touching the network. The
+    bundle lives in the instance's volume beside the configuration it was
+    prepared for, so the Worker's startup verification sees a matching pair
+    instead of the reference bundle baked for ``/etc/coding-agent/workflow.yml``.
+    """
+    return [
+        docker,
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        _volume_mount(volume),
+        "--entrypoint",
+        "agent",
+        image,
+        "prepare-skill-bundle",
+        "--mode",
+        "installed",
+        "--config",
+        CONFIG_PATH,
+        "--policy",
+        POLICY_PATH,
+        "--bundle-dir",
+        BUNDLE_PATH,
+        "--home",
+        SKILL_HOME,
+    ]
+
+
 def sidecar_github_argv(docker: str, image: str, container: str, host_dir: Path) -> list[str]:
     """``docker run -d`` for the fake-tracker sidecar of ``container``."""
     return [
@@ -422,6 +475,16 @@ def grow_archive_argv(docker: str, container: str, transcript_path: str, append_
 
 def running_argv(docker: str, container: str) -> list[str]:
     return [docker, "inspect", "--format", "{{.State.Running}}", container]
+
+
+def exit_code_argv(docker: str, container: str) -> list[str]:
+    """The exited Worker's status, for the actionable early-exit harness error."""
+    return [docker, "inspect", "--format", "{{.State.ExitCode}}", container]
+
+
+def logs_argv(docker: str, container: str) -> list[str]:
+    """The exited Worker's log, for the actionable early-exit harness error."""
+    return [docker, "logs", container]
 
 
 def identity_argv(docker: str, container: str) -> list[str]:
@@ -626,6 +689,7 @@ class Harness:
                 write_configuration_argv(self.docker, self.image, instance.volume),
                 stdin=workflow_configuration(repository),
             )
+            self._docker(prepare_bundle_argv(self.docker, self.image, instance.volume))
             self._docker(sidecar_github_argv(self.docker, self.image, name, host_dir))
             self._docker(sidecar_model_argv(self.docker, self.image, name, host_dir))
             self._docker(instance_argv(self.docker, self.image, instance, started=started))
@@ -758,12 +822,12 @@ class Harness:
         return answered
 
     def _settle(self, container: str) -> None:
-        """Wait until the started Worker serves ``identity`` or its container has exited."""
+        """Wait until the started Worker serves ``identity``; fail if it exits first."""
         deadline = self.clock() + self.settle_timeout
         while True:
             running = self._docker(running_argv(self.docker, container)).stdout.strip()
             if running != "true":
-                return
+                raise HarnessError("failed", self._early_exit_message(container))
             if self.run(identity_argv(self.docker, container), None).exit_code == 0:
                 return
             if self.clock() >= deadline:
@@ -773,6 +837,20 @@ class Harness:
                     f" within {self.settle_timeout:g}s",
                 )
             self.sleep(SETTLE_POLL_S)
+
+    def _early_exit_message(self, container: str) -> str:
+        """Describe a Worker that exited before serving ``identity`` (#842)."""
+        exit_code = self.run(exit_code_argv(self.docker, container), None).stdout.strip()
+        logs = self.run(logs_argv(self.docker, container), None)
+        diagnostic = (logs.stdout + logs.stderr).strip()
+        if not exit_code:
+            exit_code = "unknown"
+        if not diagnostic:
+            diagnostic = "no log output"
+        return (
+            f"the Worker in {container} exited before serving identity"
+            f" (exit {exit_code}): {diagnostic}"
+        )
 
     def _host_dir(self, container: str) -> Path:
         return host_dir_for(container, self.host_base)
