@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
 )
 from langchain_core.tools import BaseTool
@@ -57,6 +58,12 @@ from coding_agent.runtime.graph.agent_model_request import (
     _hard_usable_for,
     _soft_usable_for,
     request_model_response,
+)
+from coding_agent.runtime.graph.conversation_loop import (
+    Ended,
+    OrdinaryTools,
+    ToolTurn,
+    run_conversation,
 )
 from coding_agent.runtime.graph.step_advisor import (
     _run_advisor_call,
@@ -103,7 +110,7 @@ from coding_agent.runtime.graph.step_tools import (
     build_agent_step_tools,
 )
 from coding_agent.runtime.graph.subagent_member import SubagentMember
-from coding_agent.runtime.graph.tool_call_turn import execute_tool_call
+from coding_agent.runtime.graph.tool_call_turn import tool_call_id_for
 from coding_agent.runtime.redaction import (
     SecretRegistry,
     registry_from,
@@ -320,13 +327,25 @@ def run_agent_step(
 
 
 @dataclass
-class _AgentStepLoopState:
-    """Mutable conversation-loop state shared by the round handlers (§9).
+class _TurnScratch:
+    """What one tool turn collects besides its results."""
 
-    Inputs mirror :func:`_run_agent_step_inner` parameters; the rest is
-    the loop bookkeeping the round body used to hold as locals. Handlers
-    take it as their single explicit input so the round order stays a
-    call order in :func:`_agent_step_round`.
+    accepted: tuple[str, dict[str, object]] | None = None
+    report_errors: list[str] = field(default_factory=list)
+    pending_spawns: list[tuple[int, str, object, object]] = field(
+        default_factory=list
+    )
+    advisor_billable: int = 0
+
+
+@dataclass
+class _StepConversation:
+    """One Step Execution's decisions inside the shared loop (§9).
+
+    Implements :class:`~coding_agent.runtime.graph.conversation_loop.Conversation`:
+    the stop signal raises :class:`ShutdownRequested`, limits and thresholds
+    end through the tally, and only an accepted ``report_step_result`` ends
+    the run ``reported``.
     """
 
     step: WorkflowStep
@@ -335,36 +354,260 @@ class _AgentStepLoopState:
     tally: ExecutionTally
     registry: SecretRegistry
     tools: tuple[BaseTool, ...]
-    by_name: dict[str, BaseTool]
+    ordinary: OrdinaryTools
     bound_model: Any
     witness: PinWitness
     messages: list[BaseMessage]
     opening: list[BaseMessage]
-    group_ordinal: int
     backstop: int
+    group_ordinal: int = 0
+    premeasured: ConversationContext | None = None
+    scratch: _TurnScratch = field(default_factory=_TurnScratch)
+
+    def before_request(self) -> Ended[AgentStepOutcome] | None:
+        """Observe the stop signal, then the context thresholds (§3, §12)."""
+        self._raise_if_stopped()
+        self.premeasured = _main_estimate(
+            self.deps, self.step.id, self.seq, self.messages, self.tools,
+            self.tally.context_state,
+        )
+        crossing = _threshold_outcome_for(
+            self.tally, self.step, self.deps, self.premeasured
+        )
+        return None if crossing is None else Ended(crossing)
+
+    def request(self) -> BaseMessage | Ended[AgentStepOutcome]:
+        """Send one metered request; a stop beats a spent limit (§12)."""
+        result = request_model_response(
+            self.tally,
+            self.witness,
+            self.step.id,
+            self.seq,
+            self.bound_model,
+            self.messages,
+            self.tools,
+            model_access=self.deps.model_access,
+            limits=self.deps.limits,
+            attempt=self.deps.attempt,
+            recording=self.deps.recording,
+            premeasured=self.premeasured,
+        )
+        self._raise_if_stopped()
+        return Ended(result) if isinstance(result, AgentStepOutcome) else result
+
+    def on_silence(self, response: BaseMessage) -> Ended[AgentStepOutcome] | None:
+        """Ask for the missing report, within the bounded correction (§9.5)."""
+        if isinstance(response, AIMessage):
+            self.tally.history_units.append(ExchangeUnit(response, ()))
+        if self.tally.corrections >= MAX_REPORT_CORRECTIONS:
+            return Ended(
+                self.tally.error("no Step Result report after bounded correction")
+            )
+        self.tally.corrections += 1
+        self.messages.append(
+            HumanMessage(
+                content=(
+                    "No Step Result was reported. Call "
+                    f"{REPORT_TOOL_NAME} with one declared result and its "
+                    "payload; nothing else ends the step."
+                )
+            )
+        )
+        return None
+
+    def charge(self, calls: list[Any]) -> Ended[AgentStepOutcome] | None:
+        """Bill every call but the report; a crossed limit ends the step (§11)."""
+        billable = sum(1 for call in calls if str(call.get("name")) != REPORT_TOOL_NAME)
+        fact = self.deps.budgets.note_tool_calls(self.step.id, billable)
+        _flush_attempt_usage(self.deps.limits, self.deps.recording, self.deps.attempt)
+        if fact is not None:
+            self.tally.tool_calls += len(calls)
+            return self._tool_limit(fact)
+        if billable and self.deps.budgets.remaining_wall_seconds(self.step.id) <= 0:
+            self.tally.tool_calls += len(calls)
+            return Ended(
+                self.tally.deadline(
+                    "the remaining wall-clock time is exhausted before the tool ran"
+                )
+            )
+        return None
+
+    def run_next_call(self, turn: ToolTurn) -> Ended[AgentStepOutcome] | None:
+        """Route one call: spawn run, advisor, report or ordinary tool (§9)."""
+        name = str(turn.calls[turn.index].get("name"))
+        if name == SPAWN_TOOL_NAME:
+            self._collect_spawns(turn)
+            return None
+        if name == ASK_ADVISOR_TOOL:
+            return self._run_advisor(turn)
+        if name == REPORT_TOOL_NAME:
+            self._validate_report(turn)
+            return None
+        self.ordinary.run_next(turn)
+        return None
+
+    def settle_turn(self, turn: ToolTurn) -> Ended[AgentStepOutcome] | None:
+        """Run the pending spawns, extend the history, read the report (§9, §12)."""
+        scratch, self.scratch = self.scratch, _TurnScratch()
+        group_fact: LimitFact | None = None
+        if scratch.pending_spawns:
+            group_fact = self._run_spawns(turn, scratch)
+        self.tally.tool_calls += scratch.advisor_billable + _count_non_spawn(turn.calls)
+        self._close_turn(turn)
+        if group_fact is not None:
+            return self._tool_limit(group_fact)
+        self._raise_if_stopped()
+        if scratch.report_errors:
+            self.tally.corrections += len(scratch.report_errors)
+            if self.tally.corrections > MAX_REPORT_CORRECTIONS:
+                self.tally.corrections = MAX_REPORT_CORRECTIONS
+                return Ended(
+                    self.tally.error(
+                        f"malformed Step Result report: {scratch.report_errors[-1]}"
+                    )
+                )
+            return None
+        if scratch.accepted is not None:
+            return Ended(self.tally.reported(*scratch.accepted))
+        return None
+
+    def exhausted(self) -> AgentStepOutcome:
+        """End ``error`` where the iteration backstop fires (§11.1)."""
+        return self.tally.error(
+            f"the tool loop exceeded its iteration backstop of {self.backstop} iterations",
+            limit={
+                "scope": "step",
+                "reason": "iteration-backstop",
+                "backstop": self.backstop,
+            },
+        )
+
+    def _raise_if_stopped(self) -> None:
+        if self.deps.is_stopped():
+            raise ShutdownRequested(step_id=self.step.id, seq=self.seq)
+
+    def _tool_limit(self, fact: LimitFact) -> Ended[AgentStepOutcome]:
+        return Ended(
+            self.tally.limit(fact, f"the tool-call limit is crossed: {fact.scope}")
+        )
+
+    def _close_turn(self, turn: ToolTurn) -> None:
+        self.messages.extend(turn.results)
+        self.tally.history_units.append(
+            ExchangeUnit(turn.response, tuple(turn.results))
+        )
+
+    def _collect_spawns(self, turn: ToolTurn) -> None:
+        """Queue one unbroken run of ``spawn_subagent`` calls (ADR 0020)."""
+        start = turn.index
+        while (
+            turn.index < len(turn.calls)
+            and str(turn.calls[turn.index].get("name")) == SPAWN_TOOL_NAME
+        ):
+            call = turn.calls[turn.index]
+            args = _call_args(call)
+            call_id = str(
+                call.get("id") or f"subagent-{self.group_ordinal}-{turn.index - start}"
+            )
+            self.scratch.pending_spawns.append(
+                (turn.index, call_id, args.get("description"), args.get("instructions"))
+            )
+            turn.index += 1
+        self.group_ordinal += 1
+
+    def _run_spawns(self, turn: ToolTurn, scratch: _TurnScratch) -> LimitFact | None:
+        """Run the queued spawns; a stop discards their results (§12)."""
+        ordered = scratch.pending_spawns
+        group_results, group_fact, group_billable = _run_spawn_group(
+            self.deps, self.step, self.seq, ordered, self.tally.record_event
+        )
+        self._raise_if_stopped()
+        self.tally.tool_calls += len(ordered) + group_billable
+        self.tally.subagent_reports += sum(1 for _, _, ok in group_results if ok)
+        for (_, call_id, _, _), (text, _, _) in zip(ordered, group_results):
+            turn.results.append(ToolMessage(content=text, tool_call_id=call_id))
+        return group_fact
+
+    def _run_advisor(self, turn: ToolTurn) -> Ended[AgentStepOutcome] | None:
+        """Run one advisor call; its crossed limit ends the step (§9, §11.7)."""
+        call = turn.calls[turn.index]
+        call_id = tool_call_id_for(call, turn.index)
+        question = _call_args(call).get("question")
+        turn.index += 1
+        invalid = validate_advisor_args(question)
+        if invalid is not None:
+            turn.results.append(ToolMessage(content=invalid, tool_call_id=call_id))
+            return None
+        assert isinstance(question, str)
+        text, consultation, billable, fact = _run_advisor_call(
+            self.deps,
+            self.step,
+            self.seq,
+            self.opening,
+            self.deps.advisor_tally.next_call_id(),
+            question,
+            self.tally.record_event,
+        )
+        turn.results.append(ToolMessage(content=text, tool_call_id=call_id))
+        self.scratch.advisor_billable += billable
+        self.tally.advisor_consultations.append(consultation)
+        if fact is None:
+            return None
+        self._close_turn(turn)
+        self.tally.tool_calls += self.scratch.advisor_billable + _count_non_spawn(
+            turn.calls[: turn.index]
+        )
+        return self._tool_limit(fact)
+
+    def _validate_report(self, turn: ToolTurn) -> None:
+        """Validate one Step Result report into the turn (§9.5)."""
+        call = turn.calls[turn.index]
+        call_id = tool_call_id_for(call, turn.index)
+        turn.index += 1
+        text = self._report_error(_call_args(call))
+        if text is None:
+            content = "The Step Result is recorded."
+        else:
+            self.scratch.report_errors.append(text)
+            content = f"Error: {text}"
+        turn.results.append(ToolMessage(content=content, tool_call_id=call_id))
+
+    def _report_error(self, args: Mapping[Any, Any]) -> str | None:
+        """Accept the report into the scratch, or say what is wrong with it."""
+        raw_payload = args.get("payload_json", "{}")
+        try:
+            payload: object = (
+                json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+            )
+        except json.JSONDecodeError as exc:
+            return f"payload is not valid JSON: {exc.msg}"
+        name, accepted_payload, violations = validate_step_report(
+            self.step, args.get("result"), payload,
+            evidence=self.deps.evidence, tree_id=self.deps.tree_id,
+        )
+        if name is None:
+            return "; ".join(violations)
+        assert accepted_payload is not None
+        self.scratch.accepted = (name, accepted_payload)
+        return None
 
 
-@dataclass
-class _AgentStepToolTurn:
-    """One tool-call turn's scratch results, shared by dispatch handlers."""
-
-    results: list[ToolMessage] = field(default_factory=list)
-    accepted: tuple[str, dict[str, object]] | None = None
-    report_errors: list[str] = field(default_factory=list)
-    pending_spawns: list[tuple[int, str, object, object]] = field(
-        default_factory=list
-    )
-    advisor_billable_total: int = 0
-    index: int = 0
+def _call_args(call: Any) -> dict[Any, Any]:
+    args = call.get("args", {})
+    return args if isinstance(args, dict) else {}
 
 
-def _agent_step_open(
+def _count_non_spawn(calls: Sequence[Any]) -> int:
+    return sum(1 for call in calls if str(call.get("name")) != SPAWN_TOOL_NAME)
+
+
+def _open_step_conversation(
     step: WorkflowStep,
     seq: int,
     deps: AgentStepDeps,
     priors: Mapping[str, PriorStepExecution],
     inherited: InheritedConversation | None = None,
-) -> _AgentStepLoopState | AgentStepOutcome:
+) -> _StepConversation | AgentStepOutcome:
     """Open the Step Execution: tally, opening frame and loop state (§9).
 
     Returns the ready loop state, or the early :class:`AgentStepOutcome`
@@ -411,7 +654,6 @@ def _agent_step_open(
     if opening_crossing is not None:
         return opening_crossing
     messages: list[BaseMessage] = list(opening)
-    group_ordinal = 0
     witness = PinWitness(
         record_event=tally.record_event,
         attempt_id=deps.attempt.attempt_id,
@@ -423,395 +665,25 @@ def _agent_step_open(
     caller_model = execution_model
     bound_model = caller_model.bind_tools(list(tools))
     backstop = tool_loop_backstop(deps.budgets.remaining_tool_calls(step.id))
-    return _AgentStepLoopState(
+    return _StepConversation(
         step=step,
         seq=seq,
         deps=deps,
         tally=tally,
         registry=registry,
         tools=tools,
-        by_name=by_name,
+        ordinary=OrdinaryTools(
+            by_name=by_name,
+            registry=registry,
+            limit=DEFAULT_RESULT_CAP_LIMIT,
+            store=deps.artifact_store,
+            exempt=frozenset({ACTIVATION_TOOL_NAME}),
+        ),
         bound_model=bound_model,
         witness=witness,
         messages=messages,
         opening=opening,
-        group_ordinal=group_ordinal,
         backstop=backstop,
-    )
-
-
-def _agent_step_request_model(
-    state: _AgentStepLoopState,
-) -> BaseMessage | AgentStepOutcome:
-    """Run one round's stop check, threshold guard and model request (§9).
-
-    Returns the model response, or the :class:`AgentStepOutcome`
-    where the round already ends.
-    """
-    if state.deps.is_stopped():
-        raise ShutdownRequested(step_id=state.step.id, seq=state.seq)
-    next_context = _main_estimate(
-        state.deps, state.step.id, state.seq, state.messages, state.tools, state.tally.context_state
-    )
-    crossing = _threshold_outcome_for(state.tally, state.step, state.deps, next_context)
-    if crossing is not None:
-        return crossing
-    request_result = request_model_response(
-        state.tally,
-        state.witness,
-        state.step.id,
-        state.seq,
-        state.bound_model,
-        state.messages,
-        state.tools,
-        model_access=state.deps.model_access,
-        limits=state.deps.limits,
-        attempt=state.deps.attempt,
-        recording=state.deps.recording,
-        premeasured=next_context,
-    )
-    if isinstance(request_result, AgentStepOutcome):
-        # A spent limit and a stop observed together end shutdown: the
-        # stop takes precedence over the ceiling (§12).
-        if state.deps.is_stopped():
-            raise ShutdownRequested(step_id=state.step.id, seq=state.seq)
-        return request_result
-    response = request_result
-    if state.deps.is_stopped():
-        raise ShutdownRequested(step_id=state.step.id, seq=state.seq)
-    return response
-
-
-def _agent_step_charge_calls(
-    state: _AgentStepLoopState, calls: list[Any],
-) -> AgentStepOutcome | None:
-    """Bill one round's requested calls; the crossed limit ends the step (§11).
-
-    Returns the limit outcome, or ``None`` where the round proceeds.
-    """
-    billable = [
-        call
-        for call in calls
-        if str(call.get("name")) != REPORT_TOOL_NAME
-    ]
-    tool_fact = state.deps.budgets.note_tool_calls(state.step.id, len(billable))
-    _flush_attempt_usage(state.deps.limits, state.deps.recording, state.deps.attempt)
-    if tool_fact is not None:
-        state.tally.tool_calls += len(calls)
-        return state.tally.limit(
-            tool_fact,
-            f"the tool-call limit is crossed: {tool_fact.scope}",
-        )
-    executable = [
-        call
-        for call in calls
-        if str(call.get("name")) != REPORT_TOOL_NAME
-    ]
-    if executable and state.deps.budgets.remaining_wall_seconds(state.step.id) <= 0:
-        state.tally.tool_calls += len(calls)
-        return state.tally.deadline(
-            "the remaining wall-clock time is exhausted before the tool ran"
-        )
-    return None
-
-
-def _agent_step_handle_no_calls(
-    state: _AgentStepLoopState, response: BaseMessage,
-) -> AgentStepOutcome | None:
-    """Record one report-less response and its bounded correction (§9.5).
-
-    Returns the error outcome, or ``None`` to continue the loop.
-    """
-    if isinstance(response, AIMessage):
-        state.tally.history_units.append(ExchangeUnit(response, ()))
-    state.tally.corrections += 1
-    if state.tally.corrections > MAX_REPORT_CORRECTIONS:
-        state.tally.corrections -= 1
-        return state.tally.error(
-            "no Step Result report after bounded correction"
-        )
-    from langchain_core.messages import HumanMessage as _HumanMessage
-    note = _HumanMessage(
-        content=(
-            "No Step Result was reported. Call "
-            f"{REPORT_TOOL_NAME} with one declared result and its "
-            "payload; nothing else ends the step."
-        )
-    )
-    state.messages.append(note)
-    return None
-
-
-def _agent_step_handle_advisor(
-    turn: _AgentStepToolTurn,
-    state: _AgentStepLoopState,
-    response: BaseMessage,
-    calls: list[Any],
-    call: Any,
-    call_id: str,
-    args: dict[Any, Any],
-) -> AgentStepOutcome | None:
-    """Run one advisor call in call order; a member limit ends the step (§9).
-
-    Returns the limit outcome, or ``None`` to continue the turn.
-    """
-    question = args.get("question")
-    invalid = validate_advisor_args(question)
-    if invalid is not None:
-        turn.results.append(ToolMessage(content=invalid, tool_call_id=call_id))
-    else:
-        assert isinstance(question, str)
-        advisor_call_id = state.deps.advisor_tally.next_call_id()
-        (
-            advisor_text,
-            advisor_consultation,
-            advisor_member_billable,
-            advisor_member_fact,
-        ) = _run_advisor_call(
-            state.deps,
-            state.step,
-            state.seq,
-            state.opening,
-            advisor_call_id,
-            question,
-            state.tally.record_event,
-        )
-        turn.results.append(
-            ToolMessage(content=advisor_text, tool_call_id=call_id)
-        )
-        turn.advisor_billable_total += advisor_member_billable
-        state.tally.advisor_consultations.append(advisor_consultation)
-        if advisor_member_fact is not None:
-            # The member's tool-call batch crossed a limit: like
-            # the spawn group's crossing fact, the calling Step
-            # Execution ends ``limit-exceeded`` with it (§11.7).
-            # The post-loop count is skipped on this early return,
-            # so the caller's own calls up to this one count here.
-            state.messages.extend(turn.results)
-            if isinstance(response, AIMessage):
-                state.tally.history_units.append(
-                    ExchangeUnit(response, tuple(turn.results))
-                )
-            state.tally.tool_calls += len(
-                [
-                    call
-                    for call in calls[: turn.index + 1]
-                    if str(call.get("name")) != SPAWN_TOOL_NAME
-                ]
-            )
-            state.tally.tool_calls += turn.advisor_billable_total
-            return state.tally.limit(
-                advisor_member_fact,
-                "the tool-call limit is crossed: "
-                f"{advisor_member_fact.scope}",
-            )
-    turn.index += 1
-    return None
-
-
-def _agent_step_handle_report(
-    turn: _AgentStepToolTurn,
-    state: _AgentStepLoopState,
-    call_id: str,
-    args: dict[Any, Any],
-) -> None:
-    """Validate one Step Result report into the turn (§9.5)."""
-    raw_result = args.get("result")
-    raw_payload = args.get("payload_json", "{}")
-    try:
-        parsed_payload: object = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
-    except json.JSONDecodeError as exc:
-        turn.report_errors.append(f"payload is not valid JSON: {exc.msg}")
-        turn.results.append(ToolMessage(content=f"Error: {turn.report_errors[-1]}", tool_call_id=call_id))
-        turn.index += 1
-        return
-    accepted_name, accepted_payload, report_violations = validate_step_report(
-        state.step, raw_result, parsed_payload,
-        evidence=state.deps.evidence, tree_id=state.deps.tree_id,
-    )
-    if accepted_name is None:
-        text = "; ".join(report_violations)
-        turn.report_errors.append(text)
-        turn.results.append(ToolMessage(content=f"Error: {text}", tool_call_id=call_id))
-    else:
-        assert accepted_payload is not None
-        turn.accepted = (accepted_name, accepted_payload)
-        turn.results.append(ToolMessage(content="The Step Result is recorded.", tool_call_id=call_id))
-    turn.index += 1
-    return
-
-
-def _agent_step_dispatch_one(
-    turn: _AgentStepToolTurn,
-    state: _AgentStepLoopState,
-    response: BaseMessage,
-    calls: list[Any],
-) -> AgentStepOutcome | None:
-    """Dispatch one tool call in call order; results stay in turn order (§9).
-
-    Returns the advisor limit outcome, or ``None`` to continue the turn.
-    """
-    call = calls[turn.index]
-    name = str(call.get("name"))
-    call_id = str(call.get("id") or f"call-{turn.index}")
-    args = call.get("args", {})
-    if not isinstance(args, dict):
-        args = {}
-    if name == SPAWN_TOOL_NAME:
-        end = turn.index
-        while end < len(calls) and str(calls[end].get("name")) == SPAWN_TOOL_NAME:
-            end += 1
-        for position in range(turn.index, end):
-            subcall = calls[position]
-            sub_id = str(subcall.get("id") or f"subagent-{state.group_ordinal}-{position - turn.index}")
-            sub_args = subcall.get("args", {})
-            if not isinstance(sub_args, dict):
-                sub_args = {}
-            turn.pending_spawns.append(
-                (position, sub_id, sub_args.get("description"), sub_args.get("instructions"))
-            )
-        state.group_ordinal += 1
-        turn.index = end
-        return None
-    if name == ASK_ADVISOR_TOOL:
-        return _agent_step_handle_advisor(
-            turn, state, response, calls, call, call_id, args
-        )
-    if name == REPORT_TOOL_NAME:
-        _agent_step_handle_report(turn, state, call_id, args)
-        return None
-    turn.results.append(
-        execute_tool_call(
-            call,
-            index=turn.index,
-            tools_by_name=state.by_name,
-            registry=state.registry,
-            limit=DEFAULT_RESULT_CAP_LIMIT,
-            store=state.deps.artifact_store,
-            exempt_tool_names=frozenset({ACTIVATION_TOOL_NAME}),
-        )
-    )
-    turn.index += 1
-    return None
-
-
-def _agent_step_run_tool_calls(
-    state: _AgentStepLoopState,
-    response: BaseMessage,
-    calls: list[Any],
-) -> AgentStepOutcome | _AgentStepToolTurn:
-    """Run one round's tool calls in order into a turn (§9).
-
-    Returns the advisor limit outcome, or the finished turn.
-    """
-    turn = _AgentStepToolTurn()
-    while turn.index < len(calls):
-        outcome = _agent_step_dispatch_one(turn, state, response, calls)
-        if outcome is not None:
-            return outcome
-    return turn
-
-
-def _agent_step_finish_turn(
-    state: _AgentStepLoopState,
-    response: BaseMessage,
-    calls: list[Any],
-    turn: _AgentStepToolTurn,
-) -> AgentStepOutcome | None:
-    """Settle one tool turn: spawns, history, stop and the report (§9, §12).
-
-    Returns the round's outcome, or ``None`` to continue the loop.
-    """
-    if turn.pending_spawns:
-        ordered = sorted(turn.pending_spawns, key=lambda item: item[0])
-        group_results, group_fact, group_billable = _run_spawn_group(
-            state.deps, state.step, state.seq, ordered, state.tally.record_event
-        )
-        # The group's spent Sub-agent work is already metered; once the
-        # signal is observed its results are discarded — no ToolMessage
-        # joins the conversation and no ceiling the group crossed is
-        # returned (§12). A stop observed inside the group raises out of
-        # ``_run_spawn_group`` itself.
-        if state.deps.is_stopped():
-            raise ShutdownRequested(step_id=state.step.id, seq=state.seq)
-        state.tally.tool_calls += len(ordered)
-        state.tally.tool_calls += group_billable
-        state.tally.tool_calls += turn.advisor_billable_total
-        state.tally.tool_calls += len(
-            [call for call in calls if str(call.get("name")) != SPAWN_TOOL_NAME]
-        )
-        state.tally.subagent_reports += sum(1 for ok in group_results if ok[2])
-        for (_, sub_id, _, _), (text, _report, _ok) in zip(ordered, group_results):
-            turn.results.append(ToolMessage(content=text, tool_call_id=sub_id))
-        if group_fact is not None:
-            if isinstance(response, AIMessage):
-                state.tally.history_units.append(
-                    ExchangeUnit(response, tuple(turn.results))
-                )
-            state.messages.extend(turn.results)
-            return state.tally.limit(
-                group_fact,
-                f"the tool-call limit is crossed: {group_fact.scope}",
-            )
-    else:
-        state.tally.tool_calls += turn.advisor_billable_total
-        state.tally.tool_calls += len(
-            [call for call in calls if str(call.get("name")) != SPAWN_TOOL_NAME]
-        )
-    state.messages.extend(turn.results)
-    if isinstance(response, AIMessage):
-        state.tally.history_units.append(ExchangeUnit(response, tuple(turn.results)))
-    if state.deps.is_stopped():
-        raise ShutdownRequested(step_id=state.step.id, seq=state.seq)
-    if turn.accepted is not None and not turn.report_errors:
-        result_name, payload = turn.accepted
-        return state.tally.reported(result_name, payload)
-    if turn.report_errors:
-        state.tally.corrections += len(turn.report_errors)
-        if state.tally.corrections > MAX_REPORT_CORRECTIONS:
-            state.tally.corrections = MAX_REPORT_CORRECTIONS
-            return state.tally.error(
-                f"malformed Step Result report: {turn.report_errors[-1]}"
-            )
-        return None
-    return None
-
-
-def _agent_step_round(
-    state: _AgentStepLoopState,
-) -> AgentStepOutcome | None:
-    """Run one conversation round to its outcome, if it ends (§9).
-
-    Returns the round's outcome, or ``None`` to continue the loop.
-    """
-    response_or_outcome = _agent_step_request_model(state)
-    if isinstance(response_or_outcome, AgentStepOutcome):
-        return response_or_outcome
-    response = response_or_outcome
-    calls = list(response.tool_calls) if isinstance(response, AIMessage) else []
-    if calls:
-        limit_outcome = _agent_step_charge_calls(state, calls)
-        if limit_outcome is not None:
-            return limit_outcome
-    if not calls:
-        return _agent_step_handle_no_calls(state, response)
-    turn_or_outcome = _agent_step_run_tool_calls(state, response, calls)
-    if isinstance(turn_or_outcome, AgentStepOutcome):
-        return turn_or_outcome
-    return _agent_step_finish_turn(state, response, calls, turn_or_outcome)
-
-
-def _agent_step_backstop_error(
-    state: _AgentStepLoopState,
-) -> AgentStepOutcome:
-    """End the Step Execution where the iteration backstop fires (§11.1)."""
-    return state.tally.error(
-        f"the tool loop exceeded its iteration backstop of {state.backstop} iterations",
-        limit={
-            "scope": "step",
-            "reason": "iteration-backstop",
-            "backstop": state.backstop,
-        },
     )
 
 
@@ -823,15 +695,10 @@ def _run_agent_step_inner(
     inherited: InheritedConversation | None = None,
 ) -> AgentStepOutcome:
     """Run one Step Execution's conversation to its report (§9, §8)."""
-    opened = _agent_step_open(step, seq, deps, priors, inherited)
+    opened = _open_step_conversation(step, seq, deps, priors, inherited)
     if isinstance(opened, AgentStepOutcome):
         return opened
-    state = opened
-    for _ in range(state.backstop):
-        outcome = _agent_step_round(state)
-        if outcome is not None:
-            return outcome
-    return _agent_step_backstop_error(state)
+    return run_conversation(opened, opened.backstop)
 
 
 def _primary_tool_fact(facts: list[LimitFact]) -> LimitFact | None:
