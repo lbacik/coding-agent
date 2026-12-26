@@ -1,6 +1,6 @@
 # Coding Agent
 
-A containerised agent that works selected issues or pull requests from one configured GitHub repository through operator-defined Workflows. This glossary fixes the vocabulary of that work; it holds no implementation detail.
+A containerised agent that works selected issues or pull requests for one configured Target Repository through operator-defined Workflows. This glossary fixes the vocabulary of that work; it holds no implementation detail.
 
 ## Operator contract terms
 
@@ -15,7 +15,7 @@ The single sequential process that selects and works one issue or pull request a
 _Avoid_: runner, bot, job, daemon, native worker
 
 **Startup Refusal**:
-The Worker declining to start: it exits nonzero, naming the startup phase it stopped at, with no Attempt opened and no GitHub write. It is a fact about the deployment, never about any Target Issue. Once the Worker holds its state volume a durable Halt records it; an invalid Workflow Configuration is refused before that and leaves nothing recorded.
+The Worker declining to start: it exits nonzero, naming the startup phase it stopped at, with no Attempt opened and no external write. It is a fact about the deployment, never about any Target Issue. Once the Worker holds its state volume a durable Halt records it; an invalid Workflow Configuration is refused before that and leaves nothing recorded.
 _Avoid_: startup failure, boot error, Halt
 
 **Target Repository**:
@@ -23,11 +23,11 @@ The Code Host repository, named by the Workflow Configuration, that the Worker p
 _Avoid_: source repo, project repo, upstream
 
 **Issue Tracker**:
-The system that holds Workflow Inputs, selection labels and comments. The Worker reaches it only through its tracker port: reading inputs, checking Selection Label authorisation and writing tracker-side effects all cross that port, never a second channel. Today the only tracker is GitHub; a Jira tracker pins exactly one project per Workflow Configuration.
+The system that holds Workflow Inputs, selection labels and comments. The Worker reaches it only through its tracker port: reading inputs, checking Selection Label authorisation and writing tracker-side effects all cross that port, never a second channel. It is GitHub or Jira Cloud: a GitHub tracker is always the Code Host itself, while a Jira tracker is paired with a GitLab Code Host and pins exactly one project per Workflow Configuration.
 _Avoid_: forge, ticket system, helpdesk
 
 **Code Host**:
-The system that holds the repository, branches, diffs and pull-request refs. The Worker reaches it only through its code-host port: pushes, branch creation, merges and the commit identity all cross that port, never a second channel. Today the only code host is GitHub.
+The system that holds the repository, branches, diffs and pull-request refs. The Worker reaches it only through its code-host port: pushes, branch creation, merges and the commit identity all cross that port, never a second channel. It is GitHub or GitLab Self-Managed; a GitLab Code Host always has a Jira Issue Tracker beside it.
 _Avoid_: forge, git server, remote
 
 **Target Project**:
@@ -43,7 +43,7 @@ A comment on a Target Issue whose author is, by numeric account id, the issue's 
 _Avoid_: allowed comment, approved comment, Qualifying Answer
 
 **Selection Label**:
-The GitHub label a Workflow names for a human to authorise a fresh Attempt on an issue or pull request. It authorises the Attempt while present, and the Worker removes it when the Attempt ends.
+The label a Workflow names for a human to authorise a fresh Attempt on an issue or pull request. It authorises the Attempt while present, and the Worker removes it when the Attempt ends.
 _Avoid_: trigger label, agent label, ready label
 
 **Eligible Input**:
@@ -207,7 +207,7 @@ The recorded result of each check of the last assertion run — `price`, `tool-c
 _Avoid_: capability output, probe log, preflight report
 
 **Agent Identity**:
-The single GitHub account the Worker acts as for every read, write and commit, recognised by its numeric account id rather than by its login. No other identity ever writes on the Worker's behalf. It does not, on its own, tell the Worker's own writing apart from a human's: the account may be shared with a human, and what carries that distinction is the Attempt Marker.
+The account the Worker acts as for every read, write and commit, recognised by its account id rather than by its login. Where the Issue Tracker is the Code Host itself it is one account; where they are separate systems it is one account in each. No other identity ever writes on the Worker's behalf. It does not, on its own, tell the Worker's own writing apart from a human's: the account may be shared with a human, and what carries that distinction is the Attempt Marker.
 _Avoid_: bot, service account, machine user, token, credentials
 
 **Base Revision**:
@@ -249,7 +249,7 @@ The heartbeat-backed record that an Attempt is live, distinguishing a running Wo
 _Avoid_: lock, mutex, token
 
 **Run Ledger**:
-The Worker's durable local record of Attempts, Fingerprints, Clarification Rounds and budgets, together with each Attempt's pinned Effective Configuration, its Step Executions and the Routes taken between them, its Effect Intents and Effect Receipts, and its Terminal Outcome as decided before any of it was published. It is authoritative for lifecycle history; GitHub labels are not. It is the only state a restarted Worker recovers from: the execution framework's own saved state is not part of it, so a restart settles and finishes what the ledger records rather than resuming the Workflow.
+The Worker's durable local record of Attempts, Fingerprints, Clarification Rounds and budgets, together with each Attempt's pinned Effective Configuration, its Step Executions and the Routes taken between them, its Effect Intents and Effect Receipts, and its Terminal Outcome as decided before any of it was published. It is authoritative for lifecycle history; labels are not. It is the only state a restarted Worker recovers from: the execution framework's own saved state is not part of it, so a restart settles and finishes what the ledger records rather than resuming the Workflow.
 _Avoid_: database, state store, journal, log
 
 **Effect Intent**:
@@ -313,7 +313,7 @@ The durable record of the published revision, its Base Revision and the note a C
 _Avoid_: Transcript, Attempt Archive, Operator Handoff
 
 **Pickup Label**:
-The GitHub label an opted-in issue Workflow applies when a Round Handoff is eligible for automatic pickup. It defaults to `round-finished`. The label and a matching valid Round Handoff together authorise a Continuation.
+The label an opted-in issue Workflow applies when a Round Handoff is eligible for automatic pickup. It defaults to `round-finished`. The label and a matching valid Round Handoff together authorise a Continuation.
 
 **Continuation**:
 A new Attempt that starts from the exact revision named by the preceding Round Handoff on the same Target Issue, retaining its Base Revision. The MVP used Continuation for a human-authorised Attempt that rebased the previous Attempt's work onto a new Base Revision.
@@ -327,7 +327,7 @@ The passing of a Target Issue from one Workflow to another Workflow declared in 
 _Avoid_: handoff, Workflow Handoff, chain, chaining
 
 **Relay Label**:
-The GitHub label a receiving Workflow names for Relays into it, distinct from its Selection Label. The Worker applies it only together with a matching Relay record, and the two together authorise an Attempt in the receiving Workflow.
+The label a receiving Workflow names for Relays into it, distinct from its Selection Label. The Worker applies it only together with a matching Relay record, and the two together authorise an Attempt in the receiving Workflow.
 _Avoid_: handoff label, chain label
 
 **CI Resume**:
@@ -339,7 +339,7 @@ The record in an Attempt's terminal comment that makes a CI Resume possible: the
 _Avoid_: pickup offer, Round Handoff
 
 **Resume Label**:
-The GitHub label an opted-in pull-request Workflow names for its Resume Offers, distinct from every other label in the Workflow Configuration. The Worker applies it only together with a Resume Offer, and the two together authorise a CI Resume.
+The label an opted-in pull-request Workflow names for its Resume Offers, distinct from every other label in the Workflow Configuration. The Worker applies it only together with a Resume Offer, and the two together authorise a CI Resume.
 _Avoid_: pickup label, round-finished
 
 **Automatic CI Resume Limit**:
@@ -350,7 +350,7 @@ The stamp the Worker puts on every artifact it writes, carried in whatever idiom
 _Avoid_: tag, stamp, signature, identity marker, attempt id
 
 **Gate**:
-A defined point between graph nodes, and before every external write, at which the Worker re-reads GitHub state, re-evaluates its limits, and may stop cooperatively.
+A defined point between graph nodes, and before every external write, at which the Worker re-reads Issue Tracker and Code Host state, re-evaluates its limits, and may stop cooperatively.
 _Avoid_: checkpoint, barrier, savepoint, poll
 
 Named **Gate** rather than *checkpoint* because the execution framework owns that word for its own persisted state snapshots; one word for two concepts in one codebase is a defect.
