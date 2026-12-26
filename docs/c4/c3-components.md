@@ -146,7 +146,7 @@ Paths are relative to `src/coding_agent/`.
 | Ledger store | `ledger/` |
 | Attempt run | `worker/attempt_run.py` |
 | Workflow graph | `runtime/graph/workflow_graph.py`, `runtime/graph/step_executor.py` |
-| Agent step loop | loop `runtime/graph/agent_step.py`, `runtime/graph/agent_model_request.py`, `runtime/graph/tool_call_turn.py`; step parts `runtime/graph/step_deps.py`, `runtime/graph/step_opening.py`, `runtime/graph/step_tools.py`, `runtime/graph/step_report.py`, `runtime/graph/step_tally.py`; Sub-agents and Advisor `runtime/graph/subagent.py`, `runtime/graph/subagent_member.py`, `runtime/graph/advisor.py`, `runtime/graph/step_advisor.py` |
+| Agent step loop | loop `runtime/graph/agent_step.py`, `runtime/graph/conversation_loop.py`, `runtime/graph/agent_model_request.py`, `runtime/graph/tool_call_turn.py`; step parts `runtime/graph/step_deps.py`, `runtime/graph/step_opening.py`, `runtime/graph/step_tools.py`, `runtime/graph/step_report.py`, `runtime/graph/step_tally.py`; Sub-agents and Advisor `runtime/graph/subagent.py`, `runtime/graph/subagent_member.py`, `runtime/graph/advisor.py`, `runtime/graph/step_advisor.py` |
 | Toolset | `runtime/toolset.py`, `runtime/run_check.py`, `runtime/footprint.py`, `runtime/ref_guard.py` |
 | Runtime Operations | `runtime/step_operations.py`, `runtime/step_publication.py`, `runtime/ci_status.py`, `runtime/base_conflict.py` |
 | Command runner | `validate/` |
