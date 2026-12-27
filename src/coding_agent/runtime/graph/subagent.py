@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langchain_core.exceptions import ContextOverflowError as _ContextOverflowError
 from langchain_core.exceptions import ModelError as _ModelError
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 
 from coding_agent.provider.pinned_model import (
@@ -59,8 +59,13 @@ from coding_agent.runtime.git import (
     worktree_diff_since_base,
 )
 from coding_agent.runtime.graph.agent_model_request import ModelRequestEnding
+from coding_agent.runtime.graph.conversation_loop import (
+    Ended,
+    OrdinaryTools,
+    ToolTurn,
+    run_conversation,
+)
 from coding_agent.runtime.graph.tool_call_turn import (
-    execute_tool_call,
     invoke_tool_redacted,
     tool_call_id_for,
 )
@@ -807,6 +812,206 @@ class SubagentBase:
     base_tip: str | None = None
 
 
+@dataclass
+class _SubagentConversation:
+    """One Sub-agent's or Advisor's decisions inside the shared loop (§8).
+
+    Every ending is a :class:`SubagentResult`: the stop signal ends
+    ``stopped`` instead of raising and is observed after every single tool
+    result, and silence ends the run without a correction.
+    """
+
+    task: SubagentTask
+    resources: SubagentResources
+    limits: SubagentLimits
+    callbacks: SubagentCallbacks
+    record: SubagentRecord
+    tools: list[BaseTool]
+    ordinary: OrdinaryTools
+    bound_model: object
+    messages: list[BaseMessage]
+    state: ConversationContextState
+    started: float = field(default_factory=time.monotonic)
+    billable_total: int = 0
+    response_index: int = 0
+
+    def before_request(self) -> Ended[SubagentResult] | None:
+        """Observe the stop signal, then the usable-context guard."""
+        if self._stopped():
+            return self._no_report("stopped")
+        if self._over_context():
+            return self._context_window()
+        return None
+
+    def request(self) -> BaseMessage | Ended[SubagentResult]:
+        """Send one request, anchoring the context on its response."""
+        from coding_agent.runtime.context_overflow import is_context_window_cut_short
+
+        sent_count = len(self.messages)
+        # Noted before the send, so the peak also covers a request that fails.
+        compared = self.state.measure(list(self.messages), self.tools)
+        self.state.note_compared(compared)
+        send = self.callbacks.request_model or _direct_request
+        try:
+            response = send(self.bound_model, self.messages, self.tools)
+        except (_ContextOverflowError, _ModelError) as exc:
+            return self._request_failed(exc)
+        if isinstance(response, ModelRequestEnding):
+            return self._no_report("stopped" if self._stopped() else "ceiling")
+        assert isinstance(response, BaseMessage)
+        if is_context_window_cut_short(response):
+            # Only the direct (unmetered) path returns a cut-short response;
+            # the shared lifecycle raises a Context Overflow instead.
+            return self._context_window(
+                cause="context-overflow", signal="cut-short", end_context=compared
+            )
+        self.response_index += 1
+        self.state.note_response(
+            response,
+            sent_count,
+            f"subagent:{self.task.call_id}#response-{self.response_index}",
+        )
+        if self.callbacks.on_response is not None:
+            self.callbacks.on_response(response)
+        return self._no_report("stopped") if self._stopped() else response
+
+    def on_silence(self, response: BaseMessage) -> Ended[SubagentResult] | None:
+        """A response without tool calls ends the run ``silent``."""
+        return self._no_report("silent")
+
+    def charge(self, calls: list[Any]) -> Ended[SubagentResult] | None:
+        """Bill every call but the report exit before any of them runs."""
+        billable = sum(
+            1 for call in calls if str(call.get("name")) != self.task.report_tool_name
+        )
+        self.billable_total += billable
+        if not billable or self.callbacks.charge_tool_calls is None:
+            return None
+        fact = self.callbacks.charge_tool_calls(billable)
+        return None if fact is None else self._no_report("ceiling", limit_fact=fact)
+
+    def run_next_call(self, turn: ToolTurn) -> Ended[SubagentResult] | None:
+        """Run one call; the report exit is neither argument-checked nor capped."""
+        call = turn.calls[turn.index]
+        report_tool = self.ordinary.by_name.get(self.task.report_tool_name)
+        if report_tool is not None and str(call.get("name")) == report_tool.name:
+            raw_args = call.get("args", {})
+            content = invoke_tool_redacted(
+                report_tool,
+                raw_args if isinstance(raw_args, Mapping) else {},
+                self.ordinary.registry,
+            )
+            turn.results.append(
+                ToolMessage(
+                    content=content, tool_call_id=tool_call_id_for(call, turn.index)
+                )
+            )
+            turn.index += 1
+        else:
+            self.ordinary.run_next(turn)
+        if self._stopped():
+            self.messages.extend(turn.results)
+            return self._no_report("stopped")
+        return None
+
+    def settle_turn(self, turn: ToolTurn) -> Ended[SubagentResult] | None:
+        """End ``reported`` on an accepted report; a stop discards it (§12)."""
+        self.messages.extend(turn.results)
+        if self.record.report is None:
+            return None
+        if self._stopped():
+            return self._no_report("stopped")
+        return Ended(self._result("reported", "reported", report=self.record.report))
+
+    def exhausted(self) -> SubagentResult:
+        """End ``round-limit``, or ``stopped`` where the stop came first."""
+        return self._no_report("stopped" if self._stopped() else "round-limit").value
+
+    def _stopped(self) -> bool:
+        return self.callbacks.is_stopped is not None and self.callbacks.is_stopped()
+
+    def _over_context(self) -> bool:
+        from coding_agent.runtime.context_budget import threshold_outcome
+
+        window = self.limits.context_window
+        if window is None:
+            return False
+        return (
+            threshold_outcome(
+                self.state.measure(list(self.messages), self.tools).value,
+                hard_usable=None,
+                soft_usable=None,
+                pin_usable=window.usable_threshold,
+            )
+            is not None
+        )
+
+    def _result(
+        self,
+        status: Literal["reported", "no-report"],
+        reason: SubagentReason,
+        *,
+        report: str | None = None,
+        limit_fact: LimitFact | None = None,
+    ) -> SubagentResult:
+        return SubagentResult(
+            call_id=self.task.call_id,
+            description=self.task.description,
+            status=status,
+            reason=reason,
+            report=report,
+            messages=list(self.messages),
+            usage=messages_usage(
+                self.messages, self.resources.price, is_gateway=self.resources.is_gateway
+            ),
+            billable_tool_calls=self.billable_total,
+            limit_fact=limit_fact,
+            peak_context=self.state.peak,
+            duration_seconds=time.monotonic() - self.started,
+            max_rounds=self.limits.max_rounds,
+        )
+
+    def _no_report(
+        self, reason: SubagentReason, *, limit_fact: LimitFact | None = None
+    ) -> Ended[SubagentResult]:
+        return Ended(self._result("no-report", reason, limit_fact=limit_fact))
+
+    def _context_window(
+        self,
+        *,
+        cause: SubagentContextCause = "guard",
+        signal: SubagentOverflowSignal | None = None,
+        end_context: ConversationContext | None = None,
+    ) -> Ended[SubagentResult]:
+        ended = self._no_report("context-window")
+        ended.value.end_context = end_context or self.state.measure(
+            list(self.messages), self.tools
+        )
+        ended.value.context_cause = cause
+        ended.value.overflow_signal = signal
+        return ended
+
+    def _request_failed(self, exc: BaseException) -> Ended[SubagentResult]:
+        """An overflow ends ``context-window``, any other failure as itself (§9.8)."""
+        from coding_agent.runtime.context_overflow import overflow_signal_of
+        from coding_agent.runtime.graph.agent_model_request import (
+            provider_failure_label,
+        )
+
+        if isinstance(exc, _ContextOverflowError):
+            carried = getattr(exc, "_overflow_context", None)
+            return self._context_window(
+                cause="context-overflow",
+                signal=overflow_signal_of(exc),
+                end_context=carried if isinstance(carried, ConversationContext) else None,
+            )
+        ended = self._no_report("provider-failure")
+        ended.value.provider_error = self.ordinary.registry.redact(
+            provider_failure_label(exc)
+        )
+        return ended
+
+
 def run_subagent(
     model: InvokableToolModel,
     *,
@@ -894,326 +1099,49 @@ def run_subagent(
     Sub-agent shape exactly.
     """
     active_limits = limits if limits is not None else SubagentLimits()
-    active_callbacks = callbacks if callbacks is not None else SubagentCallbacks()
     active_base = base if base is not None else SubagentBase()
-    description = task.description
-    instructions = task.instructions
-    call_id = task.call_id
-    opening_text = task.opening_text
-    report_tool_name = task.report_tool_name
-    tool_set = task.tool_set
-    shared_record = task.shared_record
-    context_state = task.context_state
-    workspace = resources.workspace
-    artifact_store = resources.artifact_store
-    redactions = resources.redactions
-    price = resources.price
-    is_gateway = resources.is_gateway
-    result_cap_limit = active_limits.result_cap_limit
-    context_window = active_limits.context_window
-    max_rounds = active_limits.max_rounds
-    on_response = active_callbacks.on_response
-    is_stopped = active_callbacks.is_stopped
-    charge_tool_calls = active_callbacks.charge_tool_calls
-    request_model = active_callbacks.request_model
-    base_revision = active_base.base_revision
-    base_tip = active_base.base_tip
-    state = context_state if context_state is not None else ConversationContextState()
-    """This conversation's anchoring state: a Sub-agent anchors on its own responses only."""
-
-    def _stop() -> bool:
-        if is_stopped is None:
-            return False
-        return is_stopped()
-
-    def _over_context(current: list[BaseMessage], tool_list: list[BaseTool]) -> bool:
-        from coding_agent.runtime.context_budget import threshold_outcome
-
-        if context_window is None:
-            return False
-        return (
-            threshold_outcome(
-                state.measure(list(current), list(tool_list)).value,
-                hard_usable=None,
-                soft_usable=None,
-                pin_usable=context_window.usable_threshold,
-            )
-            is not None
-        )
-
-    billable_total = 0
-    tool_crossing: LimitFact | None = None
-    started = time.monotonic()
-    """This run's start: every returned result carries the elapsed duration."""
-
-    def _no_report_result(
-        current: list[BaseMessage],
-        reason: SubagentReason,
-        *,
-        limit_fact: LimitFact | None = None,
-    ) -> SubagentResult:
-        return SubagentResult(
-            call_id=call_id,
-            description=description,
-            status="no-report",
-            reason=reason,
-            report=None,
-            messages=list(current),
-            usage=messages_usage(current, price, is_gateway=is_gateway),
-            billable_tool_calls=billable_total,
-            limit_fact=limit_fact,
-            peak_context=state.peak,
-            duration_seconds=time.monotonic() - started,
-            max_rounds=max_rounds,
-        )
-
-    def _stopped_result(current: list[BaseMessage]) -> SubagentResult:
-        return _no_report_result(current, "stopped")
-
-    def _ceiling_result(
-        current: list[BaseMessage],
-        *,
-        limit_fact: LimitFact | None = None,
-    ) -> SubagentResult:
-        return _no_report_result(current, "ceiling", limit_fact=limit_fact)
-
-    def _context_result(
-        current: list[BaseMessage],
-        tool_list: list[BaseTool],
-        *,
-        cause: SubagentContextCause = "guard",
-        signal: SubagentOverflowSignal | None = None,
-        end_context: ConversationContext | None = None,
-    ) -> SubagentResult:
-        result = _no_report_result(current, "context-window")
-        result.end_context = (
-            end_context
-            if end_context is not None
-            else state.measure(list(current), list(tool_list))
-        )
-        result.context_cause = cause
-        result.overflow_signal = signal
-        return result
-
-    def _provider_failure_result(
-        current: list[BaseMessage],
-        exc: BaseException,
-        tool_list: list[BaseTool],
-    ) -> SubagentResult:
-        """End ``no-report`` on a model request that failed (§9.8).
-
-        A context overflow ends ``context-window``, the same ending as the
-        context guard, carrying the compared Conversation Context and the
-        cause (guard vs overflow with its refused/cut-short signal); any
-        other non-retryable or exhausted ``ModelError`` ends
-        ``provider-failure`` carrying the redacted provider error class and
-        status for the caller's ``subagent_ended`` event.
-        """
-        from coding_agent.runtime.context_overflow import overflow_signal_of
-        from coding_agent.runtime.graph.agent_model_request import (
-            provider_failure_label,
-        )
-
-        if isinstance(exc, _ContextOverflowError):
-            carried = getattr(exc, "_overflow_context", None)
-            end_context = (
-                carried
-                if isinstance(carried, ConversationContext)
-                else state.measure(list(current), list(tool_list))
-            )
-            signal = overflow_signal_of(exc)
-            return _context_result(
-                current,
-                tool_list,
-                cause="context-overflow",
-                signal=signal,
-                end_context=end_context,
-            )
-        result = _no_report_result(current, "provider-failure")
-        result.provider_error = registry.redact(provider_failure_label(exc))
-        return result
-
-    record = shared_record if shared_record is not None else SubagentRecord(description=description)
-    if tool_set is not None:
-        tools = tool_set
-    else:
-        tools = build_subagent_tools(
-            workspace,
-            record,
-            artifact_store=artifact_store,
-            base_revision=base_revision,
-            change_artifact_id=f"read-change-{call_id}",
-            base_tip=base_tip,
-        )
-    bound = model.bind_tools(list(tools))
-    opening = opening_text if opening_text is not None else compose_subagent_opening(instructions)
-    messages: list[BaseMessage] = [HumanMessage(content=opening)]
-    by_name: dict[str, BaseTool] = {tool.name: tool for tool in tools}
-    registry = registry_from(redactions)
-    store = artifact_store if artifact_store is not None else InMemoryArtifactStore()
-    tool_list = list(tools)
-    send_request = request_model if request_model is not None else _direct_request
-    response_index = 0
-    for _ in range(max_rounds):
-        if _stop():
-            return _stopped_result(messages)
-        if _over_context(messages, tool_list):
-            return _context_result(messages, tool_list)
-        pre_request_count = len(messages)
-        # Note this request's compared Conversation Context toward the run's
-        # peak before sending: the same value the shared lifecycle admits and
-        # records, so the peak covers every compared request — including one
-        # whose send then fails — while the guard's measure (no request sent)
-        # never notes.
-        compared = state.measure(list(messages), tool_list)
-        state.note_compared(compared)
-        try:
-            request_result = send_request(bound, messages, tool_list)
-        except _ContextOverflowError as exc:
-            return _provider_failure_result(messages, exc, tool_list)
-        except _ModelError as exc:
-            return _provider_failure_result(messages, exc, tool_list)
-        if isinstance(request_result, ModelRequestEnding):
-            # The stop takes precedence over the ceiling (§12): a response
-            # already received is metered by the shared lifecycle, then
-            # discarded with the run.
-            if _stop():
-                return _stopped_result(messages)
-            return _no_report_result(messages, "ceiling")
-        response = request_result
-        assert isinstance(response, BaseMessage)
-        from coding_agent.runtime.context_overflow import (
-            is_context_window_cut_short as _window_cut_short,
-        )
-
-        if _window_cut_short(response):
-            # The direct (unmetered) request path returns the cut-short
-            # response instead of raising: classify it here as a Context
-            # Overflow, never as a silent truncation.
-            return _context_result(
-                messages,
-                tool_list,
-                cause="context-overflow",
-                signal="cut-short",
-                end_context=compared,
-            )
-        response_index += 1  # noqa: SIM113 -- counts accepted responses only; early returns above skip it, so it is not the loop index
-        # Anchor this conversation on the accepted response where it reports
-        # complete usage; a response without usage leaves the anchor untouched.
-        state.note_response(
-            response,
-            pre_request_count,
-            f"subagent:{call_id}#response-{response_index}",
-        )
-        if on_response is not None:
-            on_response(response)
-        if _stop():
-            return _stopped_result(messages)
-        if not isinstance(response, AIMessage) or not response.tool_calls:
-            return SubagentResult(
-                call_id=call_id,
-                description=description,
-                status="no-report",
-                reason="silent",
-                report=None,
-                messages=messages,
-                usage=messages_usage(messages, price, is_gateway=is_gateway),
-                billable_tool_calls=billable_total,
-                peak_context=state.peak,
-                duration_seconds=time.monotonic() - started,
-                max_rounds=max_rounds,
-            )
-        billable_calls = [
-            call
-            for call in response.tool_calls
-            if str(call.get("name")) != report_tool_name
-        ]
-        if billable_calls and charge_tool_calls is not None:
-            tool_crossing = charge_tool_calls(len(billable_calls))
-            billable_total += len(billable_calls)
-            if tool_crossing is not None:
-                return _ceiling_result(messages, limit_fact=tool_crossing)
-        elif billable_calls:
-            billable_total += len(billable_calls)
-        results: list[ToolMessage] = []
-        stopped_mid_turn = False
-        for index, call in enumerate(response.tool_calls):
-            name = str(call.get("name"))
-            tool = by_name.get(name)
-            if tool is not None and name == report_tool_name:
-                # The report exit keeps its own validation path (like the
-                # step loop's report and spawn tools): it is invoked as-is
-                # with no unknown-argument refusal and no capping.
-                raw_args: Any = call.get("args", {})
-                report_args: Mapping[str, Any] = (
-                    raw_args if isinstance(raw_args, Mapping) else {}
-                )
-                report_content = invoke_tool_redacted(
-                    tool, report_args, registry
-                )
-                results.append(
-                    ToolMessage(
-                        content=report_content,
-                        tool_call_id=tool_call_id_for(call, index),
-                    )
-                )
-            else:
-                # Ordinary tool calls run through the shared tool-call
-                # turn: unknown names and unknown arguments never run the
-                # tool (the refused call still bills, charged with the
-                # batch above), success text is redacted, exceptions are
-                # redacted ``Error:`` results, and every result is capped
-                # after redaction into this run's store (§9).
-                results.append(
-                    execute_tool_call(
-                        call,
-                        index=index,
-                        tools_by_name=by_name,
-                        registry=registry,
-                        limit=result_cap_limit,
-                        store=store,
-                        exempt_tool_names=frozenset({report_tool_name}),
-                    )
-                )
-            if _stop():
-                stopped_mid_turn = True
-                break
-        messages.extend(results)
-        if stopped_mid_turn:
-            return _stopped_result(messages)
-        if record.report is not None:
-            # The stop takes precedence over a ready report (§12): the
-            # accepted report is discarded with the run.
-            if _stop():
-                return _stopped_result(messages)
-            return SubagentResult(
-                call_id=call_id,
-                description=description,
-                status="reported",
-                reason="reported",
-                report=record.report,
-                messages=messages,
-                usage=messages_usage(messages, price, is_gateway=is_gateway),
-                billable_tool_calls=billable_total,
-                peak_context=state.peak,
-                duration_seconds=time.monotonic() - started,
-                max_rounds=max_rounds,
-            )
-    if _stop():
-        return _stopped_result(messages)
-    return SubagentResult(
-        call_id=call_id,
-        description=description,
-        status="no-report",
-        reason="round-limit",
-        report=None,
-        messages=messages,
-        usage=messages_usage(messages, price, is_gateway=is_gateway),
-        billable_tool_calls=billable_total,
-        peak_context=state.peak,
-        duration_seconds=time.monotonic() - started,
-        max_rounds=max_rounds,
+    record = task.shared_record or SubagentRecord(description=task.description)
+    store = (
+        resources.artifact_store
+        if resources.artifact_store is not None
+        else InMemoryArtifactStore()
     )
+    tools = (
+        task.tool_set
+        if task.tool_set is not None
+        else build_subagent_tools(
+            resources.workspace,
+            record,
+            artifact_store=resources.artifact_store,
+            base_revision=active_base.base_revision,
+            change_artifact_id=f"read-change-{task.call_id}",
+            base_tip=active_base.base_tip,
+        )
+    )
+    opening = (
+        task.opening_text
+        if task.opening_text is not None
+        else compose_subagent_opening(task.instructions)
+    )
+    conversation = _SubagentConversation(
+        task=task,
+        resources=resources,
+        limits=active_limits,
+        callbacks=callbacks if callbacks is not None else SubagentCallbacks(),
+        record=record,
+        tools=list(tools),
+        ordinary=OrdinaryTools(
+            by_name={tool.name: tool for tool in tools},
+            registry=registry_from(resources.redactions),
+            limit=active_limits.result_cap_limit,
+            store=store,
+            exempt=frozenset({task.report_tool_name}),
+        ),
+        bound_model=model.bind_tools(list(tools)),
+        messages=[HumanMessage(content=opening)],
+        state=task.context_state or ConversationContextState(),
+    )
+    return run_conversation(conversation, active_limits.max_rounds)
 
 
 @dataclass
