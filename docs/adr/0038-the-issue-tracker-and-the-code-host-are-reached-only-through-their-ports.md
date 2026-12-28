@@ -72,17 +72,29 @@ startup and runtime ports, with transport owned in the adapter in both cases.
    bot/automation actor. No YAML key selects the mode, on any tracker; the
    existing principle is retained.
 
-3. **Closing on delivery.** The default is link-by-key only in the
-   pull-request body — no implicit transition. A ready pull request on
-   another tracker carries the tracker's key link (Jira: the issue key),
-   never an instruction to the tracker to change state. Any Jira state
-   transition is an explicit, separately-gated Runtime Operation recorded as
-   a new terminal-write effect kind under
+3. **Closing on delivery.** The closing reference follows whether the
+   tracker and the Code Host coincide — the reference is the tracker's,
+   the delivery safeguards are the Code Host's. Where they coincide,
+   the host's own closing semantics apply: a ready pull request on
+   GitHub carries `Closes #<issue>`, and a ready merge request on
+   GitLab carries `Closes #<iid>` in its description. GitLab then
+   closes its own issue itself, on merge and never by a Worker write,
+   only when the tracker is that same GitLab project (a same-project
+   merge request), the final rendered description carries the closing
+   line, the merge request is ready rather than draft, and the merge
+   lands in the project's default branch (contract §10.5). Where the
+   tracker is separate, the default is link-by-key only in the
+   pull-request body — no implicit transition: a ready merge request
+   for a Jira issue carries the Jira key link, never an instruction to
+   the tracker to change state, and GitLab closes no Jira issue on
+   merge. Any Jira state transition is an explicit, separately-gated
+   Runtime Operation recorded as a new terminal-write effect kind under
    [ADR 0028](0028-every-external-write-is-an-intent-settled-once.md)
-   (Effect Intent settled once, with receipt lookup), never an implicit side
-   effect of delivery. Transitions the tracker's own development integration
-   performs on its own (Jira development-integration auto-transitions) are
-   that external system's business, not the Worker's.
+   (Effect Intent settled once, with receipt lookup), never an implicit
+   side effect of delivery. Transitions an external system performs on
+   its own — GitLab's merge-time closing of its own issues, a Jira
+   development integration's auto-transitions — are that system's
+   business, not the Worker's.
 
 4. **Input identity.** One Workflow Configuration pins exactly one Jira
    project, so the adapter maps `PROJ-N` to integer `N` and the Attempt Id
@@ -162,9 +174,13 @@ startup and runtime ports, with transport owned in the adapter in both cases.
 - **The pure authorisation logic** (`detect_identity_mode`,
   `label_authorised`) extends to the dedicated-only rule for non-GitHub
   trackers; no mode knob enters the YAML.
-- **Delivery never transitions.** A future Jira transition operation joins
-  the catalog as a terminal-write effect with its own intent and receipt;
-  until it exists, link-by-key is the whole behaviour.
+- **Delivery never transitions by a Worker write.** A future Jira
+  transition operation joins the catalog as a terminal-write effect with
+  its own intent and receipt; until it exists, link-by-key is the whole
+  behaviour for a separate tracker. Where tracker and Code Host are
+  both GitLab, the ready description's closing line lets GitLab close
+  its own issue on merge under the §10.5 conditions — that closing is
+  GitLab's, not a Worker transition.
 - **Attempt identity stays integer.** The Jira adapter owns the
   `PROJ-N ↔ N` mapping inside its pinned project; nothing else learns
   about keys.

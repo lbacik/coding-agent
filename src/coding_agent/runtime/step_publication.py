@@ -244,52 +244,49 @@ def provenance_footer(
     return "\n".join(lines)
 
 
-GITLAB_QUICK_ACTIONS: tuple[str, ...] = (
-    "/close",
-    "/reopen",
-    "/title",
-    "/assign",
-    "/unassign",
-    "/reviewer",
-    "/milestone",
-    "/remove_milestone",
-    "/label",
-    "/unlabel",
-    "/relabel",
-    "/weight",
-    "/clear_weight",
-    "/estimate",
-    "/spend",
-    "/remove_estimate",
-    "/remove_time_spent",
-    "/due",
-    "/remove_due_date",
-    "/subscribe",
-    "/unsubscribe",
-    "/lock",
-    "/unlock",
-    "/confidential",
-    "/epic",
-    "/iteration",
-    "/remove_iteration",
-    "/approve",
-    "/unapprove",
-    "/merge",
-    "/wip",
-    "/ready",
-    "/cc",
-    "/tableflip",
-    "/shrug",
-    "/tldr",
-)
-"""Active GitLab Quick Actions rejected before any create intent (§10.5)."""
+def _is_gitlab_code_host(code_host: object) -> bool:
+    """Whether the Code Host is GitLab — the delivery-safeguard key (§10.5).
 
-
-def _is_jira_gitlab_arrangement(inputs: object, code_host: object) -> bool:
-    """Whether the Attempt pairs a Jira tracker with a GitLab code host."""
+    GitLab delivery safeguards (the Quick Action refusal, the
+    pre-create Claim/Gate/source-revision recheck, the pinned
+    project/description in the create Intent and the stored-body
+    read-back) follow the Code Host alone. They are never inferred
+    from a tracker attribute — in particular not from the Jira-only
+    ``project`` key — so a GitLab tracker paired with the GitLab host
+    gets every safeguard the Jira pairing gets. The explicit adapter
+    marker wins, then the host profile label, then the numeric
+    project id only a GitLab host carries.
+    """
+    if getattr(code_host, "is_gitlab_code_host", False) is True:
+        return True
+    profile = getattr(code_host, "profile", None)
+    if getattr(profile, "host_label", None) == "GitLab":
+        return True
     project_id = getattr(code_host, "project_id", None)
-    tracker_project = getattr(inputs, "project", None)
-    return isinstance(project_id, int) and isinstance(tracker_project, str)
+    return isinstance(project_id, int) and not isinstance(project_id, bool)
+
+
+def _is_jira_tracker(inputs: object) -> bool:
+    """Whether the Issue Tracker is Jira — the key-link duty (§10.5).
+
+    The adapter marker wins; a tracker rendering its own issue
+    Markdown link, or exposing the pinned site and project together,
+    is Jira by its own surface. This decides only the Jira duties
+    (key link, closing-directive refusal); it never gates a GitLab
+    delivery safeguard.
+    """
+    if getattr(inputs, "is_jira_tracker", False) is True:
+        return True
+    if callable(getattr(inputs, "issue_markdown_link", None)):
+        return True
+    site = getattr(inputs, "site_url", None)
+    project = getattr(inputs, "project", None)
+    return (
+        isinstance(site, str)
+        and bool(site)
+        and isinstance(project, str)
+        and bool(project)
+    )
 
 
 def _jira_issue_key(inputs: object, input_number: int) -> str:
@@ -323,32 +320,102 @@ def _jira_site_url(inputs: object) -> str | None:
 def _jira_markdown_link(inputs: object, input_number: int) -> tuple[str, str]:
     """The issue key and its explicit pinned-site Markdown link."""
     key = _jira_issue_key(inputs, input_number)
+    link = getattr(inputs, "issue_markdown_link", None)
+    if callable(link):
+        try:
+            rendered = link(key)
+        except Exception:
+            rendered = None
+        if isinstance(rendered, str) and rendered:
+            return key, rendered
     site = _jira_site_url(inputs)
     if site:
         return key, f"[{key}]({site}/browse/{key})"
     return key, key
 
 
+def _tracker_delivery_reference(
+    inputs: object, code_host: object, input_number: int, *, draft: bool
+) -> str:
+    """The closing reference from the Issue Tracker (§10.5).
+
+    The reference follows the tracker: a GitLab tracker renders
+    the closing-keyword line ready and the non-closing line draft, through its profile.
+    A tracker answering with only the bare number (a Code Host
+    serving its own issue facet before the profile rendering above)
+    falls back to the Code Host profile's rendering of that number.
+    Neither path formats a Jira key: the Jira link is built by
+    :func:`_jira_markdown_link` before this is reached.
+    """
+    delivery = getattr(inputs, "delivery_reference", None)
+    if callable(delivery):
+        rendered: object = None
+        try:
+            rendered = delivery(str(input_number), draft=draft)
+        except TypeError:
+            try:
+                rendered = delivery(str(input_number))
+            except Exception:
+                rendered = None
+        except Exception:
+            rendered = None
+        if isinstance(rendered, str) and rendered and rendered != str(input_number):
+            return rendered
+    profile = getattr(code_host, "profile", None)
+    render = getattr(profile, "delivery_reference", None)
+    if callable(render):
+        rendered = render(str(input_number), draft=draft)
+        if isinstance(rendered, str) and rendered:
+            return rendered
+    host_delivery = getattr(code_host, "delivery_reference", None)
+    if callable(host_delivery):
+        rendered = host_delivery(str(input_number), draft=draft)
+        if isinstance(rendered, str) and rendered:
+            return rendered
+    return str(input_number)
+
+
 def _reject_gitlab_quick_actions(document: str) -> str | None:
-    """Refuse a document carrying an active GitLab Quick Action."""
-    in_fence = False
-    for raw_line in document.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        lowered = stripped.lower()
-        for action in GITLAB_QUICK_ACTIONS:
-            if lowered == action or lowered.startswith(action + " "):
-                return f"error: the document carries an active GitLab Quick Action ({stripped!r})"
+    """Refuse text carrying an active GitLab Quick Action (§10.5).
+
+    The one shape-based detector lives with the GitLab tracker:
+    any slash-command line outside a fence counts, an unknown or
+    future command included, while a fenced command and a path
+    such as ``/usr/bin/env`` do not. Publication runs this over
+    the final rendered description, after truncation.
+    """
+    from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
+
+    action = find_gitlab_quick_action(document)
+    if action is not None:
+        return f"error: the document carries an active GitLab Quick Action ({action!r})"
     return None
 
 
 def _reject_jira_closing_directives(document: str, issue_key: str) -> str | None:
-    """Refuse a document carrying a Jira closing directive."""
+    """Refuse a document carrying a Jira closing directive.
+
+    Fenced lines are not directives GitLab executes or a reader
+    acts on, so — like the Quick Action detector — only lines
+    outside a fence are scanned.
+    """
     import re as _re
+
+    visible: list[str] = []
+    fence: str | None = None
+    for line in document.splitlines():
+        stripped = line.lstrip()
+        marker: str | None = None
+        if stripped.startswith("```"):
+            marker = "```"
+        elif stripped.startswith("~~~"):
+            marker = "~~~"
+        if marker is not None:
+            fence = None if fence == marker else marker
+            continue
+        if fence is None:
+            visible.append(line)
+    document = "\n".join(visible)
 
     project_prefix = issue_key.split("-")[0] if "-" in issue_key else ""
     patterns = [
@@ -1483,32 +1550,26 @@ def run_open_pull_request(
         execution_number=seq,
         ordinal=0,
     )
-    is_gitlab_delivery = _is_jira_gitlab_arrangement(inputs, code_host)
+    # GitLab delivery safeguards follow the Code Host; the closing
+    # reference follows the Issue Tracker (§10.5, ADR 0038 decision 3).
+    # Neither is inferred from the Jira-only ``project`` key: a GitLab
+    # tracker on the GitLab host gets the Quick Action refusal, the
+    # pre-create Claim/Gate/source-revision recheck, the pinned
+    # project/description and the stored-body read-back below, with a
+    # tracker-rendered closing line; the Jira pairing keeps its key
+    # link and closing-directive refusal; GitHub is unchanged.
+    is_gitlab_delivery = _is_gitlab_code_host(code_host)
+    is_jira_tracker = _is_jira_tracker(inputs)
     gitlab_issue_key = ""
     gitlab_link = ""
-    if is_gitlab_delivery:
+    if is_gitlab_delivery and is_jira_tracker:
         gitlab_issue_key, gitlab_link = _jira_markdown_link(inputs, input_number)
-        quick_refusal = _reject_gitlab_quick_actions(document)
-        if quick_refusal is not None:
-            return OpenPullRequestOutcome(
-                result="error",
-                revision=None,
-                pull_number=None,
-                pull_url=None,
-                facts={"tree_id": tree, "branch": head_branch, "revision": revision},
-                detail=quick_refusal,
-            )
-        closing_refusal = _reject_jira_closing_directives(document, gitlab_issue_key)
-        if closing_refusal is not None:
-            return OpenPullRequestOutcome(
-                result="error",
-                revision=None,
-                pull_number=None,
-                pull_url=None,
-                facts={"tree_id": tree, "branch": head_branch, "revision": revision},
-                detail=closing_refusal,
-            )
         delivery_ref = gitlab_link
+    elif is_gitlab_delivery:
+        delivery_ref = _tracker_delivery_reference(
+            inputs, code_host, input_number, draft=draft
+        )
+        gitlab_link = delivery_ref
     else:
         delivery_ref = code_host.delivery_reference(str(input_number), draft=draft)
     marker_text = code_host.format_marker(marker)
@@ -1525,6 +1586,32 @@ def run_open_pull_request(
         effect_marker=marker_text,
         max_body_chars=code_host.profile.max_body_chars,
     )
+    if is_gitlab_delivery:
+        # The Quick Action duty runs over the final rendered
+        # description — after truncation — and before any create
+        # intent is recorded (§10.5, §14.4): a command the truncation
+        # dropped is gone, one that survived refuses here.
+        quick_refusal = _reject_gitlab_quick_actions(body)
+        if quick_refusal is not None:
+            return OpenPullRequestOutcome(
+                result="error",
+                revision=None,
+                pull_number=None,
+                pull_url=None,
+                facts={"tree_id": tree, "branch": head_branch, "revision": revision},
+                detail=quick_refusal,
+            )
+        if is_jira_tracker:
+            closing_refusal = _reject_jira_closing_directives(document, gitlab_issue_key)
+            if closing_refusal is not None:
+                return OpenPullRequestOutcome(
+                    result="error",
+                    revision=None,
+                    pull_number=None,
+                    pull_url=None,
+                    facts={"tree_id": tree, "branch": head_branch, "revision": revision},
+                    detail=closing_refusal,
+                )
     if is_gitlab_delivery and (gitlab_link not in body or marker_text not in body):
         return OpenPullRequestOutcome(
             result="error",

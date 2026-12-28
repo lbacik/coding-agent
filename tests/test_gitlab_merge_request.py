@@ -18,7 +18,7 @@ import subprocess
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -198,6 +198,8 @@ class _FakeGitLabClient:
 
 @dataclass
 class _FakeGitLabHost:
+    is_gitlab_code_host = True
+
     client: _FakeGitLabClient = field(default_factory=_FakeGitLabClient)
     project_path: str = GITLAB_PROJECT_PATH
     project_id: int = GITLAB_PROJECT_ID
@@ -341,6 +343,8 @@ class _FakeGitLabHost:
 
 @dataclass
 class _FakeJiraTracker:
+    is_jira_tracker = True
+
     project: str = PROJECT
     site_url: str = SITE_URL
     agent_login: str = "Agent Display"
@@ -373,11 +377,34 @@ class _FakeJiraTracker:
         return format_jira_marker(marker)
 
 
+class _FakeGitLabTracker:
+    """A GitLab issue tracker: no Jira ``project``/``site_url`` at all.
+
+    Its delivery reference is the tracker's own closing line, exactly
+    as the real GitLabTracker renders it through its profile.
+    """
+
+    is_gitlab_tracker = True
+    agent_login: str = "agent"
+    agent_id: int = AGENT_GITLAB_ID
+
+    @property
+    def target_repo(self) -> str:
+        return GITLAB_PROJECT_PATH
+
+    def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
+        keyword = "Part of" if draft else "Closes"
+        return f"{keyword} #{ref}"
+
+    def format_marker(self, marker: AttemptMarker) -> str:
+        return format_attempt_marker(marker)
+
+
 def _open_kwargs(
     repo: Path,
     bare: Path,
-    tracker: _FakeJiraTracker,
-    host: _FakeGitLabHost,
+    tracker: Any,
+    host: Any,
     ledger: RunLedger,
     text: str,
     *,
@@ -408,8 +435,8 @@ def _open_kwargs(
             workflow_id=WORKFLOW_ID,
             input_number=42,
             config_digest=CONFIG_DIGEST,
-            inputs=tracker,  # type: ignore[arg-type]
-            code_host=host,  # type: ignore[arg-type]
+            inputs=tracker,
+            code_host=host,
             with_body=with_body,
             with_requires=with_requires,
             validation_registry=registry,
@@ -1157,5 +1184,485 @@ def test_worker_chain_requires_validation_and_keeps_jira_status(tmp_path: Path) 
         assert tracker.transition_calls == 0
         # With the real validation bound to the pushed tree the open lands.
         assert isinstance(registry, ValidationRegistry)
+    finally:
+        ledger.close()
+
+
+# --- 6. GitLab tracker delivery (#882) ---------------------------------------
+#
+# Safeguards follow the Code Host, the closing reference follows the
+# tracker: with a GitLab tracker (no Jira ``project`` key anywhere) the
+# description carries ``Closes #42``, the document is verbatim, Quick
+# Actions refuse on the final rendered body, the pre-create rechecks
+# run, and the pilot recovery holds.
+
+
+def _setup_repo(tmp_path: Path) -> tuple[Path, Path, str]:
+    repo = tmp_path / "repo"
+    bare = tmp_path / "remote.git"
+    head = _init_repo(repo)
+    _init_bare(bare)
+    _git("push", "-q", str(bare), f"{head}:refs/heads/main", cwd=repo)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=bare)
+    return repo, bare, head
+
+
+def _attempt_marker_text() -> str:
+    return format_attempt_marker(
+        AttemptMarker(
+            attempt=ATTEMPT, kind="open-pull-request", step="open-pr", execution_number=1, ordinal=0
+        )
+    )
+
+
+def _tracker(kind: str) -> Any:
+    return _FakeJiraTracker() if kind == "jira" else _FakeGitLabTracker()
+
+
+def test_gitlab_tracker_renders_closes_footer_marker_and_reads_back(tmp_path: Path) -> None:
+    """``Closes #42`` leads the template; footer and marker survive read-back."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo, bare, _FakeGitLabTracker(), host, ledger, "Implements it.", revision=head
+            )
+        )
+        assert outcome.result == "opened"
+        assert outcome.pull_number is not None
+        record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        body = str(record.rendered_payload.split("\n", 1)[1])
+        assert body.startswith("Closes #42\n\nImplements it.")
+        assert "Attempt: implement#42/1" in body
+        assert "Base Revision:" in body
+        assert body.rstrip().endswith(_attempt_marker_text())
+        target = dict(record.expected_target or {})
+        assert target["project_id"] == GITLAB_PROJECT_ID
+        assert target["description"] == body
+        # The stored description is read back and checked for the
+        # closing line and the exact Attempt Marker.
+        stored = host.fetch_pull_request(outcome.pull_number)
+        assert stored is not None
+        assert stored.body is not None
+        assert stored.body.splitlines()[0] == "Closes #42"
+        assert _attempt_marker_text() in stored.body
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_through_real_ports(tmp_path: Path) -> None:
+    """The real GitLab tracker + host adapters publish ``Closes #42``."""
+    from support.fake_gitlab import (
+        make_gitlab_code_host,
+        make_gitlab_tracker,
+        seeded_gitlab_client,
+    )
+
+    repo, bare, head = _setup_repo(tmp_path)
+    client = seeded_gitlab_client()
+    client.mr_sha = head
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        tracker = make_gitlab_tracker(client)
+        host = make_gitlab_code_host(client)
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, tracker, host, ledger, "Ship it.", revision=head)
+        )
+        assert outcome.result == "opened", outcome.detail
+        assert outcome.pull_number is not None
+        stored = host.fetch_pull_request(outcome.pull_number)
+        assert stored is not None
+        assert stored.body is not None
+        assert stored.body.startswith("Closes #42\n\nShip it.")
+        assert _attempt_marker_text() in stored.body
+        record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        target = dict(record.expected_target or {})
+        assert target["project_id"] == GITLAB_PROJECT_ID
+        assert target["description"] == stored.body
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_publishes_document_verbatim_including_closing(tmp_path: Path) -> None:
+    """A model-written closing keyword is published verbatim (§14.4)."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        document = "Does the work.\n\nCloses #42\n\nFixes #99."
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _FakeGitLabTracker(), host, ledger, document, revision=head)
+        )
+        assert outcome.result == "opened", outcome.detail
+        record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        body = str(record.rendered_payload.split("\n", 1)[1])
+        assert body.startswith(f"Closes #42\n\n{document}\n\n")
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("tracker_kind", ["jira", "gitlab"])
+@pytest.mark.parametrize(
+    "document",
+    ["/blocks #42", "/relate #42", "   /close #42", "/frobnicate #42"],
+)
+def test_gitlab_delivery_refuses_quick_actions_for_both_trackers(
+    tmp_path: Path, tracker_kind: str, document: str
+) -> None:
+    """Shape-shaped slash commands refuse before any create intent."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _tracker(tracker_kind), host, ledger, document, revision=head)
+        )
+        assert outcome.result == "error"
+        assert "Quick Action" in outcome.detail
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("tracker_kind", ["jira", "gitlab"])
+@pytest.mark.parametrize(
+    "document",
+    [
+        "```\n/close #42\n```\n\nSafe.",
+        "/usr/bin/env python run.py\n\nSafe.",
+        "Run `/usr/bin/env` first.\n\nSafe.",
+    ],
+)
+def test_gitlab_delivery_accepts_fenced_and_path_lines(
+    tmp_path: Path, tracker_kind: str, document: str
+) -> None:
+    """A fenced command and a ``/usr/bin/env`` path are not Quick Actions."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _tracker(tracker_kind), host, ledger, document, revision=head)
+        )
+        assert outcome.result == "opened", outcome.detail
+    finally:
+        ledger.close()
+
+
+def test_quick_action_in_truncated_head_refused_and_tail_accepted(tmp_path: Path) -> None:
+    """The refusal reads the final rendered body, after truncation."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        refused = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeGitLabTracker(),
+                host,
+                ledger,
+                "/close #42\n" + "x " * 40000,
+                revision=head,
+            )
+        )
+        assert refused.result == "error"
+        assert "Quick Action" in refused.detail
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+    # A command beyond the truncation budget never reaches the
+    # description, so the final rendered body carries none.
+    ledger2 = RunLedger(tmp_path / "ledger2.db")
+    try:
+        host2 = _FakeGitLabHost()
+        host2.client.next_head_sha = head
+        accepted = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeGitLabTracker(),
+                host2,
+                ledger2,
+                "x " * 40000 + "\n/close #42",
+                revision=head,
+            )
+        )
+        assert accepted.result == "opened", accepted.detail
+        record = ledger2.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        body = str(record.rendered_payload.split("\n", 1)[1])
+        assert len(body) <= host2.profile.max_body_chars
+        assert "\n/close" not in body
+    finally:
+        ledger2.close()
+
+
+@pytest.mark.parametrize("status", ["withdrawn", "drift"])
+def test_gitlab_tracker_gate_refusal_immediately_before_create(
+    tmp_path: Path, status: Literal["withdrawn", "drift"]
+) -> None:
+    """A Gate failing only at the pre-create recheck stops the create."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        calls = {"n": 0}
+
+        def gate() -> GateResult:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return GateResult(status="ok", reason="")
+            return GateResult(status=status, reason=f"{status} now")
+
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo, bare, _FakeGitLabTracker(), host, ledger, "doc", revision=head, gate=gate
+            )
+        )
+        assert calls["n"] >= 2
+        assert outcome.result == "error"
+        assert status in outcome.detail
+        assert host.client.posts == 0
+        assert host.client.mrs == []
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_moved_source_ref_immediately_before_create(tmp_path: Path) -> None:
+    """A source ref moved after validation settles unavailable-revision."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        calls = {"n": 0}
+
+        def gate() -> GateResult:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                tree = _git("rev-parse", f"{head}^{{tree}}", cwd=repo)
+                moved = _git("commit-tree", tree, "-m", "moved", cwd=repo)
+                _git(
+                    "push",
+                    "-q",
+                    "-f",
+                    str(bare),
+                    f"{moved}:refs/heads/agent/implement/42/1-work",
+                    cwd=repo,
+                )
+            return GateResult(status="ok", reason="")
+
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo, bare, _FakeGitLabTracker(), host, ledger, "doc", revision=head, gate=gate
+            )
+        )
+        assert outcome.result == "unavailable-revision", outcome.detail
+        assert "moved" in outcome.detail
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_lost_create_settles_to_original_mr(tmp_path: Path) -> None:
+    """A lost create response recovers the original MR, posting nothing."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        mr = _seed_open_mr(
+            host, branch="agent/implement/42/1-work", marker_text=_attempt_marker_text(), iid=7, head_sha=head
+        )
+        mr["description"] = f"Closes #42\n\ndoc\n\n---\nfooter\n{_attempt_marker_text()}"
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _FakeGitLabTracker(), host, ledger, "doc", revision=head)
+        )
+        assert outcome.result == "already-open", outcome.detail
+        assert outcome.pull_number == 7
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_uncertain_dispatch_makes_no_second_create(tmp_path: Path) -> None:
+    """Uncertain dispatch leaves the intent open; visibility settles it once."""
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        body = f"Closes #42\n\ndoc\n\n---\nfooter\n{_attempt_marker_text()}"
+        _durable_intent(tmp_path, ledger, body, "a" * 40)
+        host.client.branches["agent/implement/42/1-work"] = "a" * 40
+        intent = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert intent is not None
+        original_request = host.client.request
+
+        def _fail_once(method: str, path: str, **kwargs: Any) -> Any:
+            raise ConnectionError("in-flight request")
+
+        host.client.request = _fail_once  # type: ignore[method-assign]
+        with pytest.raises(Exception, match="in-flight"):
+            settle_step_effect(
+                inputs=_FakeGitLabTracker(),  # type: ignore[arg-type]
+                code_host=host,  # type: ignore[arg-type]
+                ledger=ledger,
+                intent=intent,
+                number=42,
+                input_type="issue",
+            )
+        pending = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert pending is not None
+        assert pending.status == "intent"
+        host.client.request = original_request  # type: ignore[method-assign]
+        _seed_open_mr(
+            host, branch="agent/implement/42/1-work", marker_text=_attempt_marker_text(), iid=31
+        )
+        settled = settle_step_effect(
+            inputs=_FakeGitLabTracker(),  # type: ignore[arg-type]
+            code_host=host,  # type: ignore[arg-type]
+            ledger=ledger,
+            intent=ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0),  # type: ignore[arg-type]
+            number=42,
+            input_type="issue",
+        )
+        assert settled == "receipt"
+        record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+        assert record is not None
+        assert record.remote_id == "31"
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_open_foreign_mr_reported_and_left_alone(tmp_path: Path) -> None:
+    """An open foreign MR on the pair is reported, never touched."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        mr = _seed_open_mr(
+            host,
+            branch="agent/implement/42/1-work",
+            marker_text=_attempt_marker_text(),
+            iid=11,
+            head_sha=head,
+            author_id=9999,
+        )
+        mr["description"] = f"Closes #42\n\ndoc\n\n{_attempt_marker_text()}"
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _FakeGitLabTracker(), host, ledger, "doc", revision=head)
+        )
+        assert outcome.result == "error"
+        assert "!11" in outcome.detail
+        assert "/-/merge_requests/11" in outcome.detail
+        assert host.client.posts == 0
+        assert len(host.client.mrs) == 1
+        assert host.client.mrs[0]["author"]["id"] == 9999
+    finally:
+        ledger.close()
+
+
+def test_gitlab_tracker_lost_push_settles_from_remote_ref_then_opens(tmp_path: Path) -> None:
+    """A lost push response settles from the remote ref, then delivery opens."""
+    from coding_agent.runtime.push_settlement import settle_push_intent
+
+    repo, bare, head = _setup_repo(tmp_path)
+    branch = "agent/implement/42/1-work"
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        ledger.open_attempt(ATTEMPT, effective_configuration={"workflow": WORKFLOW_ID})
+        ledger.record_step_effect_intent(
+            ATTEMPT,
+            "push",
+            1,
+            0,
+            rendered_payload=f"commit-and-push {ATTEMPT}: push to {branch}",
+            expected_target={
+                "operation": "commit-and-push",
+                "branch": branch,
+                "revision": head,
+                "expected_head": "",
+                "remote_ref": f"refs/heads/{branch}",
+            },
+        )
+        # The push landed but its response was lost.
+        _git("push", "-q", str(bare), f"{head}:refs/heads/{branch}", cwd=repo)
+        intent = ledger.get_step_effect(ATTEMPT, "push", 1, 0)
+        assert intent is not None
+        remote = BareRepoRemote(tmp_path / "gone", bare)
+        settled = settle_push_intent(
+            ledger=ledger,
+            intent=intent,
+            remote_sha=remote.remote_sha,
+            push_ref=remote.push_ref,
+        )
+        assert settled == "receipt"
+        push_record = ledger.get_step_effect(ATTEMPT, "push", 1, 0)
+        assert push_record is not None
+        assert push_record.status == "receipt"
+        assert push_record.remote_id == head
+        # Delivery then opens from exactly that settled revision.
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(repo, bare, _FakeGitLabTracker(), host, ledger, "doc", revision=head)
+        )
+        assert outcome.result == "opened", outcome.detail
+        assert outcome.revision == head
+    finally:
+        ledger.close()
+
+
+def test_shape_based_quick_action_detector() -> None:
+    """The one detector: shape alone, fences and paths excluded."""
+    from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
+
+    assert find_gitlab_quick_action("/blocks #1") == "/blocks #1"
+    assert find_gitlab_quick_action("text\n/relate #2") == "/relate #2"
+    assert find_gitlab_quick_action("  /close #3") == "/close #3"
+    assert find_gitlab_quick_action("```\n/close #3\n```") is None
+    assert find_gitlab_quick_action("/usr/bin/env python") is None
+    assert find_gitlab_quick_action("plain text") is None
+
+
+def test_gitlab_tracker_inactive_claim_refused_before_intent(tmp_path: Path) -> None:
+    """No active Claim refuses a GitLab-tracker delivery before any intent."""
+    from coding_agent.runtime.step_operations import GateFailed
+
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        with pytest.raises(GateFailed):
+            run_open_pull_request(
+                **_open_kwargs(
+                    repo,
+                    bare,
+                    _FakeGitLabTracker(),
+                    host,
+                    ledger,
+                    "doc",
+                    revision=head,
+                    claim_active=False,
+                )
+            )
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
     finally:
         ledger.close()

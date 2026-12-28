@@ -78,6 +78,7 @@ class FakeGitLabClient:
     malformed_prefixes: set[str] = field(default_factory=set)
     _next_note_id: int = 510
     _next_mr_iid: int = 102
+    mr_sha: str = "f" * 40
 
     # -- transport -----------------------------------------------------
 
@@ -303,7 +304,7 @@ class FakeGitLabClient:
                     "description": body.get("description", ""),
                     "state": "opened",
                     "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
-                    "sha": "f" * 40,
+                    "sha": self.mr_sha,
                     "created_at": "2026-10-03T00:00:00Z",
                     "labels": [],
                     "assignees": [],
