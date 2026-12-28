@@ -1,0 +1,488 @@
+"""A stateful in-memory GitLab Self-Managed API fake for tracker tests.
+
+The fake serves the slice of the GitLab REST API the issue tracker and
+the merge-request code host read and write: issues, notes, resource
+label events, issue links, users and merge requests, with ``page`` /
+``per_page`` pagination on every listing. It is a test double at the
+HTTP boundary only: the adapters run their real request, classification
+and payload code against it.
+"""
+
+from __future__ import annotations
+
+import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any
+
+AGENT_ID = 1001
+AGENT_LOGIN = "coding-agent"
+HUMAN_ID = 7
+HUMAN_LOGIN = "human"
+BOT_ID = 4321
+
+PROJECT_ID = 77
+PROJECT_PATH = "group/project"
+INSTANCE_URL = "https://gitlab.example.test"
+
+
+@dataclass
+class FakeGitLabResponse:
+    """One HTTP response as the adapters read it."""
+
+    status_code: int
+    payload: Any
+    headers: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def text(self) -> str:
+        return str(self.payload)
+
+    def json(self) -> Any:
+        return self.payload
+
+
+def _page(
+    entries: list[Any], query: dict[str, str]
+) -> FakeGitLabResponse:
+    """One ``page``/``per_page`` slice of ``entries``."""
+    page = int(query.get("page", "1"))
+    per_page = int(query.get("per_page", "100"))
+    start = (page - 1) * per_page
+    return FakeGitLabResponse(200, entries[start : start + per_page])
+
+
+def user_payload(user_id: int, username: str, *, bot: bool | None = False) -> dict[str, Any]:
+    """One GitLab user record; ``bot=None`` omits the ``bot`` field entirely."""
+    payload: dict[str, Any] = {"id": user_id, "username": username}
+    if bot is not None:
+        payload["bot"] = bot
+    return payload
+
+
+@dataclass
+class FakeGitLabClient:
+    """The GitLab API over in-memory dicts, with forced-failure injection."""
+
+    project_id: int = PROJECT_ID
+    users: dict[int, dict[str, Any]] = field(default_factory=dict)
+    issues: dict[int, dict[str, Any]] = field(default_factory=dict)
+    notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    label_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    merge_requests: dict[int, dict[str, Any]] = field(default_factory=dict)
+    branches: dict[str, str] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+    forced: dict[tuple[str, str], tuple[int, dict[str, str]]] = field(
+        default_factory=dict
+    )
+    malformed_prefixes: set[str] = field(default_factory=set)
+    _next_note_id: int = 510
+    _next_mr_iid: int = 102
+
+    # -- transport -----------------------------------------------------
+
+    def _forced_response(
+        self, method: str, path: str
+    ) -> FakeGitLabResponse | None:
+        for (forced_method, prefix), (status, headers) in self.forced.items():
+            if method == forced_method and path.startswith(prefix):
+                return FakeGitLabResponse(status, {"message": "forced"}, dict(headers))
+        return None
+
+    def get(self, path: str, **kwargs: Any) -> FakeGitLabResponse:
+        _ = kwargs
+        return self.request("GET", path)
+
+    def request(
+        self, method: str, path: str, **kwargs: Any
+    ) -> FakeGitLabResponse:
+        _ = kwargs.pop("headers", None)
+        self.calls.append(f"{method} {path}")
+        forced = self._forced_response(method, path)
+        if forced is not None:
+            return forced
+        if method == "GET" and any(
+            path.startswith(prefix) for prefix in self.malformed_prefixes
+        ):
+            return FakeGitLabResponse(200, {"not": "a list"})
+        base, _, raw_query = path.partition("?")
+        query = dict(urllib.parse.parse_qsl(raw_query))
+        body = kwargs.get("json") or {}
+        segments = [part for part in base.split("/") if part]
+
+        if base == "/user":
+            agent = self.users.get(AGENT_ID)
+            return FakeGitLabResponse(200, dict(agent) if agent else {})
+        if segments[:1] == ["users"] and len(segments) == 2 and method == "GET":
+            user_id = int(segments[1])
+            user = self.users.get(user_id)
+            if user is None:
+                return FakeGitLabResponse(404, {"message": "404 User Not Found"})
+            return FakeGitLabResponse(200, dict(user))
+        if segments[:1] == ["users"] and method == "GET":
+            username = query.get("username", "")
+            found = [
+                dict(user)
+                for user in self.users.values()
+                if user.get("username") == username
+            ]
+            return _page(found, query)
+        if segments[:2] == ["projects", str(self.project_id)]:
+            return self._project_request(method, segments, query, body)
+        return FakeGitLabResponse(404, {"message": "404 Not Found"})
+
+    # -- project-scoped API --------------------------------------------
+
+    def _project_request(
+        self,
+        method: str,
+        segments: list[str],
+        query: dict[str, str],
+        body: dict[str, Any],
+    ) -> FakeGitLabResponse:
+        rest = segments[2:]
+        if rest[:1] == ["issues"]:
+            return self._issues_request(method, rest, query, body)
+        if rest[:1] == ["merge_requests"]:
+            return self._merge_requests_request(method, rest, query, body)
+        if rest[:2] == ["repository", "branches"] and method == "GET":
+            branch = urllib.parse.unquote("/".join(rest[2:]))
+            sha = self.branches.get(branch)
+            if sha is None:
+                return FakeGitLabResponse(404, {"message": "404 Branch Not Found"})
+            return FakeGitLabResponse(
+                200, {"name": branch, "commit": {"id": sha}}
+            )
+        return FakeGitLabResponse(404, {"message": "404 Not Found"})
+
+    def _issues_request(
+        self,
+        method: str,
+        rest: list[str],
+        query: dict[str, str],
+        body: dict[str, Any],
+    ) -> FakeGitLabResponse:
+        if len(rest) == 1:
+            if method != "GET":
+                return FakeGitLabResponse(405, {})
+            entries = [dict(issue) for issue in self.issues.values()]
+            state = query.get("state")
+            if state:
+                entries = [e for e in entries if e.get("state") == state]
+            labels = query.get("labels")
+            if labels:
+                wanted = labels.split(",")
+                entries = [
+                    e
+                    for e in entries
+                    if all(w in (e.get("labels") or []) for w in wanted)
+                ]
+            return _page(entries, query)
+        iid = int(rest[1])
+        issue = self.issues.get(iid)
+        if issue is None:
+            return FakeGitLabResponse(404, {"message": "404 Issue Not Found"})
+        if len(rest) == 2:
+            if method == "GET":
+                return FakeGitLabResponse(200, dict(issue))
+            if method == "PUT":
+                return FakeGitLabResponse(200, self._apply_issue_update(issue, body))
+            return FakeGitLabResponse(405, {})
+        if rest[2] == "notes":
+            return self._notes_request(method, iid, rest, query, body)
+        if rest[2] == "resource_label_events" and method == "GET":
+            return _page(list(self.label_events.get(iid, [])), query)
+        if rest[2] == "links" and method == "GET":
+            return _page(list(self.links.get(iid, [])), query)
+        return FakeGitLabResponse(404, {"message": "404 Not Found"})
+
+    def _apply_issue_update(
+        self, issue: dict[str, Any], body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Apply one issue update the way GitLab's replace semantics do."""
+        if "assignee_ids" in body:
+            assignees: list[dict[str, Any]] = []
+            for user_id in body["assignee_ids"] or []:
+                known = self.users.get(int(user_id))
+                if known is not None:
+                    assignees.append(
+                        {"id": known["id"], "username": known.get("username", "")}
+                    )
+                else:
+                    assignees.append({"id": int(user_id), "username": str(user_id)})
+            issue["assignees"] = assignees
+        if "labels" in body:
+            raw = body["labels"]
+            if isinstance(raw, str):
+                issue["labels"] = [n for n in raw.split(",") if n]
+            elif isinstance(raw, list):
+                issue["labels"] = [str(n) for n in raw]
+        if "add_labels" in body:
+            added = body["add_labels"]
+            names = added.split(",") if isinstance(added, str) else list(added)
+            for name in names:
+                if name and name not in issue["labels"]:
+                    issue["labels"].append(name)
+        if "remove_labels" in body:
+            removed = body["remove_labels"]
+            names = removed.split(",") if isinstance(removed, str) else list(removed)
+            issue["labels"] = [n for n in issue["labels"] if n not in names]
+        return dict(issue)
+
+    def _notes_request(
+        self,
+        method: str,
+        iid: int,
+        rest: list[str],
+        query: dict[str, str],
+        body: dict[str, Any],
+    ) -> FakeGitLabResponse:
+        notes = self.notes.setdefault(iid, [])
+        if len(rest) == 3:
+            if method == "GET":
+                return _page([dict(note) for note in notes], query)
+            if method == "POST":
+                note = {
+                    "id": self._next_note_id,
+                    "body": body.get("body", ""),
+                    "author": {
+                        "id": AGENT_ID,
+                        "username": self.users.get(AGENT_ID, {}).get(
+                            "username", AGENT_LOGIN
+                        ),
+                    },
+                    "system": False,
+                    "created_at": "2026-10-02T00:00:00Z",
+                    "updated_at": "2026-10-02T00:00:00Z",
+                }
+                self._next_note_id += 1
+                notes.append(note)
+                return FakeGitLabResponse(201, dict(note))
+            return FakeGitLabResponse(405, {})
+        note_id = int(rest[3])
+        if method == "DELETE":
+            for index, note in enumerate(notes):
+                if note.get("id") == note_id:
+                    del notes[index]
+                    return FakeGitLabResponse(204, {})
+            return FakeGitLabResponse(404, {"message": "404 Note Not Found"})
+        return FakeGitLabResponse(405, {})
+
+    def _merge_requests_request(
+        self,
+        method: str,
+        rest: list[str],
+        query: dict[str, str],
+        body: dict[str, Any],
+    ) -> FakeGitLabResponse:
+        if len(rest) == 1:
+            if method == "GET":
+                entries = [dict(mr) for mr in self.merge_requests.values()]
+                branch = query.get("source_branch")
+                if branch:
+                    entries = [
+                        e for e in entries if e.get("source_branch") == branch
+                    ]
+                state = query.get("state")
+                if state == "opened":
+                    entries = [e for e in entries if e.get("state") == "opened"]
+                return _page(entries, query)
+            if method == "POST":
+                iid = self._next_mr_iid
+                self._next_mr_iid += 1
+                title = str(body.get("title", ""))
+                mr: dict[str, Any] = {
+                    "iid": iid,
+                    "id": 2000 + iid,
+                    "project_id": self.project_id,
+                    "source_project_id": self.project_id,
+                    "target_project_id": self.project_id,
+                    "source_branch": body.get("source_branch"),
+                    "target_branch": body.get("target_branch"),
+                    "title": title,
+                    "description": body.get("description", ""),
+                    "state": "opened",
+                    "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+                    "sha": "f" * 40,
+                    "created_at": "2026-10-03T00:00:00Z",
+                    "labels": [],
+                    "assignees": [],
+                    "draft": title.startswith("Draft:"),
+                    "work_in_progress": False,
+                }
+                self.merge_requests[iid] = mr
+                return FakeGitLabResponse(201, dict(mr))
+            return FakeGitLabResponse(405, {})
+        iid = int(rest[1])
+        mr = self.merge_requests.get(iid)
+        if mr is None:
+            return FakeGitLabResponse(404, {"message": "404 MR Not Found"})
+        if len(rest) == 2 and method == "GET":
+            return FakeGitLabResponse(200, dict(mr))
+        if rest[2] == "notes" and method == "GET":
+            return _page(list(self.notes.get(iid, [])), query)
+        if rest[2] == "discussions":
+            if method == "GET":
+                return _page(list(self.notes.get(iid, [])), query)
+            if method == "POST":
+                note = {
+                    "id": self._next_note_id,
+                    "body": body.get("body", ""),
+                    "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+                    "created_at": "2026-10-02T00:00:00Z",
+                }
+                self._next_note_id += 1
+                self.notes.setdefault(iid, []).append(note)
+                return FakeGitLabResponse(201, dict(note))
+        if rest[2] == "merge" and method == "PUT":
+            return FakeGitLabResponse(200, dict(mr))
+        return FakeGitLabResponse(405, {})
+
+
+def seeded_gitlab_client() -> FakeGitLabClient:
+    """One GitLab project seeded for the shared tracker contract suite."""
+    from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
+
+    client = FakeGitLabClient()
+    client.users = {
+        AGENT_ID: user_payload(AGENT_ID, AGENT_LOGIN),
+        HUMAN_ID: user_payload(HUMAN_ID, HUMAN_LOGIN),
+        BOT_ID: user_payload(BOT_ID, "some-bot", bot=True),
+        555: user_payload(555, "ghosty", bot=None),
+    }
+    rendered = format_attempt_marker(
+        AttemptMarker(
+            attempt="implement#30/1",
+            kind="claim",
+            step="",
+            execution_number=0,
+            ordinal=1,
+        )
+    )
+    client.issues = {
+        30: {
+            "iid": 30,
+            "id": 3000,
+            "project_id": PROJECT_ID,
+            "title": "a title",
+            "description": "a body",
+            "state": "opened",
+            "labels": ["agent:implement"],
+            "assignees": [
+                {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+                {"id": AGENT_ID, "username": AGENT_LOGIN},
+            ],
+            "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+            "created_at": "2026-10-01T00:00:00Z",
+        },
+    }
+    client.notes = {
+        30: [
+            {
+                "id": 500,
+                "body": rendered,
+                "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+                "system": False,
+                "created_at": "2026-10-01T00:00:00Z",
+                "updated_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "id": 501,
+                "body": rendered,
+                "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+                "system": False,
+                "created_at": "2026-10-01T00:01:00Z",
+                "updated_at": "2026-10-01T00:01:00Z",
+            },
+            {
+                "id": 502,
+                "body": "a system note",
+                "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+                "system": True,
+                "created_at": "2026-10-01T00:02:00Z",
+                "updated_at": "2026-10-01T00:02:00Z",
+            },
+        ]
+    }
+    client.label_events = {
+        30: [
+            {
+                "id": 1,
+                "action": "add",
+                "label": {"name": "agent:implement"},
+                "user": {"id": BOT_ID, "username": "some-bot"},
+                "created_at": "2026-09-01T00:00:00Z",
+            },
+            {
+                "id": 2,
+                "action": "remove",
+                "label": {"name": "agent:implement"},
+                "user": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+                "created_at": "2026-09-15T00:00:00Z",
+            },
+            {
+                "id": 3,
+                "action": "add",
+                "label": {"name": "agent:implement"},
+                "user": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+                "created_at": "2026-10-01T00:00:00Z",
+            },
+        ]
+    }
+    client.links = {30: []}
+    client.merge_requests = {
+        31: {
+            "iid": 31,
+            "id": 3031,
+            "project_id": PROJECT_ID,
+            "source_project_id": PROJECT_ID,
+            "target_project_id": PROJECT_ID,
+            "source_branch": "feature",
+            "target_branch": "main",
+            "title": "a pull title",
+            "description": "a pull body",
+            "state": "opened",
+            "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+            "sha": "h" * 40,
+            "created_at": "2026-10-02T00:00:00Z",
+            "labels": ["agent:review"],
+            "assignees": [],
+            "draft": False,
+            "work_in_progress": False,
+        }
+    }
+    client.branches = {"main": "t" * 40}
+    return client
+
+
+def make_gitlab_tracker(client: FakeGitLabClient) -> Any:
+    """The GitLab issue tracker over ``client`` with no real sleeping."""
+    from coding_agent.inputs.gitlab_tracker import GitLabTracker
+
+    return GitLabTracker(
+        project_path=PROJECT_PATH,
+        project_id=PROJECT_ID,
+        instance_url=INSTANCE_URL,
+        client=client,  # type: ignore[arg-type]
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
+    )
+
+
+def make_gitlab_code_host(client: FakeGitLabClient) -> Any:
+    """The GitLab code host over ``client`` with no real sleeping."""
+    from coding_agent.inputs.gitlab_host import GitLabCodeHost
+
+    return GitLabCodeHost(
+        project_path=PROJECT_PATH,
+        project_id=PROJECT_ID,
+        instance_url=INSTANCE_URL,
+        client=client,  # type: ignore[arg-type]
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        base_branch="main",
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
+    )

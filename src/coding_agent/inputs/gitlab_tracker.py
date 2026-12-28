@@ -1,0 +1,860 @@
+"""The GitLab Self-Managed adapter of ``IssueTrackerPort``: issues, Claim and Gates.
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §5 (Workflow
+Inputs and selection: candidates are the open issues of the pinned project
+carrying its Selection Label; selection writes nothing), §5.1 (the latest
+effective ``labeled`` event for the Selection Label, sourced from the
+complete ordered resource-label-event history and tested under the
+dedicated-only rule), §6 (the Claim: the Agent Identity's assignment plus
+a Claim Comment bearing an Attempt Marker with ``kind=claim``, read back
+before any Attempt exists), §7 (Gate re-reads), §14 (Effect Intent keys
+travel in Attempt Markers; lookups filter by the Agent Identity's numeric
+id and read the full paginated list — a write by another account carrying
+our marker is not our receipt) and §18 (the dedicated-only authorisation
+rule: a GitLab tracker has no repository-owner identity, so only the
+dedicated rule applies), plus issue #880 (issues are addressed by their
+project-local ``iid`` under the numeric project id; every list read
+follows pagination to the end; assignment and label writes replace whole
+lists on GitLab, so each is preceded by a fresh read).
+
+Row ids: INP-1 … INP-14, INP-19, INP-20.
+
+Every request goes through ``request_with_retry`` (§14.4): a 401 confirmed
+by the ``GET /user`` identity probe raises ``CredentialFailure``, an
+unconfirmed 401 is infrastructure-class ``gitlab``, a permission-shaped
+403 raises ``PermissionRefusal``, rate limits are retried in place, a
+transient failure (a 5xx, a connection error or a timeout) on a safe
+request is retried in place, and every other status comes back here to be
+read by the operation itself. A write that fails with a 5xx raises
+``StepTrackerError`` marked transient, so the effect driver retries it by
+Attempt-Marker lookup. This adapter serves issues only: merge-request
+operations stay with the GitLab Code Host, exactly as a Jira tracker is
+paired with a separate code host.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote, urlencode
+
+import requests
+
+from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
+from coding_agent.gitlab.errors import request_with_retry
+from coding_agent.inputs.errors import InputNotFound, StepTrackerError
+from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
+from coding_agent.inputs.port import (
+    AgentFacts,
+    InputComment,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
+from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
+from coding_agent.inputs.tracker_common import (
+    PAGE_NUMBERS,
+    Page,
+    authored_by_agent,
+    collect_pages,
+    first_match,
+    is_idempotent_missing,
+)
+
+_PAGE_SIZE = 100
+"""One issue, note, label-event or link page (reads paginate to the end)."""
+
+
+def _read_error(method: str, path: str, response: requests.Response) -> StepTrackerError:
+    """Build the read failure for one non-200 response (§14.4)."""
+    return StepTrackerError(
+        f"{method} {path} returned {response.status_code}",
+        method=method,
+        path=path,
+        status_code=response.status_code,
+        failure_class="gitlab",
+    )
+
+
+def _write_error(method: str, path: str, response: requests.Response) -> StepTrackerError:
+    """Build the write failure for one non-2xx response (§14.4).
+
+    A 5xx marks the error transient: the write may have landed, so the
+    effect driver re-looks it up by Attempt Marker before repeating it.
+    Any other status is terminal for the write.
+    """
+    status_code = response.status_code
+    return StepTrackerError(
+        f"{method} {path} returned {status_code}",
+        transient=500 <= status_code <= 599,
+        method=method,
+        path=path,
+        status_code=status_code,
+        failure_class="gitlab",
+    )
+
+
+def _user_map(payload: dict[str, Any], *keys: str) -> dict[str, Any]:
+    """The first mapping-valued user record among ``keys`` (``{}`` if none)."""
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _user_login(user: dict[str, Any]) -> str:
+    """The username (or login) of one GitLab user record."""
+    for key in ("username", "login", "name"):
+        value = user.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _user_id(user: dict[str, Any]) -> int | None:
+    """The numeric id of one GitLab user record, where it carries one."""
+    value = user.get("id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _label_names(payload: dict[str, Any]) -> tuple[str, ...]:
+    """The label names of one issue payload, in payload order."""
+    raw = payload.get("labels")
+    if not isinstance(raw, list):
+        return ()
+    names: list[str] = []
+    for entry in raw:
+        if isinstance(entry, str) and entry:
+            names.append(entry)
+        elif isinstance(entry, dict):
+            name = entry.get("name")
+            if isinstance(name, str) and name:
+                names.append(name)
+    return tuple(names)
+
+
+def _assignee_entries(payload: dict[str, Any]) -> list[Any]:
+    """The raw assignee entries of one issue payload."""
+    raw = payload.get("assignees")
+    return list(raw) if isinstance(raw, list) else []
+
+
+def _assignee_login(entry: Any) -> str:
+    """The login of one raw assignee entry (``""`` where unreadable)."""
+    if isinstance(entry, dict):
+        return _user_login(entry)
+    if isinstance(entry, str):
+        return entry
+    return ""
+
+
+@dataclass(kw_only=True)
+class GitLabTracker:
+    """An ``IssueTrackerPort`` over the GitLab Self-Managed REST API.
+
+    ``project_id`` is the pinned project's numeric id and ``project_path``
+    its full namespace path (the Target Repository name); issues are
+    addressed by their project-local ``iid`` under the numeric id.
+    ``client`` carries the Agent Identity's token. ``agent_login`` is the
+    only login assigned or unassigned; ``agent_id`` is the Agent
+    Identity's numeric id, which every receipt lookup filters by.
+    """
+
+    project_path: str = ""
+    project_id: int = 0
+    instance_url: str = ""
+    client: GitLabClient
+    agent_login: str = ""
+    agent_id: int | None = None
+    sleep: Callable[[float], None] = time.sleep
+    now: Callable[[], float] = time.time
+    profile: CodeHostProfile = GITHUB_PROFILE
+    _comment_issues: dict[int, int] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    @property
+    def target_repo(self) -> str:
+        """The pinned project path (§2.1)."""
+        return self.project_path or str(self.project_id)
+
+    def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
+        """The merge-request-to-issue link line for issue ``ref`` (§10.5).
+
+        Composed through this host's :class:`CodeHostProfile`: core passes
+        the semantic reference and never formats vendor text itself.
+        """
+        return self.profile.delivery_reference(ref, draft=draft)
+
+    def format_marker(self, marker: AttemptMarker) -> str:
+        """Render an Attempt Marker to its embedded text form (§14.1)."""
+        return format_attempt_marker(marker)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        """One §14.4-classified call; statuses outside 401/403/429 are returned."""
+        return request_with_retry(
+            self.client,
+            method,
+            path,
+            sleep=self.sleep,
+            now=self.now,
+            raise_other=False,
+            **kwargs,
+        )
+
+    def _project_path(self) -> str:
+        return f"/projects/{self.project_id}"
+
+    def _issue_path(self, number: int) -> str:
+        return f"{self._project_path()}/issues/{number}"
+
+    def _notes_path(self, number: int) -> str:
+        return f"{self._issue_path(number)}/notes"
+
+    # --- Identity (§18) ---
+
+    def fetch_agent_identity(self) -> AgentFacts:
+        """Resolve the Agent Identity: login and numeric id (§18)."""
+        response = self._request("GET", "/user")
+        if response.status_code != 200:
+            raise _read_error("GET", "/user", response)
+        payload = self._json_body(response, "GET", "/user")
+        if not isinstance(payload, dict):
+            raise StepTrackerError(
+                "GET /user returned an unexpected body",
+                method="GET",
+                path="/user",
+                status_code=200,
+                failure_class="gitlab",
+            )
+        login = _user_login(payload)
+        account_id = _user_id(payload)
+        if not login or account_id is None:
+            raise StepTrackerError(
+                "GET /user returned an unexpected body",
+                method="GET",
+                path="/user",
+                status_code=200,
+                failure_class="gitlab",
+            )
+        return AgentFacts(login=login, account_id=account_id)
+
+    def fetch_repository_owner_id(self) -> int:
+        """Unimplemented: a GitLab tracker has no repository owner (§18).
+
+        Callers apply the dedicated-only rule without detection instead of
+        calling this, exactly as for the Jira tracker.
+        """
+        raise NotImplementedError(
+            "the GitLab tracker has no repository-owner identity: "
+            "apply the dedicated-only rule (ADR 0038)"
+        )
+
+    def _resolve_agent_id(self) -> int:
+        """The Agent Identity's numeric id, resolved from ``GET /user`` if unbound."""
+        if self.agent_id is not None:
+            return self.agent_id
+        return self.fetch_agent_identity().account_id
+
+    # --- Payload helpers ---
+
+    def _json_body(self, response: requests.Response, method: str, path: str) -> Any:
+        """The JSON body of one response; a malformed body is a provider failure."""
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise StepTrackerError(
+                f"{method} {path} returned a malformed body",
+                method=method,
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            ) from exc
+
+    def _dict_body(
+        self, response: requests.Response, method: str, path: str
+    ) -> dict[str, Any]:
+        """The JSON object body of one response."""
+        payload = self._json_body(response, method, path)
+        if not isinstance(payload, dict):
+            raise StepTrackerError(
+                f"{method} {path} returned an unexpected body",
+                method=method,
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return payload
+
+    def _list_page(
+        self, path: str, params: dict[str, Any], page: int
+    ) -> Page:
+        """Read one numbered page of a listing endpoint (§14)."""
+        query = urlencode({**params, "page": page, "per_page": _PAGE_SIZE})
+        full_path = f"{path}?{query}"
+        response = self._request("GET", full_path)
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        batch = self._json_body(response, "GET", path)
+        if not isinstance(batch, list):
+            raise StepTrackerError(
+                f"GET {path} returned an unexpected body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return Page(entries=batch)
+
+    def _list_all[T](
+        self,
+        path: str,
+        convert: Callable[[dict[str, Any]], T],
+        params: dict[str, Any] | None = None,
+    ) -> list[T]:
+        """Every entry of a listing endpoint, page by page, in list order.
+
+        A failed or malformed page raises; no partial result is yielded.
+        """
+        return collect_pages(
+            lambda page: self._list_page(path, params or {}, page),
+            convert,
+            paging=PAGE_NUMBERS,
+            page_size=_PAGE_SIZE,
+        )
+
+    def _issue_from_payload(self, payload: dict[str, Any]) -> TrackedInput:
+        """Report one issue's guard and Gate facts from its JSON."""
+        iid = payload.get("iid")
+        if not isinstance(iid, int) or isinstance(iid, bool):
+            raise StepTrackerError(
+                "GET issues returned an issue carried no iid",
+                method="GET",
+                path=f"{self._project_path()}/issues",
+                status_code=200,
+                failure_class="gitlab",
+            )
+        author = _user_map(payload, "author")
+        return TrackedInput(
+            number=iid,
+            input_type="issue",
+            title=str(payload.get("title") or ""),
+            body=str(payload.get("description") or ""),
+            is_open=payload.get("state") == "opened",
+            labels=_label_names(payload),
+            assignees=tuple(
+                login
+                for login in (_assignee_login(entry) for entry in _assignee_entries(payload))
+                if login
+            ),
+            created_at=str(payload.get("created_at") or ""),
+            author_login=_user_login(author),
+            author_id=_user_id(author),
+        )
+
+    def _read_issue_payload(self, number: int) -> dict[str, Any]:
+        """Read one issue's raw JSON; a 404 is :class:`InputNotFound`."""
+        path = self._issue_path(number)
+        response = self._request("GET", path)
+        if response.status_code == 404:
+            raise InputNotFound("GET", path)
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        return self._dict_body(response, "GET", path)
+
+    # --- Selection reads (§5) ---
+
+    def fetch_input(self, number: int, input_type: InputType) -> TrackedInput:
+        """Read one issue with every guard and Gate fact (§5, §7)."""
+        if input_type != "issue":
+            raise StepTrackerError(
+                f"the GitLab tracker serves issues only, not {input_type}",
+                method="GET",
+                path=self._issue_path(number),
+                failure_class="gitlab",
+            )
+        return self._issue_from_payload(self._read_issue_payload(number))
+
+    def list_issue_candidates(self, selection_label: str) -> list[TrackedInput]:
+        """List the open issues carrying ``selection_label`` (§5.2).
+
+        Read-only: selection writes nothing. The label match is exact and
+        case-sensitive, applied again client-side over the server filter,
+        and the candidates are reported in creation order.
+        """
+        entries = self._list_all(
+            f"{self._project_path()}/issues",
+            lambda entry: entry,
+            {
+                "state": "opened",
+                "labels": selection_label,
+                "order_by": "created_at",
+                "sort": "asc",
+            },
+        )
+        candidates: list[TrackedInput] = []
+        for entry in entries:
+            state = entry.get("state")
+            if state is not None and state != "opened":
+                continue
+            if selection_label not in _label_names(entry):
+                continue
+            candidates.append(self._issue_from_payload(entry))
+        candidates.sort(key=lambda candidate: (candidate.created_at, candidate.number))
+        return candidates
+
+    def list_pull_request_candidates(
+        self, selection_label: str
+    ) -> list[TrackedInput]:
+        """No pull requests live on a GitLab tracker: always empty (§5.2).
+
+        Read-only: selection writes nothing.
+        """
+        _ = selection_label
+        return []
+
+    # --- Selection Label authorisation (§5.1) ---
+
+    def _label_event_lookup(self, user_id: int) -> dict[str, Any] | None:
+        """Look one user up by numeric id for the bot flag (§5.1).
+
+        ``None`` where the user is missing (a 404); any other failed or
+        malformed lookup raises a provider failure.
+        """
+        path = f"/users/{user_id}"
+        response = self._request("GET", path)
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        payload = self._json_body(response, "GET", path)
+        if not isinstance(payload, dict):
+            raise StepTrackerError(
+                f"GET {path} returned an unexpected body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return payload
+
+    def read_labeled_event(
+        self, number: int, input_type: InputType, label: str
+    ) -> LabeledEvent | None:
+        """Read the effective Selection Label addition for one issue (§5.1).
+
+        The complete ordered resource-label-event history decides: a
+        later removal revokes an addition, and a re-addition after
+        removal is a new effective addition with its own actor and time.
+        ``None`` where the last matching event is a removal or there is
+        none, where the actor carries no numeric id, where the user
+        lookup by that id reports no user or no ``bot`` field — without
+        verifiable direct evidence there is no authorisation to test, so
+        the Claim is refused. The actor type is ``Bot`` only when the
+        lookup reports ``bot: true`` and ``User`` only when it reports
+        ``bot: false``; a failed lookup raises a provider failure.
+        """
+        _ = input_type
+        path = f"{self._issue_path(number)}/resource_label_events"
+        events = self._list_all(path, lambda entry: entry)
+
+        def _chronology(event: dict[str, Any]) -> tuple[str, int]:
+            created = event.get("created_at")
+            event_id = event.get("id")
+            return (
+                created if isinstance(created, str) else "",
+                event_id
+                if isinstance(event_id, int) and not isinstance(event_id, bool)
+                else 0,
+            )
+
+        effective: dict[str, Any] | None = None
+        for event in sorted(events, key=_chronology):
+            raw_label = event.get("label")
+            if isinstance(raw_label, dict):
+                name = raw_label.get("name")
+            elif isinstance(raw_label, str):
+                name = raw_label
+            else:
+                name = event.get("label_name")
+            if name != label:
+                continue
+            action = event.get("action")
+            if action is None:
+                milestone = event.get("event")
+                action = (
+                    "add"
+                    if milestone == "labeled"
+                    else "remove"
+                    if milestone == "unlabeled"
+                    else None
+                )
+            if action == "add":
+                effective = event
+            elif action == "remove":
+                effective = None
+        if effective is None:
+            return None
+        actor = _user_map(effective, "user", "actor", "author")
+        actor_id = _user_id(actor)
+        if actor_id is None:
+            return None
+        looked_up = self._label_event_lookup(actor_id)
+        if looked_up is None:
+            return None
+        bot = looked_up.get("bot")
+        if bot is True:
+            actor_type = "Bot"
+        elif bot is False:
+            actor_type = "User"
+        else:
+            return None
+        created_at = effective.get("created_at")
+        return LabeledEvent(
+            label=label,
+            actor_login=_user_login(actor) or _user_login(looked_up),
+            actor_id=actor_id,
+            actor_type=actor_type,
+            created_at=created_at if isinstance(created_at, str) else "",
+        )
+
+    # --- Blockers (§5.2) ---
+
+    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
+        """Whether the issue has an open native blocker (§5.2).
+
+        An ``is_blocked_by`` link whose other issue is not closed counts;
+        ``blocks`` and ``relates_to`` links and closed blockers do not.
+        """
+        _ = input_type
+        path = f"{self._issue_path(number)}/links"
+        links = self._list_all(path, lambda entry: entry)
+        for link in links:
+            if link.get("link_type") != "is_blocked_by":
+                continue
+            source = link.get("source_issue")
+            target = link.get("target_issue")
+            source_map = source if isinstance(source, dict) else None
+            target_map = target if isinstance(target, dict) else None
+            blocker: dict[str, Any] | None = None
+            if source_map is not None and _user_id_of_issue(source_map) == number:
+                blocker = target_map
+            elif target_map is not None and _user_id_of_issue(target_map) == number:
+                blocker = source_map
+            elif target_map is not None:
+                blocker = target_map
+            else:
+                blocker = source_map
+            if blocker is None:
+                continue
+            if blocker.get("state") == "closed":
+                continue
+            return True
+        return False
+
+    # --- Claim writes (§6) ---
+
+    def _assignee_id_for(self, entry: Any) -> int:
+        """The numeric id of one existing assignee, resolved where needed.
+
+        GitLab replaces the whole assignee list on write, so every
+        existing assignee needs its id before the write: an entry carrying
+        only a login is resolved through the user lookup, and an
+        unresolvable entry refuses the write rather than dropping it.
+        """
+        if isinstance(entry, dict):
+            found = _user_id(entry)
+            if found is not None:
+                return found
+            login = _user_login(entry)
+        elif isinstance(entry, str):
+            login = entry
+        else:
+            login = ""
+        if login:
+            path = f"/users?username={quote(login, safe='')}"
+            response = self._request("GET", path)
+            if response.status_code == 200:
+                body = self._json_body(response, "GET", "/users")
+                if isinstance(body, list):
+                    for candidate in body:
+                        if isinstance(candidate, dict) and _user_id(candidate) is not None:
+                            return _user_id(candidate) or 0
+        raise StepTrackerError(
+            f"assignee {login!r} carries no resolvable numeric id",
+            method="GET",
+            path=self._project_path(),
+            failure_class="gitlab",
+        )
+
+    def _put_assignees(self, number: int, assignee_ids: list[int]) -> None:
+        """Replace the issue's assignee list with exactly ``assignee_ids``."""
+        path = self._issue_path(number)
+        response = self._request("PUT", path, json={"assignee_ids": assignee_ids})
+        if response.status_code not in (200, 201):
+            raise _write_error("PUT", path, response)
+
+    def assign_input(self, number: int, input_type: InputType) -> None:
+        """Assign the Agent Identity: the Claim's first write (§6).
+
+        GitLab replaces the whole assignee list, so the current list is
+        read immediately before the write and the Agent Identity is added
+        to it — every other assignment is left as it stands.
+        """
+        _ = input_type
+        payload = self._read_issue_payload(number)
+        entries = _assignee_entries(payload)
+        agent_id = self._resolve_agent_id()
+        current = [self._assignee_id_for(entry) for entry in entries]
+        if agent_id in current:
+            return
+        self._put_assignees(number, [*current, agent_id])
+
+    def unassign_input(self, number: int, input_type: InputType) -> None:
+        """Remove the Agent Identity's assignment, only the Worker's own (§6).
+
+        The current list is read immediately before the write; an issue
+        assigned to someone else is left unchanged, and any other
+        assignments are kept.
+        """
+        _ = input_type
+        payload = self._read_issue_payload(number)
+        entries = _assignee_entries(payload)
+        logins = [_assignee_login(entry) for entry in entries]
+        agent_id = self.agent_id
+        if agent_id is not None:
+            current = [self._assignee_id_for(entry) for entry in entries]
+            if agent_id not in current:
+                return
+            remaining = [entry_id for entry_id in current if entry_id != agent_id]
+        elif self.agent_login in logins:
+            remaining = [
+                self._assignee_id_for(entry)
+                for entry in entries
+                if _assignee_login(entry) != self.agent_login
+            ]
+        else:
+            return
+        self._put_assignees(number, remaining)
+
+    # --- Comments (§6, §14) ---
+
+    def _comment_from_payload(
+        self, number: int, payload: dict[str, Any]
+    ) -> InputComment:
+        """Read one note as a comment, remembering its parent issue."""
+        raw_id = payload.get("id")
+        comment_id = (
+            raw_id
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool)
+            else 0
+        )
+        if comment_id:
+            self._comment_issues[comment_id] = number
+        author = _user_map(payload, "author")
+        body = payload.get("body")
+        text = body if isinstance(body, str) else ""
+        created = payload.get("created_at")
+        updated = payload.get("updated_at")
+        return InputComment(
+            comment_id=comment_id,
+            body=text,
+            author_login=_user_login(author),
+            author_id=_user_id(author),
+            marker_present="attempt=" in text and "kind=" in text,
+            created_at=created if isinstance(created, str) else "",
+            updated_at=updated if isinstance(updated, str) else None,
+        )
+
+    def _post_note(
+        self, number: int, input_type: InputType, body: str
+    ) -> InputComment:
+        """Post one note on the issue and read it back as a comment."""
+        _ = input_type
+        path = self._notes_path(number)
+        response = self._request("POST", path, json={"body": body})
+        if response.status_code not in (200, 201):
+            raise _write_error("POST", path, response)
+        payload = self._dict_body(response, "POST", path)
+        return self._comment_from_payload(number, payload)
+
+    def post_claim_comment(
+        self, number: int, input_type: InputType, body: str, marker: AttemptMarker
+    ) -> InputComment:
+        """Post the Claim Comment bearing the Attempt Marker (§6.1)."""
+        _ = marker
+        return self._post_note(number, input_type, body)
+
+    def post_comment(
+        self, number: int, input_type: InputType, body: str, marker: AttemptMarker
+    ) -> InputComment:
+        """Post one comment on the issue, body already rendered (§10.7)."""
+        _ = marker
+        return self._post_note(number, input_type, body)
+
+    def list_comments(
+        self, number: int, input_type: InputType
+    ) -> list[InputComment]:
+        """List the issue's notes as comments, oldest first (§6.1, §14).
+
+        System notes are not comments and are not reported.
+        """
+        _ = input_type
+
+        def _convert(entry: dict[str, Any]) -> InputComment | None:
+            if entry.get("system") is True:
+                return None
+            return self._comment_from_payload(number, entry)
+
+        found = self._list_all(self._notes_path(number), _convert)
+        return [comment for comment in found if comment is not None]
+
+    def find_comment_by_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> InputComment | None:
+        """Find our note by Attempt Marker (§14).
+
+        Scans the full paginated list for the exact rendered marker on a
+        note authored by the Agent Identity — filtered by its numeric id
+        where bound, otherwise by login. A marker copied by another
+        account never matches.
+        """
+        rendered = self.format_marker(marker)
+        return first_match(
+            self.list_comments(number, input_type),
+            lambda comment: rendered in comment.body,
+            lambda comment: authored_by_agent(
+                comment, agent_id=self.agent_id, agent_login=self.agent_login
+            ),
+        )
+
+    def delete_comment(self, comment_id: int) -> None:
+        """Delete one of the Worker's own notes (§6.2, §16.2).
+
+        GitLab deletes a note under its parent issue, so the parent is
+        remembered from the list or post that reported the note. A note
+        already absent is the successful no-op, not a failure.
+        """
+        number = self._comment_issues.get(comment_id)
+        if number is None:
+            raise StepTrackerError(
+                f"cannot delete comment {comment_id}: "
+                "its issue was never listed or posted here",
+                method="DELETE",
+                path=f"{self._project_path()}/issues/?/notes/{comment_id}",
+                failure_class="gitlab",
+            )
+        path = f"{self._notes_path(number)}/{comment_id}"
+        response = self._request("DELETE", path)
+        if is_idempotent_missing(response.status_code):
+            return
+        if response.status_code not in (200, 202, 204):
+            raise _write_error("DELETE", path, response)
+
+    # --- Labels (§15.3) ---
+
+    def _current_labels(self, number: int) -> tuple[str, ...]:
+        """The issue's current label names, read immediately before a write."""
+        return _label_names(self._read_issue_payload(number))
+
+    def _put_labels(self, number: int, payload: dict[str, object]) -> None:
+        """Write label changes to the issue, naming only the changed labels."""
+        path = self._issue_path(number)
+        response = self._request("PUT", path, json=payload)
+        if is_idempotent_missing(response.status_code):
+            return
+        if response.status_code not in (200, 201):
+            raise _write_error("PUT", path, response)
+
+    def remove_label(self, number: int, input_type: InputType, label: str) -> None:
+        """Remove one label from the issue (§15.3).
+
+        Idempotent: a label already absent is the successful no-op. Only
+        the named label changes; every other label is kept.
+        """
+        _ = input_type
+        current = self._current_labels(number)
+        if label not in current:
+            return
+        remaining = [entry for entry in current if entry != label]
+        self._put_labels(
+            number,
+            {"labels": ",".join(remaining), "remove_labels": label},
+        )
+
+    def add_labels(
+        self, number: int, input_type: InputType, labels: tuple[str, ...]
+    ) -> None:
+        """Apply end labels declared for the Terminal Outcome (§15.3).
+
+        Only the named labels are added; every other label is kept.
+        Empty is a no-op.
+        """
+        _ = input_type
+        if not labels:
+            return
+        current = list(self._current_labels(number))
+        merged = [*current, *[entry for entry in labels if entry not in current]]
+        self._put_labels(
+            number,
+            {"labels": ",".join(merged), "add_labels": ",".join(labels)},
+        )
+
+def _user_id_of_issue(issue: dict[str, Any]) -> int | None:
+    """The ``iid`` of one linked issue record."""
+    value = issue.get("iid", issue.get("number"))
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def make_gitlab_tracker(
+    *,
+    project_path: str = "",
+    project_id: int = 0,
+    instance_url: str = "",
+    token: str | None = None,
+    client: GitLabClient | None = None,
+    agent_login: str = "",
+    agent_id: int | None = None,
+) -> GitLabTracker:
+    """Build the production GitLab issue tracker for the Agent Identity.
+
+    The adapter owns the concrete client when only the credential and the
+    instance coordinates are given; callers pass the token, never a
+    client, in production.
+    """
+    profile = GITHUB_PROFILE
+    if instance_url:
+        from coding_agent.inputs.gitlab_host import gitlab_profile_for_instance
+
+        profile = gitlab_profile_for_instance(instance_url)
+    transport = client
+    if transport is None:
+        if token is None:
+            raise ValueError("make_gitlab_tracker requires a token or a client")
+        transport = GitLabClient(token, base_url=api_base_for_instance(instance_url))
+    return GitLabTracker(
+        project_path=project_path,
+        project_id=project_id,
+        instance_url=instance_url,
+        client=transport,
+        agent_login=agent_login,
+        agent_id=agent_id,
+        profile=profile,
+    )
+
+
+# Aliases mirroring the Jira adapter's factory names.
+gitlab_issue_tracker = make_gitlab_tracker
+make_issue_tracker = make_gitlab_tracker
+GitLabIssueTracker = GitLabTracker
+
+__all__ = [
+    "GitLabIssueTracker",
+    "GitLabTracker",
+    "gitlab_issue_tracker",
+    "make_gitlab_tracker",
+    "make_issue_tracker",
+]

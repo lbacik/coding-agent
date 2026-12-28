@@ -217,8 +217,8 @@ def _failure_class(exc: BaseException) -> str:
     if isinstance(
         exc, (HostFailure, RateLimitExhausted, PermissionRefusal, StepTrackerError)
     ):
-        if isinstance(exc, HostFailure) and exc.failure_class == "jira":
-            return "jira"
+        if isinstance(exc, HostFailure) and exc.failure_class in ("jira", "gitlab"):
+            return exc.failure_class
         return "github"
     return "setup"
 
