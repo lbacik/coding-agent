@@ -842,7 +842,9 @@ def build_workflow_json_schema() -> dict[str, Any]:
                                 "The id of the Workflow that receives "
                                 "the target through its Relay Label "
                                 "(only on completed, blocked, unfinished and "
-                                "failed)."
+                                "failed; an issue Workflow relays to an issue "
+                                "or pull-request Workflow, a pull-request "
+                                "Workflow only to a pull-request Workflow)."
                             ),
                         },
                     },

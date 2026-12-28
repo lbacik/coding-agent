@@ -710,7 +710,7 @@
                   "type": "array"
                 },
                 "relay": {
-                  "description": "The id of the Workflow that receives the target through its Relay Label (only on completed, blocked, unfinished and failed).",
+                  "description": "The id of the Workflow that receives the target through its Relay Label (only on completed, blocked, unfinished and failed; an issue Workflow relays to an issue or pull-request Workflow, a pull-request Workflow only to a pull-request Workflow).",
                   "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
                   "type": "string"
                 }

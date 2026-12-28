@@ -414,6 +414,7 @@ def test_relay_reason_spellings_are_unchanged() -> None:
         "require-all",
         "require-any",
         "exclude",
+        "draft",
         "ci-status",
         "ci-status-unavailable",
     }

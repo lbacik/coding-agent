@@ -98,6 +98,7 @@ RelayExclusionReason = Literal[
     "require-all",
     "require-any",
     "exclude",
+    "draft",
     "ci-status",
     "ci-status-unavailable",
 ]
@@ -250,16 +251,18 @@ def newest_terminal_pr_relay(
 
     Scans trusted terminal comments of **any** Workflow on the pull
     request — authored by the Agent Identity's numeric id and carrying the
-    canonical terminal marker for their exact source Attempt id (an issue
-    Attempt, whose input number is the source issue). The newest such
-    comment wins, so any later terminal supersedes an earlier Relay.
-    ``None`` where no trusted terminal exists, the numeric identity is
-    unknown, or the newest one carries no valid pull-request record naming
-    its own source Attempt and Workflow, this receiving Workflow, this
-    Relay Label, this pull request (and, where ``source_issue`` is given,
-    the source issue the marker already names). A forged author, a
-    malformed marker, a mismatched record or a newer writer's version all
-    read as absent.
+    canonical terminal marker for their exact source Attempt id. The
+    newest such comment wins, so any later terminal supersedes an earlier
+    Relay. ``None`` where no trusted terminal exists, the numeric
+    identity is unknown, or the newest one carries no valid pull-request
+    record naming its own source Attempt and Workflow, this receiving
+    Workflow, this Relay Label and this pull request. The marker must
+    name the sender's own input: the source issue for an `issue` sender
+    (the record's `issue`), or this pull request for a `pull-request`
+    sender (whose record's `issue`, where present, is the issue the
+    chain started from). Where ``source_issue`` is given, the record's
+    `issue` must equal it. A forged author, a malformed marker, a
+    mismatched record or a newer writer's version all read as absent.
     """
     if format_marker is None:
         format_marker = format_attempt_marker
@@ -284,9 +287,16 @@ def newest_terminal_pr_relay(
             or record.relay_label != relay_label
             or record.pull_request != pull_number
             or record.pull_request is None
+            # The sender shape: an `issue` sender's marker names the
+            # source issue the record carries; a `pull-request`
+            # sender's marker names the handed-over pull request
+            # itself (its record's `issue`, where present, is the
+            # issue the chain started from, not the sender's input).
+            or not (
+                parsed.input_number == record.issue
+                or parsed.input_number == record.pull_request
+            )
             or (source_issue is not None and record.issue != source_issue)
-            or (source_issue is not None and parsed.input_number != source_issue)
-            or (source_issue is None and parsed.input_number != record.issue)
         ):
             record = None
         if best_id is None or comment.comment_id > best_id:
@@ -312,6 +322,8 @@ def relay_exclusion_reason(
     ci_result: str | None = None,
     ci_unavailable: bool = False,
     ci_allowed: Sequence[str] | None = None,
+    drafts: str = "exclude",
+    head_sha: str | None = None,
 ) -> RelayExclusionReason | None:
     """The reason ``candidate`` is ineligible for a Relay, or ``None`` (§22).
 
@@ -334,12 +346,23 @@ def relay_exclusion_reason(
         return "relay-replaced"
     if not declared:
         return "relay-undeclared"
+    # A pull-request sender's record names the head its Attempt ended
+    # on; a different live head means someone else pushed after the
+    # Relay, so it reads as replaced (§22, as a Resume Offer).
+    if head_sha is not None and candidate.head_sha != head_sha:
+        return "relay-replaced"
     if candidate.assignees:
         return "assigned"
     if blocker_open:
         return "blocker"
     if claim_in_force:
         return "claim"
+    if (
+        candidate.input_type == "pull-request"
+        and drafts == "exclude"
+        and candidate.draft
+    ):
+        return "draft"
     if agent_pr_open:
         return "agent-pr"
     if ci_allowed is not None:
@@ -462,6 +485,8 @@ def _relay_guard_reason(
         ci_result=ci_result,
         ci_unavailable=ci_unavailable,
         ci_allowed=ci_allowed,
+        drafts=claim_config.drafts,
+        head_sha=record.head_sha if record is not None else None,
     )
 
 
@@ -496,7 +521,6 @@ def _relay_readback_failure(
                 workflow_id=relay.workflow_id,
                 relay_label=relay.relay_label,
                 pull_number=readback.number,
-                source_issue=record.issue,
                 format_marker=inputs.format_marker,
             )
         else:
@@ -547,6 +571,7 @@ def _relay_readback_failure(
             "require-all",
             "require-any",
             "exclude",
+            "draft",
             "ci-status",
             "ci-status-unavailable",
         ),

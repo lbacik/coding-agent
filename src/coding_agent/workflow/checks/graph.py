@@ -269,10 +269,13 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
 
     Per declaration: the target exists, is not the sender, declares
     ``input.relay-label``; the sender is an ``issue`` Workflow and the
-    receiver is an ``issue`` or ``pull-request`` Workflow (the only new
-    cross-input edge is ``issue`` -> ``pull-request``; ``pull-request``
-    senders are refused); ``relay`` on ``unfinished`` is refused under
-    Round Handoff. Per file:
+    receiver is an ``issue`` or ``pull-request`` Workflow, or the sender
+    is a ``pull-request`` Workflow and the receiver is a
+    ``pull-request`` Workflow (the cross-input edges are
+    ``issue`` -> ``pull-request`` only that way; a ``pull-request``
+    sender to an ``issue`` receiver is refused); ``relay`` on
+    ``unfinished`` is refused under Round Handoff and under CI Resume
+    (both would claim the same ending). Per file:
     the Relay graph is acyclic and every Relay Label is distinct from every
     Selection Label, end label, Pickup Label, other Relay Label and the
     receiver's own filters.
@@ -290,8 +293,15 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
             if receiver is None:
                 problems.add(where, f"unknown relay target workflow {target!r}")
                 continue
-            if workflow.input.type != "issue":
-                problems.add(where, "`relay` applies only to issue Workflows (sender)")
+            if (
+                workflow.input.type == "pull-request"
+                and receiver.input.type != "pull-request"
+            ):
+                problems.add(
+                    where,
+                    "`relay` from a pull-request Workflow applies only "
+                    "to pull-request Workflows (receiver)",
+                )
             if receiver.input.type not in ("issue", "pull-request"):
                 problems.add(
                     where,
@@ -307,6 +317,12 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
                     where,
                     "`relay` on `unfinished` is refused in a Workflow with "
                     "Round Handoff enabled",
+                )
+            if outcome == "unfinished" and workflow.ci_resume is not None:
+                problems.add(
+                    where,
+                    "`relay` on `unfinished` is refused in a Workflow with "
+                    "CI Resume enabled",
                 )
             graph.setdefault(wid, set()).add(target)
     cycle = _relay_cycle(graph)

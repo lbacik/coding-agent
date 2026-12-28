@@ -323,7 +323,7 @@ _Avoid_: retry, conversation inheritance, round
 The maximum number of automatic Continuations an opted-in issue Workflow can open for a Target Issue under one human authorisation. The first human-authorised Attempt fixes the limit and starts the count at zero.
 
 **Relay**:
-The passing of a Target Issue from one Workflow to another Workflow declared in the same Workflow Configuration, when an Attempt ends with a Terminal Outcome whose configuration names that receiving Workflow. It carries the human authorisation that started the chain, never creates one, and the Workflows' Relays never form a cycle.
+The passing of a Target Issue from one Workflow to another Workflow declared in the same Workflow Configuration, when an Attempt ends with a Terminal Outcome whose configuration names that receiving Workflow; a `pull-request` Workflow relays its input pull request only to a `pull-request` Workflow. It carries the human authorisation that started the chain, never creates one, and the Workflows' Relays never form a cycle.
 _Avoid_: handoff, Workflow Handoff, chain, chaining
 
 **Relay Label**:

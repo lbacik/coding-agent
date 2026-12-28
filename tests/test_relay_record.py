@@ -48,7 +48,7 @@ def test_optional_fields_may_be_absent() -> None:
 def test_unknown_fields_are_ignored_and_a_newer_version_reads_as_absent() -> None:
     block = render_relay_block(RECORD).replace("-->", "future_field: x\n-->")
     assert parse_relay_block(block) == RECORD
-    assert parse_relay_block(render_relay_block(RECORD).replace("v1", "v2")) is None
+    assert parse_relay_block(render_relay_block(RECORD).replace("v1", "v3")) is None
 
 
 @pytest.mark.parametrize(
