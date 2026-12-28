@@ -424,9 +424,11 @@ def _agent_schema() -> dict[str, Any]:
                 "type": "array",
                 "description": (
                     "Step data references (`<step>.<result>.<field>`, "
-                    "`<step>.facts`, or `{optional: <ref>}`). The schema "
-                    "checks the shape only. See "
-                    f"{GUIDE}."
+                    "`<step>.facts`, or `{optional: <ref>}`). Special "
+                    "references: `input.comments` (issue Workflows) and "
+                    "`{optional: input.linked-issue}` (pull-request "
+                    "Workflows only, ADR 0046). The schema checks the "
+                    f"shape only. See {GUIDE}."
                 ),
                 "items": {
                     "anyOf": [

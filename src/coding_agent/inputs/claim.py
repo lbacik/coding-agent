@@ -29,10 +29,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
+    from coding_agent.inputs.linked_issue import LinkedIssuePin
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.relay import RelayConfig, RelayDiagnostic
     from coding_agent.inputs.resume import ResumeConfig, ResumeDiagnostic
@@ -59,6 +60,7 @@ from coding_agent.inputs.port import (
     InputComment,
     InputPort,
     InputType,
+    IssueTrackerPort,
     LabeledEvent,
     TrackedInput,
 )
@@ -227,6 +229,20 @@ class ClaimConfig:
     Trusted Comments (ADR 0035) and carries them on the confirmed Claim;
     where false no comment is read and nothing is archived or recorded.
     """
+    linked_issue_declared: bool = False
+    """Whether an agent step declares ``{optional: input.linked-issue}`` (§7.4).
+
+    Where true, a pull-request Claim reads the linked issue once at the
+    Claim read-back, pins it (ADR 0046) and carries it on the confirmed
+    Claim; where false no linked-issue read happens and nothing is
+    archived or recorded.
+    """
+    issue_workflow_ids: frozenset[str] = frozenset()
+    """The ``issue`` Workflows of the configuration (§7.4).
+
+    The marker source trusts an Attempt Marker only where it names one
+    of these Workflows' Attempts.
+    """
 
 
 @dataclass(frozen=True)
@@ -252,6 +268,13 @@ class ConfirmedClaim:
 
     Empty where the Workflow declares no ``input.comments`` step: the
     input is always present, and an empty set is present, not absent.
+    """
+    linked_issue: LinkedIssuePin | None = None
+    """The linked-issue resolution pinned at Claim (§7.2, ADR 0046).
+
+    ``None`` where the Workflow declares no ``input.linked-issue``
+    step. A failed read pins an absent resolution with its reason; the
+    Claim still confirms.
     """
 
 
@@ -916,6 +939,8 @@ def execute_claim(
     ],
     finish_pin: Callable[[TrackedInput, LabeledEvent | None, str], PinnedInput],
     pickup_offer: RoundHandoffOffer | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
+    relay_issue_number: int | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run the ordered Claim sequence both lanes share (§6.2).
 
@@ -1032,6 +1057,29 @@ def execute_claim(
                 reason="comments-unreadable",
                 priority_request_id=priority_request_id,
             )
+    linked_issue: LinkedIssuePin | None = None
+    if content.linked_issue_declared and readback.input_type == "pull-request":
+        # ADR 0046: a failed linked-issue read makes the input absent
+        # with its reason; it neither fails the Claim nor ends the
+        # Attempt, so every failure is folded into the pin itself.
+        try:
+            linked_issue = pin_claim_linked_issue(
+                inputs,
+                code_host,
+                ledger,
+                attempt=attempt,
+                readback=readback,
+                agent_id=claim_agent_id,
+                issue_workflow_ids=content.issue_workflow_ids,
+                relay_issue_number=relay_issue_number,
+                issue_tracker=issue_tracker,
+            )
+        except Exception:
+            from coding_agent.inputs.linked_issue import LinkedIssuePin
+
+            linked_issue = LinkedIssuePin(
+                present=False, absent_reason="unreadable"
+            )
     ledger.record_attempt_pin(attempt_pin_from_pin(pin, attempt))
     ledger.set_attempt_claim_pins(
         attempt, fingerprint=pin.fingerprint, base_revision=pin.base_revision
@@ -1050,6 +1098,7 @@ def execute_claim(
         pin=pin,
         pickup_offer=pickup_offer,
         pinned_comments=pinned_comments,
+        linked_issue=linked_issue,
     )
 
 
@@ -1151,6 +1200,67 @@ def pin_claim_comments(
     return tuple(pinned)
 
 
+def pin_claim_linked_issue(
+    inputs: InputPort,
+    code_host: CodeHostPort,
+    ledger: ClaimLedger,
+    *,
+    attempt: str,
+    readback: TrackedInput,
+    agent_id: int | None,
+    issue_workflow_ids: Collection[str],
+    relay_issue_number: int | None,
+    issue_tracker: IssueTrackerPort | None = None,
+) -> LinkedIssuePin:
+    """Resolve, archive and record the linked issue of a pull request (§7.2).
+
+    Runs only for a pull-request Claim whose Workflow declares
+    ``input.linked-issue``: the issue is resolved from the first
+    applying source and read once through the Issue Tracker port
+    (``issue_tracker`` where threaded, else the Claim's ``inputs`` —
+    the one-object GitHub arrangement), while closing references come
+    through the Code Host port (ADR 0038, ADR 0046). A present pin's
+    full content is flushed to the Attempt Archive digest-addressed
+    and the resolution recorded in the Run Ledger. Port-read failures
+    resolve to an absent pin inside :func:`resolve_linked_issue`;
+    this function itself raises only where archiving or recording
+    fails, and the caller folds that into an absent pin too — the
+    Claim never fails for the linked issue.
+    """
+    from coding_agent.inputs.linked_issue import (
+        linked_issue_archive_blob,
+        resolve_linked_issue,
+    )
+    from coding_agent.operator import archive as attempt_archives
+
+    # The one-object arrangement passes the Claim's ``inputs`` port, which
+    # also serves ``fetch_input``; the type narrows to the tracker port
+    # the read goes through (ADR 0038).
+    tracker: IssueTrackerPort = cast(
+        IssueTrackerPort, issue_tracker if issue_tracker is not None else inputs
+    )
+    pin = resolve_linked_issue(
+        tracker=tracker,
+        code_host=code_host,
+        pull_request_number=readback.number,
+        pull_request_body=readback.body,
+        pull_request_author_id=readback.author_id,
+        agent_id=agent_id,
+        issue_workflow_ids=issue_workflow_ids,
+        relay_issue_number=relay_issue_number,
+    )
+    try:
+        archive_dir = ledger.archive_dir_for(attempt)
+    except Exception:
+        archive_dir = None
+    if archive_dir is not None:
+        attempt_archives.store_content_blobs(
+            archive_dir, linked_issue_archive_blob(pin)
+        )
+    ledger.record_pinned_linked_issue(attempt, pin)
+    return pin
+
+
 def attempt_claim(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -1163,6 +1273,7 @@ def attempt_claim(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     priority_request_id: str | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Claim one candidate: intent, assign, comment, read back, pin (§6.2).
 
@@ -1263,6 +1374,7 @@ def attempt_claim(
         priority_request_id=priority_request_id,
         revalidate=revalidate,
         finish_pin=finish_pin,
+        issue_tracker=issue_tracker,
     )
 
 
@@ -1427,6 +1539,7 @@ def sweep_and_claim(
     relay_diagnose: RelayDiagnostic | None = None,
     resume: ResumeConfig | None = None,
     resume_diagnose: ResumeDiagnostic | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run one Selection-and-Claim sweep: the first confirmed Claim wins (§5–§6).
 
@@ -1503,6 +1616,7 @@ def sweep_and_claim(
             known_markers=known_markers,
             merge_base_resolver=merge_base_resolver,
             diagnose=relay_diagnose,
+            issue_tracker=issue_tracker,
         )
         if relayed is not None:
             return relayed
@@ -1521,6 +1635,7 @@ def sweep_and_claim(
             known_markers=known_markers,
             merge_base_resolver=merge_base_resolver,
             diagnose=resume_diagnose,
+            issue_tracker=issue_tracker,
         )
         if resumed is not None:
             return resumed
@@ -1587,6 +1702,7 @@ def sweep_and_claim(
                         known_markers=known_markers,
                         merge_base_resolver=merge_base_resolver,
                         priority_request_id=priority_request_id,
+                        issue_tracker=issue_tracker,
                     )
                     if isinstance(claimed, ConfirmedClaim):
                         return claimed
@@ -1622,6 +1738,7 @@ def sweep_and_claim(
             known_branches=known_branches,
             known_markers=known_markers,
             merge_base_resolver=merge_base_resolver,
+            issue_tracker=issue_tracker,
         )
         if isinstance(claimed, ConfirmedClaim):
             return claimed

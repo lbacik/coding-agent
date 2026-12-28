@@ -32,6 +32,7 @@ from coding_agent.inputs.port import (
     BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
+    ClosingIssueReference,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -86,6 +87,12 @@ class FakeStepTracker:
     """Full logs by Actions job id for ``fetch_ci_job_log`` (ADR 0040)."""
     base_conflicts: dict[int, BaseConflictState] = field(default_factory=dict)
     """Mergeability the fake reports for ``fetch_base_conflict`` (ADR 0043)."""
+    closing_issue_references: dict[int, tuple[ClosingIssueReference, ...]] = field(
+        default_factory=dict
+    )
+    """Closing references per pull request (ADR 0046)."""
+    unreadable_numbers: set[int] = field(default_factory=set)
+    """Input numbers whose ``fetch_input`` read fails (ADR 0046 tests)."""
     open_pull_requests: list[TrackedInput] = field(default_factory=list)
     _next_comment_id: int = field(default=1, repr=False)
     _next_review_id: int = field(default=101, repr=False)
@@ -149,6 +156,8 @@ class FakeStepTracker:
     def fetch_input(self, number: int, input_type: InputType) -> TrackedInput:
         """Read one input with every guard and Gate fact."""
         self._record("fetch_input", number, input_type)
+        if number in self.unreadable_numbers:
+            raise RuntimeError(f"fake tracker failure in fetch_input: {number}")
         return self._held(number, input_type)
 
     def list_issue_candidates(self, selection_label: str) -> list[TrackedInput]:
@@ -200,6 +209,13 @@ class FakeStepTracker:
         """Resolve the base-branch tip at Claim."""
         self._record("fetch_base_tip", base_branch)
         return self.base_tip
+
+    def list_closing_issue_references(
+        self, number: int
+    ) -> tuple[ClosingIssueReference, ...]:
+        """List the seeded closing references for one pull request (ADR 0046)."""
+        self._record("list_closing_issue_references", number)
+        return self.closing_issue_references.get(number, ())
 
     def assign_input(self, number: int, input_type: InputType) -> None:
         """Assign the Agent Identity: the Claim's first write."""

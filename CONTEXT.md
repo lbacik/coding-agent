@@ -42,6 +42,10 @@ _Avoid_: work item, task, job, ticket
 A comment on a Target Issue whose author is, by numeric account id, the issue's own author, the Target Repository owner or the Agent Identity, and which is not one of the Worker's own Claim or terminal comments. It is the only comment content that may reach a Workflow Step, and it reaches it only as data, like the title and body.
 _Avoid_: allowed comment, approved comment, Qualifying Answer
 
+**Linked Issue**:
+The issue a Target Pull Request is for, named by the Relay record the Attempt was claimed with, by a trusted Attempt Marker in a pull request the Agent Identity opened, or by the Code Host's single closing reference in the Target Repository. It reaches a declaring step of a `pull-request` Workflow only as data pinned at Claim; it is never part of the pull request's Fingerprint.
+_Avoid_: source issue (in the Relay sense), parent issue, closes
+
 **Selection Label**:
 The label a Workflow names for a human to authorise a fresh Attempt on an issue or pull request. It authorises the Attempt while present, and the Worker removes it when the Attempt ends.
 _Avoid_: trigger label, agent label, ready label

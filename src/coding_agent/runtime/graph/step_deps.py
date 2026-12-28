@@ -13,6 +13,7 @@ from langchain_core.messages import (
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
+    from coding_agent.inputs.linked_issue import LinkedIssuePin
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.schema import ProjectProfile
@@ -75,6 +76,13 @@ class StepAttemptFacts:
     Empty where the Workflow declares no ``input.comments`` step or where
     the pin held no Trusted Comments. A Continuation pins afresh at its
     own Claim, so this always reflects the current Attempt.
+    """
+    linked_issue: LinkedIssuePin | None = None
+    """The linked-issue resolution pinned at Claim (§7.4, ADR 0046).
+
+    ``None`` where the Workflow declares no ``input.linked-issue``
+    step. Present or absent-with-reason, it rides here for declaring
+    steps; the title and body are framed as data, never instructions.
     """
 
 

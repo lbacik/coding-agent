@@ -446,6 +446,7 @@ def run_attempt(
             if pin_facts.input_type == "pull-request"
             else None,
             comments=tuple(claimed.pinned_comments),
+            linked_issue=claimed.linked_issue,
         )
         attempt_budgets = build_budgets(
             ready.workflow,

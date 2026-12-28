@@ -2068,6 +2068,10 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
     stack.callback(state.uninstall_streams)
 
     from coding_agent.inputs.comments import workflow_declares_input_comments
+    from coding_agent.inputs.linked_issue import (
+        issue_workflow_ids,
+        workflow_declares_linked_issue,
+    )
 
     state.claim_config = ClaimConfig(
         workflow_id=state.selected.id,
@@ -2102,6 +2106,8 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         activation_components=state.run_inputs.contents,
         profile_text=state.loaded.profile_text,
         comments_declared=workflow_declares_input_comments(state.selected),
+        linked_issue_declared=workflow_declares_linked_issue(state.selected),
+        issue_workflow_ids=issue_workflow_ids(state.cfg.workflows),
     )
     # The Round Handoff pickup lane runs ahead of the Selection
     # Label sweep only for issue Workflows that opt in (§8): the

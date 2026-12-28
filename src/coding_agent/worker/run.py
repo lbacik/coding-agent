@@ -56,6 +56,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputPort,
     InputType,
+    IssueTrackerPort,
     TrackedInput,
 )
 from coding_agent.ledger.store import AttemptPin, RunLedger
@@ -284,6 +285,14 @@ class WorkerLoopConfig:
     """The CI Resume intake parameters, tried ahead of selection (§23).
 
     ``None`` where the running Workflow declares no ``ci-resume``.
+    """
+    issue_tracker: IssueTrackerPort | None = None
+    """The Issue Tracker binding for linked-issue reads at Claim (§7.4).
+
+    A pull-request sweep claims through the Code Host's pull-request
+    facet, so the tracker binding is threaded separately (ADR 0038);
+    ``None`` falls back to the sweep's ``inputs`` port (the one-object
+    GitHub arrangement and unit tests).
     """
     current_bindings: Mapping[str, Any] | None = None
     """The verified GitHub bindings pinned by this Worker's startup (§2.10).
@@ -979,6 +988,7 @@ def _poll_select_and_claim(state: _PollState) -> _PollSweepDecision | int:
             relay_diagnose=_print_relay_diagnostic,
             resume=state.loop_config.resume_config,
             resume_diagnose=_print_resume_diagnostic,
+            issue_tracker=state.loop_config.issue_tracker,
         )
     except CredentialFailure as exc:
         print(

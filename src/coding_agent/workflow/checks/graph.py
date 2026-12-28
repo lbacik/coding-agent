@@ -13,6 +13,7 @@ from coding_agent.workflow.checks.refs import (
 )
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
+    INPUT_LINKED_ISSUE_REF,
     ROUND_HANDOFF_NOTE_REF,
     RouteTarget,
     Workflow,
@@ -191,7 +192,11 @@ def required_inputs_for(
             for declared in step.agent.inputs:
                 if declared.optional:
                     continue
-                if declared.reference in (ROUND_HANDOFF_NOTE_REF, INPUT_COMMENTS_REF):
+                if declared.reference in (
+                    ROUND_HANDOFF_NOTE_REF,
+                    INPUT_COMMENTS_REF,
+                    INPUT_LINKED_ISSUE_REF,
+                ):
                     continue
                 parsed = _resolve_required_ref(workflow, declared.reference)
                 if parsed is not None:

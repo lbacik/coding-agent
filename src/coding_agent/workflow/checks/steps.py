@@ -53,6 +53,7 @@ from coding_agent.workflow.checks.thresholds import (
 from coding_agent.workflow.schema import (
     HARD_CONTEXT_RESULT,
     INPUT_COMMENTS_REF,
+    INPUT_LINKED_ISSUE_REF,
     METERS,
     OPERATIONS,
     REQUIRABLE,
@@ -279,6 +280,14 @@ def _validate_operation_step(
             problems.add(
                 f"{step_where}.with.body",
                 f"{INPUT_COMMENTS_REF!r} is available only as a declared "
+                "agent step input, never as an operation body",
+            )
+        elif body_raw == INPUT_LINKED_ISSUE_REF or body_raw == {
+            "optional": INPUT_LINKED_ISSUE_REF
+        }:
+            problems.add(
+                f"{step_where}.with.body",
+                f"{INPUT_LINKED_ISSUE_REF!r} is available only as a declared "
                 "agent step input, never as an operation body",
             )
         else:

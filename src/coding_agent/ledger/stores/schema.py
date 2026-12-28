@@ -278,6 +278,24 @@ class SchemaStore:
             )
             """
         )
+        # Additive: the linked issue pinned at a pull-request Claim
+        # (ADR 0046). One row per Attempt that declared the input,
+        # present or absent-with-reason; none where undeclared.
+        self._ctx.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pinned_linked_issues (
+                attempt_id TEXT PRIMARY KEY,
+                present INTEGER NOT NULL,
+                absent_reason TEXT,
+                issue_number INTEGER,
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                source TEXT,
+                digest TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         self._ctx.connection.commit()
 
     def ensure_core_tables(self) -> None:

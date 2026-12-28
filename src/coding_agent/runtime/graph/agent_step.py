@@ -88,6 +88,7 @@ from coding_agent.runtime.graph.step_opening import (
     compose_result_contract,
     compose_step_opening,
     instruction_texts,
+    linked_issue_block_for,
     resolve_step_inputs,
 )
 from coding_agent.runtime.graph.step_report import (
@@ -161,6 +162,7 @@ __all__ = [
     "compose_result_contract",
     "compose_step_opening",
     "instruction_texts",
+    "linked_issue_block_for",
     "resolve_step_inputs",
     "run_agent_step",
     "store_step_artifacts",
@@ -628,6 +630,7 @@ def _open_step_conversation(
         priors,
         handoff_note=deps.handoff_note,
         pinned_comments=deps.attempt.comments,
+        linked_issue=deps.attempt.linked_issue,
     )
     tools = build_agent_step_tools(step, deps)
     by_name = {tool.name: tool for tool in tools}

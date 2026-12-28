@@ -15,6 +15,11 @@ from coding_agent.ledger.stores.context import LedgerContext
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import CommentRole, PinnedComment
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueAbsentReason,
+        LinkedIssuePin,
+        LinkedIssueSource,
+    )
 
 __all__ = ['PinStore']
 
@@ -284,3 +289,80 @@ class PinStore:
                 )
             )
         return pinned
+
+    def record_pinned_linked_issue(
+        self, attempt_id: str, pin: LinkedIssuePin
+    ) -> None:
+        """Record the linked-issue resolution pinned at Claim, once (§7.2).
+
+        One ``pinned_linked_issues`` row per declaring Attempt, present
+        (full title and body raw like the input pins) or absent with its
+        reason. The first record wins: ``INSERT OR IGNORE``, so recovery
+        never re-pins a confirmed Attempt. Attempts recorded before this
+        change, and Workflows that never declared the input, simply
+        have no row: the getter reads back ``None``.
+        """
+        with self._ctx.lock:
+            self._ctx.connection.execute(
+                """
+                INSERT OR IGNORE INTO pinned_linked_issues
+                    (attempt_id, present, absent_reason, issue_number,
+                     title, body, source, digest, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    1 if pin.present else 0,
+                    pin.absent_reason,
+                    pin.issue_number,
+                    pin.title,
+                    pin.body,
+                    pin.source,
+                    pin.digest,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            self._ctx.connection.commit()
+
+    def get_pinned_linked_issue(
+        self, attempt_id: str
+    ) -> LinkedIssuePin | None:
+        """Return the pinned linked issue for one Attempt, if any (§7.2).
+
+        ``None`` where no row exists (an older Attempt, or a Workflow
+        with no ``input.linked-issue`` step); otherwise the resolution,
+        absent-with-reason included.
+        """
+        from coding_agent.inputs.linked_issue import LinkedIssuePin
+
+        with self._ctx.lock:
+            try:
+                row = self._ctx.connection.execute(
+                    """
+                    SELECT present, absent_reason, issue_number, title,
+                           body, source, digest
+                    FROM pinned_linked_issues
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+        if row is None:
+            return None
+        assert isinstance(row, tuple)
+        return LinkedIssuePin(
+            present=bool(row[0]),
+            absent_reason=cast(
+                "LinkedIssueAbsentReason", str(row[1])
+            )
+            if row[1] is not None
+            else None,
+            issue_number=int(row[2]) if row[2] is not None else None,
+            title=str(row[3]),
+            body=str(row[4]),
+            source=cast("LinkedIssueSource", str(row[5]))
+            if row[5] is not None
+            else None,
+            digest=str(row[6]) if row[6] is not None else None,
+        )
