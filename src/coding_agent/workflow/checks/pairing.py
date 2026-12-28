@@ -1,18 +1,18 @@
-"""Unsupported options on the Jira tracker / GitLab Code Host pairing.
+"""Unsupported options on the GitLab-backed pairings.
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §2.11 (the
 tracker / Code Host seam) and §3 (static validation). The pilot decided
-(#825, #827, #830) that this pairing refuses the options the GitLab
-adapter cannot yet honour: ``pull-request`` inputs, draft delivery and
-draft eligibility, ``publish-review``, ``read-ci-status``, the
+(#825, #827, #830) that the Jira/GitLab pairing refuses the options the
+GitLab adapter cannot yet honour: ``pull-request`` inputs, draft delivery
+and draft eligibility, ``publish-review``, ``read-ci-status``, the
 ``ci-status`` filter, ``ci-resume``, ``read-base-conflict``,
 ``enable-auto-merge``, ``report-inherited-work: true``,
 ``skip-open-agent-pr: true`` and enabled Round Handoff. Accepting them
 (#885) let an operator validate a Workflow that cannot work on GitLab —
 reading CI status as ``none``, for instance, continues past a failed
-pipeline. The rule keys off the pairing, so a second GitLab-backed
-arrangement (#883) reuses it by extending
-:func:`is_jira_gitlab_pairing`; GitHub configurations are unaffected.
+pipeline. The rule keys off the pairing: it applies to both GitLab-backed
+arrangements (Jira/GitLab and GitLab-only, #883, whose adapter limits are
+the same), and GitHub configurations are unaffected.
 """
 
 from __future__ import annotations
@@ -24,7 +24,10 @@ from coding_agent.workflow.schema import (
     Workflow,
 )
 
-_UNSUPPORTED_PAIRING = "with a Jira tracker and a GitLab Code Host"
+_UNSUPPORTED_PAIRING = (
+    "on a GitLab Code Host arrangement (a 'jira' or 'gitlab' tracker "
+    "with a 'gitlab' Code Host)"
+)
 
 _GITLAB_UNSUPPORTED_OPERATIONS = frozenset(
     {
@@ -48,13 +51,36 @@ def is_jira_gitlab_pairing(
     )
 
 
+def is_gitlab_only_pairing(
+    target: TargetRepository | TargetV5 | None,
+) -> bool:
+    """Whether ``target`` is the GitLab-only pairing (#883).
+
+    A ``gitlab`` Code Host whose tracker is omitted or explicit
+    ``{kind: gitlab}``: issues come from the Code Host itself, sharing
+    one repository, credential and Agent Identity.
+    """
+    return (
+        isinstance(target, TargetV5)
+        and target.code_host.kind == "gitlab"
+        and (target.tracker is None or target.tracker.kind == "gitlab")
+    )
+
+
+def is_gitlab_pairing(
+    target: TargetRepository | TargetV5 | None,
+) -> bool:
+    """Whether ``target`` is either GitLab-backed pairing."""
+    return is_jira_gitlab_pairing(target) or is_gitlab_only_pairing(target)
+
+
 def check_jira_gitlab_unsupported(
     problems: Problems,
     workflow_where: str,
     workflow: Workflow,
     target: TargetRepository | TargetV5 | None,
 ) -> None:
-    """Refuse each pilot-unsupported option on the Jira/GitLab pairing.
+    """Refuse each pilot-unsupported option on either GitLab pairing.
 
     Every fault names its YAML path. Only the ``true`` spellings of
     ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
@@ -62,7 +88,7 @@ def check_jira_gitlab_unsupported(
     issue Workflow uses on GitLab stays valid, as does every option on
     GitHub.
     """
-    if not is_jira_gitlab_pairing(target):
+    if not is_gitlab_pairing(target):
         return
     suffix = f"is not supported {_UNSUPPORTED_PAIRING}"
     input_where = f"{workflow_where}.input"

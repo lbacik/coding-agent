@@ -1,0 +1,1162 @@
+"""Run a GitLab-only project from Workflow Configuration v5 (issue #883).
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §2.11 (the
+tracker / Code Host seam: a ``gitlab`` Code Host with an omitted or
+explicit ``{kind: gitlab}`` tracker is the GitLab-only arrangement,
+sharing one repository, credential and Agent Identity) and §18
+(non-mutating startup checks), plus ADR 0038. Covers ``config validate``
+(every supported and refused pairing, the excluded options on this
+pairing), startup without any Jira variable (one credential registered
+for redaction before use and withheld from project processes, no
+writes, role/issue gates, merge-close notices), the pinned v5 bindings
+and their recovery refusal, and the operator diagnostics reading
+GitLab issues. The end-to-end run lives in
+:mod:`tests.test_gitlab_only_e2e`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support.fake_gitlab import (
+    AGENT_ID,
+    AGENT_LOGIN,
+    HUMAN_ID,
+    HUMAN_LOGIN,
+    FakeGitLabClient,
+    seeded_gitlab_client,
+    user_payload,
+)
+from support.run_inputs import make_run_inputs
+from support.scripted_model import ScriptedModel
+from support.workflow_config import load_config
+from test_jira_gitlab_startup import (
+    _AGENT_WORK,
+    _OPEN_PR_STEPS,
+    _PULL_REQUEST_AGENT_WORK,
+    _one_workflow,
+)
+from worker_fakes import WorkerFakes, make_worker_ports
+
+from coding_agent.gitlab.startup import (
+    StartupCheckFailed,
+    check_issue_access,
+    merge_close_notices,
+    run_gitlab_startup_checks,
+)
+from coding_agent.inputs.claim import ClaimConfig
+from coding_agent.inputs.queue import list_eligible_inputs
+from coding_agent.ledger.store import RunLedger
+from coding_agent.operator import listener as operator_listener
+from coding_agent.operator.live import LiveView
+from coding_agent.operator.store import OperatorStore
+from coding_agent.worker.run import (
+    BindingMismatchRefused,
+    recover_unfinished_step_attempts,
+)
+from coding_agent.worker.startup import (
+    SkillDeploymentCheck,
+    StartupRefused,
+    _is_gitlab_only_arrangement,
+    _listener_tracker_for,
+    _startup_phase_configuration,
+    _startup_phase_credentials,
+    _startup_phase_finalize_ready,
+    _startup_phase_finalize_ready_assemble,
+    _startup_phase_github_checks,
+    _startup_phase_operator_store,
+    _startup_phase_profile,
+    _startup_phase_project_profile,
+    _startup_phase_provider_capability,
+    _startup_phase_redaction_registry,
+    _startup_phase_run_ledger,
+    _startup_phase_skill_bundle,
+    _startup_phase_toolchain_matrix,
+    _startup_phase_volume_lock,
+    _StartupState,
+)
+from coding_agent.workflow.configuration import LoadedWorkflowConfiguration
+from coding_agent.workflow.effective import (
+    build_effective_configuration,
+    build_verified_gitlab_bindings,
+    build_verified_jira_gitlab_bindings,
+    effective_bindings,
+    find_binding_mismatch,
+)
+from coding_agent.workflow.schema import TargetCodeHost, TargetV5, WorkflowConfiguration
+
+INSTANCE = "https://gitlab.example.com"
+GITLAB_PATH = "group/subgroup/project"
+PROJECT_ID = 42
+LABEL = "agent:implement"
+NUMBER = 30
+
+_MODELS = """\
+models:
+  sonnet:
+    provider: anthropic
+    model: claude-sonnet-5
+    endpoint: messages
+    effort: medium
+    api-key-env: ANTHROPIC_API_KEY
+    prices-usd-per-mtok: {input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}
+    context-window-tokens: 1000000
+    context-threshold-tokens: 80000
+    output-cap-tokens: 32000
+
+"""
+
+_ISSUE_WORKFLOWS = """\
+workflows:
+  implement:
+    model: sonnet
+    input: {type: issue, label: agent:implement}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
+    steps:
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {}
+        routes: {done: {end: completed}}
+"""
+
+
+def _gitlab_only_target(
+    *,
+    tracker: str = "omitted",
+    code_kind: str = "gitlab",
+    token_env: str = "GITLAB_TOKEN",
+) -> str:
+    """A v5 target block; ``tracker`` is omitted, gitlab, github or jira."""
+    lines = [
+        "target:",
+        "  code-host:",
+        f"    kind: {code_kind}",
+        f"    repository: {GITLAB_PATH if code_kind == 'gitlab' else 'OWNER/REPO'}",
+        f"    token-env: {token_env}",
+    ]
+    if code_kind == "gitlab":
+        lines.append(f"    instance-url: {INSTANCE}")
+    if tracker == "gitlab":
+        lines.append("  tracker: {kind: gitlab}")
+    elif tracker == "github":
+        if code_kind == "gitlab":
+            lines.append("  tracker: {kind: github}")
+    elif tracker == "jira":
+        lines += [
+            "  tracker:",
+            "    kind: jira",
+            "    site-url: https://example.atlassian.net",
+            '    cloud-id: "00000000-0000-0000-0000-000000000000"',
+            "    project-key: PROJ",
+            "    email-env: JIRA_EMAIL",
+            "    token-env: JIRA_TOKEN",
+        ]
+    lines.append("  base-branch: main")
+    return "\n".join(lines) + "\n"
+
+
+def _write(
+    tmp_path: Path, target_yaml: str, *, workflows: str | None = None
+) -> Path:
+    text = "version: 5\n" + target_yaml + _MODELS + (workflows or _ISSUE_WORKFLOWS)
+    path = tmp_path / "workflows.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _without_jira_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("JIRA_TOKEN", "JIRA_EMAIL", "GITHUB_TOKEN"):
+        monkeypatch.setenv(name, "unused")
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GITLAB_TOKEN", "gitlab-secret-value")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "model-key")
+
+
+# --- config validate: pairings ----------------------------------------------
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_tracker_spellings_validate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """Omitted and explicit ``{kind: gitlab}`` trackers both validate."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(_write(tmp_path, _gitlab_only_target(tracker=tracker)))
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+    assert isinstance(cfg.target, TargetV5)
+    assert cfg.target.code_host.kind == "gitlab"
+    if tracker == "omitted":
+        assert cfg.target.tracker is None
+    else:
+        assert cfg.target.tracker is not None
+        assert cfg.target.tracker.kind == "gitlab"
+
+
+@pytest.mark.parametrize(
+    ("code_kind", "tracker"),
+    [("github", "jira"), ("github", "gitlab"), ("gitlab", "github")],
+)
+def test_refused_pairings_name_the_supported_pairings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_kind: str, tracker: str
+) -> None:
+    """GitHub+Jira, GitHub+GitLab and GitLab+GitHub refuse, naming pairings."""
+    _without_jira_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    target = _gitlab_only_target(tracker=tracker, code_kind=code_kind)
+    cfg, faults = load_config(_write(tmp_path, target))
+    assert cfg is None
+    tracker_faults = [f for f in faults if "tracker" in f.path]
+    assert tracker_faults, [(f.path, f.detail) for f in faults]
+    detail = " ".join(f.detail for f in tracker_faults)
+    assert "supported pairings" in detail
+    assert "'github' code-host" in detail
+    assert "'gitlab' code-host" in detail
+    assert "'jira' tracker" in detail
+
+
+def test_gitlab_tracker_carries_only_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``{kind: gitlab}`` with another field is refused at target.tracker."""
+    _without_jira_env(monkeypatch)
+    target = _gitlab_only_target(tracker="gitlab").replace(
+        "  tracker: {kind: gitlab}",
+        "  tracker:\n    kind: gitlab\n    token-env: OTHER_TOKEN",
+    )
+    cfg, faults = load_config(_write(tmp_path, target))
+    assert cfg is None
+    assert any(f.path == "target.tracker" for f in faults), [
+        (f.path, f.detail) for f in faults
+    ]
+
+
+def test_jira_with_gitlab_still_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Jira/GitLab arrangement is unchanged by the GitLab-only one."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(_write(tmp_path, _gitlab_only_target(tracker="jira")))
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+    assert isinstance(cfg.target, TargetV5)
+    assert cfg.target.tracker is not None
+    assert cfg.target.tracker.kind == "jira"
+
+
+def test_published_v5_schema_matches_the_generator() -> None:
+    """The committed v5 schema carries the gitlab tracker kind."""
+    from coding_agent.workflow.jsonschema import dump_workflow_v5_json_schema
+
+    committed = Path("schemas/workflow-v5.schema.json").read_text(encoding="utf-8")
+    assert committed == dump_workflow_v5_json_schema()
+    schema = json.loads(committed)
+    tracker_kind = schema["properties"]["target"]["properties"]["tracker"][
+        "properties"
+    ]["kind"]
+    assert tracker_kind["enum"] == ["github", "gitlab", "jira"]
+
+
+# --- config validate: excluded options on the GitLab-only pairing -----------
+
+
+def _unsupported_cases() -> list[tuple[str, str, str]]:
+    return [
+        (
+            "pull-request input",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.type",
+        ),
+        (
+            "drafts input",
+            _one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:review, drafts: include}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.drafts",
+        ),
+        (
+            "ci-status filter",
+            _one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:review, ci-status: [green]}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.ci-status",
+        ),
+        (
+            "ci-resume",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                extra=(
+                    "    ci-resume: {max-resumes: 2, label: 'ci:resume',"
+                    " entry: ci}\n"
+                ),
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: ci}
+      ci:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed},
+          pending: {end: unfinished}, none: {end: unfinished}}
+""",
+            ),
+            "workflows.implement.ci-resume",
+        ),
+        (
+            "publish-review",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: publish}
+      publish:
+        operation: publish-review
+        with: {body: work.reviewed.body}
+        routes: {published: {end: completed}, stale-head: {end: failed}}
+""",
+            ),
+            "workflows.implement.steps.publish.operation",
+        ),
+        (
+            "read-ci-status",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed},
+          pending: {end: unfinished}, none: {end: completed}}
+""",
+            ),
+            "workflows.implement.steps.work.operation",
+        ),
+        (
+            "read-base-conflict",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        operation: read-base-conflict
+        routes: {conflicting: {end: failed}, clear: {end: completed},
+          unknown: {end: unfinished}}
+""",
+            ),
+            "workflows.implement.steps.work.operation",
+        ),
+        (
+            "enable-auto-merge",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: open-pr, no-changes: {end: completed}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: auto-merge, already-open: auto-merge,
+          unavailable-revision: {end: blocked}}
+      auto-merge:
+        operation: enable-auto-merge
+        with: {method: squash}
+        routes: {enabled: {end: completed},
+          already-enabled: {end: completed},
+          unavailable: {end: completed}}
+""",
+            ),
+            "workflows.implement.steps.auto-merge.operation",
+        ),
+        (
+            "draft delivery",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_OPEN_PR_STEPS.replace("draft: false", "draft: true"),
+            ),
+            "workflows.implement.steps.open-pr.with.draft",
+        ),
+        (
+            "report-inherited-work",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_OPEN_PR_STEPS.replace(
+                    "routes: {pushed: open-pr,",
+                    "with: {report-inherited-work: true}\n"
+                    "        routes: {pushed: open-pr,"
+                    " no-changes-with-handoff: open-pr,",
+                ),
+            ),
+            "workflows.implement.steps.push.with.report-inherited-work",
+        ),
+        (
+            "skip-open-agent-pr",
+            _one_workflow(
+                input_line=(
+                    "{type: issue, label: agent:implement,"
+                    " skip-open-agent-pr: true}"
+                ),
+                steps=_AGENT_WORK,
+            ),
+            "workflows.implement.input.skip-open-agent-pr",
+        ),
+        (
+            "enabled round handoff",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                extra=(
+                    "    round-handoff: {max-automatic-pickups: 2}\n"
+                    "    outcomes:\n"
+                    "      unfinished: {labels: [needs-followup]}\n"
+                ),
+                start="preflight",
+                steps="""\
+      preflight:
+        operation: check-readiness
+        routes: {ready: process, not-ready: {end: blocked}}
+      process:
+        agent:
+          tools: [workspace-read]
+          inputs: [{optional: round-handoff.note}]
+          results:
+            done: {summary: document}
+        routes: {done: ai-note}
+      ai-note:
+        agent:
+          tools: [workspace-read]
+          inputs: [process.facts]
+          results:
+            handoff: {note: document}
+        routes: {handoff: handoff-push}
+      handoff-push:
+        operation: commit-and-push
+        routes:
+          pushed: {end: unfinished,
+            round-handoff: {kind: ai-assisted, note: ai-note.handoff.note}}
+          no-changes: {end: unfinished, round-handoff: {kind: hard}}
+""",
+            ),
+            "workflows.implement.round-handoff",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_refuses_each_excluded_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """Every excluded option refuses on GitLab-only, naming its YAML path."""
+    _without_jira_env(monkeypatch)
+    for name, workflows_yaml, expected_path in _unsupported_cases():
+        config = _write(
+            tmp_path,
+            _gitlab_only_target(tracker=tracker),
+            workflows=workflows_yaml,
+        )
+        cfg, faults = load_config(config)
+        paths = [fault.path for fault in faults]
+        assert cfg is None, name
+        assert expected_path in paths, (
+            name,
+            [(fault.path, fault.detail) for fault in faults],
+        )
+
+
+def test_excluded_options_still_refused_with_jira_and_allowed_with_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One excluded option: refused with Jira (as before), allowed on GitHub."""
+    _without_jira_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    workflows_yaml = _one_workflow(
+        input_line=(
+            "{type: issue, label: agent:implement, skip-open-agent-pr: true}"
+        ),
+        steps=_AGENT_WORK,
+    )
+    cfg, faults = load_config(
+        _write(tmp_path, _gitlab_only_target(tracker="jira"), workflows=workflows_yaml)
+    )
+    assert cfg is None
+    assert "workflows.implement.input.skip-open-agent-pr" in [
+        f.path for f in faults
+    ]
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="omitted", code_kind="github"),
+            workflows=workflows_yaml,
+        )
+    )
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+
+
+def test_gitlab_only_issue_ready_merge_request_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue input with ready (non-draft) MR delivery validates."""
+    _without_jira_env(monkeypatch)
+    workflows_yaml = _one_workflow(
+        input_line="{type: issue, label: agent:implement}",
+        steps=_OPEN_PR_STEPS,
+    )
+    cfg, faults = load_config(
+        _write(tmp_path, _gitlab_only_target(), workflows=workflows_yaml)
+    )
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+
+
+# --- GitLab startup probes (require_issues) ---------------------------------
+
+
+def _claimable_client() -> FakeGitLabClient:
+    """The project at PROJECT_ID with issue 30 claimable and readable."""
+    client = seeded_gitlab_client()
+    client.users[8] = user_payload(8, "human-two")
+    issue = client.issues[NUMBER]
+    issue["assignees"] = []
+    issue["labels"] = [LABEL]
+    client.notes[NUMBER] = []
+    client.links[NUMBER] = []
+    client.label_events[NUMBER] = [
+        {
+            "id": 1,
+            "action": "add",
+            "label": {"name": LABEL},
+            "user": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+            "created_at": "2026-10-01T00:00:00Z",
+        }
+    ]
+    client.calls.clear()
+    return client
+
+
+def test_gitlab_only_probes_verify_identity_project_and_issue_reads() -> None:
+    """Numeric identity, project, role, issues and facets read; no writes."""
+    client = _claimable_client()
+    result = run_gitlab_startup_checks(
+        client,  # type: ignore[arg-type]
+        instance_url=client.instance_url,
+        project_path=client.project_path,
+        base_branch="main",
+        require_issues=True,
+    )
+    assert result.identity.account_id == AGENT_ID
+    assert result.identity.username == AGENT_LOGIN
+    assert result.project.project_id == client.project_id
+    assert result.project.issues_enabled is True
+    assert result.project.project_access_level is not None
+    assert result.project.project_access_level >= 30
+    assert all(call.startswith("GET ") for call in client.calls)
+    assert any(call.endswith("/issues/30") for call in client.calls)
+    assert any("/issues/30/resource_label_events" in call for call in client.calls)
+    assert any("/issues/30/links" in call for call in client.calls)
+    assert any("/issues/30/notes" in call for call in client.calls)
+
+
+def test_gitlab_only_probes_pass_with_no_issue_to_read() -> None:
+    """The facet reads are skipped where no issue exists to read."""
+    client = _claimable_client()
+    client.issues = {}
+    assert check_issue_access(client, client.project_id) is None  # type: ignore[arg-type]
+
+
+def test_gitlab_only_probes_refuse_disabled_issues_and_low_role() -> None:
+    """Issues off, or below Developer, refuses naming role and category."""
+    client = _claimable_client()
+    client.issues_enabled = False
+    with pytest.raises(StartupCheckFailed) as excinfo:
+        run_gitlab_startup_checks(
+            client,  # type: ignore[arg-type]
+            instance_url=client.instance_url,
+            project_path=client.project_path,
+            base_branch="main",
+            require_issues=True,
+        )
+    assert excinfo.value.category == "configuration"
+    assert excinfo.value.role == "tracker"
+    assert "issues_enabled" in str(excinfo.value)
+    assert "gitlab" in str(excinfo.value)
+
+    client = _claimable_client()
+    client.project_access_level = 20
+    with pytest.raises(StartupCheckFailed) as excinfo:
+        run_gitlab_startup_checks(
+            client,  # type: ignore[arg-type]
+            instance_url=client.instance_url,
+            project_path=client.project_path,
+            base_branch="main",
+            require_issues=True,
+        )
+    assert excinfo.value.category == "permission-refusal"
+    assert "Developer" in str(excinfo.value)
+
+
+def test_gitlab_only_probes_refuse_unreadable_issue_facet() -> None:
+    """An unreadable notes facet refuses naming the field and category."""
+    client = _claimable_client()
+    client.forced[("GET", f"/projects/{client.project_id}/issues/30/notes")] = (
+        403,
+        {},
+    )
+    with pytest.raises(StartupCheckFailed) as excinfo:
+        run_gitlab_startup_checks(
+            client,  # type: ignore[arg-type]
+            instance_url=client.instance_url,
+            project_path=client.project_path,
+            base_branch="main",
+            require_issues=True,
+        )
+    assert excinfo.value.category == "read-failure"
+    assert "notes" in str(excinfo.value)
+    assert "30" in str(excinfo.value)
+
+
+def test_jira_arrangement_probes_do_not_require_gitlab_issues() -> None:
+    """Without ``require_issues`` a project may keep GitLab issues off."""
+    client = _claimable_client()
+    client.issues_enabled = False
+    client.project_access_level = 20
+    result = run_gitlab_startup_checks(
+        client,  # type: ignore[arg-type]
+        instance_url=client.instance_url,
+        project_path=client.project_path,
+        base_branch="main",
+    )
+    assert result.project.project_id == client.project_id
+
+
+def test_merge_close_notices_name_each_nonclosing_condition() -> None:
+    """Non-default base and automatic closing off each notice; default none."""
+    client = _claimable_client()
+    project = run_gitlab_startup_checks(
+        client,  # type: ignore[arg-type]
+        instance_url=client.instance_url,
+        project_path=client.project_path,
+        base_branch="main",
+        require_issues=True,
+    ).project
+    assert merge_close_notices(project, "main") == ()
+    assert len(merge_close_notices(project, "develop")) == 1
+    assert "default branch" in merge_close_notices(project, "develop")[0]
+    client.auto_close_issues_on_merge = False
+    project = run_gitlab_startup_checks(
+        client,  # type: ignore[arg-type]
+        instance_url=client.instance_url,
+        project_path=client.project_path,
+        base_branch="main",
+        require_issues=True,
+    ).project
+    notices = merge_close_notices(project, "main")
+    assert len(notices) == 1
+    assert "automatic closing" in notices[0]
+
+
+# --- bindings ---------------------------------------------------------------
+
+
+def _gitlab_bindings(**overrides: Any) -> dict[str, dict[str, object]]:
+    kwargs: dict[str, Any] = {
+        "endpoint": INSTANCE,
+        "repository": GITLAB_PATH,
+        "repository_id": PROJECT_ID,
+        "account_id": 7,
+        "account_login": "agent-bot",
+        "base_branch": "main",
+        "token_env": "GITLAB_TOKEN",
+        "tracker_write_address": f"{INSTANCE}/api/v4/projects/{PROJECT_ID}/issues",
+        "code_host_write_address": f"{INSTANCE}/{GITLAB_PATH}.git",
+    }
+    kwargs.update(overrides)
+    return build_verified_gitlab_bindings(**kwargs)
+
+
+def test_gitlab_only_bindings_pin_both_roles() -> None:
+    """Both roles pin provider gitlab, endpoint, path/id, identity, writes."""
+    bindings = _gitlab_bindings()
+    for role in ("tracker", "code_host"):
+        assert bindings[role]["provider"] == "gitlab"
+        assert bindings[role]["endpoint"] == INSTANCE
+        assert bindings[role]["repository"] == GITLAB_PATH
+        assert bindings[role]["repository_id"] == PROJECT_ID
+        assert bindings[role]["account_id"] == 7
+        assert bindings[role]["account_login"] == "agent-bot"
+    assert bindings["tracker"]["write_address"].endswith("/issues")
+    assert bindings["code_host"]["write_address"].endswith(".git")
+    # A rotated token proving the same bot user recovers: the secret value
+    # is never pinned, so identical verified facts agree.
+    assert find_binding_mismatch(bindings, _gitlab_bindings()) is None
+    changed_project = _gitlab_bindings(repository_id=99)
+    mismatch = find_binding_mismatch(bindings, changed_project)
+    assert mismatch is not None
+    assert mismatch[0] == "tracker" and mismatch[1] == "repository_id"
+    changed_account = _gitlab_bindings(account_id=8)
+    mismatch = find_binding_mismatch(bindings, changed_account)
+    assert mismatch is not None and mismatch[1] == "account_id"
+    changed_instance = _gitlab_bindings(endpoint="https://other.example.com")
+    mismatch = find_binding_mismatch(bindings, changed_instance)
+    assert mismatch is not None and mismatch[1] == "endpoint"
+
+
+def test_switch_from_jira_arrangement_refuses_before_recovery_reads(
+    tmp_path: Path,
+) -> None:
+    """Archived Jira bindings vs current GitLab-only refuse before any read."""
+    client = _claimable_client()
+    client.project_id = PROJECT_ID
+    from support.fake_gitlab import make_gitlab_tracker
+
+    tracker = make_gitlab_tracker(client)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        cfg, faults = load_config(_write(tmp_path, _gitlab_only_target()))
+        assert faults == [] and cfg is not None
+        workflow = cfg.workflows["implement"]
+        jira_bindings = build_verified_jira_gitlab_bindings(
+            tracker_endpoint="https://example.atlassian.net",
+            tracker_project_key="PROJ",
+            tracker_project_id="10001",
+            tracker_cloud_id="00000000-0000-0000-0000-000000000000",
+            tracker_account_id="opaque-id",
+            tracker_account_login="Agent",
+            tracker_token_env="JIRA_TOKEN",
+            tracker_write_address="https://example.atlassian.net/rest/api/3/issue",
+            code_host_endpoint=INSTANCE,
+            code_host_repository=GITLAB_PATH,
+            code_host_repository_id=PROJECT_ID,
+            code_host_account_id=7,
+            code_host_account_login="agent-bot",
+            code_host_token_env="GITLAB_TOKEN",
+            code_host_write_address=f"{INSTANCE}/{GITLAB_PATH}.git",
+            base_branch="main",
+        )
+        loaded = LoadedWorkflowConfiguration(
+            path=Path("workflows.yaml"), raw=b"", config=cfg
+        )
+        record = build_effective_configuration(
+            make_run_inputs(loaded),
+            workflow=workflow,
+            pin=None,  # type: ignore[arg-type]
+            prices=None,  # type: ignore[arg-type]
+            bindings=jira_bindings,
+        )
+        ledger.open_attempt("implement#30/1", effective_configuration=record)
+        calls_before = list(client.calls)
+        with pytest.raises(BindingMismatchRefused) as excinfo:
+            recover_unfinished_step_attempts(
+                inputs=tracker,  # type: ignore[arg-type]
+                code_host=tracker,  # type: ignore[arg-type]
+                ledger=ledger,
+                workflow=workflow,
+                current_bindings=_gitlab_bindings(),
+            )
+        assert "implement#30/1" in str(excinfo.value)
+        assert "tracker" in str(excinfo.value)
+        assert "provider" in str(excinfo.value)
+        # No recovery read or write reached the tracker.
+        assert client.calls == calls_before
+        assert ledger.get_attempt("implement#30/1").state == "open"
+    finally:
+        ledger.close()
+
+
+# --- worker startup phases ---------------------------------------------------
+
+
+def _deployment(tmp_path: Path) -> SkillDeploymentCheck:
+    return SkillDeploymentCheck(
+        policy=tmp_path / "skill-policy.json",
+        bundle_dir=tmp_path / "bundle",
+        home=tmp_path / "home",
+    )
+
+
+def _write_matrix(tmp_path: Path) -> Path:
+    path = tmp_path / "toolchain-matrix.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "toolchains": {
+                    "python": {
+                        "version": "3.13.9",
+                        "package_managers": {"uv": {"version": "0.12.8"}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+@contextmanager
+def _open_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tracker: str = "omitted",
+) -> Iterator[tuple[_StartupState, WorkerFakes, Path]]:
+    """A fresh startup state for a GitLab-only config, Jira vars absent."""
+    _without_jira_env(monkeypatch)
+    config = _write(tmp_path, _gitlab_only_target(tracker=tracker))
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    fakes = make_worker_ports(model=ScriptedModel([]))
+    stack = ExitStack()
+    try:
+        state = _StartupState(
+            config=config,
+            workflow="implement",
+            state_dir=state_dir,
+            skill_deployment=_deployment(tmp_path),
+            toolchain_matrix_path=None,
+            ports=fakes.ports,
+            stack=stack,
+        )
+        state.startup_started = time.monotonic()
+        yield state, fakes, config
+    finally:
+        stack.close()
+
+
+def _mock_gitlab_api(
+    requests_mock: Any,
+    *,
+    issues_enabled: bool = True,
+    access_level: int = 40,
+    default_branch: str = "main",
+    auto_close: bool = True,
+    with_issue: bool = True,
+) -> None:
+    api = f"{INSTANCE}/api/v4"
+    encoded = "group%2Fsubgroup%2Fproject"
+    requests_mock.get(f"{api}/user", json={"id": 7, "username": "agent-bot"})
+    payload = {
+        "id": PROJECT_ID,
+        "path_with_namespace": GITLAB_PATH,
+        "http_url_to_repo": f"{INSTANCE}/{GITLAB_PATH}.git",
+        "default_branch": default_branch,
+        "issues_enabled": issues_enabled,
+        "auto_close_issues_on_merge": auto_close,
+        "permissions": {
+            "project_access": {"access_level": access_level},
+            "group_access": None,
+        },
+    }
+    requests_mock.get(f"{api}/projects/{encoded}", json=payload)
+    requests_mock.get(f"{api}/projects/{PROJECT_ID}", json=payload)
+    requests_mock.get(
+        f"{api}/projects/{PROJECT_ID}/merge_requests?state=opened&per_page=1",
+        json=[],
+    )
+    requests_mock.get(
+        f"{api}/projects/{PROJECT_ID}/repository/branches/main", json={"name": "main"}
+    )
+    issues = [{"iid": NUMBER, "title": "a title"}] if with_issue else []
+    requests_mock.get(
+        f"{api}/projects/{PROJECT_ID}/issues?per_page=1", json=issues
+    )
+    if with_issue:
+        requests_mock.get(
+            f"{api}/projects/{PROJECT_ID}/issues/{NUMBER}",
+            json={"iid": NUMBER, "title": "a title"},
+        )
+        for suffix in ("resource_label_events", "links", "notes"):
+            requests_mock.get(
+                f"{api}/projects/{PROJECT_ID}/issues/{NUMBER}/{suffix}?per_page=1",
+                json=[],
+            )
+
+
+def _run_prefix_through_checks(
+    state: _StartupState, config: Path, tmp_path: Path
+) -> None:
+    _startup_phase_configuration(state, config=config, workflow="implement")
+    _startup_phase_redaction_registry(state, config=config)
+    _startup_phase_volume_lock(state, state_dir=state.state_dir, stack=state.stack)
+    _startup_phase_operator_store(
+        state, state_dir=state.state_dir, stack=state.stack
+    )
+    _startup_phase_toolchain_matrix(
+        state, toolchain_matrix_path=_write_matrix(tmp_path)
+    )
+    _startup_phase_project_profile(state, config=config)
+    _startup_phase_skill_bundle(
+        state, skill_deployment=state.skill_deployment, ports=state.ports
+    )
+    _startup_phase_credentials(state, config=config)
+    _startup_phase_github_checks(state, config=config, ports=state.ports)
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_startup_phases_pin_bindings_and_need_no_jira(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requests_mock: Any, tracker: str
+) -> None:
+    """Full startup: one credential, GitLab tracker, pinned v5 bindings."""
+    with _open_state(tmp_path, monkeypatch, tracker=tracker) as (state, _fakes, config):
+        _mock_gitlab_api(requests_mock)
+        _run_prefix_through_checks(state, config, tmp_path)
+        assert _is_gitlab_only_arrangement(state)
+        # The one credential was registered for redaction before use.
+        assert state.early_registry is not None
+        assert "GITLAB_TOKEN" in state.early_registry.names
+        assert state.tracker_token_env is None
+        assert state.tracker_email_env is None
+        _startup_phase_project_profile_deferred(state, ports=state.ports)
+        _startup_phase_provider_capability(state, config=config, ports=state.ports)
+        _startup_phase_run_ledger(state, state_dir=state.state_dir, stack=state.stack)
+        assert state.pinned_configuration is not None
+        bindings = effective_bindings(state.pinned_configuration)
+        assert bindings is not None
+        assert bindings["tracker"]["provider"] == "gitlab"  # type: ignore[index]
+        assert bindings["code_host"]["provider"] == "gitlab"  # type: ignore[index]
+        assert bindings["tracker"]["repository"] == GITLAB_PATH  # type: ignore[index]
+        assert bindings["tracker"]["repository_id"] == PROJECT_ID  # type: ignore[index]
+        assert bindings["tracker"]["account_id"] == 7  # type: ignore[index]
+        assert bindings["tracker"]["endpoint"] == INSTANCE  # type: ignore[index]
+        assert str(bindings["tracker"]["write_address"]).endswith(  # type: ignore[index]
+            f"/projects/{PROJECT_ID}/issues"
+        )
+        assert bindings["code_host"]["write_address"] == (  # type: ignore[index]
+            f"{INSTANCE}/{GITLAB_PATH}.git"
+        )
+        _startup_phase_archive_repair(state, state_dir=state.state_dir)
+        _startup_phase_startup_recovery(state)
+        _startup_phase_finalize_ready_assemble(
+            state, state_dir=state.state_dir, ports=state.ports, stack=state.stack
+        )
+        ready = _startup_phase_finalize_ready(
+            state, state_dir=state.state_dir, ports=state.ports, stack=state.stack
+        )
+        assert getattr(ready.tracker, "is_gitlab_tracker", False) is True
+        assert getattr(ready.code_host, "is_gitlab_code_host", False) is True
+        assert ready.identity.account_id == 7
+        assert ready.claim_config.agent_id == 7
+        assert ready.claim_config.agent_login == "agent-bot"
+        # The credential is withheld from project processes.
+        ran = ready.command_runner.run(
+            "echo token=[$GITLAB_TOKEN]", cwd=tmp_path, timeout_seconds=10
+        )
+        assert "gitlab-secret-value" not in ran.stdout
+        # Startup made no writes: every provider call was a GET.
+        assert requests_mock.request_history
+        assert all(r.method == "GET" for r in requests_mock.request_history)
+
+
+def test_gitlab_only_startup_both_spellings_pin_the_same_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requests_mock: Any
+) -> None:
+    """Omitted and explicit gitlab trackers resolve to identical bindings."""
+    pinned: list[Any] = []
+    for index, tracker in enumerate(("omitted", "gitlab")):
+        sub = tmp_path / str(index)
+        sub.mkdir()
+        with _open_state(sub, monkeypatch, tracker=tracker) as (state, _f, config):
+            _mock_gitlab_api(requests_mock)
+            _run_prefix_through_checks(state, config, sub)
+            _startup_phase_project_profile_deferred(state, ports=state.ports)
+            _startup_phase_provider_capability(
+                state, config=config, ports=state.ports
+            )
+            _startup_phase_run_ledger(
+                state, state_dir=state.state_dir, stack=state.stack
+            )
+            assert state.pinned_configuration is not None
+            pinned.append(effective_bindings(state.pinned_configuration))
+    assert pinned[0] is not None and pinned[0] == pinned[1]
+
+
+def test_gitlab_only_startup_refusals_name_role_provider_and_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requests_mock: Any
+) -> None:
+    """Disabled issues refuse at startup naming role, provider, category."""
+    with _open_state(tmp_path, monkeypatch) as (state, _fakes, config):
+        _mock_gitlab_api(requests_mock, issues_enabled=False)
+        with pytest.raises(StartupRefused) as excinfo:
+            _run_prefix_through_checks(state, config, tmp_path)
+        message = str(excinfo.value)
+        assert "role tracker" in message
+        assert "provider gitlab" in message
+        assert "issues_enabled" in message
+        assert "category configuration" in message
+
+
+def test_gitlab_only_startup_refuses_reporter_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requests_mock: Any
+) -> None:
+    """A reported role below Developer refuses naming the category."""
+    with _open_state(tmp_path, monkeypatch) as (state, _fakes, config):
+        _mock_gitlab_api(requests_mock, access_level=20)
+        with pytest.raises(StartupRefused) as excinfo:
+            _run_prefix_through_checks(state, config, tmp_path)
+        message = str(excinfo.value)
+        assert "Developer" in message
+        assert "category permission-refusal" in message
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "needle"),
+    [
+        ({"default_branch": "develop"}, "not the project's default branch"),
+        ({"auto_close": False}, "automatic closing is turned off"),
+    ],
+)
+def test_gitlab_only_startup_notices_when_merge_will_not_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: Any,
+    capsys: pytest.CaptureFixture[str],
+    kwargs: dict[str, Any],
+    needle: str,
+) -> None:
+    """A non-closing merge prints a notice, never a refusal."""
+    with _open_state(tmp_path, monkeypatch) as (state, _fakes, config):
+        _mock_gitlab_api(requests_mock, **kwargs)
+        _run_prefix_through_checks(state, config, tmp_path)
+        captured = capsys.readouterr()
+        assert needle in captured.err
+        assert "notice" in captured.err
+
+
+# --- operator diagnostics ----------------------------------------------------
+
+
+def _started_at() -> datetime:
+    return datetime(2026, 11, 6, 8, 0, 0, tzinfo=UTC)
+
+
+def test_operator_diagnostics_read_gitlab_issues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``next issue`` commits and ``queue`` lists from GitLab issues."""
+    _without_jira_env(monkeypatch)
+    client = _claimable_client()
+    from support.fake_gitlab import make_gitlab_tracker
+
+    tracker = make_gitlab_tracker(client)
+    ledger_path = tmp_path / "run-ledger.sqlite3"
+    ledger = RunLedger(ledger_path)
+    store = OperatorStore(ledger_path)
+    store.write_instance_metadata(
+        target_repository=client.project_path, process_started_at=_started_at()
+    )
+    try:
+        config = ClaimConfig(
+            workflow_id="implement",
+            input_type="issue",
+            selection_label=LABEL,
+            base_branch="main",
+            agent_login=tracker.agent_login,
+            agent_id=tracker.agent_id,
+            effective_configuration={"workflow": "implement"},
+        )
+        # The listener tracker for a GitLab-only state is its GitLab tracker.
+        with _open_state(tmp_path / "state2", monkeypatch) as (state, fakes, _c):
+            _startup_phase_configuration(
+                state, config=state.config, workflow="implement"
+            )
+            assert _is_gitlab_only_arrangement(state)
+            state.tracker = tracker  # type: ignore[assignment]
+            assert _listener_tracker_for(state, fakes.ports) is tracker
+
+        def factory() -> Any:
+            return tracker
+
+        live = LiveView(process_started_at=_started_at())
+        live.set_ready()
+        next_request = (
+            json.dumps(
+                {
+                    "op": "next",
+                    "request_id": "req-gitlab-1",
+                    "expect_repo": client.project_path,
+                    "issue": NUMBER,
+                }
+            )
+            + "\n"
+        ).encode()
+        reply = operator_listener._handle_one(
+            next_request,
+            ledger_path=ledger.path,
+            live=live,
+            claim_config=config,
+            tracker_factory=factory,
+            ledger=ledger,
+            identity_mode="dedicated",
+        )
+        assert reply is not None
+        assert reply.get("replayed") is False
+        assert reply["command"]["arguments"] == {"issue": NUMBER}
+
+        queue_reply = operator_listener._handle_one(
+            b'{"op": "queue"}\n',
+            ledger_path=ledger.path,
+            live=live,
+            claim_config=config,
+            tracker_factory=factory,
+            ledger=ledger,
+            identity_mode="dedicated",
+        )
+        assert queue_reply is not None and "queue" in queue_reply
+        items = queue_reply["queue"]["items"]
+        assert [(item["number"], item["lane"]) for item in items] == [
+            (NUMBER, "selection")
+        ]
+        enumeration = list_eligible_inputs(
+            tracker, tracker, ledger, config, identity_mode="dedicated"  # type: ignore[arg-type]
+        )
+        assert enumeration.numbers == (NUMBER,)
+    finally:
+        store.close()
+        ledger.close()
+
+
+def test_gitlab_only_target_object_shape() -> None:
+    """The dataclass shape the omitted/explicit spellings share."""
+    target = TargetV5(
+        code_host=TargetCodeHost(
+            kind="gitlab",
+            repository=GITLAB_PATH,
+            token_env="GITLAB_TOKEN",
+            instance_url=INSTANCE,
+        ),
+        tracker=None,
+        base_branch="main",
+    )
+    assert target.code_host.kind == "gitlab"
+    assert WorkflowConfiguration is not None

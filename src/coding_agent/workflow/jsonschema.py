@@ -1051,8 +1051,9 @@ def build_workflow_v5_json_schema() -> dict[str, Any]:
     """Build the draft 2020-12 JSON Schema for a ``version: 5`` file.
 
     Same shape as :func:`build_workflow_json_schema` except ``version`` is
-    ``5`` and ``target`` splits into ``code-host`` plus an optional GitHub
-    ``tracker`` sharing the Code Host repository and credential (ADR 0038).
+    ``5`` and ``target`` splits into ``code-host`` plus an optional
+    ``tracker`` sharing the Code Host repository and credential (GitHub or
+    GitLab-only), or an explicit Jira tracker (ADR 0038).
     """
     from coding_agent.workflow._fields import schema_properties, section_required
 
@@ -1062,9 +1063,10 @@ def build_workflow_v5_json_schema() -> dict[str, Any]:
     schema["title"] = "Workflow Configuration (version: 5)"
     schema["description"] = (
         "Editor aid for the `version: 5` Workflow Configuration file: "
-        "the target splits into Code Host and tracker. The GitHub arrangement "
-        "shares one repository, credential and Agent Identity; the Jira/GitLab "
-        "arrangement pairs one Jira project with one GitLab project on distinct "
+        "the target splits into Code Host and tracker. The GitHub and "
+        "GitLab-only arrangements each share one repository, credential and "
+        "Agent Identity between the roles; the Jira/GitLab arrangement "
+        "pairs one Jira project with one GitLab project on distinct "
         "credentials. Structure "
         "only; `agent config validate` remains required (contract §3). See "
         f"{GUIDE}."

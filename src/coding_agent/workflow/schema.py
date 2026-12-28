@@ -110,19 +110,24 @@ SUPPORTED_CONFIG_VERSIONS: tuple[int, ...] = (4, 5)
 
 ``4`` keeps the flat GitHub ``target``; ``5`` splits it into ``code-host``
 (``github`` or ``gitlab``) plus a tracker: omitted or explicit ``github``
-sharing the Code Host repository, credential and Agent Identity, or an
-explicit ``jira`` tracker paired with a ``gitlab`` Code Host with distinct
-credentials. Both resolve into the same Worker runtime.
+sharing the Code Host repository, credential and Agent Identity, omitted
+or explicit ``gitlab`` sharing the GitLab Code Host repository,
+credential and Agent Identity, or an explicit ``jira`` tracker paired
+with a ``gitlab`` Code Host with distinct credentials. All resolve into
+the same Worker runtime.
 """
 
-TRACKER_KINDS: tuple[str, ...] = ("github", "jira")
+TRACKER_KINDS: tuple[str, ...] = ("github", "gitlab", "jira")
 """Allowed ``target.tracker.kind`` values on ``version: 5`` (§2.1).
 
 An omitted tracker means issues come from the Code Host (the GitHub
-arrangement); an explicit ``{kind: github}`` tracker shares the Code Host
-repository, credential and Agent Identity; an explicit ``{kind: jira}``
-tracker pins one Jira Cloud project and pairs only with a ``gitlab``
-Code Host on distinct credentials (ADR 0038).
+arrangement, or the GitLab-only arrangement); an explicit
+``{kind: github}`` tracker shares the GitHub Code Host repository,
+credential and Agent Identity; an explicit ``{kind: gitlab}`` tracker
+carries only ``kind`` and shares the GitLab Code Host repository,
+credential and Agent Identity; an explicit ``{kind: jira}`` tracker pins
+one Jira Cloud project and pairs only with a ``gitlab`` Code Host on
+distinct credentials (ADR 0038).
 """
 
 EFFORTS: tuple[str, ...] = ("low", "medium", "high")
@@ -595,11 +600,11 @@ class TargetCodeHost:
 class TargetTracker:
     """The ``version: 5`` Issue Tracker block (§2.1, ADR 0038).
 
-    ``github`` carries only ``kind`` and shares the Code Host repository,
-    credential and Agent Identity; ``jira`` pins one Jira Cloud project
-    (``site-url``, ``cloud-id``, ``project-key``) plus distinct ``email-env``
-    and ``token-env`` credential references, and pairs only with a
-    ``gitlab`` Code Host.
+    ``github`` and ``gitlab`` carry only ``kind`` and share the Code Host
+    repository, credential and Agent Identity; ``jira`` pins one Jira Cloud
+    project (``site-url``, ``cloud-id``, ``project-key``) plus distinct
+    ``email-env`` and ``token-env`` credential references, and pairs only
+    with a ``gitlab`` Code Host.
     """
 
     kind: str = described(
@@ -685,8 +690,9 @@ class TargetV5:
         required=False,
         description=(
             "The Issue Tracker binding. Omitted means issues come from the "
-            "Code Host; an explicit `{kind: github}` tracker uses the Code "
-            "Host repository and token reference."
+            "Code Host; an explicit `{kind: github}` or `{kind: gitlab}` "
+            "tracker (carrying only `kind`) uses the Code Host repository, "
+            "token reference and Agent Identity."
         ),
         default=None,
     )

@@ -927,14 +927,18 @@ def verify_code_host_at_startup(
     project_path: str,
     base_branch: str,
     token: str,
+    require_issues: bool = False,
 ) -> tuple[GitLabCodeHost, Any, Any, str]:
     """Run the GitLab startup probes and build the Code Host binding (§18).
 
     Adapter-owned transport: resolves the numeric Agent Identity and the
     repository path, uses the numeric project id for project calls, and
     verifies repository, merge-request and base-branch access plus the
-    API-returned HTTPS remote against the configured instance. Returns the
-    bound Code Host plus the verified identity and project.
+    API-returned HTTPS remote against the configured instance. With
+    ``require_issues`` (the GitLab-only arrangement) it also verifies
+    issues enabled, a role of at least Developer and readable issues
+    with their label events, links and notes. Returns the bound Code
+    Host plus the verified identity and project.
     """
     from coding_agent.gitlab.client import GitLabClient as _GitLabClient
     from coding_agent.gitlab.client import api_base_for_instance as _api_base
@@ -947,6 +951,7 @@ def verify_code_host_at_startup(
         instance_url=instance_url,
         project_path=project_path,
         base_branch=base_branch,
+        require_issues=require_issues,
     )
     code_host = make_gitlab_code_host(
         project_path=result.project.path_with_namespace,
