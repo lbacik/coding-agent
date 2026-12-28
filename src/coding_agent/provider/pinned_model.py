@@ -24,6 +24,7 @@ from coding_agent.provider.model_margins import (
     REQUEST_OVERHEAD_TOKENS,
     SAFETY_MARGIN_TOKENS,
 )
+from coding_agent.provider.tracing import disable_langsmith_tracing
 
 __all__ = [
     "DEFAULT_MAX_ROUNDS",
@@ -504,6 +505,10 @@ def build_chat_model(
     ``transport`` is the test seam: an injected ``httpx`` transport the
     gateway model sends on. Production passes none and uses the default.
     """
+    # No LangChain/LangGraph call may export a run to LangSmith on
+    # environment variables alone (issue #887): disable tracing before
+    # the adapter -- and every invoke built on it -- exists.
+    disable_langsmith_tracing()
     _install_responses_effort_hook()
     if pin.gateway_url is not None:
         from langchain_openai import ChatOpenAI

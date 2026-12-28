@@ -31,6 +31,7 @@ from coding_agent.provider.observed_identity import (
 from coding_agent.provider.pinned_model import InvokableToolModel, PinnedModel
 from coding_agent.provider.price_table import PriceTable, price_for
 from coding_agent.provider.retry import invoke_with_retry
+from coding_agent.provider.tracing import disable_langsmith_tracing
 from coding_agent.runtime.redaction import Redactable, registry_from
 
 _ASK_PROBE_PROMPT = "Call the capability_probe tool with the city set to paris."
@@ -373,6 +374,10 @@ def assert_provider_capability(
     raises :class:`ProviderCapabilityRefused` carrying the report built up
     to the refusal, so the caller always has it.
     """
+    # The probes below invoke the model: nothing may be exported to
+    # LangSmith on environment variables alone (issue #887), even when
+    # the model was built elsewhere.
+    disable_langsmith_tracing()
     ran_at = _utc_now_z()
     finished: list[CapabilityCheck] = []
 

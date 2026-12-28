@@ -2,6 +2,15 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Fixed LangSmith tracing exporting unredacted Attempt content when
+  `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` and an API key were
+  present in the environment: LangChain/LangGraph traced runs on their
+  own, recording tool results inside `tool.invoke` before the redaction
+  registry could run. The Worker now disables LangSmith tracing and
+  removes the `LANGSMITH_*`/`LANGCHAIN_*` variables that enable or
+  direct an export at every entry point that builds a model, asserts
+  provider capability, dispatches a CLI command, or invokes a tool, so
+  environment variables alone never enable tracing (#887).
 - Added fake GitHub and LiteLLM sidecars plus the remaining harness verbs
   to the verb-protocol Conformance Harness, and emptied
   `conformance/expect-fail.txt`. `setup` now creates a per-instance docker

@@ -47,6 +47,7 @@ from coding_agent.provider.capability import (
     redact_report,
 )
 from coding_agent.provider.pinned_model import build_chat_model
+from coding_agent.provider.tracing import disable_langsmith_tracing
 from coding_agent.runtime.redaction import SecretRegistry
 from coding_agent.validate import (
     CommandContext,
@@ -1273,6 +1274,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         load_application_environment(args.app_env_file)
     except EnvFileError as exc:
         parser.error(str(exc))
+
+    # After the env files load (they may carry LANGSMITH_* from a local
+    # ``.env``): no command exports a run to LangSmith on environment
+    # variables alone (issue #887).
+    disable_langsmith_tracing()
 
     if args.command == "config":
         if args.config_command == "validate":
