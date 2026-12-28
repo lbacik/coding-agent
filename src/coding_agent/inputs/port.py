@@ -250,6 +250,20 @@ class BaseConflictState:
     base_sha: str | None = None
 
 
+@dataclass(frozen=True)
+class ClosingIssueReference:
+    """One issue the Code Host itself says a pull request will close (ADR 0046).
+
+    ``repository`` is the issue's repository as ``owner/name`` where the
+    host reports one (GitHub cross-repository closing references named in
+    the pull-request body); an adapter whose host scopes references to
+    its own repository reports that repository.
+    """
+
+    number: int
+    repository: str = ""
+
+
 class AutoMergeUnavailable(Exception):
     """Enabling auto-merge is refused without an operational failure (§10.9).
 
@@ -458,6 +472,18 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         """Resolve the base-branch tip at Claim (§7.1, §7.2)."""
         ...
 
+    def list_closing_issue_references(
+        self, number: int
+    ) -> tuple[ClosingIssueReference, ...]:
+        """List the issues this pull request will close, per the host (§7.4).
+
+        Read-only: the host's own closing references (GitHub's
+        ``closingIssuesReferences``), never a search of free text for
+        numbers. A failed read raises; the caller treats the linked
+        issue as absent with reason ``unreadable`` (ADR 0046).
+        """
+        ...
+
     def list_open_pull_requests(self) -> list[TrackedInput]:
         """List every open pull request with its body (§5.3).
 
@@ -603,6 +629,7 @@ __all__ = [
     "BaseConflictState",
     "CiActionsJob",
     "CiCommitStatus",
+    "ClosingIssueReference",
     "CodeHostPort",
     "InputComment",
     "InputPort",

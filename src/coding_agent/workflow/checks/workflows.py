@@ -237,8 +237,8 @@ def validate_workflow(
         if step_id == "input":
             problems.add(
                 f"{workflow_where}.steps.{step_id}",
-                "'input' is reserved for the `input.comments` declared "
-                "input and cannot be a step id",
+                "'input' is reserved for the `input.comments` and "
+                "`input.linked-issue` declared inputs and cannot be a step id",
             )
             continue
     start_raw = mapping.get("start")

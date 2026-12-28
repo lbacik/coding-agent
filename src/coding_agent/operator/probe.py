@@ -390,6 +390,10 @@ def _build_probe_lane_configs(
 
     from coding_agent.inputs.claim import ClaimConfig
     from coding_agent.inputs.comments import workflow_declares_input_comments
+    from coding_agent.inputs.linked_issue import (
+        issue_workflow_ids,
+        workflow_declares_linked_issue,
+    )
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.port import InputType
     from coding_agent.inputs.relay import RelayConfig
@@ -420,6 +424,8 @@ def _build_probe_lane_configs(
         activation_components={},
         profile_text=None,
         comments_declared=workflow_declares_input_comments(selected),
+        linked_issue_declared=workflow_declares_linked_issue(selected),
+        issue_workflow_ids=issue_workflow_ids(config.workflows),
     )
     pickup: PickupConfig | None = None
     enablement = selected.round_handoff

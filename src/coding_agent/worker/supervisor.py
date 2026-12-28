@@ -151,6 +151,7 @@ def run_worker(
                 pickup_config=_verified_pickup_config(ready),
                 relay_config=ready.relay_config,
                 resume_config=ready.resume_config,
+                issue_tracker=ready.tracker,
                 current_bindings=_current_bindings(ready),
                 push_remote_sha=push_remote_sha,
                 push_ref=push_ref,

@@ -107,6 +107,7 @@ CODE_HOST_PORT_OPS = frozenset(
         "profile",
         "pull_requests",
         "fetch_base_tip",
+        "list_closing_issue_references",
         "list_open_pull_requests",
         "publish_review",
         "list_reviews",

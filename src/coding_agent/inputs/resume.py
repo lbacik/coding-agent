@@ -52,6 +52,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
     InputPort,
+    IssueTrackerPort,
     LabeledEvent,
     TrackedInput,
 )
@@ -467,6 +468,7 @@ def attempt_resume_claim(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     priority_request_id: str | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Claim one trusted offer as a CI Resume (§23, §6.2)."""
     claim_agent_id = (
@@ -540,6 +542,7 @@ def attempt_resume_claim(
         revalidate=revalidate,
         finish_pin=finish_pin,
         pickup_offer=None,
+        issue_tracker=issue_tracker,
     )
     if isinstance(claimed, ConfirmedClaim):
         return replace(claimed, resume_offer=record)
@@ -563,6 +566,7 @@ def sweep_resume(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     diagnose: ResumeDiagnostic | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Run one CI Resume sweep: the first eligible offer wins (§23)."""
     if not _valid_resume_config(resume):
@@ -602,6 +606,7 @@ def sweep_resume(
             priority_request_id=(
                 priority_request_id if candidate.number == priority_issue else None
             ),
+            issue_tracker=issue_tracker,
         )
         if isinstance(claimed, (ConfirmedClaim, ReleasedClaim)):
             return claimed

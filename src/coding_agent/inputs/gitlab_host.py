@@ -32,6 +32,7 @@ from coding_agent.inputs.port import (
     BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
+    ClosingIssueReference,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -155,6 +156,42 @@ class GitLabCodeHost:
     def fetch_repository_owner_id(self) -> int:
         """No repository-owner identity on GitLab: dedicated-only rule."""
         return 0
+
+    def list_closing_issue_references(
+        self, number: int
+    ) -> tuple[ClosingIssueReference, ...]:
+        """List this merge request's closing issues per GitLab (§7.4, ADR 0046).
+
+        Reads the project's ``closes_issues`` endpoint for the merge
+        request — GitLab's own closing set, scoped to this project, so
+        every reference reports this host's repository. A failed read
+        raises, folded into an absent ``unreadable`` by the caller.
+        """
+        response = self._get(
+            f"/projects/{self.project_id}/merge_requests/{number}/closes_issues"
+        )
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET closes_issues/{number} returned {response.status_code}",
+                failure_class="gitlab",
+            )
+        body = response.json()
+        if not isinstance(body, list):
+            raise StepTrackerError(
+                f"GET closes_issues/{number} returned an unexpected body",
+                failure_class="gitlab",
+            )
+        references: list[ClosingIssueReference] = []
+        for entry in body:
+            if not isinstance(entry, dict):
+                continue
+            raw_iid = entry.get("iid")
+            if not isinstance(raw_iid, int) or isinstance(raw_iid, bool):
+                continue
+            references.append(
+                ClosingIssueReference(number=raw_iid, repository=self.target_repo)
+            )
+        return tuple(references)
 
     def fetch_base_tip(self, base_branch: str) -> str:
         """The base-branch tip SHA through the repository-branches API."""

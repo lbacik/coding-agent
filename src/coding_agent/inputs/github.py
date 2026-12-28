@@ -55,6 +55,7 @@ from coding_agent.inputs.port import (
     BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
+    ClosingIssueReference,
     InputComment,
     InputPort,
     InputPullRequest,
@@ -341,6 +342,13 @@ class GitHubStepTracker:
             raise StepTrackerError(
                 f"GET {self._issue_path(number)} returned an unexpected body"
             )
+        # GitHub shares one numbering space: an issue-shaped payload
+        # carrying `pull_request` is a pull request, whatever type was
+        # asked for, so a caller reading "the issue at N" can tell a
+        # pull-request number from an issue (ADR 0046). No pull-request
+        # payload read follows: the type alone is the answer.
+        if "pull_request" in payload and input_type == "issue":
+            return self._input_from_issue_payload(payload, "pull-request")
         candidate = self._input_from_issue_payload(payload, input_type)
         if input_type == "pull-request":
             candidate = self._apply_pull_payload(
@@ -1165,6 +1173,55 @@ class GitHubStepTracker:
             if login_str and login_str != self.agent_login:
                 return True
         return False
+
+    def list_closing_issue_references(
+        self, number: int
+    ) -> tuple[ClosingIssueReference, ...]:
+        """List this pull request's closing issues per GitHub (§7.4, ADR 0046).
+
+        Reads GraphQL ``closingIssuesReferences`` — GitHub's own closing
+        set, including cross-repository references — never a search of
+        the body text. A failed read raises StepTrackerError, which the
+        linked-issue resolution folds into an absent ``unreadable``.
+        """
+        data = self._graphql(
+            "query($owner:String!,$repo:String!,$number:Int!){"
+            "repository(owner:$owner,name:$repo){"
+            "pullRequest(number:$number){"
+            "closingIssuesReferences(first:100){"
+            "nodes{number repository{nameWithOwner}}}"
+            "}}}",
+            {"owner": self.owner, "repo": self.repo, "number": number},
+        )
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        pull_request = repository.get("pullRequest")
+        if not isinstance(pull_request, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        closing = pull_request.get("closingIssuesReferences")
+        if not isinstance(closing, dict):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        nodes = closing.get("nodes")
+        if not isinstance(nodes, list):
+            raise StepTrackerError("POST /graphql returned an unexpected body")
+        references: list[ClosingIssueReference] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            raw_number = node.get("number")
+            if not isinstance(raw_number, int) or isinstance(raw_number, bool):
+                continue
+            raw_repo = node.get("repository")
+            repo_name = (
+                str(raw_repo.get("nameWithOwner") or "")
+                if isinstance(raw_repo, dict)
+                else ""
+            )
+            references.append(
+                ClosingIssueReference(number=raw_number, repository=repo_name)
+            )
+        return tuple(references)
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove one label from the input (§15.3).

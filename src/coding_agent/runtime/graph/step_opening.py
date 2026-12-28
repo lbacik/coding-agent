@@ -13,6 +13,7 @@ from langchain_core.messages import (
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
+    from coding_agent.inputs.linked_issue import LinkedIssuePin
 
 from coding_agent.runtime.graph.step_deps import (
     AgentStepDeps,
@@ -29,6 +30,7 @@ from coding_agent.skillbundle.activation import (
 )
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
+    INPUT_LINKED_ISSUE_REF,
     ROUND_HANDOFF_NOTE_REF,
     EnumType,
     FieldType,
@@ -158,6 +160,7 @@ def resolve_step_inputs(
     priors: Mapping[str, PriorStepExecution],
     handoff_note: str | None = None,
     pinned_comments: Sequence[PinnedComment] = (),
+    linked_issue: LinkedIssuePin | None = None,
 ) -> tuple[dict[str, object | None], str | None]:
     """Resolve the step's declared inputs against latest executions (§9.7).
 
@@ -173,7 +176,10 @@ def resolve_step_inputs(
     Comments (ADR 0035): identity summaries per comment, never full text —
     the entry frame's data block renders that. The input is always present:
     required and optional both resolve, to an empty list where the pin held
-    no Trusted Comments.
+    no Trusted Comments. The special ``input.linked-issue`` input reads
+    the Attempt's pinned linked-issue resolution (ADR 0046): identity
+    and provenance, or the absent reason — never the title/body text,
+    which the entry frame's data block renders.
     """
     assert step.agent is not None
     resolved: dict[str, object | None] = {}
@@ -183,6 +189,11 @@ def resolve_step_inputs(
             from coding_agent.inputs.comments import comment_summaries
 
             resolved[text] = comment_summaries(pinned_comments)
+            continue
+        if text == INPUT_LINKED_ISSUE_REF:
+            from coding_agent.inputs.linked_issue import linked_issue_summary
+
+            resolved[text] = linked_issue_summary(linked_issue)
             continue
         if text == ROUND_HANDOFF_NOTE_REF:
             if handoff_note is not None:
@@ -275,6 +286,22 @@ def comments_block_for(step: WorkflowStep, attempt: StepAttemptFacts) -> str | N
     return render_comments_block(attempt.comments)
 
 
+def linked_issue_block_for(step: WorkflowStep, attempt: StepAttemptFacts) -> str | None:
+    """The pinned linked-issue data block for a declaring step (§7.4).
+
+    ``None`` where the step declares no ``input.linked-issue``: only
+    declaring steps see the pinned resolution. The block frames the
+    issue's title and body as data — like the input's own — or tells
+    the step why the input is absent.
+    """
+    assert step.agent is not None
+    if not any(ref.reference == INPUT_LINKED_ISSUE_REF for ref in step.agent.inputs):
+        return None
+    from coding_agent.inputs.linked_issue import render_linked_issue_block
+
+    return render_linked_issue_block(attempt.linked_issue)
+
+
 def compose_step_opening(
     step: WorkflowStep,
     deps: AgentStepDeps,
@@ -291,6 +318,9 @@ def compose_step_opening(
     comments_block = comments_block_for(step, deps.attempt)
     if comments_block is not None:
         parts.append(_Human(content=comments_block))
+    linked_block = linked_issue_block_for(step, deps.attempt)
+    if linked_block is not None:
+        parts.append(_Human(content=linked_block))
     if resolved:
         lines = ["# Declared inputs"]
         for reference in sorted(resolved):
@@ -343,6 +373,9 @@ def compose_inherited_opening(
     inherited_comments = comments_block_for(step, deps.attempt)
     if inherited_comments is not None:
         parts.append(_Human(content=inherited_comments))
+    inherited_linked = linked_issue_block_for(step, deps.attempt)
+    if inherited_linked is not None:
+        parts.append(_Human(content=inherited_linked))
     if source.refused_source:
         prior_heading = (
             f"# Prior work from step {source.source_step}#{source.source_seq} "

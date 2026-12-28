@@ -163,6 +163,15 @@ Accepted on any agent step of an issue Workflow, required or optional: the
 input is always present (an empty list is present, not absent). Rejected in
 pull-request Workflows and as an operation body reference."""
 
+INPUT_LINKED_ISSUE_REF = "input.linked-issue"
+"""The reserved declared-input reference for a pull request's linked issue (§7.4).
+
+Accepted only as `{optional: input.linked-issue}` on an agent step of a
+pull-request Workflow: the issue the pull request is for, read once at
+Claim and pinned (ADR 0046). Absent — with its reason — where no source
+names one. Rejected required, in issue Workflows and as an operation
+body reference."""
+
 DEFAULT_ROUND_HANDOFF_PICKUP_LABEL = "round-finished"
 """The default Pickup Label for an opted-in issue Workflow (§8).
 

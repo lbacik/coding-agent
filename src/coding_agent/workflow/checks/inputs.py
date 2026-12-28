@@ -37,6 +37,7 @@ from coding_agent.workflow.schema import (
     CI_RESULTS,
     INPUT_COMMENTS_REF,
     INPUT_DRAFTS,
+    INPUT_LINKED_ISSUE_REF,
     INPUT_TYPES,
     ROUND_HANDOFF_NOTE_REF,
     TOOL_GROUPS,
@@ -456,6 +457,24 @@ def validate_agent_inputs(
             # The input is always present — required and `{optional: ...}`
             # both validate, and neither constrains the step's path.
             typed.append(InputRef(reference=ref, optional=optional))
+            continue
+        if ref == INPUT_LINKED_ISSUE_REF:
+            if input_type != "pull-request":
+                problems.add(
+                    item_where,
+                    f"{ref!r} is available only in pull-request Workflows, "
+                    "not issue Workflows",
+                )
+                continue
+            if not optional:
+                problems.add(
+                    item_where,
+                    f"{ref!r} is not a required input; declare "
+                    f"`{{optional: {INPUT_LINKED_ISSUE_REF}}}` — the linked "
+                    "issue may be absent, with its reason (§7.4)",
+                )
+                continue
+            typed.append(InputRef(reference=ref, optional=True))
             continue
         check_ref(problems, item_where, steps, ref, document_only=False)
         if isinstance(ref, str):

@@ -64,6 +64,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
     InputPort,
+    IssueTrackerPort,
     LabeledEvent,
     TrackedInput,
 )
@@ -594,6 +595,7 @@ def attempt_relay_claim(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     priority_request_id: str | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | ReleasedClaim | None:
     """Claim one relayed candidate: intent, assign, comment, revalidate, pin (§22, §6.2).
 
@@ -684,6 +686,11 @@ def attempt_relay_claim(
         priority_request_id=priority_request_id,
         revalidate=revalidate,
         finish_pin=finish_pin,
+        issue_tracker=issue_tracker,
+        # The validated Relay record names the source issue (ADR 0046,
+        # §7.4 source 1); an issue-less v2 record names none and the
+        # marker/closing-reference sources still apply.
+        relay_issue_number=record.issue,
     )
 
 
@@ -700,6 +707,7 @@ def sweep_relay(
     known_markers: Iterable[str] = (),
     merge_base_resolver: Callable[[str, str], str] | None = None,
     diagnose: RelayDiagnostic | None = None,
+    issue_tracker: IssueTrackerPort | None = None,
 ) -> ConfirmedClaim | None:
     """Run one Relay sweep: the first eligible Relay wins (§22).
 
@@ -758,6 +766,7 @@ def sweep_relay(
             priority_request_id=(
                 priority_request_id if candidate.number == priority_issue else None
             ),
+            issue_tracker=issue_tracker,
         )
         if isinstance(claimed, ConfirmedClaim):
             return claimed
