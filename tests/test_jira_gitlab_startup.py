@@ -190,7 +190,7 @@ def test_rejects_userinfo_query_fragment_and_non_https(
 def test_rejects_unsupported_pairings_missing_tracker_and_shared_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Jira pairs only with GitLab, GitLab needs Jira, secrets differ."""
+    """Jira pairs only with GitLab; GitLab-only is valid (#883); secrets differ."""
     _without_env(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "model-key")
     # Jira tracker with a GitHub code host is unsupported.
@@ -201,8 +201,13 @@ def test_rejects_unsupported_pairings_missing_tracker_and_shared_token(
     cfg, faults = load_config(config)
     assert cfg is None
     assert any("tracker" in fault.path for fault in faults)
-    # GitLab without a Jira tracker is refused.
+    # GitLab with an omitted tracker is the GitLab-only arrangement and
+    # validates (#883); a GitHub tracker on GitLab is refused instead.
     config = _write(tmp_path, _jira_gitlab_target(tracker_kind="omitted"))
+    cfg, faults = load_config(config)
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+    config = _write(tmp_path, _jira_gitlab_target(tracker_kind="github"))
     cfg, faults = load_config(config)
     assert cfg is None
     assert any("tracker" in fault.path for fault in faults)

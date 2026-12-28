@@ -11,7 +11,7 @@ flowchart TB
 
   agent["<b>Coding Agent</b><br/>[Software System]<br/><br/>Works issues or pull requests of one Target Repository through operator-defined Workflows"]:::system
 
-  tracker["<b>Issue Tracker</b><br/>[External System]<br/><br/>GitHub Issues or Jira Cloud"]:::external
+  tracker["<b>Issue Tracker</b><br/>[External System]<br/><br/>GitHub Issues, GitLab Issues or Jira Cloud"]:::external
   host["<b>Code Host</b><br/>[External System]<br/><br/>GitHub or GitLab Self-Managed; holds the Target Repository"]:::external
   model["<b>Model provider</b><br/>[External System]<br/><br/>Anthropic, OpenAI or a LiteLLM Model Gateway"]:::external
   registries["<b>Package registries</b><br/>[External System]<br/><br/>Dependencies of the Target Project"]:::external
@@ -33,9 +33,9 @@ flowchart TB
 
 ## Notes
 
-- **Two arrangements are supported.** Either GitHub is both the Issue Tracker and the Code Host, or
-  Jira Cloud is paired with GitLab Self-Managed. Workflow Configuration validation refuses any other
-  pairing. See [ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)
+- **Three arrangements are supported.** Either GitHub is both the Issue Tracker and the Code Host,
+  GitLab Self-Managed is both (the GitLab-only arrangement), or Jira Cloud is paired with GitLab
+  Self-Managed. Workflow Configuration validation refuses any other pairing. See [ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)
   and [Workflow Configuration](../ops/workflow-configuration.md).
 - **The model never writes to an external system through a dedicated tool.** Pushes, pull requests
   and comments are Runtime Operations of the Worker, recorded as Effect Intents first. See

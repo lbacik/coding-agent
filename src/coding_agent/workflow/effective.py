@@ -939,6 +939,44 @@ def build_verified_jira_gitlab_bindings(
     return {"tracker": tracker, "code_host": code_host}
 
 
+def build_verified_gitlab_bindings(
+    *,
+    endpoint: str,
+    repository: str,
+    repository_id: int,
+    account_id: int,
+    account_login: str,
+    base_branch: str,
+    token_env: str,
+    tracker_write_address: str,
+    code_host_write_address: str,
+) -> dict[str, dict[str, object]]:
+    """Build the verified GitLab-only bindings for a ``version: 5`` record.
+
+    The GitLab-only arrangement (#883, ADR 0038): both roles are provider
+    ``gitlab`` on the one GitLab project — the instance endpoint, the full
+    namespace/project path, its numeric project id and the numeric Agent
+    Identity — differing only in each role's write address (the project
+    issues API vs the verified credential-free Git remote). A rotated
+    token proving the same bot user recovers; a changed project, instance
+    or account refuses before any recovery read or write
+    (:func:`find_binding_mismatch`).
+    """
+    return build_verified_bindings(
+        provider="gitlab",
+        endpoint=endpoint,
+        repository=repository,
+        repository_id=repository_id,
+        owner_id=None,
+        account_id=account_id,
+        account_login=account_login,
+        base_branch=base_branch,
+        token_env=token_env,
+        tracker_write_address=tracker_write_address,
+        code_host_write_address=code_host_write_address,
+    )
+
+
 def effective_config_version(record: Mapping[str, Any]) -> int:
     """The Workflow Configuration version the record was pinned from.
 

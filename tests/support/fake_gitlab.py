@@ -64,6 +64,12 @@ class FakeGitLabClient:
     """The GitLab API over in-memory dicts, with forced-failure injection."""
 
     project_id: int = PROJECT_ID
+    project_path: str = PROJECT_PATH
+    instance_url: str = INSTANCE_URL
+    default_branch: str = "main"
+    issues_enabled: bool = True
+    project_access_level: int = 40
+    auto_close_issues_on_merge: bool = True
     users: dict[int, dict[str, Any]] = field(default_factory=dict)
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
@@ -128,9 +134,29 @@ class FakeGitLabClient:
                 if user.get("username") == username
             ]
             return _page(found, query)
+        if segments[:1] == ["projects"] and len(segments) == 2 and method == "GET":
+            segment = urllib.parse.unquote(segments[1])
+            if segment in (str(self.project_id), self.project_path):
+                return FakeGitLabResponse(200, self.project_payload())
+            return FakeGitLabResponse(404, {"message": "404 Project Not Found"})
         if segments[:2] == ["projects", str(self.project_id)]:
             return self._project_request(method, segments, query, body)
         return FakeGitLabResponse(404, {"message": "404 Not Found"})
+
+    def project_payload(self) -> dict[str, Any]:
+        """The ``GET /projects/:id`` (or by-path) payload startup reads."""
+        return {
+            "id": self.project_id,
+            "path_with_namespace": self.project_path,
+            "http_url_to_repo": f"{self.instance_url}/{self.project_path}.git",
+            "default_branch": self.default_branch,
+            "issues_enabled": self.issues_enabled,
+            "auto_close_issues_on_merge": self.auto_close_issues_on_merge,
+            "permissions": {
+                "project_access": {"access_level": self.project_access_level},
+                "group_access": None,
+            },
+        }
 
     # -- project-scoped API --------------------------------------------
 
@@ -142,6 +168,8 @@ class FakeGitLabClient:
         body: dict[str, Any],
     ) -> FakeGitLabResponse:
         rest = segments[2:]
+        if not rest and method == "GET":
+            return FakeGitLabResponse(200, self.project_payload())
         if rest[:1] == ["issues"]:
             return self._issues_request(method, rest, query, body)
         if rest[:1] == ["merge_requests"]:

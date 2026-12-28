@@ -61,7 +61,7 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
 
 ## File-level fields
 
-- `version` must be `4` or `5`. `version: 4` keeps the flat GitHub `target` below; `version: 5` splits it into `target.code-host` plus an omitted or explicit GitHub `tracker`, with `base-branch` and `profile` staying at `target` level (see [The tracker and the Code Host](#the-tracker-and-the-code-host)).
+- `version` must be `4` or `5`. `version: 4` keeps the flat GitHub `target` below; `version: 5` splits it into `target.code-host` plus an omitted or explicit `tracker`, with `base-branch` and `profile` staying at `target` level (see [The tracker and the Code Host](#the-tracker-and-the-code-host)).
 - `skills` is the optional configuration-wide Skill Bundle membership: a list
   of `{source, include, ref?}` entries. A missing field and `skills: []` both
   mean an empty bundle. Every `skill:` an agent step names must be declared in
@@ -347,7 +347,7 @@ labels, comments) from the **Code Host** (holds the repository, branches,
 diffs, pull-request refs), each reached only through its port (contract
 [§2.11](../contract/step-workflow-runtime-contract.md#211-the-tracker-and-the-code-host),
 [ADR 0038](../adr/0038-the-issue-tracker-and-the-code-host-are-reached-only-through-their-ports.md)).
-Two arrangements run in this release, and both file versions below describe the
+Three arrangements run in this release, and both file versions below describe the
 same Worker runtime. `version: 4` keeps the flat `target` from the file
 above. `version: 5` splits `target` accordingly:
 
@@ -367,7 +367,26 @@ carries only `kind` and shares the Code Host repository, credential and
 Agent Identity, so no second secret is required and both roles pass the same
 startup checks. `base-branch` and `profile` stay at `target` level: they
 describe the code side. A `version: 5` file with a flat `target` is refused
-naming the `target` path. The second arrangement pairs an explicit Jira
+naming the `target` path.
+
+The GitLab-only arrangement is the same shape on a GitLab Code Host: omit
+`tracker`, or spell it `{kind: gitlab}` (carrying only `kind`) — both mean
+issues come from the GitLab project itself, sharing its one repository,
+credential and Agent Identity, so no Jira variable is required:
+
+```yaml
+version: 5
+target:
+  code-host:
+    kind: gitlab
+    repository: GROUP/SUBGROUP/PROJECT
+    token-env: GITLAB_TOKEN
+    instance-url: https://gitlab.example.com
+  # tracker omitted, or: tracker: {kind: gitlab}
+  base-branch: main
+```
+
+The third arrangement pairs an explicit Jira
 tracker with a GitLab Code Host:
 
 ```yaml
@@ -401,15 +420,33 @@ GitLab path and verified Git remote before the first Claim; recovery on the
 proven binding uses the same state volume, while a different target needs
 its own state volume — drain the proven binding first (contract §16.4).
 
-On the Jira/GitLab pairing, `config validate` refuses the options
-the GitLab side cannot yet honour, naming the YAML path of each:
+On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
+refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
 `pull-request` inputs, draft delivery (`draft: true`) and the `drafts`
 input, `publish-review`, `read-ci-status`, the `ci-status` filter,
 `ci-resume`, `read-base-conflict`, `enable-auto-merge`,
 `report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
 Round Handoff. Use an `issue` input with ready (non-draft) merge
-request delivery on this pairing. GitHub configurations keep every
-option, on `version: 4` and `version: 5` alike. The
+request delivery on these pairings. GitHub configurations keep every
+option, on `version: 4` and `version: 5` alike.
+
+On the GitLab-only arrangement the one token is the bot account's GitLab
+personal access token for the project: the account needs at least the
+**Developer** project role (startup refuses a lower reported role), and
+the token needs the `api` scope for issues, notes, labels and merge
+requests plus repository push access (`write_repository`, which `api`
+includes); `read_api` alone cannot write. Startup is read-only: it
+verifies the numeric Agent Identity, the project, base branch and merge
+request access, that issues are enabled and readable (with label
+events, links and notes where an issue exists), with no Jira variable
+needed. If merging will not close the selected issue — the base branch
+is not the project's default branch, or automatic closing on merge is
+turned off — startup prints a notice rather than refusing. **Rotation**
+replaces the secret value in the same env var for the same bot user and
+recovers on the proven binding; **replacement** — a different project,
+instance or bot account, or switching from the Jira arrangement with
+unfinished work — refuses before any recovery read or write and needs
+the old binding drained, then a fresh state volume. The
 word "Forge" is not used for this split:
 Agent Forge names the external image builder
 ([below](#external-builders-the-agent-forge-sequence)).
@@ -467,7 +504,10 @@ input:
   `atlassian` account type distinct from the agent account. Operator
   prerequisite: automated writers — including Jira automation rules, even
   ones running under a regular Atlassian flow actor — must exclude this
-  label, so only an eligible human applies it.
+  label, so only an eligible human applies it. On a GitLab tracker (the
+  GitLab-only arrangement) only the dedicated rule likewise applies, on
+  numeric ids: the effective addition must be a verified `User` who is
+  not the Agent Identity, and no identity mode is detected.
   The label
   stays on the input for the whole Attempt; a human removing it withdraws
   the request. The Worker always removes it when the Attempt ends, so

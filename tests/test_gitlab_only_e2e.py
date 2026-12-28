@@ -1,0 +1,526 @@
+"""End-to-end GitLab-only run on a simulated GitLab (issue #883).
+
+Acceptance: an issue runs from selection to a ready merge request and
+finalisation through the real ports (``GitLabTracker`` and
+``GitLabCodeHost`` over the stateful fake client in
+``tests/support/fake_gitlab.py``, real git against a bare remote), and
+the same run repeats with an interruption after the Claim write, the
+push, the merge-request create and the finalisation note. Each
+interruption settles from the recorded intent / marker on restart and
+repeats no external write: exactly one merge-request POST, one
+terminal note, the issue labels/assignee finalised, and the issue
+itself never closed (the ready MR description carries ``Closes #30``
+plus the Attempt Marker, so GitLab closes it on merge, not the Worker).
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §2.11/§18
+(the GitLab-only arrangement), §5–§6 (Claim), §10.2–§10.5
+(commit-and-push, open-pull-request), §14–§16 (intents, receipts,
+restart settlement) and §15.3 (finalisation).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support.fake_gitlab import (
+    AGENT_ID,
+    AGENT_LOGIN,
+    BOT_ID,
+    HUMAN_ID,
+    HUMAN_LOGIN,
+    FakeGitLabClient,
+    make_gitlab_code_host,
+    make_gitlab_tracker,
+    seeded_gitlab_client,
+    user_payload,
+)
+
+from coding_agent.identity.commit_identity import attempt_branch_name
+from coding_agent.inputs.claim import (
+    ClaimConfig,
+    ConfirmedClaim,
+    attempt_claim,
+    recover_unconfirmed_claim,
+    sweep_and_claim,
+    terminal_marker_for,
+)
+from coding_agent.inputs.gates import GateResult
+from coding_agent.ledger.store import RunLedger
+from coding_agent.runtime.push_settlement import settle_push_intent
+from coding_agent.runtime.step_finalisation import (
+    perform_terminal_writes,
+    render_terminal_comment,
+    terminal_writes_for_outcome,
+)
+from coding_agent.runtime.step_operations import ValidationRegistry, run_commit_and_push
+from coding_agent.runtime.step_publication import (
+    ClaimedRevision,
+    PublicationContext,
+    PullRequestBranches,
+    run_open_pull_request,
+)
+from coding_agent.runtime.step_recovery import settle_step_effect
+from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
+
+LABEL = "agent:implement"
+NUMBER = 30
+HUMAN2_ID = 8
+HUMAN2_LOGIN = "human-two"
+T_ADD_BOT = "2026-09-01T00:00:00Z"
+T_REMOVE = "2026-09-15T00:00:00Z"
+T_ADD_HUMAN = "2026-10-01T00:00:00Z"
+DOCUMENT = "Add the greeting file."
+
+
+def _git(*args: str, cwd: Path) -> str:
+    completed = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", cwd=path)
+    _git("config", "user.email", "agent@example.com", cwd=path)
+    _git("config", "user.name", "agent", cwd=path)
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    _git("add", "-A", cwd=path)
+    _git("commit", "-qm", "initial", cwd=path)
+    return _git("rev-parse", "HEAD", cwd=path)
+
+
+def _init_bare(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "--bare", cwd=path)
+    return path
+
+
+def _workspace_git(repo: Path, bare: Path) -> AttemptWorkspaceGit:
+    return AttemptWorkspaceGit(
+        repo,
+        AGENT_LOGIN,
+        f"{AGENT_ID}+{AGENT_LOGIN}@users.noreply.github.com",
+        BareRepoRemote(repo, bare),
+    )
+
+
+def _event(
+    event_id: int, action: str, user_id: int, username: str, created_at: str
+) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "action": action,
+        "label": {"name": LABEL},
+        "user": {"id": user_id, "username": username},
+        "created_at": created_at,
+    }
+
+
+def _claimable_client() -> FakeGitLabClient:
+    """The seeded project with issue 30 claimable: no assignee, no notes."""
+    client = seeded_gitlab_client()
+    client.users[HUMAN2_ID] = user_payload(HUMAN2_ID, HUMAN2_LOGIN)
+    issue = client.issues[NUMBER]
+    issue["assignees"] = []
+    issue["labels"] = [LABEL]
+    client.notes[NUMBER] = []
+    client.links[NUMBER] = []
+    client.merge_requests = {}
+    client.label_events[NUMBER] = [
+        _event(1, "add", BOT_ID, "some-bot", T_ADD_BOT),
+        _event(2, "remove", HUMAN_ID, HUMAN_LOGIN, T_REMOVE),
+        _event(3, "add", HUMAN_ID, HUMAN_LOGIN, T_ADD_HUMAN),
+    ]
+    client.calls.clear()
+    return client
+
+
+@dataclass
+class _World:
+    client: FakeGitLabClient
+    tracker: Any
+    code_host: Any
+    ledger: RunLedger
+    repo: Path
+    bare: Path
+    git: AttemptWorkspaceGit
+    base: str
+
+
+def _world(tmp_path: Path) -> _World:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo)
+    bare = _init_bare(tmp_path / "remote.git")
+    _git("push", "-q", str(bare), f"{base}:refs/heads/main", cwd=repo)
+    client = _claimable_client()
+    client.branches = {"main": base}
+    client.mr_sha = base
+    return _World(
+        client=client,
+        tracker=make_gitlab_tracker(client),
+        code_host=make_gitlab_code_host(client),
+        ledger=RunLedger(tmp_path / "ledger.db"),
+        repo=repo,
+        bare=bare,
+        git=_workspace_git(repo, bare),
+        base=base,
+    )
+
+
+def _claim_config() -> ClaimConfig:
+    return ClaimConfig(
+        workflow_id="implement",
+        input_type="issue",
+        selection_label=LABEL,
+        base_branch="main",
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        effective_configuration={"workflow": "implement"},
+    )
+
+
+def _attempt_number(attempt_id: str) -> int:
+    return int(attempt_id.rsplit("/", 1)[1])
+
+
+def _branch(attempt_id: str) -> str:
+    return attempt_branch_name(NUMBER, _attempt_number(attempt_id), "a title")
+
+
+def _interrupt_after(obj: Any, name: str) -> Any:
+    """Wrap ``obj.name`` to raise after its write lands; return the original."""
+    original = getattr(obj, name)
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _ = original(*args, **kwargs)
+        raise RuntimeError("interrupted after the write, before its receipt")
+
+    setattr(obj, name, wrapper)
+    return original
+
+
+# --- chain stages -------------------------------------------------------------
+
+
+def _claim(world: _World) -> ConfirmedClaim:
+    claimed = sweep_and_claim(
+        world.tracker, world.code_host, world.ledger, _claim_config()
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.pin.base_revision == world.base
+    return claimed
+
+
+def _push(world: _World, claimed: ConfirmedClaim) -> str:
+    (world.repo / "greeting.txt").write_text("hello\n", encoding="utf-8")
+    outcome = run_commit_and_push(
+        attempt_id=claimed.attempt_id,
+        input_type="issue",
+        branch=_branch(claimed.attempt_id),
+        expected_head=None,
+        start_commit=world.base,
+        with_requires=(),
+        validation_registry=ValidationRegistry(),
+        gate=None,
+        git=world.git,
+        ledger=world.ledger,
+        step_id="push",
+        seq=1,
+    )
+    assert outcome.result == "pushed", outcome.detail
+    assert outcome.revision is not None
+    world.client.branches[_branch(claimed.attempt_id)] = outcome.revision
+    world.client.mr_sha = outcome.revision
+    return outcome.revision
+
+
+def _open_mr(world: _World, claimed: ConfirmedClaim, revision: str) -> Any:
+    if not world.ledger.has_attempt(claimed.attempt_id):
+        world.ledger.open_attempt(
+            claimed.attempt_id, effective_configuration={"workflow": "implement"}
+        )
+    world.ledger.open_step_execution(claimed.attempt_id, "process", 1)
+    world.ledger.end_step_execution(
+        claimed.attempt_id, "process", 1, result="done", payload={"document": DOCUMENT}
+    )
+
+    def gate() -> GateResult:
+        return GateResult(status="ok", reason="")
+
+    return run_open_pull_request(
+        context=PublicationContext(
+            attempt_id=claimed.attempt_id,
+            workflow_id="implement",
+            input_number=NUMBER,
+            config_digest="cfg-digest-883",
+            inputs=world.tracker,
+            code_host=world.code_host,
+            with_body="process.done.document",
+            with_requires=(),
+            validation_registry=ValidationRegistry(),
+            gate=gate,
+            claim_active=True,
+            ledger=world.ledger,
+            step_id="open-pr",
+            seq=1,
+        ),
+        git=world.git,
+        issue_title="a title",
+        branches=PullRequestBranches(
+            attempt_branch=_branch(claimed.attempt_id),
+            base_branch="main",
+            base_revision=world.base,
+        ),
+        claimed=ClaimedRevision(),
+        draft=False,
+    )
+
+
+def _finalise(world: _World, claimed: ConfirmedClaim) -> None:
+    body = render_terminal_comment(
+        attempt_id=claimed.attempt_id,
+        outcome="completed",
+        marker_text=world.tracker.format_marker(
+            terminal_marker_for(claimed.attempt_id)
+        ),
+        detail="Done.",
+    )
+    perform_terminal_writes(
+        inputs=world.tracker,
+        code_host=world.code_host,
+        ledger=world.ledger,
+        attempt_id=claimed.attempt_id,
+        number=NUMBER,
+        input_type="issue",
+        selection_label=LABEL,
+        end_labels=("agent:done",),
+        comment_body=body,
+        writes=terminal_writes_for_outcome(),
+    )
+
+
+def _assert_finished(world: _World, claimed: ConfirmedClaim, revision: str) -> None:
+    client = world.client
+    # Exactly one ready MR, opened from the pushed revision, carrying the
+    # closing reference and the Attempt Marker; never a draft.
+    assert len(client.merge_requests) == 1
+    mr = next(iter(client.merge_requests.values()))
+    assert mr["source_branch"] == _branch(claimed.attempt_id)
+    assert mr["target_branch"] == "main"
+    assert mr["state"] == "opened"
+    assert mr["draft"] is False
+    assert mr["sha"] == revision
+    assert f"Closes #{NUMBER}" in mr["description"]
+    assert claimed.attempt_id in mr["description"]
+    mr_posts = [
+        call
+        for call in client.calls
+        if call.startswith("POST ") and "merge_requests" in call
+    ]
+    assert len(mr_posts) == 1
+    # Finalisation: end label on, Selection Label off, assignee released,
+    # the issue itself still open, and exactly one terminal note.
+    issue = client.issues[NUMBER]
+    assert issue["state"] == "opened"
+    assert LABEL not in issue["labels"]
+    assert "agent:done" in issue["labels"]
+    assert [entry["id"] for entry in issue["assignees"]] == []
+    terminal_notes = [
+        note for note in client.notes[NUMBER] if "kind=terminal" in note["body"]
+    ]
+    assert len(terminal_notes) == 1
+    # The push landed exactly once on the bare remote.
+    assert world.git.remote_sha(_branch(claimed.attempt_id)) == revision
+
+
+# --- the runs -------------------------------------------------------------------
+
+
+def test_gitlab_only_end_to_end_ready_merge_request(tmp_path: Path) -> None:
+    """Selection -> Claim -> push -> ready MR -> finalisation, no repeats."""
+    world = _world(tmp_path)
+    try:
+        claimed = _claim(world)
+        revision = _push(world, claimed)
+        outcome = _open_mr(world, claimed, revision)
+        assert outcome.result == "opened", outcome.detail
+        _finalise(world, claimed)
+        _assert_finished(world, claimed, revision)
+    finally:
+        world.ledger.close()
+
+
+def test_gitlab_only_e2e_interrupted_after_claim_write_recovers(
+    tmp_path: Path,
+) -> None:
+    """Interrupt after the assignment lands: release, re-claim, finish once."""
+    world = _world(tmp_path)
+    try:
+        candidate = world.tracker.fetch_input(NUMBER, "issue")
+        original = _interrupt_after(world.tracker, "assign_input")
+        with pytest.raises(RuntimeError, match="interrupted"):
+            attempt_claim(
+                world.tracker,
+                world.code_host,
+                world.ledger,
+                _claim_config(),
+                candidate,
+                identity_mode="dedicated",
+            )
+        world.tracker.assign_input = original
+        assert [e["id"] for e in world.client.issues[NUMBER]["assignees"]] == [
+            AGENT_ID
+        ]
+        recover_unconfirmed_claim(
+            world.tracker, world.ledger, "implement#30/1", NUMBER, "issue"
+        )
+        assert world.ledger.get_attempt("implement#30/1").state == "released"
+        assert [e["id"] for e in world.client.issues[NUMBER]["assignees"]] == []
+
+        claimed = _claim(world)
+        revision = _push(world, claimed)
+        outcome = _open_mr(world, claimed, revision)
+        assert outcome.result == "opened", outcome.detail
+        _finalise(world, claimed)
+        _assert_finished(world, claimed, revision)
+    finally:
+        world.ledger.close()
+
+
+def test_gitlab_only_e2e_interrupted_after_push_recovers(tmp_path: Path) -> None:
+    """Interrupt after the push lands: settle the intent, push nothing twice."""
+    world = _world(tmp_path)
+    try:
+        claimed = _claim(world)
+        (world.repo / "greeting.txt").write_text("hello\n", encoding="utf-8")
+        branch = _branch(claimed.attempt_id)
+        original = world.git.push_issue_branch
+
+        def interrupting_push(name: str) -> None:
+            original(name)
+            raise RuntimeError("interrupted after the push, before its receipt")
+
+        world.git.push_issue_branch = interrupting_push  # type: ignore[assignment]
+        outcome = run_commit_and_push(
+            attempt_id=claimed.attempt_id,
+            input_type="issue",
+            branch=branch,
+            expected_head=None,
+            start_commit=world.base,
+            with_requires=(),
+            validation_registry=ValidationRegistry(),
+            gate=None,
+            git=world.git,
+            ledger=world.ledger,
+            step_id="push",
+            seq=1,
+        )
+        world.git.push_issue_branch = original  # type: ignore[method-assign]
+        assert outcome.result == "error", outcome.detail
+        landed = world.git.remote_sha(branch)
+        assert landed is not None and landed != world.base
+        intent = world.ledger.get_step_effect(claimed.attempt_id, "push", 1, 0)
+        assert intent is not None
+        assert intent.status == "intent"
+
+        bare_remote = BareRepoRemote(world.repo, world.bare)
+        settled = settle_push_intent(
+            ledger=world.ledger,
+            intent=intent,
+            remote_sha=bare_remote.remote_sha,
+            push_ref=bare_remote.push_ref,
+        )
+        assert settled == "receipt"
+        # Nothing was re-pushed: the bare ref still serves the landed SHA.
+        assert world.git.remote_sha(branch) == landed
+
+        world.client.branches[branch] = landed
+        world.client.mr_sha = landed
+        mr_outcome = _open_mr(world, claimed, landed)
+        assert mr_outcome.result == "opened", mr_outcome.detail
+        _finalise(world, claimed)
+        _assert_finished(world, claimed, landed)
+    finally:
+        world.ledger.close()
+
+
+class _ProcessLoss(BaseException):
+    """A process death between the write landing and its receipt.
+
+    A ``BaseException`` on purpose: the handlers along the chain catch
+    ``Exception`` only, so — like a killed Worker — it leaves the
+    recorded Effect Intent unsettled for restart settlement.
+    """
+
+
+def test_gitlab_only_e2e_interrupted_after_mr_create_recovers(
+    tmp_path: Path,
+) -> None:
+    """Interrupt after the MR POST lands: settle by marker, POST once only."""
+    world = _world(tmp_path)
+    try:
+        claimed = _claim(world)
+        revision = _push(world, claimed)
+
+        original_request = world.client.request
+
+        def interrupting_request(method: str, path: str, **kwargs: Any) -> Any:
+            result = original_request(method, path, **kwargs)
+            if method == "POST" and "merge_requests" in path:
+                raise _ProcessLoss("create response lost with the process")
+            return result
+
+        world.client.request = interrupting_request  # type: ignore[method-assign]
+        try:
+            with pytest.raises(_ProcessLoss):
+                _open_mr(world, claimed, revision)
+        finally:
+            world.client.request = original_request  # type: ignore[method-assign]
+        # The write landed exactly once before the interruption, and the
+        # intent it was recorded under is still unsettled.
+        assert len(world.client.merge_requests) == 1
+        intent = world.ledger.get_step_effect(claimed.attempt_id, "open-pr", 1, 0)
+        assert intent is not None
+        assert intent.status == "intent"
+        settled = settle_step_effect(
+            inputs=world.tracker,
+            code_host=world.code_host,
+            ledger=world.ledger,
+            intent=intent,
+            number=NUMBER,
+            input_type="issue",
+        )
+        assert settled == "receipt"
+
+        _finalise(world, claimed)
+        _assert_finished(world, claimed, revision)
+    finally:
+        world.ledger.close()
+
+
+def test_gitlab_only_e2e_interrupted_after_finalisation_note_recovers(
+    tmp_path: Path,
+) -> None:
+    """Interrupt after the terminal note lands: restart repeats no write."""
+    world = _world(tmp_path)
+    try:
+        claimed = _claim(world)
+        revision = _push(world, claimed)
+        outcome = _open_mr(world, claimed, revision)
+        assert outcome.result == "opened", outcome.detail
+
+        original = _interrupt_after(world.tracker, "post_comment")
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _finalise(world, claimed)
+        world.tracker.post_comment = original
+
+        _finalise(world, claimed)
+        _assert_finished(world, claimed, revision)
+    finally:
+        world.ledger.close()

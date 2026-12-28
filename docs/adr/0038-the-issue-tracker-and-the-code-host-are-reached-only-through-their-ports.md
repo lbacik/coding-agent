@@ -12,6 +12,16 @@ status: accepted
 > bindings pinned in the Effective Configuration. The decision below is
 > unchanged; only the Jira tracker (and further Code Hosts) remains a build
 > follow-up.
+>
+> Implementation note (issue [#883](https://github.com/lbacik/coding-agent/issues/883)):
+> the GitLab-only arrangement is implemented — a `gitlab` Code Host with an
+> omitted tracker or an explicit `{kind: gitlab}` tracker shares one
+> repository, credential and Agent Identity between both roles, exactly as
+> the GitHub arrangement does, with both roles pinned under provider
+> `gitlab` in the Effective Configuration. The supported pairings are now
+> GitHub+GitHub, GitLab+GitLab (omitted or explicit) and Jira+GitLab; the
+> options the GitLab adapter cannot yet honour are refused on both
+> GitLab-backed pairings.
 
 Part of [#663](https://github.com/lbacik/coding-agent/issues/663). The domain
 language and the step-workflow runtime contract assume GitHub: `CONTEXT.md`
@@ -133,7 +143,11 @@ startup and runtime ports, with transport owned in the adapter in both cases.
    retained. The operator guide and contract §§2/5/6/14/18 describe the new
    shape. The GitHub `version: 5` migration is implemented (issue #829);
    the Jira adapter remains a build follow-up; this ADR
-   decided the shape so that follow-up has a spec to implement.
+   decided the shape so that follow-up has a spec to implement. An explicit
+   `{kind: gitlab}` tracker (carrying only `kind`) means the same as an
+   omitted one on a GitLab Code Host: issues come from the Code Host
+   itself, the GitLab-only arrangement, sharing its repository, credential
+   and Agent Identity (issue #883).
 
 ## Considered options
 

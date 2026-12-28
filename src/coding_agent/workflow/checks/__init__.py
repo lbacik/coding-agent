@@ -136,6 +136,8 @@ from coding_agent.workflow.checks.models import (
 )
 from coding_agent.workflow.checks.pairing import (
     check_jira_gitlab_unsupported,
+    is_gitlab_only_pairing,
+    is_gitlab_pairing,
     is_jira_gitlab_pairing,
 )
 from coding_agent.workflow.checks.refs import (
@@ -246,6 +248,8 @@ __all__ = [
     "gateway_code_owned",
     "int_1_32_at",
     "int_ge_1_at",
+    "is_gitlab_only_pairing",
+    "is_gitlab_pairing",
     "is_jira_gitlab_pairing",
     "is_number",
     "mapping_at",

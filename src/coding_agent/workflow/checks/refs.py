@@ -499,14 +499,16 @@ def validate_target_v5(
 ) -> TargetV5 | None:
     """Validate the ``version: 5`` target block (ADR 0038).
 
-    Two arrangements are accepted: the GitHub arrangement (``github``
+    Three arrangements are accepted: the GitHub arrangement (``github``
     Code Host with an omitted or explicit ``{kind: github}`` tracker
-    sharing one repository, credential and Agent Identity) and the
-    Jira/GitLab arrangement (an explicit ``jira`` tracker pinning one Jira
-    Cloud project paired with a ``gitlab`` Code Host on distinct
-    credentials). ``target.base-branch`` and optional ``target.profile``
-    stay at target level. Every fault names its YAML path; provider calls
-    never run here.
+    sharing one repository, credential and Agent Identity), the GitLab-only
+    arrangement (``gitlab`` Code Host with an omitted or explicit
+    ``{kind: gitlab}`` tracker sharing one repository, credential and Agent
+    Identity), and the Jira/GitLab arrangement (an explicit ``jira``
+    tracker pinning one Jira Cloud project paired with a ``gitlab`` Code
+    Host on distinct credentials). ``target.base-branch`` and optional
+    ``target.profile`` stay at target level. Every fault names its YAML
+    path; provider calls never run here.
     """
     from coding_agent.inputs.github import canonical_github_api_url
 
@@ -660,7 +662,9 @@ def validate_target_v5(
                 "namespace/project path (subgroups allowed)",
             )
             api_ok = False
-    # `tracker`: omitted means issues come from the Code Host (GitHub only).
+    # `tracker`: omitted means issues come from the Code Host (GitHub or
+    # the GitLab-only arrangement); an explicit `{kind: gitlab}` means the
+    # same on a GitLab Code Host.
     tracker: TargetTracker | None = None
     tracker_kind: str | None = None
     tracker_site_url: str | None = None
@@ -702,6 +706,16 @@ def validate_target_v5(
                         "target.tracker",
                         f"'{extra}' is a Jira tracker capability: "
                         "a 'github' tracker carries only 'kind'",
+                    )
+                    tracker_ok = False
+            tracker = TargetTracker(kind=tracker_kind)
+        elif tracker_kind == "gitlab":
+            for extra in ("site-url", "cloud-id", "project-key", "email-env", "token-env"):
+                if extra in tracker_mapping:
+                    problems.add(
+                        "target.tracker",
+                        f"'{extra}' is a Jira tracker capability: "
+                        "a 'gitlab' tracker carries only 'kind'",
                     )
                     tracker_ok = False
             tracker = TargetTracker(kind=tracker_kind)
@@ -828,20 +842,20 @@ def validate_target_v5(
                 email_env=tracker_email_env,
                 token_env=tracker_token_env,
             )
-    # Pairing rules: github<->github, gitlab<->jira.
+    # Pairing rules: github<->github, gitlab<->gitlab (the GitLab-only
+    # arrangement), gitlab<->jira. Every supported pairing is named.
+    _supported_pairings = (
+        "the supported pairings are a 'github' code-host with an omitted "
+        "or 'github' tracker, a 'gitlab' code-host with an omitted or "
+        "'gitlab' tracker, and a 'gitlab' code-host with a 'jira' tracker"
+    )
     pairing_ok = True
     if code_kind == "gitlab":
-        if tracker is None:
+        if tracker_kind == "github":
             problems.add(
                 "target.tracker",
-                "a 'gitlab' code-host requires an explicit Jira tracker",
-            )
-            pairing_ok = False
-        elif tracker_kind != "jira":
-            problems.add(
-                "target.tracker",
-                "unsupported pairing: a 'gitlab' code-host pairs only "
-                "with a 'jira' tracker",
+                "unsupported pairing: a 'gitlab' code-host does not pair "
+                f"with a 'github' tracker; {_supported_pairings}",
             )
             pairing_ok = False
         if (
@@ -856,11 +870,11 @@ def validate_target_v5(
                 "'target.code-host.token-env'",
             )
             pairing_ok = False
-    elif code_kind == "github" and tracker_kind == "jira":
+    elif code_kind == "github" and tracker_kind in ("jira", "gitlab"):
         problems.add(
             "target.tracker",
-            "unsupported pairing: a 'jira' tracker pairs only "
-            "with a 'gitlab' code-host",
+            f"unsupported pairing: a 'github' code-host does not pair "
+            f"with a '{tracker_kind}' tracker; {_supported_pairings}",
         )
         pairing_ok = False
     # `base-branch` and optional `profile` stay at target level.

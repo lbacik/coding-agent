@@ -2,7 +2,7 @@
   "$id": "https://example.invalid/schemas/workflow-v5.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Editor aid for the `version: 5` Workflow Configuration file: the target splits into Code Host and tracker. The GitHub arrangement shares one repository, credential and Agent Identity; the Jira/GitLab arrangement pairs one Jira project with one GitLab project on distinct credentials. Structure only; `agent config validate` remains required (contract \u00a73). See docs/ops/workflow-configuration.md.",
+  "description": "Editor aid for the `version: 5` Workflow Configuration file: the target splits into Code Host and tracker. The GitHub and GitLab-only arrangements each share one repository, credential and Agent Identity between the roles; the Jira/GitLab arrangement pairs one Jira project with one GitLab project on distinct credentials. Structure only; `agent config validate` remains required (contract \u00a73). See docs/ops/workflow-configuration.md.",
   "properties": {
     "models": {
       "additionalProperties": {
@@ -358,6 +358,7 @@
               "description": "The Issue Tracker kind.",
               "enum": [
                 "github",
+                "gitlab",
                 "jira"
               ]
             },

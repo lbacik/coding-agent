@@ -27,6 +27,19 @@ from coding_agent.gitlab.client import (
 class StartupCheckFailed(Exception):
     """A non-mutating GitLab startup check failed; no Attempt may open."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "provider-check-failed",
+        role: str = "code_host",
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        """The failure category a Startup Refusal names (§18)."""
+        self.role = role
+        """The role (``tracker`` or ``code_host``) the refusal names."""
+
 
 class GitLabHttp(Protocol):
     """The narrow HTTP surface the GitLab startup checks need."""
@@ -52,6 +65,40 @@ class GitLabProject:
     path_with_namespace: str
     http_url_to_repo: str
     default_branch: str | None
+    issues_enabled: bool | None = None
+    """Whether the project reports issues enabled, where it reports it."""
+    project_access_level: int | None = None
+    """The reported project role access level (30 is Developer), where reported."""
+    auto_close_issues_on_merge: bool | None = None
+    """Whether the project reports automatic issue closing on merge."""
+
+
+DEVELOPER_ACCESS_LEVEL = 30
+"""The GitLab project role a GitLab-only Worker needs at least (§18)."""
+
+
+def merge_close_notices(project: GitLabProject, base_branch: str) -> tuple[str, ...]:
+    """Why merging will not close the issue, as notices (never refusals).
+
+    GitLab closes a same-project issue on merge only when the merge
+    lands in the project's default branch and automatic closing is on
+    (§10.5). A non-default base branch, or a project reporting
+    ``auto_close_issues_on_merge: false``, prints a notice at startup
+    instead of refusing: delivery still works, it just will not close.
+    """
+    notices: list[str] = []
+    if project.default_branch is not None and project.default_branch != base_branch:
+        notices.append(
+            f"merging into {base_branch!r} will not close the issue: "
+            f"it is not the project's default branch "
+            f"({project.default_branch!r})"
+        )
+    if project.auto_close_issues_on_merge is False:
+        notices.append(
+            "merging will not close the issue: automatic closing is "
+            "turned off for this project"
+        )
+    return tuple(notices)
 
 
 @dataclass(frozen=True)
@@ -114,12 +161,38 @@ def resolve_project(
         not isinstance(default_branch, str) or not default_branch
     ):
         raise StartupCheckFailed(f"GET /projects/{project_path} carried a bad default branch")
+    issues_enabled = body.get("issues_enabled")
+    if issues_enabled is not None and not isinstance(issues_enabled, bool):
+        raise StartupCheckFailed(
+            f"GET /projects/{project_path} carried a bad issues_enabled"
+        )
+    auto_close = body.get("auto_close_issues_on_merge")
+    if auto_close is not None and not isinstance(auto_close, bool):
+        raise StartupCheckFailed(
+            f"GET /projects/{project_path} carried a bad auto_close_issues_on_merge"
+        )
+    access_level: int | None = None
+    permissions = body.get("permissions")
+    if isinstance(permissions, dict):
+        for role_key in ("project_access", "group_access"):
+            role = permissions.get(role_key)
+            if isinstance(role, dict):
+                level = role.get("access_level")
+                if isinstance(level, int) and not isinstance(level, bool):
+                    access_level = (
+                        level
+                        if access_level is None
+                        else max(access_level, level)
+                    )
     return (
         GitLabProject(
             project_id=project_id,
             path_with_namespace=resolved_path,
             http_url_to_repo=remote,
             default_branch=default_branch,
+            issues_enabled=issues_enabled,
+            project_access_level=access_level,
+            auto_close_issues_on_merge=auto_close,
         ),
         body,
     )
@@ -157,6 +230,107 @@ def check_base_branch(
             f"GET /projects/{project_id}/repository/branches/{base_branch} returned "
             f"{response.status_code}: {response.text}"
         )
+
+
+def check_project_role_and_issues(project: GitLabProject) -> None:
+    """The GitLab-only role and issues gates on the resolved project (§18).
+
+    The reported project role must be at least Developer (access level
+    30) and issues must be enabled; either gap refuses startup naming
+    the tracker role, provider gitlab, the project target and the
+    failure category. Runs only where the GitLab project is also the
+    Issue Tracker — a Jira-tracked project may keep GitLab issues off.
+    """
+    if project.project_access_level is None or (
+        project.project_access_level < DEVELOPER_ACCESS_LEVEL
+    ):
+        raise StartupCheckFailed(
+            f"the reported project role for {project.path_with_namespace!r} "
+            f"is not at least Developer (access level "
+            f"{project.project_access_level!r}; role tracker, provider "
+            f"gitlab, target {project.path_with_namespace!r}, field "
+            f"permissions.project_access.access_level)",
+            category="permission-refusal",
+            role="tracker",
+        )
+    if project.issues_enabled is not True:
+        raise StartupCheckFailed(
+            f"issues are not enabled for project "
+            f"{project.path_with_namespace!r} (role tracker, provider "
+            f"gitlab, target {project.path_with_namespace!r}, field "
+            f"issues_enabled)",
+            category="configuration",
+            role="tracker",
+        )
+
+
+def _check_issue_read(
+    client: GitLabHttp, project_id: int, iid: int, suffix: str
+) -> None:
+    """One issue-facet read at startup; a refusal names the facet."""
+    response = client.get(f"/projects/{project_id}/issues/{iid}/{suffix}")
+    if response.status_code != 200:
+        raise StartupCheckFailed(
+            f"GET /projects/{project_id}/issues/{iid}/{suffix} returned "
+            f"{response.status_code}: {response.text} (role tracker, "
+            f"provider gitlab, target issue {iid}, field {suffix})",
+            category="read-failure",
+            role="tracker",
+        )
+
+
+def check_issue_access(client: GitLabHttp, project_id: int) -> int | None:
+    """Issues are readable, with their label events, links and notes (§18).
+
+    Lists one issue, then — where an issue exists to read — reads that
+    issue and each facet the Claim and authorisation reads consume:
+    ``resource_label_events`` for the Selection Label actor test,
+    ``links`` for the blocker check and ``notes`` for Claim and
+    finalisation. Returns the read issue's iid, or ``None`` where the
+    project carries no issue yet. Every call is a ``GET``.
+    """
+    response = client.get(f"/projects/{project_id}/issues?per_page=1")
+    if response.status_code != 200:
+        raise StartupCheckFailed(
+            f"GET /projects/{project_id}/issues returned "
+            f"{response.status_code}: {response.text} (role tracker, "
+            f"provider gitlab, target project {project_id}, field issues)",
+            category="read-failure",
+            role="tracker",
+        )
+    entries = response.json()
+    if not isinstance(entries, list):
+        raise StartupCheckFailed(
+            f"GET /projects/{project_id}/issues returned a non-list body "
+            f"(role tracker, provider gitlab, target project {project_id}, "
+            f"field issues)",
+            category="read-failure",
+            role="tracker",
+        )
+    if not entries:
+        return None
+    first = entries[0]
+    iid = first.get("iid") if isinstance(first, dict) else None
+    if not isinstance(iid, int) or isinstance(iid, bool):
+        raise StartupCheckFailed(
+            f"GET /projects/{project_id}/issues carried no numeric iid "
+            f"(role tracker, provider gitlab, target project {project_id}, "
+            f"field issues.iid)",
+            category="read-failure",
+            role="tracker",
+        )
+    single = client.get(f"/projects/{project_id}/issues/{iid}")
+    if single.status_code != 200:
+        raise StartupCheckFailed(
+            f"GET /projects/{project_id}/issues/{iid} returned "
+            f"{single.status_code}: {single.text} (role tracker, provider "
+            f"gitlab, target issue {iid}, field issue)",
+            category="read-failure",
+            role="tracker",
+        )
+    for suffix in ("resource_label_events?per_page=1", "links?per_page=1", "notes?per_page=1"):
+        _check_issue_read(client, project_id, iid, suffix)
+    return iid
 
 
 def verify_git_remote_against_instance(
@@ -212,8 +386,17 @@ def run_gitlab_startup_checks(
     instance_url: str,
     project_path: str,
     base_branch: str,
+    require_issues: bool = False,
 ) -> GitLabStartupResult:
-    """Every non-mutating GitLab check the Worker startup requires."""
+    """Every non-mutating GitLab check the Worker startup requires.
+
+    With ``require_issues`` (the GitLab-only arrangement, #883) the
+    project must also report issues enabled and a role of at least
+    Developer, and its issues with label events, links and notes must
+    be readable where an issue exists. The Jira/GitLab arrangement
+    leaves those tracker-side gates off: GitLab issues are not its
+    tracker.
+    """
     identity = resolve_identity(client)
     project, _body = resolve_project(client, project_path)
     if project.path_with_namespace != project_path:
@@ -221,9 +404,13 @@ def run_gitlab_startup_checks(
             f"the resolved project path {project.path_with_namespace!r} "
             f"differs from the configured {project_path!r}"
         )
+    if require_issues:
+        check_project_role_and_issues(project)
     check_project_access(client, project.project_id)
     check_merge_request_access(client, project.project_id)
     check_base_branch(client, project.project_id, base_branch)
+    if require_issues:
+        check_issue_access(client, project.project_id)
     canonical_remote = verify_git_remote_against_instance(
         http_url_to_repo=project.http_url_to_repo,
         instance_url=instance_url,
@@ -234,6 +421,9 @@ def run_gitlab_startup_checks(
         path_with_namespace=project.path_with_namespace,
         http_url_to_repo=canonical_remote,
         default_branch=project.default_branch,
+        issues_enabled=project.issues_enabled,
+        project_access_level=project.project_access_level,
+        auto_close_issues_on_merge=project.auto_close_issues_on_merge,
     )
     try:
         api_base = api_base_for_instance(instance_url)
@@ -268,6 +458,7 @@ def resolve_instance_url(target: Any, env: Any) -> str:
 
 
 __all__ = [
+    "DEVELOPER_ACCESS_LEVEL",
     "GitLabHttp",
     "GitLabIdentity",
     "GitLabProject",
@@ -275,6 +466,9 @@ __all__ = [
     "StartupCheckFailed",
     "api_base_for_instance",
     "canonical_gitlab_instance_url",
+    "check_issue_access",
+    "check_project_role_and_issues",
+    "merge_close_notices",
     "resolve_gitlab_instance_url",
     "resolve_instance_url",
     "run_gitlab_startup_checks",

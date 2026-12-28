@@ -111,6 +111,7 @@ from coding_agent.workflow.configuration import load_workflow_configuration
 from coding_agent.workflow.effective import (
     build_effective_configuration,
     build_verified_bindings,
+    build_verified_gitlab_bindings,
     build_verified_jira_gitlab_bindings,
     effective_config_version,
     prompt_texts_from_run_inputs,
@@ -835,9 +836,14 @@ def _startup_phase_redaction_registry(state: _StartupState, config: Path) -> Non
             state.cfg.version == 5
             and isinstance(_redact_target, TargetV5)
             and _redact_target.code_host.kind == "gitlab"
+            and _redact_target.tracker is not None
+            and _redact_target.tracker.kind == "jira"
         ):
+            # Jira/GitLab: both credentials (and the Jira email) register
+            # before any use. GitLab-only registers its one credential in
+            # the branch below — no Jira variable is consulted (#883).
             tracker = _redact_target.tracker
-            assert tracker is not None and tracker.token_env is not None
+            assert tracker.token_env is not None
             assert tracker.email_env is not None
             state.early_registry = SecretRegistry.from_environment(
                 credential_env_vars(
@@ -1114,12 +1120,9 @@ def _startup_phase_credentials(state: _StartupState, config: Path) -> None:
         and isinstance(_cred_target, TargetV5)
         and _cred_target.code_host.kind == "gitlab"
     ):
-        tracker = _cred_target.tracker
-        assert tracker is not None
-        assert tracker.token_env is not None
-        assert tracker.email_env is not None
-        state.tracker_token_env = tracker.token_env
-        state.tracker_email_env = tracker.email_env
+        # Every GitLab-backed arrangement needs the Code Host credential;
+        # only the Jira tracker adds its own variables. A GitLab-only
+        # start needs no Jira variable (#883).
         state.gitlab_token_env = _cred_target.code_host.token_env
         assert state.gitlab_token_env is not None
         if not os.environ.get(state.gitlab_token_env):
@@ -1127,16 +1130,22 @@ def _startup_phase_credentials(state: _StartupState, config: Path) -> None:
                 "credentials",
                 f"{config}: target.code-host.token-env: {state.gitlab_token_env} is not set",
             )
-        if not os.environ.get(state.tracker_token_env):
-            raise StartupRefused(
-                "credentials",
-                f"{config}: target.tracker.token-env: {state.tracker_token_env} is not set",
-            )
-        if not os.environ.get(state.tracker_email_env):
-            raise StartupRefused(
-                "credentials",
-                f"{config}: target.tracker.email-env: {state.tracker_email_env} is not set",
-            )
+        tracker = _cred_target.tracker
+        if tracker is not None and tracker.kind == "jira":
+            assert tracker.token_env is not None
+            assert tracker.email_env is not None
+            state.tracker_token_env = tracker.token_env
+            state.tracker_email_env = tracker.email_env
+            if not os.environ.get(state.tracker_token_env):
+                raise StartupRefused(
+                    "credentials",
+                    f"{config}: target.tracker.token-env: {state.tracker_token_env} is not set",
+                )
+            if not os.environ.get(state.tracker_email_env):
+                raise StartupRefused(
+                    "credentials",
+                    f"{config}: target.tracker.email-env: {state.tracker_email_env} is not set",
+                )
     else:
         if not os.environ.get(state.token_env):
             raise StartupRefused(
@@ -1161,12 +1170,16 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
 
     GitHub on ``version: 4`` and the GitHub ``version: 5`` arrangement;
     Jira Cloud plus GitLab Self-Managed on the ``version: 5`` Jira/GitLab
-    arrangement. One named phase of :func:`start`; raises
-    :class:`StartupRefused` to refuse startup exactly as the inline phase
-    did.
+    arrangement; GitLab-only on the ``version: 5`` arrangement whose
+    tracker is omitted or ``gitlab`` (#883). One named phase of
+    :func:`start`; raises :class:`StartupRefused` to refuse startup
+    exactly as the inline phase did.
     """
     if _is_jira_gitlab_arrangement(state):
         _startup_phase_jira_gitlab_checks(state, config, ports)
+        return
+    if _is_gitlab_only_arrangement(state):
+        _startup_phase_gitlab_only_checks(state, config, ports)
         return
     assert state.store is not None
     assert state.live is not None
@@ -1273,9 +1286,36 @@ def _startup_phase_github_checks(state: _StartupState, config: Path, ports: Work
 
 
 def _is_jira_gitlab_arrangement(state: _StartupState) -> bool:
-    """Whether the validated configuration selects Jira plus GitLab (§2.11)."""
+    """Whether the configuration selects Jira plus GitLab (§2.11).
+
+    The arrangement decision considers the tracker as well as the Code
+    Host (#883): a GitLab Code Host with a ``gitlab`` (or omitted)
+    tracker is the GitLab-only arrangement, not this one.
+    """
     target = state.cfg.target
-    return state.cfg.version == 5 and isinstance(target, TargetV5) and target.code_host.kind == "gitlab"
+    return (
+        state.cfg.version == 5
+        and isinstance(target, TargetV5)
+        and target.code_host.kind == "gitlab"
+        and target.tracker is not None
+        and target.tracker.kind == "jira"
+    )
+
+
+def _is_gitlab_only_arrangement(state: _StartupState) -> bool:
+    """Whether the configuration selects GitLab issues on a GitLab host."""
+    target = state.cfg.target
+    return (
+        state.cfg.version == 5
+        and isinstance(target, TargetV5)
+        and target.code_host.kind == "gitlab"
+        and (target.tracker is None or target.tracker.kind == "gitlab")
+    )
+
+
+def _is_gitlab_code_host_arrangement(state: _StartupState) -> bool:
+    """Whether either GitLab Code Host arrangement is selected (§2.11)."""
+    return _is_jira_gitlab_arrangement(state) or _is_gitlab_only_arrangement(state)
 
 
 def _startup_phase_jira_gitlab_checks(
@@ -1299,7 +1339,6 @@ def _startup_phase_jira_gitlab_checks(
     assert tracker_cfg.site_url is not None
     assert tracker_cfg.cloud_id is not None
     assert tracker_cfg.project_key is not None
-    code_cfg = state.cfg.target.code_host
 
     # --- Tracker checks (role: tracker, provider: jira) ---
     _log_startup_phase_started("jira-checks")
@@ -1361,6 +1400,28 @@ def _startup_phase_jira_gitlab_checks(
         f"site {state.jira_site_url})"
     )
 
+    _run_gitlab_code_host_checks(state, config, require_issues=False)
+
+
+
+def _run_gitlab_code_host_checks(
+    state: _StartupState, config: Path, *, require_issues: bool
+) -> None:
+    """The non-mutating GitLab Code Host checks both arrangements run.
+
+    Verifies the numeric Agent Identity, the project, base-branch and
+    merge-request access, and the verified HTTPS remote. With
+    ``require_issues`` (GitLab-only) it additionally verifies issues
+    enabled, a role of at least Developer and readable issues. A
+    refusal names the role, provider, target or field and the failure
+    category. No provider write is performed.
+    """
+    assert state.store is not None
+    assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
+    assert isinstance(state.cfg.target, TargetV5)
+    code_cfg = state.cfg.target.code_host
     # --- Code-host checks (role: code_host, provider: gitlab) ---
     _log_startup_phase_started("gitlab-checks")
     state.live.set_startup_check("gitlab-checks")
@@ -1404,16 +1465,19 @@ def _startup_phase_jira_gitlab_checks(
                 project_path=state.gitlab_project_path,
                 base_branch=state.cfg.target.base_branch,
                 token=gitlab_token,
+                require_issues=require_issues,
             )
         )
     except StartupRefused:
         raise
     except Exception as exc:
+        _category = getattr(exc, "category", "provider-check-failed")
+        _role = getattr(exc, "role", "code_host")
         raise StartupRefused(
             "gitlab-checks",
-            f"code-host startup check failed (role code_host, provider gitlab, "
+            f"code-host startup check failed (role {_role}, provider gitlab, "
             f"target {state.instance_url} "
-            f"project {state.gitlab_project_path}): {exc}",
+            f"project {state.gitlab_project_path}, category {_category}): {exc}",
         ) from exc
     state.code_host = _host
     state.gitlab_identity = _host_identity
@@ -1461,6 +1525,45 @@ def _startup_phase_jira_gitlab_checks(
         f"{_host_project.path_with_namespace} "
         f"remote {state.canonical_remote})"
     )
+def _startup_phase_gitlab_only_checks(
+    state: _StartupState, config: Path, ports: WorkerPorts
+) -> None:
+    """Run the non-mutating GitLab-only checks (§18, #883).
+
+    One GitLab project is both Issue Tracker and Code Host: the shared
+    Code Host checks run with the issue gates on, the tracker binding is
+    built over the same verified project, numeric Agent Identity and the
+    one credential, and a merge that will not close the issue (a
+    non-default base branch, or automatic closing turned off) prints a
+    notice — never a refusal. No Jira variable is consulted and no
+    provider write is performed.
+    """
+    _ = ports
+    _run_gitlab_code_host_checks(state, config, require_issues=True)
+    assert state.instance_url is not None
+    assert state.gitlab_token is not None
+    assert state.gitlab_identity is not None
+    assert state.gitlab_project is not None
+    from coding_agent.inputs.gitlab_tracker import make_gitlab_tracker
+
+    state.tracker = make_gitlab_tracker(
+        project_path=state.gitlab_project.path_with_namespace,
+        project_id=state.gitlab_project.project_id,
+        instance_url=state.instance_url,
+        token=state.gitlab_token,
+        agent_login=state.gitlab_identity.username,
+        agent_id=state.gitlab_identity.account_id,
+    )
+    from coding_agent.gitlab.startup import merge_close_notices
+
+    for notice in merge_close_notices(
+        state.gitlab_project, state.cfg.target.base_branch
+    ):
+        print(f"run: startup: gitlab-checks notice: {notice}", file=sys.stderr)
+    _log_startup_phase_ok(
+        f"gitlab-only-checks (tracker gitlab project "
+        f"{state.gitlab_project.path_with_namespace})"
+    )
 
 
 def _read_gitlab_repository_profile(state: _StartupState) -> None:
@@ -1502,7 +1605,7 @@ def _startup_phase_project_profile_deferred(state: _StartupState, ports: WorkerP
         # the searched path and the revision read; toolchain and
         # service fit stay in `check-readiness`.
         state.live.set_startup_check("project-profile")
-        if _is_jira_gitlab_arrangement(state):
+        if _is_gitlab_code_host_arrangement(state):
             _read_gitlab_repository_profile(state)
         else:
             read_target_repository_profile(
@@ -1784,6 +1887,34 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
             code_host_write_address=state.canonical_remote,
             base_branch=state.cfg.target.base_branch,
         )
+    elif state.cfg.version == 5 and _is_gitlab_only_arrangement(state):
+        # GitLab-only (#883): both roles pin provider gitlab, the instance
+        # endpoint, the project path and numeric ID and the numeric Agent
+        # Identity, with each role's own write address. A rotated token
+        # proving the same bot user recovers; a changed project, instance
+        # or account — or a switch from the Jira arrangement — refuses in
+        # recovery before any read or write (find_binding_mismatch runs
+        # first in worker/run.py).
+        assert state.gitlab_identity is not None
+        assert state.gitlab_project is not None
+        assert state.instance_url is not None
+        assert state.api_base_url is not None
+        assert state.gitlab_token_env is not None
+        assert state.canonical_remote is not None
+        bindings = build_verified_gitlab_bindings(
+            endpoint=state.instance_url,
+            repository=state.gitlab_project.path_with_namespace,
+            repository_id=state.gitlab_project.project_id,
+            account_id=state.gitlab_identity.account_id,
+            account_login=state.gitlab_identity.username,
+            base_branch=state.cfg.target.base_branch,
+            token_env=state.gitlab_token_env,
+            tracker_write_address=(
+                f"{state.api_base_url}/projects/"
+                f"{state.gitlab_project.project_id}/issues"
+            ),
+            code_host_write_address=state.canonical_remote,
+        )
     elif state.cfg.version == 5:
         endpoint = state.api_base_url
         repository = f"{state.owner}/{state.repo}"
@@ -1892,15 +2023,16 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
     to refuse startup exactly as the inline phase did.
     """
 
-    if _is_jira_gitlab_arrangement(state):
+    if _is_gitlab_code_host_arrangement(state):
         # The verified Git remote was pinned during gitlab-checks before any
         # credential reached git; never reconstruct it here. Mirror and
         # workspace sharding keeps one state volume per target path so
         # different GitLab projects never share checkouts.
         assert state.canonical_remote is not None
         assert state.gitlab_token_env is not None
-        assert state.tracker_token_env is not None
-        assert state.tracker_email_env is not None
+        if _is_jira_gitlab_arrangement(state):
+            assert state.tracker_token_env is not None
+            assert state.tracker_email_env is not None
     else:
         state.canonical_remote = ports.github.target_repository_url(state.owner, state.repo)
     state.mirror_dir = state_dir / "mirrors" / state.owner / f"{state.repo}.git"
@@ -1913,6 +2045,14 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
             state.gitlab_token_env,
             state.tracker_token_env,
             state.tracker_email_env,
+            *(decl.api_key_env for decl in state.referenced_decls),
+        )
+    elif _is_gitlab_only_arrangement(state):
+        # The one GitLab credential is withheld from project processes,
+        # exactly as the Jira/GitLab pair withholds both of its secrets.
+        assert state.gitlab_token_env is not None
+        _runner_envs = credential_env_vars(
+            state.gitlab_token_env,
             *(decl.api_key_env for decl in state.referenced_decls),
         )
     else:
@@ -2050,6 +2190,26 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
     # commit keeps even the transport separate.
 
 
+def _listener_tracker_for(state: _StartupState, ports: WorkerPorts) -> Any:
+    """The tracker binding operator diagnostics read through (§2.11).
+
+    ``next issue`` and queue reads go through the Issue Tracker role: on
+    either GitLab-backed arrangement that is the verified tracker binding
+    — Jira/GitLab's Jira tracker, GitLab-only's GitLab tracker over the
+    same project — so the diagnostics read GitLab issues on a GitLab-only
+    Worker (#883).
+    """
+    if _is_gitlab_code_host_arrangement(state):
+        return state.tracker
+    return ports.github.make_tracker(
+        owner=state.owner,
+        repo=state.repo,
+        token=state.token,
+        identity=state.identity,
+        base_url=state.api_base_url,
+    )
+
+
 def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: WorkerPorts, stack: ExitStack) -> Ready:
     """Configure intake, announce readiness and hand over Ready.
 
@@ -2059,18 +2219,10 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
     def _listener_tracker() -> Any:
         # Operator diagnostics (next-issue, queue) read through the Issue
         # Tracker role: a fresh binding per read, never the Worker's
-        # instances, so even the transport stays separate. Jira/GitLab
-        # reuses the verified tracker binding (distinct credentials stay
-        # scoped to their roles).
-        if _is_jira_gitlab_arrangement(state):
-            return state.tracker
-        return ports.github.make_tracker(
-            owner=state.owner,
-            repo=state.repo,
-            token=state.token,
-            identity=state.identity,
-            base_url=state.api_base_url,
-        )
+        # instances, so even the transport stays separate. Either GitLab
+        # arrangement reuses the verified tracker binding (distinct
+        # credentials stay scoped to their roles on Jira/GitLab).
+        return _listener_tracker_for(state, ports)
 
     state.operator_listener.configure_next_issue(
         state.claim_config, _listener_tracker, state.ledger, state.identity_mode

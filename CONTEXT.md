@@ -19,15 +19,15 @@ The Worker declining to start: it exits nonzero, naming the startup phase it sto
 _Avoid_: startup failure, boot error, Halt
 
 **Target Repository**:
-The Code Host repository, named by the Workflow Configuration, that the Worker pushes to and opens pull requests against. Where the Issue Tracker is the Code Host itself — the GitHub arrangement, and the default wherever `target.tracker` is omitted — it is also the repository whose issues or pull requests the Worker may select and work on.
+The Code Host repository, named by the Workflow Configuration, that the Worker pushes to and opens pull requests against. Where the Issue Tracker is the Code Host itself — the GitHub arrangement, the GitLab-only arrangement, and the default wherever `target.tracker` is omitted — it is also the repository whose issues or pull requests the Worker may select and work on.
 _Avoid_: source repo, project repo, upstream
 
 **Issue Tracker**:
-The system that holds Workflow Inputs, selection labels and comments. The Worker reaches it only through its tracker port: reading inputs, checking Selection Label authorisation and writing tracker-side effects all cross that port, never a second channel. It is GitHub or Jira Cloud: a GitHub tracker is always the Code Host itself, while a Jira tracker is paired with a GitLab Code Host and pins exactly one project per Workflow Configuration.
+The system that holds Workflow Inputs, selection labels and comments. The Worker reaches it only through its tracker port: reading inputs, checking Selection Label authorisation and writing tracker-side effects all cross that port, never a second channel. It is GitHub, Jira Cloud or GitLab: a GitHub or GitLab tracker is always the Code Host itself (the GitHub and GitLab-only arrangements, sharing the Code Host repository, credential and Agent Identity), while a Jira tracker is paired with a GitLab Code Host and pins exactly one project per Workflow Configuration.
 _Avoid_: forge, ticket system, helpdesk
 
 **Code Host**:
-The system that holds the repository, branches, diffs and pull-request refs. The Worker reaches it only through its code-host port: pushes, branch creation, merges and the commit identity all cross that port, never a second channel. It is GitHub or GitLab Self-Managed; a GitLab Code Host always has a Jira Issue Tracker beside it.
+The system that holds the repository, branches, diffs and pull-request refs. The Worker reaches it only through its code-host port: pushes, branch creation, merges and the commit identity all cross that port, never a second channel. It is GitHub or GitLab Self-Managed. A GitLab Code Host pairs either with a Jira Issue Tracker beside it (the Jira/GitLab arrangement) or with itself as the Issue Tracker (the GitLab-only arrangement: an omitted `target.tracker` or `{kind: gitlab}`).
 _Avoid_: forge, git server, remote
 
 **Target Project**:
