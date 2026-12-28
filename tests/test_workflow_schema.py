@@ -89,7 +89,7 @@ NOT_STRUCTURAL: dict[str, str] = {
     "71-relay-on-runtime-outcome": "cross-reference: `relay` is allowed only on the YAML-selectable outcomes",
     "72-relay-unknown-target": "cross-reference: a relay target must name a declared Workflow",
     "73-relay-target-without-label": "cross-reference: a relay target must declare `input.relay-label`",
-    "74-relay-sender-pull-request": "input-type pairing: only an issue Workflow sends a Relay",
+    "74-relay-sender-pull-request": "input-type pairing: a pull-request Workflow relays only to a pull-request Workflow",
     "76-relay-label-equals-selection": "label disjointness: a Relay Label never equals a Selection Label",
     "77-end-label-equals-relay-label": "label disjointness: end labels never equal a Relay Label",
     "78-relay-label-equals-pickup-label": "label disjointness: a Relay Label never equals a Pickup Label",
@@ -131,6 +131,7 @@ NOT_STRUCTURAL: dict[str, str] = {
     "85-ci-resume-entry-not-read-ci-status": "cross-reference: `ci-resume.entry` must name a `read-ci-status` or `read-base-conflict` step",
     "86-ci-resume-without-pending-route-to-unfinished": "graph: an enabled Workflow needs a `read-ci-status` step routing `pending` or `none` directly to `{end: unfinished}`",
     "87-ci-resume-label-equals-selection": "label disjointness: a Resume Label never equals a Selection Label",
+    "88-relay-on-unfinished-with-ci-resume": "cross-reference: `relay` on `unfinished` is refused under CI Resume",
 }
 
 

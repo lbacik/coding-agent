@@ -1,5 +1,5 @@
-# Relay (#716): a pull-request Workflow as the sender
-# expect: applies only to issue Workflows
+# Relay (#716, #893): a pull-request Workflow relaying to an issue Workflow
+# expect: applies only to pull-request Workflows
 version: 4
 target: {kind: github, repository: OWNER/REPO, base-branch: main, token-env: GITHUB_TOKEN}
 models:

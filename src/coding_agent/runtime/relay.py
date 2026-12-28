@@ -1,16 +1,19 @@
 """Relay: the versioned terminal record one Workflow hands the next (§22).
 
-Contract: ``docs/contract/step-workflow-runtime-contract.md`` §22 (an issue
-Workflow whose Attempt ends with a Terminal Outcome that declares ``relay``
-passes the Target Issue — or its delivery pull request — to another Workflow
-of the same Workflow Configuration through the receiver's Relay Label)
-and §15 (the terminal comment).
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §22 (a
+Workflow whose Attempt ends with a Terminal Outcome that declares
+``relay`` passes the Target Issue — or its delivery pull request, or,
+for a `pull-request` sender, its own input pull request — to another
+Workflow of the same Workflow Configuration through the receiver's
+Relay Label) and §15 (the terminal comment).
 
 The sender's single terminal comment carries one Relay record in a fenced
 block: the source Attempt, the source and target Workflow, the Target
 Issue (the source issue plus the delivery pull request for a
-pull-request receiver), the Terminal Outcome, the receiver's Relay Label
-and the
+pull-request receiver from an `issue` sender; for a `pull-request`
+sender, the handed-over pull request, the ended head SHA, and the
+source issue only where the chain started from one), the Terminal
+Outcome, the receiver's Relay Label and the
 **originating human authorisation** (the actor and time of the Selection
 Label that started the chain, carried forward unchanged through every
 Relay). The receiving Worker trusts the record only after the checks of
@@ -35,7 +38,16 @@ A newer writer's record reads as absent, never as a guess.
 """
 
 RELAY_FENCE = "<!-- relay-record v1"
-"""The opening line of the machine-readable record block (§22)."""
+"""The opening line of the machine-readable record block (§22).
+
+The version an `issue` sender writes. A `pull-request` sender writes v2
+(below): its record may omit the source `issue` and names the head SHA
+the sending Attempt ended on, so an older release — which searches only
+for this fence — reads a v2 record as absent, never as a guess.
+"""
+
+RELAY_FENCE_V2 = "<!-- relay-record v2"
+"""The opening line of a pull-request sender's Relay record (§22)."""
 
 RELAY_FENCE_CLOSE = "-->"
 """The closing line of the machine-readable record block (§22)."""
@@ -62,6 +74,11 @@ RELAY_MISSING_DELIVERY_PR = "missing-delivery-pr"
 """The reason an issue sender with a pull-request Relay target records no
 Relay: the Attempt opened no delivery pull request to hand over (§22)."""
 
+RELAY_MISSING_HEAD_SHA = "missing-head-sha"
+"""The reason a pull-request sender records no Relay: the head SHA the
+Attempt ended on could not be determined, so the record could not name
+the head it hands over (§22)."""
+
 
 @dataclass(frozen=True)
 class OriginAuthorisation:
@@ -86,49 +103,74 @@ class RelayRecord:
     chain's first Claim checked it under. ``issue`` is the source issue
     for a pull-request Relay (with ``pull_request`` naming the delivery
     pull request) and the Target Issue itself for an issue Relay
-    (with ``pull_request`` ``None``).
+    (with ``pull_request`` ``None``). For a Relay sent by a
+    `pull-request` Workflow, ``pull_request`` names the sender's own
+    input pull request, ``issue`` names the source issue only where the
+    chain started from one (``None`` where it did not), and
+    ``head_sha`` names the head the sending Attempt ended on.
     """
 
     source_attempt: str
     source_workflow: str
     target_workflow: str
-    issue: int
+    issue: int | None
     outcome: str
     relay_label: str
     origin: OriginAuthorisation
     identity_mode: str = ""
     pull_request: int | None = None
+    head_sha: str | None = None
 
 
 def render_relay_block(record: RelayRecord) -> str:
-    """Render the machine-readable record block (§22)."""
+    """Render the machine-readable record block (§22).
+
+    A pull-request sender's record (a ``head_sha``, or no source
+    ``issue``) renders under the v2 fence; every other record keeps the
+    v1 fence earlier releases wrote and read.
+    """
     fields = [
         f"source_attempt: {record.source_attempt}",
         f"source_workflow: {record.source_workflow}",
         f"target_workflow: {record.target_workflow}",
-        f"issue: {record.issue}",
-        f"outcome: {record.outcome}",
-        f"relay_label: {record.relay_label}",
-        f"origin_actor: {record.origin.actor}",
-        f"origin_actor_id: {record.origin.actor_id}",
     ]
+    if record.issue is not None:
+        fields.append(f"issue: {record.issue}")
+    fields.extend(
+        [
+            f"outcome: {record.outcome}",
+            f"relay_label: {record.relay_label}",
+            f"origin_actor: {record.origin.actor}",
+            f"origin_actor_id: {record.origin.actor_id}",
+        ]
+    )
     if record.pull_request is not None:
         fields.append(f"pull_request: {record.pull_request}")
+    if record.head_sha:
+        fields.append(f"head_sha: {record.head_sha}")
     if record.origin.actor_type:
         fields.append(f"origin_actor_type: {record.origin.actor_type}")
     if record.origin.actor_at:
         fields.append(f"origin_actor_at: {record.origin.actor_at}")
     if record.identity_mode:
         fields.append(f"identity_mode: {record.identity_mode}")
-    return RELAY_FENCE + "\n" + "\n".join(fields) + "\n" + RELAY_FENCE_CLOSE
+    fence = (
+        RELAY_FENCE_V2
+        if record.head_sha or record.issue is None
+        else RELAY_FENCE
+    )
+    return fence + "\n" + "\n".join(fields) + "\n" + RELAY_FENCE_CLOSE
 
 
 def render_relay_section(record: RelayRecord) -> str:
     """Render the operator-visible section plus the machine record (§22)."""
     if record.pull_request is not None:
+        from_issue = (
+            f" (from issue #{record.issue})" if record.issue is not None else ""
+        )
         headline = (
             f"Relay: {record.source_attempt} passes pull request "
-            f"#{record.pull_request} (from issue #{record.issue}) to "
+            f"#{record.pull_request}{from_issue} to "
             f"workflow {record.target_workflow} under "
             f"{record.relay_label} ({record.outcome})"
         )
@@ -162,12 +204,24 @@ def parse_relay_block(body: str) -> RelayRecord | None:
     Strict: the fence, every required field and the integer fields must be
     exactly right, or the block reads as absent. Unknown fields are ignored
     so an older reader skips what a newer writer adds; the version line
-    itself must match exactly.
+    itself must match exactly. Both fences are read: v1, which earlier
+    releases wrote, and v2, a pull-request sender's record, whose
+    ``issue`` field may be absent (the chain started from no issue) and
+    may carry a ``head_sha``. A v1 block still requires ``issue``; any
+    other version reads as absent.
     """
-    start = body.find(RELAY_FENCE)
-    if start < 0:
-        return None
-    rest = body[start + len(RELAY_FENCE):]
+    version: int | None = None
+    start = body.find(RELAY_FENCE_V2)
+    if start >= 0:
+        version = 2
+        fence = RELAY_FENCE_V2
+    else:
+        start = body.find(RELAY_FENCE)
+        if start < 0:
+            return None
+        version = 1
+        fence = RELAY_FENCE
+    rest = body[start + len(fence):]
     if not rest.startswith("\n"):
         return None
     lines = rest[1:].splitlines()
@@ -182,7 +236,6 @@ def parse_relay_block(body: str) -> RelayRecord | None:
             return None
         fields[key] = value
     try:
-        issue = int(fields["issue"])
         origin_actor_id = int(fields["origin_actor_id"])
         source_attempt = fields["source_attempt"]
         source_workflow = fields["source_workflow"]
@@ -192,17 +245,31 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         origin_actor = fields["origin_actor"]
     except (KeyError, ValueError):
         return None
+    issue: int | None = None
+    if "issue" in fields:
+        try:
+            issue = int(fields["issue"])
+        except ValueError:
+            return None
+        if issue < 1:
+            return None
+    elif version == 1:
+        return None
     pull_request: int | None = None
     if "pull_request" in fields:
         try:
             pull_request = int(fields["pull_request"])
         except ValueError:
             return None
+    head_sha = fields.get("head_sha") or None
+    if head_sha is not None and (
+        not head_sha or any(character.isspace() for character in head_sha)
+    ):
+        return None
     if (
         not source_attempt
         or not source_workflow
         or not target_workflow
-        or issue < 1
         or not outcome
         or not relay_label
         or not origin_actor
@@ -225,4 +292,5 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         ),
         identity_mode=fields.get("identity_mode", ""),
         pull_request=pull_request,
+        head_sha=head_sha,
     )
