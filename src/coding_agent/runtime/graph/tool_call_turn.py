@@ -28,6 +28,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 
+from coding_agent.provider.tracing import disable_langsmith_tracing
 from coding_agent.runtime.redaction import SecretRegistry, format_exception_redacted
 from coding_agent.runtime.result_capping import (
     ArtifactStore,
@@ -74,6 +75,10 @@ def invoke_tool_redacted(
     the ordinary-call entry below and the Sub-agent report exit, which keeps
     its own validation and capping path but the same invocation shape.
     """
+    # The tracer records inside ``tool.invoke``, before the redaction
+    # below can run: tracing must already be off (issue #887), whatever
+    # entry point reached this tool without building a model first.
+    disable_langsmith_tracing()
     try:
         return registry.redact(str(tool.invoke(dict(args))))
     except Exception as exc:
