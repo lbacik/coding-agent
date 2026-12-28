@@ -50,8 +50,12 @@ if TYPE_CHECKING:
 class GitLabCodeHost:
     """A ``CodeHostPort`` over the GitLab Self-Managed REST API."""
 
+    is_gitlab_code_host: ClassVar[bool] = True
+    """A GitLab Code Host: GitLab delivery safeguards key off this."""
+
     is_gitlab_tracker: ClassVar[bool] = True
-    """Serving GitLab issues: the dedicated-only rule and Quick Actions apply."""
+    """Serving GitLab issues through its issue-tracker facet (§10.5): the
+    dedicated-only rule and Quick Actions apply."""
 
     project_path: str
     project_id: int
@@ -126,8 +130,16 @@ class GitLabCodeHost:
         return self
 
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
-        """The merge-request-to-issue link line for a Jira issue key."""
-        _ = draft
+        """The merge-request-to-issue link line (§10.5).
+
+        A numeric GitLab issue iid renders through the profile
+        (the closing-keyword line ready, the non-closing line draft) — the shape the
+        coinciding GitLab tracker needs. A non-numeric ref is already
+        a foreign tracker key (the Jira pairing passes ``PROJ-N``):
+        it travels unchanged, never as a closing line over a Jira key.
+        """
+        if ref.isdigit():
+            return self.profile.delivery_reference(ref, draft=draft)
         return ref
 
     def format_marker(self, marker: AttemptMarker) -> str:
@@ -733,7 +745,7 @@ class GitLabCodeHost:
         draft: bool = False,
         marker: AttemptMarker,
     ) -> InputPullRequest:
-        """Open a merge request (link-by-key delivery for a Jira issue)."""
+        """Open a merge request; the body already carries the tracker's reference."""
         try:
             response = self._request(
                 "POST",

@@ -42,7 +42,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import requests
 
@@ -361,6 +361,9 @@ class JiraTracker:
     host-profile operations stay GitHub-only, so a Jira tracker is always
     paired with a separate code host.
     """
+
+    is_jira_tracker: ClassVar[bool] = True
+    """A Jira tracker: its key link and closing-directive duties apply."""
 
     project: str
     client: JiraClient

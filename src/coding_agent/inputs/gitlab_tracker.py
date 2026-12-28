@@ -68,15 +68,19 @@ _PAGE_SIZE = 100
 """One issue, note, label-event or link page (reads paginate to the end)."""
 
 _QUICK_ACTION_RE = re.compile(r"^(\s*)/([A-Za-z][A-Za-z0-9_-]*)(?=$|[\s])")
-"""The shape of a GitLab Quick Action line (#881, as #876 decides).
+"""The shape of a GitLab Quick Action line (§10.5, #881, as #876 decides).
 
 A Quick Action is a line whose first token is a slash command: optional
 leading whitespace, ``/``, a command word of letters, digits, underscores
 or hyphens starting with a letter, then end-of-line or whitespace and
 arguments. Detection is by this shape alone — no fixed command list — so
-an unknown or future command is still an active Quick Action. Lines
-inside a fenced code block are not Quick Actions: GitLab does not execute
-them there.
+``/blocks`` and ``/relate`` are caught exactly like ``/close`` and an
+unknown or future command is still an active Quick Action. A path such as
+``/usr/bin/env`` is not shaped this way (the word ends at a second
+``/``, not at whitespace or end-of-line), and lines inside a fenced
+code block are not Quick Actions: GitLab does not execute them there.
+This is the one detector both a GitLab delivery description and any
+later GitLab note duty reuse.
 """
 
 
@@ -84,8 +88,9 @@ def is_gitlab_tracker(obj: object) -> bool:
     """Whether ``obj`` is a GitLab issue tracker (or serves GitLab issues).
 
     The one detection site for the dedicated-only GitLab authorisation
-    rule and the Quick Action duties (#881): the GitLab adapters carry
-    ``is_gitlab_tracker = True``; every other tracker leaves it absent.
+    rule and the Quick Action duties (§10.5, #881): the GitLab adapters
+    carry ``is_gitlab_tracker = True``; every other tracker leaves it
+    absent. Callers never infer it from a foreign tracker's attribute.
     """
     return getattr(obj, "is_gitlab_tracker", False) is True
 
@@ -112,10 +117,10 @@ def _quick_action_lines(body: str) -> list[int]:
 
 
 def find_gitlab_quick_action(body: str) -> str | None:
-    """The first active GitLab Quick Action line of ``body``, or ``None``.
+    """The first active GitLab Quick Action line of ``body``, or ``None`` (§10.5).
 
-    Shape-based (#876): any slash-command line outside a fenced code
-    block counts, whatever the command word. The returned line is the
+    Shape-based (#876): any slash-command line outside a `` ``` ``/``~~~``
+    fence counts, whatever the command word. The returned line is the
     stripped offending line, for the operation's refusal message.
     """
     for index in _quick_action_lines(body):
@@ -242,7 +247,9 @@ class GitLabTracker:
     """
 
     is_gitlab_tracker: ClassVar[bool] = True
-    """The dedicated-only authorisation rule and Quick Action duties apply."""
+    """Serving GitLab issues through its issue-tracker facet (§10.5): the
+    dedicated-only authorisation rule, Quick Action duties and GitLab
+    tracker duties apply."""
 
     project_path: str = ""
     project_id: int = 0
