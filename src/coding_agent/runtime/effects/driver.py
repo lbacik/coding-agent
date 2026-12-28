@@ -168,7 +168,7 @@ def _is_transient_perform_error(exc: BaseException) -> bool:
         if exc.transient:
             return True
         return (
-            exc.failure_class in ("github", "jira")
+            exc.failure_class in ("github", "jira", "gitlab")
             and 500 <= exc.status_code <= 599
         )
     return False
@@ -193,7 +193,7 @@ def _transient_exhaustion_error(
             reason="infrastructure-failure",
             failure_class=(
                 last.failure_class
-                if last.failure_class in ("github", "jira")
+                if last.failure_class in ("github", "jira", "gitlab")
                 else "github"
             ),
         )

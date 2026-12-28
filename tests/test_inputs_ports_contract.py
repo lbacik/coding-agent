@@ -30,7 +30,9 @@ import pytest
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
+from coding_agent.gitlab.client import GitLabClient
 from coding_agent.inputs import github as github_adapter
+from coding_agent.inputs import gitlab_tracker as gitlab_tracker_adapter
 from coding_agent.inputs import jira as jira_adapter
 from coding_agent.inputs.claim import claim_marker_for
 from coding_agent.inputs.errors import (
@@ -40,6 +42,7 @@ from coding_agent.inputs.errors import (
     PermissionRefusal,
 )
 from coding_agent.inputs.github import GitHubStepTracker
+from coding_agent.inputs.gitlab_tracker import GitLabTracker
 from coding_agent.inputs.jira import JiraTracker
 from coding_agent.inputs.port import (
     AgentIdentityPort,
@@ -622,6 +625,92 @@ def test_jira_adapter_transient_write_failure_is_caught_as_neutral_input_error(
         )
     assert exc_info.value.transient is True
     assert exc_info.value.failure_class == "jira"
+
+
+TEST_GITLAB_BASE_URL = "https://gitlab.example.test/api/v4"
+
+
+def _make_gitlab_adapter() -> GitLabTracker:
+    """The GitLab tracker over its production client type (no network)."""
+    return GitLabTracker(
+        project_path="group/project",
+        project_id=77,
+        instance_url="https://gitlab.example.test",
+        client=GitLabClient("gitlab-token-secret", base_url=TEST_GITLAB_BASE_URL),
+        agent_login="coding-agent",
+        agent_id=1001,
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
+    )
+
+
+def test_gitlab_adapter_serves_the_issue_tracker_port_only() -> None:
+    """INP-14: the GitLab tracker serves ``IssueTrackerPort``, never the code host."""
+    adapter = _make_gitlab_adapter()
+    assert isinstance(adapter, GitLabTracker)
+    for operation in ISSUE_TRACKER_PORT_OPS:
+        assert hasattr(adapter, operation), operation
+        if operation not in PORT_PROPERTIES:
+            assert callable(getattr(adapter, operation, None)), operation
+    for operation in CODE_HOST_PORT_OPS - ISSUE_TRACKER_PORT_OPS:
+        assert not hasattr(adapter, operation), operation
+    for operation in FORBIDDEN_PORT_OPS:
+        assert not hasattr(adapter, operation), operation
+
+
+def test_gitlab_delivery_reference_renders_through_the_profile() -> None:
+    """INP-14: the closing link line renders through the host profile."""
+    adapter = _make_gitlab_adapter()
+    assert adapter.delivery_reference("42") == "Closes #42"
+    assert adapter.delivery_reference("42", draft=True) == "Part of #42"
+
+
+def test_gitlab_production_factory_hides_the_concrete_client_type() -> None:
+    """Core startup passes the token; only the adapter names ``GitLabClient``."""
+    tracker = gitlab_tracker_adapter.make_gitlab_tracker(
+        project_path="group/project",
+        project_id=77,
+        instance_url="https://gitlab.example.test",
+        token="gitlab-token-secret",
+        agent_login="coding-agent",
+        agent_id=1001,
+    )
+    assert tracker.target_repo == "group/project"
+    assert tracker.agent_login == "coding-agent"
+
+
+def test_gitlab_adapter_permission_refusal_is_caught_as_the_neutral_type(
+    requests_mock: Any,
+) -> None:
+    """A permission-shaped 403 raises neutral ``PermissionRefusal`` (``gitlab``)."""
+    adapter = _make_gitlab_adapter()
+    requests_mock.get(
+        f"{TEST_GITLAB_BASE_URL}/projects/77/issues/42",
+        status_code=403,
+        json={"message": "Forbidden"},
+    )
+    with pytest.raises(PermissionRefusal):
+        adapter.fetch_input(42, "issue")
+    with pytest.raises(InputError):
+        adapter.fetch_input(42, "issue")
+
+
+def test_gitlab_adapter_transient_write_failure_is_caught_as_neutral_input_error(
+    requests_mock: Any,
+) -> None:
+    """§14.4: a 5xx note write raises a transient neutral ``InputError`` (``gitlab``)."""
+    adapter = _make_gitlab_adapter()
+    requests_mock.post(
+        f"{TEST_GITLAB_BASE_URL}/projects/77/issues/42/notes",
+        status_code=500,
+        json={"message": "boom"},
+    )
+    with pytest.raises(InputError) as exc_info:
+        adapter.post_claim_comment(
+            42, "issue", "a body", claim_marker_for("implement#42/1")
+        )
+    assert exc_info.value.transient is True
+    assert exc_info.value.failure_class == "gitlab"
 
 
 def test_no_module_outside_the_adapters_imports_the_jira_modules() -> None:

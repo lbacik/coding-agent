@@ -14,9 +14,10 @@ input-body edit exist on the port).
 
 Row ids: INP-1 … INP-20, OP-14 (with S7b), REC-22.
 
-The suite is parametrised over the fake step tracker in ``tests/support/``
-and the GitHub adapter. The fake and the mocked-GitHub params run in the
-default suite; the live param runs the same flows against the sandbox
+The suite is parametrised over the fake step tracker in ``tests/support/``,
+the GitHub adapter and the GitLab adapter (its issue tracker paired with
+the GitLab Code Host over one fake GitLab API). The fake, mocked-GitHub
+and GitLab params run in the default suite; the live param runs the same flows against the sandbox
 repository and is opt-in through ``CODING_AGENT_LIVE_TESTS=1`` (plus
 ``GITHUB_TOKEN``) — never on token presence alone. Reads assert reported
 facts; the Claim and Gate tests assert the write order and that selection
@@ -38,8 +39,8 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, cast
 from urllib.parse import unquote
 
 import pytest
@@ -61,7 +62,7 @@ from coding_agent.inputs.errors import (
 )
 from coding_agent.inputs.github import GitHubStepTracker, format_attempt_marker
 from coding_agent.inputs.marker import AttemptMarker
-from coding_agent.inputs.port import CodeHostPort, TrackedInput
+from coding_agent.inputs.port import CodeHostPort, IssueTrackerPort, TrackedInput
 from coding_agent.ledger.store import step_effect_key
 
 TEST_BASE_URL = "https://api.github.test"
@@ -82,12 +83,24 @@ OWNER_ID = 999
 
 @dataclass
 class TrackerHarness:
-    """One side of the contract suite: a tracker plus how to observe it."""
+    """One side of the contract suite: a tracker plus how to observe it.
 
-    tracker: CodeHostPort
+    ``tracker`` is the issue side every harness serves through
+    ``IssueTrackerPort``; ``code_host`` is the merge-request side where
+    the harness has a separate one (the GitLab harness pairs its issue
+    tracker with the GitLab Code Host), and ``unsupported_mr`` names the
+    merge-request-only cases that side cannot apply, with the reason.
+    ``mocked_http`` marks the side whose calls arrive as HTTP requests
+    the suite can inspect in ``requests_mock`` history.
+    """
+
+    tracker: IssueTrackerPort
     issue_number: int
     pr_number: int
     is_live: bool
+    code_host: CodeHostPort | None = None
+    unsupported_mr: dict[str, str] = field(default_factory=dict)
+    mocked_http: bool = False
 
 
 def _issue_payload(number: int, label: str) -> dict[str, Any]:
@@ -423,6 +436,7 @@ def _mocked_harness(requests_mock: Any) -> TrackerHarness:
         issue_number=ISSUE_NUMBER,
         pr_number=PR_NUMBER,
         is_live=False,
+        mocked_http=True,
     )
 
 
@@ -503,6 +517,75 @@ def _fake_harness() -> TrackerHarness:
     )
 
 
+def _gitlab_harness() -> TrackerHarness:
+    """The GitLab issue tracker plus Code Host over one fake GitLab API."""
+    from support.fake_gitlab import (
+        HUMAN_ID,
+        HUMAN_LOGIN,
+        make_gitlab_code_host,
+        make_gitlab_tracker,
+        seeded_gitlab_client,
+    )
+
+    client = seeded_gitlab_client()
+    foreign_marker = AttemptMarker(
+        attempt="implement#30/3",
+        kind="open-pull-request",
+        step=CLAIM_STEP,
+        execution_number=CLAIM_EXECUTION,
+        ordinal=CLAIM_COMMENT_ORDINAL,
+    )
+    foreign_body = (
+        f"Closes #{ISSUE_NUMBER}\n\na document\n\n"
+        f"{format_attempt_marker(foreign_marker)}"
+    )
+    base_mr = dict(client.merge_requests[PR_NUMBER])
+    client.merge_requests[201] = {
+        **base_mr,
+        "iid": 201,
+        "id": 2201,
+        "source_branch": "agent/implement/30/3-slug",
+        "description": foreign_body,
+        "labels": [],
+        "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+    }
+    client.merge_requests[202] = {
+        **base_mr,
+        "iid": 202,
+        "id": 2202,
+        "source_branch": "feature-foreign",
+        "labels": [],
+        "description": foreign_body,
+        "author": {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+    }
+    return TrackerHarness(
+        tracker=make_gitlab_tracker(client),
+        code_host=make_gitlab_code_host(client),
+        issue_number=ISSUE_NUMBER,
+        pr_number=PR_NUMBER,
+        is_live=False,
+        unsupported_mr={
+            "identity_owner": (
+                "GitLab has no repository-owner identity (§18 dedicated-only "
+                "rule): the GitLab tracker raises NotImplementedError from "
+                "fetch_repository_owner_id, like the Jira tracker"
+            ),
+            "review": (
+                "the GitLab Code Host lists no reviews: list_reviews returns "
+                "[] and find_review_by_marker returns None in this release"
+            ),
+            "foreign_review": (
+                "the GitLab Code Host lists no reviews: list_reviews returns "
+                "[] and find_review_by_marker returns None in this release"
+            ),
+            "blocker_pull_request": (
+                "the GitLab Code Host has_open_blocker has no merge-request "
+                "blocker surface and returns False"
+            ),
+        },
+    )
+
+
 def _live_opted_in() -> bool:
     return os.environ.get("CODING_AGENT_LIVE_TESTS") == "1"
 
@@ -569,13 +652,15 @@ def _live_harness() -> Iterator[TrackerHarness]:
         )
 
 
-@pytest.fixture(params=["fake", "mocked", "live"])
+@pytest.fixture(params=["fake", "mocked", "gitlab", "live"])
 def harness(request: pytest.FixtureRequest, requests_mock: Any) -> Iterator[TrackerHarness]:
     """Every side of the contract suite."""
     if request.param == "fake":
         yield _fake_harness()
     elif request.param == "mocked":
         yield _mocked_harness(requests_mock)
+    elif request.param == "gitlab":
+        yield _gitlab_harness()
     else:
         if not _live_opted_in():
             pytest.skip("live side runs only with CODING_AGENT_LIVE_TESTS=1")
@@ -584,6 +669,20 @@ def harness(request: pytest.FixtureRequest, requests_mock: Any) -> Iterator[Trac
 
 def _is_live(harness: TrackerHarness) -> bool:
     return harness.is_live
+
+
+def _mr(harness: TrackerHarness) -> CodeHostPort:
+    """The merge-request side: the separate code host, else the tracker itself."""
+    if harness.code_host is not None:
+        return harness.code_host
+    return cast(CodeHostPort, harness.tracker)
+
+
+def _skip_if_unsupported(harness: TrackerHarness, case: str) -> None:
+    """Skip a case this harness's merge-request side cannot apply, with its reason."""
+    reason = harness.unsupported_mr.get(case)
+    if reason is not None:
+        pytest.skip(reason)
 
 
 def test_fetch_issue_reports_facts(harness: TrackerHarness) -> None:
@@ -602,7 +701,7 @@ def test_fetch_pull_request_reports_head_facts(harness: TrackerHarness) -> None:
     """INP-1: the read pins head SHA, branches, draft and merged facts."""
     if _is_live(harness):
         pytest.skip("live side probes issues only")
-    fetched = harness.tracker.fetch_input(harness.pr_number, "pull-request")
+    fetched = _mr(harness).fetch_input(harness.pr_number, "pull-request")
     assert fetched.head_sha == "h" * 40
     assert fetched.head_branch == "feature"
     assert fetched.base_branch == "main"
@@ -618,7 +717,7 @@ def test_selection_lists_candidates_and_writes_nothing(
         pytest.skip("live probe assertions run in the issue flow test")
     issues = harness.tracker.list_issue_candidates(ISSUE_LABEL)
     assert [candidate.number for candidate in issues] == [harness.issue_number]
-    pulls = harness.tracker.list_pull_request_candidates(PR_LABEL)
+    pulls = _mr(harness).list_pull_request_candidates(PR_LABEL)
     assert [candidate.number for candidate in pulls] == [harness.pr_number]
     if isinstance(harness.tracker, FakeStepTracker):
         assert all(
@@ -640,7 +739,7 @@ def test_selection_lists_candidates_and_writes_nothing(
             }
             for name, _ in harness.tracker.calls
         )
-    else:
+    elif harness.mocked_http:
         writes = [
             entry
             for entry in requests_mock.request_history
@@ -665,6 +764,7 @@ def test_identity_and_owner_ids_decide_the_mode(harness: TrackerHarness) -> None
     """INP-19, INP-20: the numeric ids decide the identity mode."""
     if _is_live(harness):
         pytest.skip("live mode follows the sandbox ids")
+    _skip_if_unsupported(harness, "identity_owner")
     agent = harness.tracker.fetch_agent_identity()
     assert agent.login == AGENT_LOGIN
     assert agent.account_id == AGENT_ID
@@ -675,7 +775,7 @@ def test_fetch_base_tip(harness: TrackerHarness) -> None:
     """§7: the base-branch tip resolves at Claim."""
     if _is_live(harness):
         pytest.skip("live side reads the sandbox tip in the issue flow test")
-    assert harness.tracker.fetch_base_tip("main") == "t" * 40
+    assert _mr(harness).fetch_base_tip("main") == "t" * 40
 
 
 def test_claim_writes_order_and_own_comment_found_by_key(
@@ -746,24 +846,26 @@ def test_review_published_and_found_by_marker(
     """OP-14: the review publishes through the review API and is found by key."""
     if _is_live(harness):
         pytest.skip("live side probes issues only")
+    _skip_if_unsupported(harness, "review")
+    mr = _mr(harness)
     marker = claim_marker_for("review#31/1")
     body = format_attempt_marker(marker)
     if isinstance(harness.tracker, FakeStepTracker):
-        published = harness.tracker.publish_review(
+        published = mr.publish_review(
             harness.pr_number, commit_id="n" * 40, body=body, marker=marker
         )
-        found = harness.tracker.find_review_by_marker(harness.pr_number, marker)
+        found = mr.find_review_by_marker(harness.pr_number, marker)
         assert found is not None
         assert found.review_id == published.review_id
     else:
-        published = harness.tracker.publish_review(
+        published = mr.publish_review(
             harness.pr_number, commit_id="h" * 40, body=body, marker=marker
         )
         assert published.review_id == 601
-        found = harness.tracker.find_review_by_marker(harness.pr_number, marker)
+        found = mr.find_review_by_marker(harness.pr_number, marker)
         assert found is not None
         assert found.review_id == 601
-    if not isinstance(harness.tracker, FakeStepTracker):
+    if harness.mocked_http:
         import json as json_module
 
         history = requests_mock.request_history
@@ -793,7 +895,7 @@ def test_pull_request_opened_and_found_by_marker(
     )
     body = f"Closes #{harness.issue_number}\n\na document\n\n{format_attempt_marker(marker)}"
     if isinstance(harness.tracker, FakeStepTracker):
-        opened = harness.tracker.open_pull_request(
+        opened = _mr(harness).open_pull_request(
             title="a title",
             head_branch="agent/implement/30/2-slug",
             base_branch="main",
@@ -801,14 +903,14 @@ def test_pull_request_opened_and_found_by_marker(
             draft=False,
             marker=marker,
         )
-        found = harness.tracker.find_pull_request(
+        found = _mr(harness).find_pull_request(
             "agent/implement/30/2-slug", marker
         )
         assert found is not None
         assert found.number == opened.number
         assert found.draft is False
     else:
-        opened = harness.tracker.open_pull_request(
+        opened = _mr(harness).open_pull_request(
             title="a title",
             head_branch="agent/implement/30/2-slug",
             base_branch="main",
@@ -816,13 +918,12 @@ def test_pull_request_opened_and_found_by_marker(
             draft=False,
             marker=marker,
         )
-        assert opened.number == 101
-        found = harness.tracker.find_pull_request(
+        found = _mr(harness).find_pull_request(
             "agent/implement/30/2-slug", marker
         )
         assert found is not None
-        assert found.number == 101
-    if not isinstance(harness.tracker, FakeStepTracker):
+        assert found.number == opened.number
+    if harness.mocked_http:
         import json as json_module
 
         history = requests_mock.request_history
@@ -855,7 +956,7 @@ def test_foreign_marker_pull_request_is_never_ours(
     )
     body = f"Closes #{harness.issue_number}\n\na document\n\n{format_attempt_marker(marker)}"
     if isinstance(harness.tracker, FakeStepTracker):
-        harness.tracker.open_pull_request(
+        _mr(harness).open_pull_request(
             title="a title",
             head_branch="agent/implement/30/3-slug",
             base_branch="main",
@@ -866,13 +967,13 @@ def test_foreign_marker_pull_request_is_never_ours(
         harness.tracker.seed_foreign_marker_pull_request(
             "agent/implement/30/3-slug", format_attempt_marker(marker)
         )
-        found = harness.tracker.find_pull_request(
+        found = _mr(harness).find_pull_request(
             "agent/implement/30/3-slug", marker
         )
         assert found is not None
         assert found.author_login == AGENT_LOGIN
     else:
-        harness.tracker.open_pull_request(
+        opened = _mr(harness).open_pull_request(
             title="a title",
             head_branch="agent/implement/30/3-slug",
             base_branch="main",
@@ -880,17 +981,17 @@ def test_foreign_marker_pull_request_is_never_ours(
             draft=False,
             marker=marker,
         )
-        # The mocked POST mirrors a human copy with the same branch and
+        # The seeded human copy carries the same branch and
         # marker; the lookup must still return the Agent Identity's own.
-        found = harness.tracker.find_pull_request(
+        found = _mr(harness).find_pull_request(
             "agent/implement/30/3-slug", marker
         )
         assert found is not None
-        assert found.number == 101
+        assert found.number == opened.number
         assert found.author_login == AGENT_LOGIN
         # The seeded human pull request on its own branch is never ours.
         assert (
-            harness.tracker.find_pull_request(
+            _mr(harness).find_pull_request(
                 "feature-foreign",
                 AttemptMarker(
                     attempt="implement#9/9",
@@ -931,7 +1032,8 @@ def test_foreign_marker_review_is_never_ours(harness: TrackerHarness) -> None:
     """§14: a review by another account carrying our marker is not our receipt."""
     if _is_live(harness):
         pytest.skip("live side has no foreign marker review")
-    found = harness.tracker.find_review_by_marker(
+    _skip_if_unsupported(harness, "foreign_review")
+    found = _mr(harness).find_review_by_marker(
         harness.pr_number, claim_marker_for("implement#30/1")
     )
     assert found is not None
@@ -980,7 +1082,7 @@ def test_draft_pull_request_carries_the_draft_reference(
         ordinal=CLAIM_COMMENT_ORDINAL,
     )
     body = f"{reference}\n\na document\n\n{format_attempt_marker(marker)}"
-    opened = tracker.open_pull_request(
+    opened = _mr(harness).open_pull_request(
         title="a title",
         head_branch="agent/implement/30/20-slug",
         base_branch="main",
@@ -990,7 +1092,7 @@ def test_draft_pull_request_carries_the_draft_reference(
     )
     assert opened.draft is True
     assert reference in opened.body
-    found = tracker.find_pull_request(
+    found = _mr(harness).find_pull_request(
         "agent/implement/30/20-slug", marker
     )
     assert found is not None
@@ -1003,9 +1105,9 @@ def test_blocker_read_reports_open_blockers(harness: TrackerHarness) -> None:
     if _is_live(harness):
         pytest.skip("live side probes issues only")
     assert harness.tracker.has_open_blocker(harness.issue_number, "issue") is False
-    assert (
-        harness.tracker.has_open_blocker(harness.pr_number, "pull-request") is True
-    )
+    if "blocker_pull_request" in harness.unsupported_mr:
+        return
+    assert _mr(harness).has_open_blocker(harness.pr_number, "pull-request") is True
 
 
 def _fresh_adapter() -> GitHubStepTracker:
@@ -1119,7 +1221,7 @@ def test_live_issue_flow(harness: TrackerHarness) -> None:
     assert ISSUE_LABEL in fetched.labels
     event = tracker.read_labeled_event(harness.issue_number, "issue", ISSUE_LABEL)
     assert event is not None
-    tip = tracker.fetch_base_tip("main")
+    tip = _mr(harness).fetch_base_tip("main")
     assert len(tip) == 40
     tracker.assign_input(harness.issue_number, "issue")
     marker = claim_marker_for("implement#99/1")

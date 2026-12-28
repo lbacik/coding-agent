@@ -18,10 +18,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import requests
 
 from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
-from coding_agent.inputs.errors import StepTrackerError
+from coding_agent.gitlab.errors import request_with_retry
+from coding_agent.inputs.errors import HostFailure, StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,
@@ -39,6 +42,9 @@ from coding_agent.inputs.port import (
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
 
+if TYPE_CHECKING:
+    from coding_agent.inputs.gitlab_tracker import GitLabTracker
+
 
 @dataclass
 class GitLabCodeHost:
@@ -55,6 +61,56 @@ class GitLabCodeHost:
     sleep: Callable[[float], None] = field(default_factory=lambda: __import__("time").sleep)
     now: Callable[[], float] = field(default_factory=lambda: __import__("time").time)
     profile: CodeHostProfile = GITHUB_PROFILE
+    _issue_tracker: GitLabTracker | None = field(default=None, repr=False, compare=False)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        """One §14.4-classified call; statuses outside 401/403/429 are returned.
+
+        A 5xx on a request that creates an object (a ``POST``) raises a
+        transient ``StepTrackerError`` here, so the effect driver
+        re-looks the write up by Attempt Marker before repeating it.
+        """
+        response = request_with_retry(
+            self.client,
+            method,
+            path,
+            sleep=self.sleep,
+            now=self.now,
+            raise_other=False,
+            **kwargs,
+        )
+        if method == "POST" and 500 <= response.status_code <= 599:
+            raise StepTrackerError(
+                f"{method} {path} returned {response.status_code}",
+                transient=True,
+                method=method,
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return response
+
+    def _get(self, path: str, **kwargs: Any) -> requests.Response:
+        """One classified ``GET``."""
+        return self._request("GET", path, **kwargs)
+
+    def _issues(self) -> GitLabTracker:
+        """The issue tracker over the same client, created lazily."""
+        if self._issue_tracker is None:
+            from coding_agent.inputs.gitlab_tracker import GitLabTracker
+
+            self._issue_tracker = GitLabTracker(
+                project_path=self.project_path,
+                project_id=self.project_id,
+                instance_url=self.instance_url,
+                client=self.client,
+                agent_login=self.agent_login,
+                agent_id=self.agent_id,
+                sleep=self.sleep,
+                now=self.now,
+                _profile=self.profile,
+            )
+        return self._issue_tracker
 
     @property
     def target_repo(self) -> str:
@@ -64,7 +120,7 @@ class GitLabCodeHost:
     @property
     def pull_requests(self) -> InputPort:
         """The merge-request facet: pull-request Workflows claim through it."""
-        return self  # type: ignore[return-value]
+        return self
 
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
         """The merge-request-to-issue link line for a Jira issue key."""
@@ -90,7 +146,7 @@ class GitLabCodeHost:
         from urllib.parse import quote
 
         encoded = quote(base_branch, safe="")
-        response = self.client.get(f"/projects/{self.project_id}/repository/branches/{encoded}")
+        response = self._get(f"/projects/{self.project_id}/repository/branches/{encoded}")
         if response.status_code != 200:
             raise StepTrackerError(f"GET branches/{base_branch} returned {response.status_code}", failure_class="gitlab")
         body = response.json()
@@ -112,9 +168,11 @@ class GitLabCodeHost:
 
         encoded = quote(branch, safe="")
         try:
-            response = self.client.get(
+            response = self._get(
                 f"/projects/{self.project_id}/repository/branches/{encoded}"
             )
+        except HostFailure:
+            raise
         except Exception as exc:
             raise StepTrackerError(
                 f"GET branches/{branch!r} failed: {exc!r}",
@@ -173,8 +231,10 @@ class GitLabCodeHost:
         )
 
     def fetch_input(self, number: int, input_type: InputType) -> TrackedInput:
-        """Fetch one merge request by iid."""
-        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        """Fetch one merge request by iid (an issue delegates to the tracker)."""
+        if input_type == "issue":
+            return self._issues().fetch_input(number, input_type)
+        response = self._get(f"/projects/{self.project_id}/merge_requests/{number}")
         if response.status_code == 404:
             from coding_agent.inputs.errors import InputNotFound
 
@@ -187,14 +247,13 @@ class GitLabCodeHost:
         return self._mr_to_tracked(body)
 
     def list_issue_candidates(self, selection_label: str) -> list[TrackedInput]:
-        """Issues come from the Jira tracker, never the GitLab host."""
-        _ = selection_label
-        return []
+        """Open issues of the pinned project carrying the Selection Label."""
+        return self._issues().list_issue_candidates(selection_label)
 
     def list_pull_request_candidates(self, selection_label: str) -> list[TrackedInput]:
         """Open merge requests carrying the Selection Label."""
         _ = selection_label
-        response = self.client.get(
+        response = self._get(
             f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
         )
         if response.status_code != 200:
@@ -210,7 +269,7 @@ class GitLabCodeHost:
 
     def list_open_pull_requests(self) -> list[TrackedInput]:
         """All open merge requests."""
-        response = self.client.get(
+        response = self._get(
             f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
         )
         if response.status_code != 200:
@@ -223,15 +282,42 @@ class GitLabCodeHost:
     # --- Claim and lifecycle writes (minimal GitLab mappings) ---
     def assign_input(self, number: int, input_type: InputType) -> None:
         """Assign the Agent Identity to the merge request."""
+        if input_type == "issue":
+            self._issues().assign_input(number, input_type)
+            return
         _ = number, input_type
 
     def unassign_input(self, number: int, input_type: InputType) -> None:
         """Unassign the Agent Identity."""
+        if input_type == "issue":
+            self._issues().unassign_input(number, input_type)
+            return
         _ = number, input_type
 
-    def post_claim_comment(self, number: int, input_type: InputType, body: str) -> int:
-        """Post the Claim comment on the merge request."""
-        response = self.client.request(
+    def post_claim_comment(
+        self,
+        number: int,
+        input_type: InputType,
+        body: str,
+        marker: AttemptMarker | None = None,
+    ) -> Any:
+        """Post the Claim comment on the merge request.
+
+        For an issue this delegates to the issue tracker and returns the
+        posted :class:`InputComment`; the merge-request path keeps its
+        historical note-id return.
+        """
+        if input_type == "issue":
+            return self._issues().post_claim_comment(
+                number,
+                input_type,
+                body,
+                marker
+                or AttemptMarker(
+                    attempt="", kind="claim", step="", execution_number=0, ordinal=0
+                ),
+            )
+        response = self._request(
             "POST",
             f"/projects/{self.project_id}/merge_requests/{number}/notes",
             json={"body": body},
@@ -246,7 +332,9 @@ class GitLabCodeHost:
 
     def list_comments(self, number: int, input_type: InputType) -> list[InputComment]:
         """List merge-request notes."""
-        response = self.client.get(
+        if input_type == "issue":
+            return self._issues().list_comments(number, input_type)
+        response = self._get(
             f"/projects/{self.project_id}/merge_requests/{number}/notes?per_page=100"
         )
         if response.status_code != 200:
@@ -272,33 +360,54 @@ class GitLabCodeHost:
 
     def find_comment_by_marker(self, number: int, input_type: InputType, marker: AttemptMarker) -> InputComment | None:
         """Find a note carrying the Attempt Marker."""
+        if input_type == "issue":
+            return self._issues().find_comment_by_marker(number, input_type, marker)
         _ = marker
         comments = self.list_comments(number, input_type)
         return comments[0] if comments else None
 
     def delete_comment(self, comment_id: int) -> None:
         """Best-effort note deletion (Claim cleanup)."""
+        if self._issue_tracker is not None and comment_id in self._issue_tracker._comment_issues:
+            self._issues().delete_comment(comment_id)
+            return
         self.client.request("DELETE", f"/projects/{self.project_id}/merge_requests/notes/{comment_id}")
 
-    def post_comment(self, number: int, input_type: InputType, body: str) -> int:
+    def post_comment(
+        self,
+        number: int,
+        input_type: InputType,
+        body: str,
+        marker: AttemptMarker | None = None,
+    ) -> Any:
         """Post a follow-up note."""
-        return self.post_claim_comment(number, input_type, body)
+        return self.post_claim_comment(number, input_type, body, marker)
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
         """Remove a label from the merge request."""
+        if input_type == "issue":
+            self._issues().remove_label(number, input_type, label)
+            return
         _ = number, input_type, label
 
     def add_labels(self, number: int, input_type: InputType, labels: tuple[str, ...]) -> None:
         """Add labels to the merge request."""
+        if input_type == "issue":
+            self._issues().add_labels(number, input_type, labels)
+            return
         _ = number, input_type, labels
 
     def read_labeled_event(self, number: int, input_type: InputType, label: str) -> LabeledEvent | None:
-        """No labeled-event surface on GitLab in this release."""
-        _ = number, input_type, label
+        """The effective label addition on an issue (merge requests: none)."""
+        if input_type == "issue":
+            return self._issues().read_labeled_event(number, input_type, label)
+        _ = number, label
         return None
 
     def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        """No blocker surface on GitLab in this release."""
+        """Whether an issue has an open blocker (merge requests: no surface)."""
+        if input_type == "issue":
+            return self._issues().has_open_blocker(number, input_type)
         _ = number, input_type
         return False
 
@@ -353,7 +462,9 @@ class GitLabCodeHost:
                 f"&source_branch={encoded_branch}&per_page=100&page={page}"
             )
             try:
-                response = self.client.get(path)
+                response = self._get(path)
+            except HostFailure:
+                raise
             except Exception as exc:
                 raise StepTrackerError(
                     f"GET projects/{self.project_id}/merge_requests for branch "
@@ -441,7 +552,9 @@ class GitLabCodeHost:
                 f"&source_branch={encoded_branch}&per_page=100&page={page}"
             )
             try:
-                response = self.client.get(path)
+                response = self._get(path)
+            except HostFailure:
+                raise
             except Exception as exc:
                 raise StepTrackerError(
                     f"GET projects/{self.project_id}/merge_requests for branch "
@@ -507,7 +620,9 @@ class GitLabCodeHost:
                 f"&source_branch={encoded_branch}&per_page=100&page={page}"
             )
             try:
-                response = self.client.get(path)
+                response = self._get(path)
+            except HostFailure:
+                raise
             except Exception as exc:
                 raise StepTrackerError(
                     f"GET projects/{self.project_id}/merge_requests for branch "
@@ -617,7 +732,7 @@ class GitLabCodeHost:
     ) -> InputPullRequest:
         """Open a merge request (link-by-key delivery for a Jira issue)."""
         try:
-            response = self.client.request(
+            response = self._request(
                 "POST",
                 f"/projects/{self.project_id}/merge_requests",
                 json={
@@ -627,6 +742,8 @@ class GitLabCodeHost:
                     "description": body,
                 },
             )
+        except HostFailure:
+            raise
         except Exception as exc:
             # A transport failure after possible dispatch never retries in place:
             # the intent stays unsettled for paginated recovery (§14.4).
@@ -704,7 +821,7 @@ class GitLabCodeHost:
     def publish_review(self, number: int, body: str, *, require_fresh_head: bool = True) -> None:
         """Publish a review as a merge-request discussion."""
         _ = require_fresh_head
-        response = self.client.request(
+        response = self._request(
             "POST",
             f"/projects/{self.project_id}/merge_requests/{number}/discussions",
             json={"body": body},
@@ -714,7 +831,7 @@ class GitLabCodeHost:
 
     def list_reviews(self, number: int) -> list[InputReview]:
         """List merge-request discussions as reviews."""
-        response = self.client.get(
+        response = self._get(
             f"/projects/{self.project_id}/merge_requests/{number}/discussions?per_page=100"
         )
         if response.status_code != 200:
@@ -728,7 +845,7 @@ class GitLabCodeHost:
 
     def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
         """Whether auto-merge is enabled on the merge request."""
-        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        response = self._get(f"/projects/{self.project_id}/merge_requests/{number}")
         if response.status_code != 200:
             return None
         body = response.json()
@@ -740,7 +857,7 @@ class GitLabCodeHost:
 
     def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
         """Enable merge-when-pipeline-succeeds on the merge request."""
-        response = self.client.request(
+        response = self._request(
             "PUT",
             f"/projects/{self.project_id}/merge_requests/{number}/merge",
             json={"merge_when_pipeline_succeeds": True, "squash": merge_method == "squash"},
@@ -768,7 +885,7 @@ class GitLabCodeHost:
 
     def fetch_base_conflict(self, number: int) -> BaseConflictState:
         """Whether the merge request conflicts on its base."""
-        response = self.client.get(f"/projects/{self.project_id}/merge_requests/{number}")
+        response = self._get(f"/projects/{self.project_id}/merge_requests/{number}")
         if response.status_code != 200:
             raise StepTrackerError(f"GET merge_requests/{number} returned {response.status_code}", failure_class="gitlab")
         body = response.json()
