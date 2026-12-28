@@ -45,6 +45,9 @@ from coding_agent.workflow.checks.models import (
     validate_models,
     validate_worker,
 )
+from coding_agent.workflow.checks.pairing import (
+    check_jira_gitlab_unsupported,
+)
 from coding_agent.workflow.checks.refs import (
     validate_target,
     validate_target_v5,
@@ -274,6 +277,9 @@ def validate_configuration_text(
     # re-parse and no "does not parse" fallback.
     for wid, workflow in typed_workflows.items():
         workflow_where = f"workflows.{wid}"
+        # Pairing refusals run first and do not gate the checks below:
+        # an unsupported option is named even when another rule also faults.
+        check_jira_gitlab_unsupported(problems, workflow_where, workflow, target)
         before = len(problems)
         check_limits_arithmetic(problems, workflow_where, workflow)
         check_step_thresholds(problems, workflow_where, workflow, models)

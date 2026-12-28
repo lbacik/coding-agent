@@ -399,7 +399,17 @@ to the verified remote. Startup verifies both targets without writes and
 pins both verified identities plus the canonical project key, site URL,
 GitLab path and verified Git remote before the first Claim; recovery on the
 proven binding uses the same state volume, while a different target needs
-its own state volume — drain the proven binding first (contract §16.4). The
+its own state volume — drain the proven binding first (contract §16.4).
+
+On the Jira/GitLab pairing, `config validate` refuses the options
+the GitLab side cannot yet honour, naming the YAML path of each:
+`pull-request` inputs, draft delivery (`draft: true`) and the `drafts`
+input, `publish-review`, `read-ci-status`, the `ci-status` filter,
+`ci-resume`, `read-base-conflict`, `enable-auto-merge`,
+`report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
+Round Handoff. Use an `issue` input with ready (non-draft) merge
+request delivery on this pairing. GitHub configurations keep every
+option, on `version: 4` and `version: 5` alike. The
 word "Forge" is not used for this split:
 Agent Forge names the external image builder
 ([below](#external-builders-the-agent-forge-sequence)).

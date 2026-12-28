@@ -7,7 +7,8 @@ every section of the configuration. It now lives here, split by area:
 agent parts), ``thresholds`` (context and token limits), ``limits``
 (admission floor and limit arithmetic), ``handoff`` (Round Handoff),
 ``steps`` (per-kind step validators), ``workflows`` (defaults and the
-single read), ``graph`` (cross-step graph checks) and ``config`` (the
+single read), ``graph`` (cross-step graph checks), ``pairing``
+(tracker/Code Host pairing refusals) and ``config`` (the
 top-level orchestration). ``validate_configuration_text`` still returns
 the same diagnostics in the same order.
 """
@@ -133,6 +134,10 @@ from coding_agent.workflow.checks.models import (
     validate_models,
     validate_worker,
 )
+from coding_agent.workflow.checks.pairing import (
+    check_jira_gitlab_unsupported,
+    is_jira_gitlab_pairing,
+)
 from coding_agent.workflow.checks.refs import (
     agent_field_type,
     check_payload,
@@ -217,6 +222,7 @@ __all__ = [
     "check_graph_compilation",
     "check_hard_handoff_routes",
     "check_id",
+    "check_jira_gitlab_unsupported",
     "check_keys",
     "check_leaf",
     "check_leaves",
@@ -240,6 +246,7 @@ __all__ = [
     "gateway_code_owned",
     "int_1_32_at",
     "int_ge_1_at",
+    "is_jira_gitlab_pairing",
     "is_number",
     "mapping_at",
     "must_analysis",

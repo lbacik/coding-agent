@@ -1,0 +1,116 @@
+"""Unsupported options on the Jira tracker / GitLab Code Host pairing.
+
+Contract: ``docs/contract/step-workflow-runtime-contract.md`` §2.11 (the
+tracker / Code Host seam) and §3 (static validation). The pilot decided
+(#825, #827, #830) that this pairing refuses the options the GitLab
+adapter cannot yet honour: ``pull-request`` inputs, draft delivery and
+draft eligibility, ``publish-review``, ``read-ci-status``, the
+``ci-status`` filter, ``ci-resume``, ``read-base-conflict``,
+``enable-auto-merge``, ``report-inherited-work: true``,
+``skip-open-agent-pr: true`` and enabled Round Handoff. Accepting them
+(#885) let an operator validate a Workflow that cannot work on GitLab —
+reading CI status as ``none``, for instance, continues past a failed
+pipeline. The rule keys off the pairing, so a second GitLab-backed
+arrangement (#883) reuses it by extending
+:func:`is_jira_gitlab_pairing`; GitHub configurations are unaffected.
+"""
+
+from __future__ import annotations
+
+from coding_agent.workflow.checks.core import Problems
+from coding_agent.workflow.schema import (
+    TargetRepository,
+    TargetV5,
+    Workflow,
+)
+
+_UNSUPPORTED_PAIRING = "with a Jira tracker and a GitLab Code Host"
+
+_GITLAB_UNSUPPORTED_OPERATIONS = frozenset(
+    {
+        "publish-review",
+        "read-ci-status",
+        "read-base-conflict",
+        "enable-auto-merge",
+    }
+)
+
+
+def is_jira_gitlab_pairing(
+    target: TargetRepository | TargetV5 | None,
+) -> bool:
+    """Whether ``target`` is the Jira tracker / GitLab Code Host pairing."""
+    return (
+        isinstance(target, TargetV5)
+        and target.code_host.kind == "gitlab"
+        and target.tracker is not None
+        and target.tracker.kind == "jira"
+    )
+
+
+def check_jira_gitlab_unsupported(
+    problems: Problems,
+    workflow_where: str,
+    workflow: Workflow,
+    target: TargetRepository | TargetV5 | None,
+) -> None:
+    """Refuse each pilot-unsupported option on the Jira/GitLab pairing.
+
+    Every fault names its YAML path. Only the ``true`` spellings of
+    ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
+    (``draft: true``) are refused; the ready (non-draft) delivery an
+    issue Workflow uses on GitLab stays valid, as does every option on
+    GitHub.
+    """
+    if not is_jira_gitlab_pairing(target):
+        return
+    suffix = f"is not supported {_UNSUPPORTED_PAIRING}"
+    input_where = f"{workflow_where}.input"
+    if workflow.input.type == "pull-request":
+        problems.add(
+            f"{input_where}.type",
+            f"`pull-request` inputs {suffix}",
+        )
+    if workflow.input.drafts is not None:
+        problems.add(
+            f"{input_where}.drafts",
+            f"`drafts` {suffix}",
+        )
+    if workflow.input.skip_open_agent_pr is True:
+        problems.add(
+            f"{input_where}.skip-open-agent-pr",
+            f"`skip-open-agent-pr: true` {suffix}",
+        )
+    if workflow.input.ci_status is not None:
+        problems.add(
+            f"{input_where}.ci-status",
+            f"the `ci-status` filter {suffix}",
+        )
+    if workflow.ci_resume is not None:
+        problems.add(
+            f"{workflow_where}.ci-resume",
+            f"`ci-resume` {suffix}",
+        )
+    if workflow.round_handoff is not None:
+        problems.add(
+            f"{workflow_where}.round-handoff",
+            f"enabled Round Handoff {suffix}",
+        )
+    for step_id in sorted(workflow.steps):
+        step = workflow.steps[step_id]
+        step_where = f"{workflow_where}.steps.{step_id}"
+        if step.operation in _GITLAB_UNSUPPORTED_OPERATIONS:
+            problems.add(
+                f"{step_where}.operation",
+                f"`{step.operation}` {suffix}",
+            )
+        if step.with_draft is True:
+            problems.add(
+                f"{step_where}.with.draft",
+                f"draft delivery (`draft: true`) {suffix}",
+            )
+        if step.with_report_inherited_work is True:
+            problems.add(
+                f"{step_where}.with.report-inherited-work",
+                f"`report-inherited-work: true` {suffix}",
+            )
