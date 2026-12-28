@@ -25,7 +25,6 @@ from support.fake_gitlab import (
     AGENT_LOGIN,
     BOT_ID,
     HUMAN_ID,
-    FakeGitLabClient,
     make_gitlab_code_host,
     make_gitlab_tracker,
     seeded_gitlab_client,
@@ -283,11 +282,9 @@ def test_posted_comment_is_found_and_deleted_idempotently() -> None:
     posted = tracker.post_claim_comment(
         30, "issue", format_attempt_marker(marker), marker
     )
-    assert tracker.find_comment_by_marker(30, "issue", marker) is not None
-    assert (
-        tracker.find_comment_by_marker(30, "issue", marker).comment_id  # type: ignore[union-attr]
-        == posted.comment_id
-    )
+    found = tracker.find_comment_by_marker(30, "issue", marker)
+    assert found is not None
+    assert found.comment_id == posted.comment_id
     tracker.delete_comment(posted.comment_id)
     tracker.delete_comment(posted.comment_id)
     assert tracker.find_comment_by_marker(30, "issue", marker) is None

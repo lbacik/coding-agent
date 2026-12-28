@@ -171,7 +171,7 @@ class GitLabTracker:
     agent_id: int | None = None
     sleep: Callable[[float], None] = time.sleep
     now: Callable[[], float] = time.time
-    profile: CodeHostProfile = GITHUB_PROFILE
+    _profile: CodeHostProfile = GITHUB_PROFILE
     _comment_issues: dict[int, int] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -187,7 +187,7 @@ class GitLabTracker:
         Composed through this host's :class:`CodeHostProfile`: core passes
         the semantic reference and never formats vendor text itself.
         """
-        return self.profile.delivery_reference(ref, draft=draft)
+        return self._profile.delivery_reference(ref, draft=draft)
 
     def format_marker(self, marker: AttemptMarker) -> str:
         """Render an Attempt Marker to its embedded text form (§14.1)."""
@@ -842,7 +842,7 @@ def make_gitlab_tracker(
         client=transport,
         agent_login=agent_login,
         agent_id=agent_id,
-        profile=profile,
+        _profile=profile,
     )
 
 

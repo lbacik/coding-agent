@@ -108,7 +108,7 @@ class GitLabCodeHost:
                 agent_id=self.agent_id,
                 sleep=self.sleep,
                 now=self.now,
-                profile=self.profile,
+                _profile=self.profile,
             )
         return self._issue_tracker
 

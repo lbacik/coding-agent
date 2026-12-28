@@ -43,6 +43,7 @@ from typing import Any, Literal
 
 import requests
 
+from coding_agent.gitlab.client import GitLabClient
 from coding_agent.inputs.errors import (
     INITIAL_BACKOFF_SECONDS,
     MAX_IN_PLACE_ATTEMPTS,
@@ -52,15 +53,14 @@ from coding_agent.inputs.errors import (
     PermissionRefusal,
     RateLimitExhausted,
 )
-from coding_agent.gitlab.client import GitLabClient
 
 __all__ = [
     "INITIAL_BACKOFF_SECONDS",
     "MAX_IN_PLACE_ATTEMPTS",
     "MAX_IN_PLACE_WAIT_SECONDS",
     "CredentialFailure",
-    "HostFailure",
     "GitLabFailure",
+    "HostFailure",
     "PermissionRefusal",
     "RateLimitExhausted",
     "classify_gitlab_failure",

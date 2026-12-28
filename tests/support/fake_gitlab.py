@@ -314,11 +314,11 @@ class FakeGitLabClient:
                 return FakeGitLabResponse(201, dict(mr))
             return FakeGitLabResponse(405, {})
         iid = int(rest[1])
-        mr = self.merge_requests.get(iid)
-        if mr is None:
+        existing: dict[str, Any] | None = self.merge_requests.get(iid)
+        if existing is None:
             return FakeGitLabResponse(404, {"message": "404 MR Not Found"})
         if len(rest) == 2 and method == "GET":
-            return FakeGitLabResponse(200, dict(mr))
+            return FakeGitLabResponse(200, dict(existing))
         if rest[2] == "notes" and method == "GET":
             return _page(list(self.notes.get(iid, [])), query)
         if rest[2] == "discussions":
@@ -335,7 +335,7 @@ class FakeGitLabClient:
                 self.notes.setdefault(iid, []).append(note)
                 return FakeGitLabResponse(201, dict(note))
         if rest[2] == "merge" and method == "PUT":
-            return FakeGitLabResponse(200, dict(mr))
+            return FakeGitLabResponse(200, dict(existing))
         return FakeGitLabResponse(405, {})
 
 

@@ -30,6 +30,7 @@ import pytest
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
+from coding_agent.gitlab.client import GitLabClient
 from coding_agent.inputs import github as github_adapter
 from coding_agent.inputs import gitlab_tracker as gitlab_tracker_adapter
 from coding_agent.inputs import jira as jira_adapter
@@ -55,7 +56,6 @@ from coding_agent.inputs.profile import (
     WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
 )
-from coding_agent.gitlab.client import GitLabClient
 from coding_agent.jira.client import JiraClient
 
 TEST_BASE_URL = "https://api.github.test"
