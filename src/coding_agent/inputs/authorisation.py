@@ -68,3 +68,30 @@ def label_authorised(
     if agent_id is not None:
         return event.actor_id != agent_id
     return event.actor_login != agent_login
+
+
+def gitlab_label_authorised(
+    event: LabeledEvent | None,
+    *,
+    agent_id: int,
+) -> bool:
+    """Whether a GitLab Selection Label application is authorised (§5.1).
+
+    The dedicated-only rule on numeric ids (#881): a GitLab tracker has no
+    repository-owner identity, so no identity mode is detected and no YAML
+    key selects one. The actor must be a verified ``User`` — the tracker
+    reports that type only where a user lookup by the actor's numeric id
+    verified the account is not a bot — and must not be the Agent Identity.
+    ``Bot`` actors, unknown actor types, a missing numeric id and a missing
+    event are all refused: without verifiable direct evidence there is no
+    authorisation to test. This rule is GitLab's alone; the GitHub
+    identity-mode rule (:func:`label_authorised`) and the Jira rule are
+    unchanged.
+    """
+    if event is None:
+        return False
+    if event.actor_type != "User":
+        return False
+    if event.actor_id is None:
+        return False
+    return event.actor_id != agent_id

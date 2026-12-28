@@ -130,9 +130,11 @@ def next_n(
     """The next ``n`` for a (Workflow, input) over every source (§16.5).
 
     One more than the highest of the ledger's ``n``, the Attempt branches
-    and the Attempt Markers on GitHub — so after a ledger loss no branch
-    or marker collides (REC-22). The caller reads the branches (the working
-    tree or the remote) and the markers (GitHub); nothing here does. Only
+    and the Attempt Markers on the tracker — on GitHub the markers on its
+    comments, on GitLab the markers on its notes (#881) — so after a ledger
+    loss no branch or marker collides (REC-22). The caller reads the
+    branches (the working tree or the remote) and the markers (the tracker);
+    nothing here does. Only
     step Attempt ids count: finished Legacy Attempt Ids remain history
     "for numbering" but repair ignores them.
     """
