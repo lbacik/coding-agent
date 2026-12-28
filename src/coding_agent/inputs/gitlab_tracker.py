@@ -67,15 +67,15 @@ from coding_agent.inputs.tracker_common import (
 _PAGE_SIZE = 100
 """One issue, note, label-event or link page (reads paginate to the end)."""
 
-_QUICK_ACTION_RE = re.compile(r"^\s*/([A-Za-z][A-Za-z0-9_-]*)(?=$|[\s])")
-"""The shape of a GitLab Quick Action line (§10.5, #876).
+_QUICK_ACTION_RE = re.compile(r"^(\s*)/([A-Za-z][A-Za-z0-9_-]*)(?=$|[\s])")
+"""The shape of a GitLab Quick Action line (§10.5, #881, as #876 decides).
 
 A Quick Action is a line whose first token is a slash command: optional
 leading whitespace, ``/``, a command word of letters, digits, underscores
 or hyphens starting with a letter, then end-of-line or whitespace and
 arguments. Detection is by this shape alone — no fixed command list — so
 ``/blocks`` and ``/relate`` are caught exactly like ``/close`` and an
-unknown or future command is still active. A path such as
+unknown or future command is still an active Quick Action. A path such as
 ``/usr/bin/env`` is not shaped this way (the word ends at a second
 ``/``, not at whitespace or end-of-line), and lines inside a fenced
 code block are not Quick Actions: GitLab does not execute them there.
@@ -85,23 +85,21 @@ later GitLab note duty reuse.
 
 
 def is_gitlab_tracker(obj: object) -> bool:
-    """Whether ``obj`` serves GitLab issues.
+    """Whether ``obj`` is a GitLab issue tracker (or serves GitLab issues).
 
-    The detection site for GitLab tracker duties: the GitLab adapters
+    The one detection site for the dedicated-only GitLab authorisation
+    rule and the Quick Action duties (§10.5, #881): the GitLab adapters
     carry ``is_gitlab_tracker = True``; every other tracker leaves it
     absent. Callers never infer it from a foreign tracker's attribute.
     """
     return getattr(obj, "is_gitlab_tracker", False) is True
 
 
-def find_gitlab_quick_action(body: str) -> str | None:
-    """The first active GitLab Quick Action line in ``body``, if any (§10.5).
-
-    Returns the offending line stripped, or ``None`` when no line
-    outside a `` ``` ``/``~~~`` fence is shaped as a slash command.
-    """
+def _quick_action_lines(body: str) -> list[int]:
+    """Indices of the lines of ``body`` outside fences shaped as Quick Actions."""
+    found: list[int] = []
     fence: str | None = None
-    for line in body.splitlines():
+    for index, line in enumerate(body.splitlines()):
         stripped = line.lstrip()
         marker: str | None = None
         if stripped.startswith("```"):
@@ -114,8 +112,42 @@ def find_gitlab_quick_action(body: str) -> str | None:
         if fence is not None:
             continue
         if _QUICK_ACTION_RE.match(line):
-            return line.strip()
+            found.append(index)
+    return found
+
+
+def find_gitlab_quick_action(body: str) -> str | None:
+    """The first active GitLab Quick Action line of ``body``, or ``None`` (§10.5).
+
+    Shape-based (#876): any slash-command line outside a `` ``` ``/``~~~``
+    fence counts, whatever the command word. The returned line is the
+    stripped offending line, for the operation's refusal message.
+    """
+    for index in _quick_action_lines(body):
+        return body.splitlines()[index].strip()
     return None
+
+
+def escape_gitlab_quick_actions(body: str) -> str:
+    """Escape every active Quick Action line of ``body`` so GitLab runs none.
+
+    A backslash before the slash keeps the line's rendered text while
+    taking it out of Quick Action shape: the line no longer begins with a
+    slash command. Fenced code is left alone (GitLab executes nothing
+    there), and a line that is not in Quick Action shape — the Attempt
+    Marker line above all — is byte-identical after escaping, so the
+    marker stays findable by exact rendering.
+    """
+    lines = body.splitlines()
+    for index in _quick_action_lines(body):
+        match = _QUICK_ACTION_RE.match(lines[index])
+        if match is not None:
+            indent = match.group(1)
+            lines[index] = f"{indent}\\{lines[index][len(indent):]}"
+    escaped = "\n".join(lines)
+    if body.endswith("\n"):
+        escaped += "\n"
+    return escaped
 
 
 def _read_error(method: str, path: str, response: requests.Response) -> StepTrackerError:
@@ -215,7 +247,9 @@ class GitLabTracker:
     """
 
     is_gitlab_tracker: ClassVar[bool] = True
-    """Serving GitLab issues: the GitLab tracker duties apply."""
+    """Serving GitLab issues through its issue-tracker facet (§10.5): the
+    dedicated-only authorisation rule, Quick Action duties and GitLab
+    tracker duties apply."""
 
     project_path: str = ""
     project_id: int = 0
@@ -726,10 +760,18 @@ class GitLabTracker:
     def _post_note(
         self, number: int, input_type: InputType, body: str
     ) -> InputComment:
-        """Post one note on the issue and read it back as a comment."""
+        """Post one note on the issue and read it back as a comment.
+
+        Every note the Worker composes on a GitLab issue — Claim, terminal
+        and post-comment alike — is escaped here, the single posting site,
+        so no composed line-shaped Quick Action executes; the Attempt
+        Marker stays byte-identical and findable (#881).
+        """
         _ = input_type
         path = self._notes_path(number)
-        response = self._request("POST", path, json={"body": body})
+        response = self._request(
+            "POST", path, json={"body": escape_gitlab_quick_actions(body)}
+        )
         if response.status_code not in (200, 201):
             raise _write_error("POST", path, response)
         payload = self._dict_body(response, "POST", path)
@@ -908,6 +950,7 @@ GitLabIssueTracker = GitLabTracker
 __all__ = [
     "GitLabIssueTracker",
     "GitLabTracker",
+    "escape_gitlab_quick_actions",
     "find_gitlab_quick_action",
     "gitlab_issue_tracker",
     "is_gitlab_tracker",

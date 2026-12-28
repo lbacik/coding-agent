@@ -54,7 +54,8 @@ class GitLabCodeHost:
     """A GitLab Code Host: GitLab delivery safeguards key off this."""
 
     is_gitlab_tracker: ClassVar[bool] = True
-    """Serving GitLab issues through its issue-tracker facet (§10.5)."""
+    """Serving GitLab issues through its issue-tracker facet (§10.5): the
+    dedicated-only rule and Quick Actions apply."""
 
     project_path: str
     project_id: int

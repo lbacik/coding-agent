@@ -21,15 +21,18 @@ decisions rather than restating them.
 - **No lost write is repeated.** Every external write carries its Effect
   Intent key in its Attempt Marker
   ([ADR 0028](../adr/0028-every-external-write-is-an-intent-settled-once.md)),
-  so a landed write stays identifiable on GitHub by that key. With the
+  so a landed write stays identifiable on GitHub — and, on a GitLab
+  tracker, on the GitLab issue's notes — by that key. With the
   ledger gone the Worker holds no Effect Intent to settle, so it never
   re-sends a lost Attempt's write, and a later Attempt, numbered past the
   lost ones (below), writes under keys of its own.
 - **Attempt numbering continues.** An Attempt is identified as
   `<workflow>#<N>/<n>`, with `n` counted per Workflow and input. After a
-  ledger loss, `n` is rebuilt from what survives on GitHub: the Attempt
-  branches `agent/<workflow>/<issue>/<n>-*` and the Attempt Markers, such
-  as those on Claim Comments and terminal comments
+  ledger loss, `n` is rebuilt from what survives on the tracker: on
+  GitHub the Attempt branches `agent/<workflow>/<issue>/<n>-*` and the
+  Attempt Markers on its comments, and on GitLab those same Attempt
+  branches and the Attempt Markers on its notes (Claim notes, terminal
+  notes and later notes alike)
   ([#286 resolution](https://github.com/lbacik/coding-agent/issues/286#issuecomment-6799233346),
   point 13). The next Attempt is therefore not numbered `1` again, and its
   branch does not collide with a lost Attempt's surviving branch.
@@ -82,6 +85,17 @@ point 12):
 3. Restart the Worker. It claims the input under the current configuration
    as a new Attempt numbered past the lost ones; the runtime does not
    continue the lost Attempt's work
+
+On a **GitLab tracker** the same release is done on the GitLab issue
+(a project-local `iid` in the pinned project): find the issue carrying a
+Claim note of the Agent Identity (the note bearing its `kind=claim`
+Attempt Marker) and no terminal note for the same Attempt, remove the
+Agent Identity from the issue's assignees and delete that Claim note
+through the GitLab page or API, again without touching any label. Restart
+the Worker: it claims the issue as a new Attempt whose `n` is numbered
+past the lost ones from the surviving Attempt branches and the Attempt
+Markers on the issue's notes.
+
    ([#285 resolution](https://github.com/lbacik/coding-agent/issues/285#issuecomment-6800378643),
    point 11).
 

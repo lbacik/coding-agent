@@ -376,19 +376,20 @@ def _tracker_delivery_reference(
 
 
 def _reject_gitlab_quick_actions(document: str) -> str | None:
-    """Refuse text carrying an active GitLab Quick Action (§10.5).
+    """Refuse a document carrying an active GitLab Quick Action (§10.5).
 
-    The one shape-based detector lives with the GitLab tracker:
-    any slash-command line outside a fence counts, an unknown or
-    future command included, while a fenced command and a path
-    such as ``/usr/bin/env`` do not. Publication runs this over
-    the final rendered description, after truncation.
+    The one shape-based detector (#881, as #876 decides) lives in
+    ``coding_agent.inputs.gitlab_tracker`` — the same detector the GitLab
+    tracker escapes composed notes with. A slash-command line outside a
+    fenced code block is active whatever the command word; no fixed list
+    is kept here. Publication runs this over the final rendered
+    description, after truncation, before any create intent is recorded.
     """
     from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
 
-    action = find_gitlab_quick_action(document)
-    if action is not None:
-        return f"error: the document carries an active GitLab Quick Action ({action!r})"
+    found = find_gitlab_quick_action(document)
+    if found is not None:
+        return f"error: the document carries an active GitLab Quick Action ({found!r})"
     return None
 
 
@@ -2161,7 +2162,9 @@ def run_post_comment(
     """Post one comment on the input issue or pull request (§10.7).
 
     The named ``document`` renders with a provenance footer carrying no
-    revision. There is no facts-mode comment. ``requires`` is checked for
+    revision. On a GitLab issue a ``document`` carrying an active Quick
+    Action is refused as ``error`` before its intent is recorded (#881).
+    There is no facts-mode comment. ``requires`` is checked for
     the revision being published before any write; the Gate runs before the
     write and Drift or withdrawal raises :class:`GateFailed`. Every
     attempted write records its Effect Intent before the write and its
@@ -2213,6 +2216,22 @@ def run_post_comment(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
+    if input_type == "issue":
+        # A GitLab issue note executes Quick Actions (#881): a document
+        # carrying one is refused through the operation's error path
+        # before its Effect Intent is recorded. Worker-composed notes
+        # (Claim, terminal) are escaped by the tracker instead.
+        from coding_agent.inputs.gitlab_tracker import is_gitlab_tracker
+
+        if is_gitlab_tracker(inputs):
+            quick_refusal = _reject_gitlab_quick_actions(document)
+            if quick_refusal is not None:
+                return PostCommentOutcome(
+                    result="error",
+                    comment_id=None,
+                    facts={"tree_id": tree, "input_number": input_number},
+                    detail=quick_refusal,
+                )
     marker = AttemptMarker(
         attempt=attempt_id,
         kind=POST_COMMENT_KIND,
