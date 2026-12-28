@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import requests
 
@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 @dataclass
 class GitLabCodeHost:
     """A ``CodeHostPort`` over the GitLab Self-Managed REST API."""
+
+    is_gitlab_tracker: ClassVar[bool] = True
+    """Serving GitLab issues: the dedicated-only rule and Quick Actions apply."""
 
     project_path: str
     project_id: int

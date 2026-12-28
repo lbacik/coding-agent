@@ -244,47 +244,6 @@ def provenance_footer(
     return "\n".join(lines)
 
 
-GITLAB_QUICK_ACTIONS: tuple[str, ...] = (
-    "/close",
-    "/reopen",
-    "/title",
-    "/assign",
-    "/unassign",
-    "/reviewer",
-    "/milestone",
-    "/remove_milestone",
-    "/label",
-    "/unlabel",
-    "/relabel",
-    "/weight",
-    "/clear_weight",
-    "/estimate",
-    "/spend",
-    "/remove_estimate",
-    "/remove_time_spent",
-    "/due",
-    "/remove_due_date",
-    "/subscribe",
-    "/unsubscribe",
-    "/lock",
-    "/unlock",
-    "/confidential",
-    "/epic",
-    "/iteration",
-    "/remove_iteration",
-    "/approve",
-    "/unapprove",
-    "/merge",
-    "/wip",
-    "/ready",
-    "/cc",
-    "/tableflip",
-    "/shrug",
-    "/tldr",
-)
-"""Active GitLab Quick Actions rejected before any create intent (§10.5)."""
-
-
 def _is_jira_gitlab_arrangement(inputs: object, code_host: object) -> bool:
     """Whether the Attempt pairs a Jira tracker with a GitLab code host."""
     project_id = getattr(code_host, "project_id", None)
@@ -330,19 +289,19 @@ def _jira_markdown_link(inputs: object, input_number: int) -> tuple[str, str]:
 
 
 def _reject_gitlab_quick_actions(document: str) -> str | None:
-    """Refuse a document carrying an active GitLab Quick Action."""
-    in_fence = False
-    for raw_line in document.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        lowered = stripped.lower()
-        for action in GITLAB_QUICK_ACTIONS:
-            if lowered == action or lowered.startswith(action + " "):
-                return f"error: the document carries an active GitLab Quick Action ({stripped!r})"
+    """Refuse a document carrying an active GitLab Quick Action.
+
+    The one shape-based detector (#881, as #876 decides) lives in
+    ``coding_agent.inputs.gitlab_tracker`` — the same detector the GitLab
+    tracker escapes composed notes with. A slash-command line outside a
+    fenced code block is active whatever the command word; no fixed list
+    is kept here.
+    """
+    from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
+
+    found = find_gitlab_quick_action(document)
+    if found is not None:
+        return f"error: the document carries an active GitLab Quick Action ({found!r})"
     return None
 
 
@@ -2074,7 +2033,9 @@ def run_post_comment(
     """Post one comment on the input issue or pull request (§10.7).
 
     The named ``document`` renders with a provenance footer carrying no
-    revision. There is no facts-mode comment. ``requires`` is checked for
+    revision. On a GitLab issue a ``document`` carrying an active Quick
+    Action is refused as ``error`` before its intent is recorded (#881).
+    There is no facts-mode comment. ``requires`` is checked for
     the revision being published before any write; the Gate runs before the
     write and Drift or withdrawal raises :class:`GateFailed`. Every
     attempted write records its Effect Intent before the write and its
@@ -2126,6 +2087,22 @@ def run_post_comment(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
+    if input_type == "issue":
+        # A GitLab issue note executes Quick Actions (#881): a document
+        # carrying one is refused through the operation's error path
+        # before its Effect Intent is recorded. Worker-composed notes
+        # (Claim, terminal) are escaped by the tracker instead.
+        from coding_agent.inputs.gitlab_tracker import is_gitlab_tracker
+
+        if is_gitlab_tracker(inputs):
+            quick_refusal = _reject_gitlab_quick_actions(document)
+            if quick_refusal is not None:
+                return PostCommentOutcome(
+                    result="error",
+                    comment_id=None,
+                    facts={"tree_id": tree, "input_number": input_number},
+                    detail=quick_refusal,
+                )
     marker = AttemptMarker(
         attempt=attempt_id,
         kind=POST_COMMENT_KIND,

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from coding_agent.inputs.authorisation import (
     IdentityMode,
     detect_identity_mode,
+    gitlab_label_authorised,
     label_authorised,
 )
 from coding_agent.inputs.marker import AttemptMarker
@@ -532,6 +533,11 @@ def _is_jira_tracker(inputs: InputPort) -> bool:
     return isinstance(getattr(inputs, "account_id", None), str)
 
 
+def _is_gitlab_tracker(inputs: InputPort) -> bool:
+    """Whether ``inputs`` serves GitLab issues (numeric-id identity, §5.1)."""
+    return getattr(inputs, "is_gitlab_tracker", False) is True
+
+
 def _selection_authorised(
     inputs: InputPort,
     event: LabeledEvent | None,
@@ -540,10 +546,20 @@ def _selection_authorised(
 ) -> bool:
     """Test the Selection Label actor for the tracker's own rule (§5.1).
 
-    The Jira tracker needs direct label evidence: a recorded opaque
+    The GitLab tracker uses the dedicated-only rule on numeric ids: a
+    verified ``User`` actor distinct from the Agent Identity, unknown
+    actor types refused, and no identity mode detected (#881). The Jira
+    tracker needs direct label evidence: a recorded opaque
     account id with a verified human account type distinct from the Agent
     Identity. Every other tracker uses the detected identity-mode rule.
     """
+    if _is_gitlab_tracker(inputs):
+        effective_agent_id = (
+            config.agent_id if config.agent_id is not None else inputs.agent_id
+        )
+        if effective_agent_id is None:
+            return False
+        return gitlab_label_authorised(event, agent_id=effective_agent_id)
     account_id = getattr(inputs, "account_id", None)
     if isinstance(account_id, str):
         if event is None:
@@ -934,6 +950,15 @@ def execute_claim(
             live_markers.append(
                 inputs.format_marker(terminal_marker_for(raw_finished))
             )
+        if _is_gitlab_tracker(inputs):
+            # After a ledger loss the next ``n`` also comes from the
+            # markers on the surviving GitLab notes themselves (#881,
+            # §16.5): every Agent-authored note body is a numbering
+            # source beside the Attempt branches, never only the
+            # terminal notes.
+            for comment in live_comments:
+                if input_author_matches_comment(inputs, comment):
+                    live_markers.append(comment.body)
     except Exception:
         pass
     n = next_n(
@@ -1433,14 +1458,20 @@ def sweep_and_claim(
     candidate is considered. The resume import stays lazy so this module
     never cycles with the resume lane.
     """
-    try:
-        owner_id = inputs.fetch_repository_owner_id()
-        agent = inputs.fetch_agent_identity()
-        identity_mode = detect_identity_mode(agent.account_id, owner_id)
-    except NotImplementedError:
+    identity_mode: IdentityMode
+    if _is_gitlab_tracker(inputs) or _is_jira_tracker(inputs):
+        # Dedicated-only trackers (§5.1): no repository-owner identity
+        # exists to detect a mode against, and no YAML key selects one.
         identity_mode = "dedicated"
-    except Exception:
-        return None
+    else:
+        try:
+            owner_id = inputs.fetch_repository_owner_id()
+            agent = inputs.fetch_agent_identity()
+            identity_mode = detect_identity_mode(agent.account_id, owner_id)
+        except NotImplementedError:
+            identity_mode = "dedicated"
+        except Exception:
+            return None
     if pickup is not None:
         from coding_agent.inputs.pickup import sweep_pickup
 
