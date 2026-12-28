@@ -216,16 +216,341 @@ def test_rejects_unsupported_pairings_missing_tracker_and_shared_token(
     assert any("tracker" in fault.path for fault in faults)
 
 
-def test_pull_request_options_preserved_on_gitlab(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Pull-request inputs keep drafts/review/CI/auto-merge/inherited options."""
+def _jira_gitlab_env(monkeypatch: pytest.MonkeyPatch) -> None:
     _without_env(monkeypatch)
     monkeypatch.setenv("GITLAB_TOKEN", "gitlab-secret")
     monkeypatch.setenv("JIRA_TOKEN", "jira-secret")
     monkeypatch.setenv("JIRA_EMAIL", "agent@example.com")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "model-key")
-    pr_workflows = """\
+
+
+def _github_target() -> str:
+    return (
+        "target:\n"
+        "  code-host: {kind: github, repository: OWNER/REPO,"
+        " token-env: GITHUB_TOKEN}\n"
+        "  base-branch: main\n"
+    )
+
+
+def _one_workflow(
+    *,
+    input_line: str,
+    steps: str,
+    start: str = "work",
+    extra: str = "",
+) -> str:
+    return (
+        "workflows:\n"
+        "  implement:\n"
+        "    model: sonnet\n"
+        f"    input: {input_line}\n"
+        "    limits: {cost-usd: 6, effective-tokens: 1500000,"
+        " tool-calls: 300, wall-clock-minutes: 30}\n"
+        f"{extra}"
+        f"    start: {start}\n"
+        "    defaults:\n"
+        "      max-executions: 1\n"
+        "      routes: {error: {end: failed},"
+        " limit-exceeded: {end: unfinished}}\n"
+        "    steps:\n"
+        f"{steps}"
+    )
+
+
+_AGENT_WORK = """\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: {end: completed}}
+"""
+
+_PULL_REQUEST_AGENT_WORK = """\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: {end: completed}}
+"""
+
+_OPEN_PR_STEPS = """\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: open-pr, no-changes: {end: completed}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: {end: completed},
+          already-open: {end: completed},
+          unavailable-revision: {end: blocked}}
+"""
+
+
+def test_jira_gitlab_refuses_unsupported_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each pilot-refused option is refused on Jira/GitLab, naming its path."""
+    _jira_gitlab_env(monkeypatch)
+    cases: list[tuple[str, str, str]] = [
+        (
+            "pull-request input",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.type",
+        ),
+        (
+            "drafts input",
+            _one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:review,"
+                    " drafts: include}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.drafts",
+        ),
+        (
+            "ci-status filter",
+            _one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:review,"
+                    " ci-status: [green]}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+            "workflows.implement.input.ci-status",
+        ),
+        (
+            "ci-resume",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                extra=(
+                    "    ci-resume: {max-resumes: 2, label: 'ci:resume',"
+                    " entry: ci}\n"
+                ),
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: ci}
+      ci:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed},
+          pending: {end: unfinished}, none: {end: unfinished}}
+""",
+            ),
+            "workflows.implement.ci-resume",
+        ),
+        (
+            "publish-review",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: publish}
+      publish:
+        operation: publish-review
+        with: {body: work.reviewed.body}
+        routes: {published: {end: completed}, stale-head: {end: failed}}
+""",
+            ),
+            "workflows.implement.steps.publish.operation",
+        ),
+        (
+            "read-ci-status",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        operation: read-ci-status
+        routes: {red: {end: failed}, green: {end: completed},
+          pending: {end: unfinished}, none: {end: completed}}
+""",
+                start="work",
+            ),
+            "workflows.implement.steps.work.operation",
+        ),
+        (
+            "read-base-conflict",
+            _one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps="""\
+      work:
+        operation: read-base-conflict
+        routes: {conflicting: {end: failed}, clear: {end: completed},
+          unknown: {end: unfinished}}
+""",
+            ),
+            "workflows.implement.steps.work.operation",
+        ),
+        (
+            "skip-open-agent-pr",
+            _one_workflow(
+                input_line=(
+                    "{type: issue, label: agent:implement,"
+                    " skip-open-agent-pr: true}"
+                ),
+                steps=_AGENT_WORK,
+            ),
+            "workflows.implement.input.skip-open-agent-pr",
+        ),
+        (
+            "draft delivery",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_OPEN_PR_STEPS.replace("draft: false", "draft: true"),
+            ),
+            "workflows.implement.steps.open-pr.with.draft",
+        ),
+        (
+            "enable-auto-merge",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: open-pr, no-changes: {end: completed}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: auto-merge, already-open: auto-merge,
+          unavailable-revision: {end: blocked}}
+      auto-merge:
+        operation: enable-auto-merge
+        with: {method: squash}
+        routes: {enabled: {end: completed},
+          already-enabled: {end: completed},
+          unavailable: {end: completed}}
+""",
+            ),
+            "workflows.implement.steps.auto-merge.operation",
+        ),
+        (
+            "report-inherited-work",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        with: {report-inherited-work: true}
+        routes: {pushed: open-pr, no-changes: {end: completed},
+          no-changes-with-handoff: open-pr,
+          unavailable-revision: {end: blocked}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: {end: completed},
+          already-open: {end: completed},
+          unavailable-revision: {end: blocked}}
+""",
+            ),
+            "workflows.implement.steps.push.with.report-inherited-work",
+        ),
+        (
+            "enabled round handoff",
+            _one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                extra=(
+                    "    round-handoff: {max-automatic-pickups: 2}\n"
+                    "    outcomes:\n"
+                    "      unfinished: {labels: [needs-followup]}\n"
+                ),
+                start="preflight",
+                steps="""\
+      preflight:
+        operation: check-readiness
+        routes: {ready: process, not-ready: {end: blocked}}
+      process:
+        agent:
+          tools: [workspace-read]
+          inputs: [{optional: round-handoff.note}]
+          results:
+            done: {summary: document}
+        routes: {done: ai-note}
+      ai-note:
+        agent:
+          tools: [workspace-read]
+          inputs: [process.facts]
+          results:
+            handoff: {note: document}
+        routes: {handoff: handoff-push}
+      handoff-push:
+        operation: commit-and-push
+        routes:
+          pushed: {end: unfinished,
+            round-handoff: {kind: ai-assisted, note: ai-note.handoff.note}}
+          no-changes: {end: unfinished, round-handoff: {kind: hard}}
+""",
+            ),
+            "workflows.implement.round-handoff",
+        ),
+    ]
+    for name, workflows_yaml, expected_path in cases:
+        config = _write(
+            tmp_path, _jira_gitlab_target(), workflows=workflows_yaml
+        )
+        cfg, faults = load_config(config)
+        paths = [fault.path for fault in faults]
+        assert cfg is None, name
+        assert expected_path in paths, (
+            name,
+            [(fault.path, fault.detail) for fault in faults],
+        )
+
+
+def test_jira_gitlab_issue_ready_merge_request_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue input with ready (non-draft) MR delivery still validates."""
+    _jira_gitlab_env(monkeypatch)
+    workflows_yaml = _one_workflow(
+        input_line=(
+            "{type: issue, label: agent:implement,"
+            " skip-open-agent-pr: false}"
+        ),
+        steps=_OPEN_PR_STEPS.replace(
+            "routes: {pushed: open-pr,",
+            "with: {report-inherited-work: false}\n"
+            "        routes: {pushed: open-pr,",
+        ),
+    )
+    config = _write(tmp_path, _jira_gitlab_target(), workflows=workflows_yaml)
+    cfg, faults = load_config(config)
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].steps["open-pr"].with_draft is False
+
+
+_GITHUB_PULL_REQUEST_WORKFLOWS = """\
 workflows:
   implement:
     model: sonnet
@@ -280,28 +605,26 @@ workflows:
         operation: read-base-conflict
         routes: {conflicting: {end: failed}, clear: {end: completed}, unknown: {end: unfinished}}
 """
-    config = _write(tmp_path, _jira_gitlab_target(), workflows=pr_workflows)
+
+
+def test_github_v5_pull_request_options_still_validate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub preserves the options refused on Jira/GitLab (#885)."""
+    _without_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "model-key")
+    config = _write(
+        tmp_path,
+        _github_target(),
+        workflows=_GITHUB_PULL_REQUEST_WORKFLOWS,
+    )
     cfg, faults = load_config(config)
     assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
     assert cfg is not None
-    selected = cfg.workflows["review"]
-    assert selected.input.type == "pull-request"
-    assert selected.input.drafts == "include"
-    assert cfg.workflows["implement"].input.skip_open_agent_pr is True
-    # Review, CI, auto-merge, inherited-work and skip-open-agent-pr are
-    # target-independent workflow/step options: each operation above
-    # validates on the Jira/GitLab arrangement exactly as on GitHub.
-    assert cfg.workflows["review"].steps["publish"].operation == "publish-review"
-    assert cfg.workflows["review"].steps["ci"].operation == "read-ci-status"
     assert (
-        cfg.workflows["review"].steps["conflict"].operation == "read-base-conflict"
-    )
-    assert (
-        cfg.workflows["implement"].steps["auto-merge"].operation
-        == "enable-auto-merge"
-    )
-    assert (
-        cfg.workflows["implement"].steps["push"].with_report_inherited_work is True
+        cfg.workflows["implement"].steps["push"].with_report_inherited_work
+        is True
     )
 
 
