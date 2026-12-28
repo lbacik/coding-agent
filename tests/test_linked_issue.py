@@ -49,6 +49,7 @@ from coding_agent.inputs.port import (
 from coding_agent.inputs.relay import RelayConfig
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import archive as attempt_archives
+from coding_agent.operator.store import OperatorStore
 from coding_agent.runtime.fingerprint import compute_fingerprint
 from coding_agent.runtime.graph.agent_step import (
     StepAttemptFacts,
@@ -155,12 +156,11 @@ def _resolve(
 
 
 def _fetch_numbers(tracker: FakeStepTracker) -> list[int]:
-    return [
-        int(args[0])
-        for name, args in tracker.calls
-        if name == "fetch_input"
-        for args in [args]
-    ]
+    numbers: list[int] = []
+    for name, args in tracker.calls:
+        if name == "fetch_input" and isinstance(args[0], int):
+            numbers.append(args[0])
+    return numbers
 
 
 # --- Resolution: the three sources, in order ---------------------------------
@@ -379,8 +379,6 @@ def test_block_only_for_declaring_steps_and_resolves_summary() -> None:
     assert "Add a greeting" in block
     plain = WorkflowStep(id="work", agent=Agent(inputs=()))
     assert linked_issue_block_for(plain, facts) is None
-    resolved, missing = resolve_step_inputs({}, {}) if False else (None, None)
-    assert resolved is None and missing is None
     resolved2, missing2 = resolve_step_inputs(
         declaring, {}, linked_issue=pin
     )
@@ -565,6 +563,8 @@ def test_declared_claim_pins_linked_issue_once_and_archives(
     tmp_path: Path,
 ) -> None:
     ledger = RunLedger(tmp_path / "ledger.db")
+    store = OperatorStore(tmp_path / "ledger.db")
+    store.write_instance_metadata(target_repository="octocat/sandbox")
     tracker = _claim_tracker()
     try:
         claimed = _claim(tracker, ledger, linked=True)
@@ -596,6 +596,7 @@ def test_declared_claim_pins_linked_issue_once_and_archives(
         )
     finally:
         ledger.close()
+        store.close()
 
 
 def test_undeclared_claim_reads_no_linked_issue_and_records_nothing(

@@ -258,6 +258,11 @@ already open.
   Attempt Marker rather than by account: Claim and terminal comments are
   excluded, a hand-written owner comment still reaches the model, and a
   `post-comment` publication arrives as the publishing Workflow's document.
+- **A pull request's linked issue reaches declaring steps as data.** An agent step of a
+  pull-request Workflow may declare `{optional: input.linked-issue}` to be framed the
+  issue the pull request is for, pinned once at Claim from the Relay record, a trusted
+  Attempt Marker, or the Code Host's closing references — so a review can judge the
+  change against what was asked, not against its author's summary of it.
 
 A minimal Workflow, trimmed from the example — readiness, one agent step, validation with one
 fix-up round, then push and a pull request:

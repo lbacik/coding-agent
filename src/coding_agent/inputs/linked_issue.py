@@ -179,7 +179,7 @@ def resolve_linked_issue(
         )
         if marker == "several":
             return _absent("several")
-        if marker is not None:
+        if isinstance(marker, int):
             candidate = marker
             source = "marker"
     if candidate is None:

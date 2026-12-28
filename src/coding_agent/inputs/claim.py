@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
@@ -59,8 +59,8 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
     InputPort,
-    IssueTrackerPort,
     InputType,
+    IssueTrackerPort,
     LabeledEvent,
     TrackedInput,
 )
@@ -1233,7 +1233,12 @@ def pin_claim_linked_issue(
     )
     from coding_agent.operator import archive as attempt_archives
 
-    tracker: IssueTrackerPort = issue_tracker if issue_tracker is not None else inputs
+    # The one-object arrangement passes the Claim's ``inputs`` port, which
+    # also serves ``fetch_input``; the type narrows to the tracker port
+    # the read goes through (ADR 0038).
+    tracker: IssueTrackerPort = cast(
+        IssueTrackerPort, issue_tracker if issue_tracker is not None else inputs
+    )
     pin = resolve_linked_issue(
         tracker=tracker,
         code_host=code_host,

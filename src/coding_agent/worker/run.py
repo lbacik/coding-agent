@@ -55,8 +55,8 @@ from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import (
     CodeHostPort,
     InputPort,
-    IssueTrackerPort,
     InputType,
+    IssueTrackerPort,
     TrackedInput,
 )
 from coding_agent.ledger.store import AttemptPin, RunLedger
