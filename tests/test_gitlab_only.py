@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import TEST_PIN, TEST_PRICES
 from support.fake_gitlab import (
     AGENT_ID,
     AGENT_LOGIN,
@@ -66,18 +67,20 @@ from coding_agent.worker.startup import (
     StartupRefused,
     _is_gitlab_only_arrangement,
     _listener_tracker_for,
+    _startup_phase_archive_repair,
     _startup_phase_configuration,
     _startup_phase_credentials,
     _startup_phase_finalize_ready,
     _startup_phase_finalize_ready_assemble,
     _startup_phase_github_checks,
     _startup_phase_operator_store,
-    _startup_phase_profile,
     _startup_phase_project_profile,
+    _startup_phase_project_profile_deferred,
     _startup_phase_provider_capability,
     _startup_phase_redaction_registry,
     _startup_phase_run_ledger,
     _startup_phase_skill_bundle,
+    _startup_phase_startup_recovery,
     _startup_phase_toolchain_matrix,
     _startup_phase_volume_lock,
     _StartupState,
@@ -172,6 +175,7 @@ def _write(
     tmp_path: Path, target_yaml: str, *, workflows: str | None = None
 ) -> Path:
     text = "version: 5\n" + target_yaml + _MODELS + (workflows or _ISSUE_WORKFLOWS)
+    tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / "workflows.yaml"
     path.write_text(text, encoding="utf-8")
     return path
@@ -715,8 +719,8 @@ def test_gitlab_only_bindings_pin_both_roles() -> None:
         assert bindings[role]["repository_id"] == PROJECT_ID
         assert bindings[role]["account_id"] == 7
         assert bindings[role]["account_login"] == "agent-bot"
-    assert bindings["tracker"]["write_address"].endswith("/issues")
-    assert bindings["code_host"]["write_address"].endswith(".git")
+    assert str(bindings["tracker"]["write_address"]).endswith("/issues")
+    assert str(bindings["code_host"]["write_address"]).endswith(".git")
     # A rotated token proving the same bot user recovers: the secret value
     # is never pinned, so identical verified facts agree.
     assert find_binding_mismatch(bindings, _gitlab_bindings()) is None
@@ -770,16 +774,16 @@ def test_switch_from_jira_arrangement_refuses_before_recovery_reads(
         record = build_effective_configuration(
             make_run_inputs(loaded),
             workflow=workflow,
-            pin=None,  # type: ignore[arg-type]
-            prices=None,  # type: ignore[arg-type]
+            pin=TEST_PIN,
+            prices=TEST_PRICES,
             bindings=jira_bindings,
         )
         ledger.open_attempt("implement#30/1", effective_configuration=record)
         calls_before = list(client.calls)
         with pytest.raises(BindingMismatchRefused) as excinfo:
             recover_unfinished_step_attempts(
-                inputs=tracker,  # type: ignore[arg-type]
-                code_host=tracker,  # type: ignore[arg-type]
+                inputs=tracker,
+                code_host=tracker,
                 ledger=ledger,
                 workflow=workflow,
                 current_bindings=_gitlab_bindings(),
@@ -943,16 +947,16 @@ def test_gitlab_only_startup_phases_pin_bindings_and_need_no_jira(
         assert state.pinned_configuration is not None
         bindings = effective_bindings(state.pinned_configuration)
         assert bindings is not None
-        assert bindings["tracker"]["provider"] == "gitlab"  # type: ignore[index]
-        assert bindings["code_host"]["provider"] == "gitlab"  # type: ignore[index]
-        assert bindings["tracker"]["repository"] == GITLAB_PATH  # type: ignore[index]
-        assert bindings["tracker"]["repository_id"] == PROJECT_ID  # type: ignore[index]
-        assert bindings["tracker"]["account_id"] == 7  # type: ignore[index]
-        assert bindings["tracker"]["endpoint"] == INSTANCE  # type: ignore[index]
-        assert str(bindings["tracker"]["write_address"]).endswith(  # type: ignore[index]
+        assert bindings["tracker"]["provider"] == "gitlab"
+        assert bindings["code_host"]["provider"] == "gitlab"
+        assert bindings["tracker"]["repository"] == GITLAB_PATH
+        assert bindings["tracker"]["repository_id"] == PROJECT_ID
+        assert bindings["tracker"]["account_id"] == 7
+        assert bindings["tracker"]["endpoint"] == INSTANCE
+        assert str(bindings["tracker"]["write_address"]).endswith(
             f"/projects/{PROJECT_ID}/issues"
         )
-        assert bindings["code_host"]["write_address"] == (  # type: ignore[index]
+        assert bindings["code_host"]["write_address"] == (
             f"{INSTANCE}/{GITLAB_PATH}.git"
         )
         _startup_phase_archive_repair(state, state_dir=state.state_dir)
@@ -1091,7 +1095,7 @@ def test_operator_diagnostics_read_gitlab_issues(
                 state, config=state.config, workflow="implement"
             )
             assert _is_gitlab_only_arrangement(state)
-            state.tracker = tracker  # type: ignore[assignment]
+            state.tracker = tracker
             assert _listener_tracker_for(state, fakes.ports) is tracker
 
         def factory() -> Any:
@@ -1138,9 +1142,9 @@ def test_operator_diagnostics_read_gitlab_issues(
             (NUMBER, "selection")
         ]
         enumeration = list_eligible_inputs(
-            tracker, tracker, ledger, config, identity_mode="dedicated"  # type: ignore[arg-type]
+            tracker, tracker, ledger, config, identity_mode="dedicated"
         )
-        assert enumeration.numbers == (NUMBER,)
+        assert tuple(entry.number for entry in enumeration.entries) == (NUMBER,)
     finally:
         store.close()
         ledger.close()

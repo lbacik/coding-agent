@@ -1418,6 +1418,8 @@ def _run_gitlab_code_host_checks(
     """
     assert state.store is not None
     assert state.live is not None
+    from coding_agent.operator.events import EVENT_STARTUP_CHECK
+
     assert isinstance(state.cfg.target, TargetV5)
     code_cfg = state.cfg.target.code_host
     # --- Code-host checks (role: code_host, provider: gitlab) ---
