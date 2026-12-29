@@ -19,6 +19,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -932,3 +933,65 @@ def test_advisor_without_model_uses_the_pinned_model(
     assert started[0]["pin_id"] == "sonnet"
     ended = _events(outcome, ADVISOR_ENDED_KIND, "advisor-0")
     assert ended[0]["ending"] == "reported"
+
+
+def test_advisor_gets_the_same_steering_messages_with_report_advice(
+    workspace: Path, tmp_path: Path, ledger: RunLedger
+) -> None:
+    """The Advisor conversation steers exactly like a Sub-agent's, naming
+    `report_advice`: with five rounds, the reminder precedes round 2 and
+    the last-round message round 5, which binds the report tool alone."""
+    step = _advisor_step()
+    budgets = _budgets(step)
+    advisor_script = [
+        _ai(
+            [_call("read_file", {"path": "README.md"}, f"a{i}")],
+            usage=_usage(100, 10),
+        )
+        for i in range(1, 5)
+    ]
+    advisor_script.append(
+        _ai([_report_advice_call("an answer")], usage=_usage(100, 10))
+    )
+    outcome, _main_model, advisor_model = _run_with_advisor(
+        step,
+        [
+            _ai([_ask_call("a question", "c1")], usage=_usage(10, 5)),
+            _report_ai("done", {}, _usage(10, 5)),
+        ],
+        advisor_script,
+        workspace,
+        tmp_path,
+        ledger,
+        budgets,
+        advisor_pin=replace(_advisor_pin(), max_rounds=5),
+    )
+
+    assert outcome.status == "reported"
+    reminder = (
+        "4 rounds left, this one included. Finish your reading and call "
+        f"{REPORT_ADVICE_TOOL}. In the last round only {REPORT_ADVICE_TOOL} "
+        "is available."
+    )
+    last_round = (
+        f"This is your last round. Only {REPORT_ADVICE_TOOL} is available. "
+        "Call it now with what you have found so far and name what you did "
+        "not check."
+    )
+
+    def _request_texts(index: int) -> list[str]:
+        return [
+            message.content
+            if isinstance(message.content, str)
+            else str(message.content)
+            for message in advisor_model.invocations[index]
+        ]
+
+    assert len(advisor_model.invocations) == 5
+    assert reminder not in _request_texts(0)
+    assert reminder in _request_texts(1)
+    assert last_round not in _request_texts(3)
+    assert last_round in _request_texts(4)
+    assert _request_texts(4).count(reminder) == 1
+    assert _request_texts(4).count(last_round) == 1
+    assert advisor_model.bind_history[-1] == (None, [REPORT_ADVICE_TOOL])

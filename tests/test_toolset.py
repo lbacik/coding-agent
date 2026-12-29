@@ -4,6 +4,8 @@ import base64
 from pathlib import Path
 
 import pytest
+from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 import coding_agent.runtime.toolset as toolset_module
 from coding_agent.profile.schema import Evidence, ProjectProfile, Toolchain
@@ -260,6 +262,67 @@ def test_read_lines_rejects_invalid_ranges_without_raising(tmp_path: Path, argum
     result = tools["read_lines"].invoke(arguments)  # type: ignore[attr-defined]
 
     assert result.startswith("Error: invalid line range")
+
+
+def test_read_lines_schema_declares_integer_line_parameters(tmp_path: Path) -> None:
+    """`start_line`/`end_line` carry an integer type; `end_line` stays optional."""
+    tools = _tools(tmp_path)
+    tool = tools["read_lines"]
+    assert isinstance(tool, BaseTool)
+
+    definition = convert_to_openai_tool(tool)
+    function = definition["function"]
+    assert isinstance(function, dict)
+    parameters = function["parameters"]
+    assert isinstance(parameters, dict)
+    properties = parameters["properties"]
+    assert isinstance(properties, dict)
+    assert properties["start_line"] == {"type": "integer"}
+    assert properties["end_line"]["type"] == "integer"
+    assert "end_line" not in parameters["required"]
+
+
+@pytest.mark.parametrize(
+    "start_line,end_line",
+    [("2", "3"), ('"2"', '"3"'), (" 2 ", " 3 ")],
+)
+def test_read_lines_accepts_string_range_arguments(
+    tmp_path: Path, start_line: object, end_line: object
+) -> None:
+    (tmp_path / "notes.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    tools = _tools(tmp_path)
+
+    result = tools["read_lines"].invoke(  # type: ignore[attr-defined]
+        {"path": "notes.txt", "start_line": start_line, "end_line": end_line}
+    )
+
+    assert result == "total_lines=3\n2: two\n3: three"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"path": "notes.txt", "start_line": True},
+        {"path": "notes.txt", "start_line": 1, "end_line": True},
+        {"path": "notes.txt", "start_line": 1.5},
+        {"path": "notes.txt", "start_line": 1, "end_line": 1.5},
+        {"path": "notes.txt", "start_line": "4000.0"},
+        {"path": "notes.txt", "start_line": 1, "end_line": "4000.0"},
+        {"path": "notes.txt", "start_line": "-1"},
+        {"path": "notes.txt", "start_line": 1, "end_line": "-1"},
+        {"path": "notes.txt", "start_line": ""},
+        {"path": "notes.txt", "start_line": 1, "end_line": ""},
+    ],
+)
+def test_read_lines_rejects_non_integer_arguments_with_its_error(
+    tmp_path: Path, arguments: dict[str, object]
+) -> None:
+    (tmp_path / "notes.txt").write_text("one\ntwo\n", encoding="utf-8")
+    tools = _tools(tmp_path)
+
+    result = tools["read_lines"].invoke(arguments)  # type: ignore[attr-defined]
+
+    assert result == "Error: invalid line range; use positive one-based inclusive integers"
 
 
 def test_read_lines_refuses_binary_and_outside_pointing_symlink(tmp_path: Path) -> None:

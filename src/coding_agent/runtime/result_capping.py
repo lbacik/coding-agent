@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Annotated, Protocol
 
 from langchain_core.tools import BaseTool, tool
+from pydantic import WithJsonSchema
 
 from coding_agent.runtime.paths import resolve_within
 
@@ -156,28 +157,59 @@ def unknown_argument_error(
     return text
 
 
+def coerce_range_integer(value: object) -> int | None:
+    """The integer a range argument means, or ``None`` where it has none.
+
+    Models send numbers as strings (plain digits, a few with a stray pair
+    of double quotes): an ``int`` stands, and a string stands where, after
+    removing surrounding whitespace and then one surrounding pair of double
+    quotes, it holds only ASCII decimal digits. Everything else — ``True``,
+    floats, ``"4000.0"``, ``"-1"``, ``""`` — is ``None``, and each caller
+    keeps its own range check and error text.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1]
+    if not text or any(not "0" <= character <= "9" for character in text):
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def build_read_result_slice_tool(store: ArtifactStore) -> BaseTool:
     """The tool a capped result's pointer names: reads characters
     `[start, end)` of the full content `cap_tool_result` stashed away."""
 
     @tool
-    def read_result_slice(artifact_id: str, start: object, end: object) -> str:
+    def read_result_slice(
+        artifact_id: str,
+        start: Annotated[object, WithJsonSchema({"type": "integer"})],
+        end: Annotated[object, WithJsonSchema({"type": "integer"})],
+    ) -> str:
         """Read a slice of a capped tool result's full content, by
         character offset. `artifact_id` is the pointer a capped result
         named; `start`/`end` follow Python slice semantics."""
+        start_value = coerce_range_integer(start)
+        end_value = coerce_range_integer(end)
         if (
-            isinstance(start, bool)
-            or not isinstance(start, int)
-            or isinstance(end, bool)
-            or not isinstance(end, int)
-            or start < 0
-            or end < start
+            start_value is None
+            or end_value is None
+            or start_value < 0
+            or end_value < start_value
         ):
             return "Error: invalid character range; use non-negative start and end >= start"
         try:
             full = store.read(artifact_id)
         except ArtifactNotFound as exc:
             return f"Error: no stored tool result artifact {exc}"
-        return full[start:end]
+        return full[start_value:end_value]
 
     return read_result_slice

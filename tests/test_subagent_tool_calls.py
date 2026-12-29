@@ -10,12 +10,15 @@ the group settles, ends the calling Step Execution ``limit-exceeded``) and
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import subprocess
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.language_models import LanguageModelInput
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from support.agent_step_deps import make_agent_step_deps, make_pin
 from support.scripted_model import ScriptedModel
 
@@ -25,7 +28,16 @@ from coding_agent.runtime.graph.agent_step import (
     StepAttemptFacts,
     run_agent_step,
 )
-from coding_agent.runtime.graph.subagent import REPORT_SUBAGENT_TOOL
+from coding_agent.runtime.graph.subagent import (
+    REPORT_SUBAGENT_TOOL,
+    SubagentBase,
+    SubagentCallbacks,
+    SubagentLimits,
+    SubagentResources,
+    SubagentTask,
+    run_subagent,
+)
+from coding_agent.runtime.result_capping import InMemoryArtifactStore
 from coding_agent.runtime.step_limits import AttemptBudgets, build_budgets
 from coding_agent.workflow.schema import (
     Agent,
@@ -602,3 +614,307 @@ def test_run_subagent_crossing_batch_runs_nothing() -> None:
     from langchain_core.messages import ToolMessage as _ToolMessage
 
     assert not any(isinstance(message, _ToolMessage) for message in result.messages)
+
+
+# --- round-bound steering: the reminder and the last round (#926) ----------
+
+_REMINDER = (
+    "4 rounds left, this one included. Finish your reading and call "
+    f"{REPORT_SUBAGENT_TOOL}. In the last round only {REPORT_SUBAGENT_TOOL} "
+    "is available."
+)
+_LAST_ROUND = (
+    f"This is your last round. Only {REPORT_SUBAGENT_TOOL} is available. "
+    "Call it now with what you have found so far and name what you did not "
+    "check."
+)
+
+
+def _read_ai(call_id: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[_call("read_file", {"path": "README.md"}, call_id)],
+    )
+
+
+def _subagent_report_ai() -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            _call(REPORT_SUBAGENT_TOOL, {"report": "findings"}, "subrep-1")
+        ],
+    )
+
+
+def _texts(messages: Sequence[BaseMessage]) -> list[str]:
+    return [
+        message.content if isinstance(message.content, str) else str(message.content)
+        for message in messages
+    ]
+
+
+def _run_direct(
+    model: ScriptedModel,
+    workspace: Path,
+    *,
+    max_rounds: int,
+    bound_per_round: list[list[str]],
+) -> Any:
+    """Run one Sub-agent directly, recording the tools of every request."""
+
+    def _request(
+        bound_model: object, messages: list[BaseMessage], tools: list[BaseTool]
+    ) -> BaseMessage:
+        bound_per_round.append([tool.name for tool in tools])
+        invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
+        response = cast(BaseMessage, invoke(list(messages)))
+        messages.append(response)
+        return response
+
+    return run_subagent(
+        model,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(workspace=workspace),
+        limits=SubagentLimits(max_rounds=max_rounds),
+        callbacks=SubagentCallbacks(request_model=_request),
+    )
+
+
+def _workspace(tmp_path: Path) -> Path:
+    (tmp_path / "README.md").write_text("hello\n", encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "max_rounds,reminder_round",
+    [(24, 21), (8, 5)],
+)
+def test_subagent_steering_messages_and_last_round_binding(
+    tmp_path: Path, max_rounds: int, reminder_round: int
+) -> None:
+    """The reminder lands before the round with four rounds left, then the
+    last-round message; only the last round binds the report tool alone."""
+    workspace = _workspace(tmp_path)
+    script = [_read_ai(f"r{i}") for i in range(1, max_rounds)]
+    script.append(_subagent_report_ai())
+    model = ScriptedModel(script)
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=max_rounds, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "reported"
+    assert len(model.invocations) == max_rounds
+    assert len(bound_per_round) == max_rounds
+    all_tools = set(bound_per_round[0])
+    assert all(set(names) == all_tools for names in bound_per_round[:-1])
+    assert bound_per_round[-1] == [REPORT_SUBAGENT_TOOL]
+    assert model.bind_history[-1] == (None, [REPORT_SUBAGENT_TOOL])
+
+    assert _texts(result.messages).count(_REMINDER) == 1
+    assert _texts(result.messages).count(_LAST_ROUND) == 1
+    assert _REMINDER not in _texts(model.invocations[reminder_round - 2])
+    assert _REMINDER in _texts(model.invocations[reminder_round - 1])
+    assert _LAST_ROUND not in _texts(model.invocations[max_rounds - 2])
+    assert _LAST_ROUND in _texts(model.invocations[max_rounds - 1])
+
+
+@pytest.mark.parametrize("max_rounds", [4, 3, 2])
+def test_subagent_small_bounds_get_only_the_last_round_message(
+    tmp_path: Path, max_rounds: int
+) -> None:
+    """With four or fewer rounds the four-left round is the first or gone:
+    only the last-round message is appended."""
+    workspace = _workspace(tmp_path)
+    script = [_read_ai(f"r{i}") for i in range(1, max_rounds)]
+    script.append(_subagent_report_ai())
+    model = ScriptedModel(script)
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=max_rounds, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "reported"
+    assert _REMINDER not in _texts(result.messages)
+    assert _texts(result.messages).count(_LAST_ROUND) == 1
+    assert _LAST_ROUND in _texts(model.invocations[max_rounds - 1])
+    assert bound_per_round[-1] == [REPORT_SUBAGENT_TOOL]
+    assert all(
+        REPORT_SUBAGENT_TOOL in names for names in bound_per_round[:-1]
+    )
+
+
+def test_subagent_single_round_is_unsteered_and_binds_everything(
+    tmp_path: Path,
+) -> None:
+    """`max_rounds=1`: no steering message and every tool stays bound."""
+    workspace = _workspace(tmp_path)
+    model = ScriptedModel([_subagent_report_ai()])
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=1, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "reported"
+    assert _REMINDER not in _texts(result.messages)
+    assert _LAST_ROUND not in _texts(result.messages)
+    assert bound_per_round[0] == bound_per_round[-1]
+    assert len(bound_per_round[0]) > 1
+    assert REPORT_SUBAGENT_TOOL in bound_per_round[0]
+    assert model.bind_history == [(None, bound_per_round[0])]
+
+
+class _ReportsWhenOnlyReportIsBound(ScriptedModel):
+    """Reads until the bound set is the report tool alone, then reports."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self._reads = 0
+
+    def invoke(self, input: LanguageModelInput, **kwargs: object) -> AIMessage:
+        _ = kwargs
+        assert isinstance(input, Sequence)
+        self.invocations.append(tuple(input))  # type: ignore[arg-type]
+        if self.bound_tool_names == [REPORT_SUBAGENT_TOOL]:
+            return _subagent_report_ai()
+        self._reads += 1
+        return _read_ai(f"r{self._reads}")
+
+
+def test_subagent_reporting_only_when_nothing_else_is_bound_ends_reported(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path)
+    model = _ReportsWhenOnlyReportIsBound()
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=4, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "reported"
+    assert result.report == "findings"
+    assert bound_per_round[-1] == [REPORT_SUBAGENT_TOOL]
+
+
+def test_subagent_that_never_reports_still_ends_round_limit(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    model = ScriptedModel([_read_ai("r1"), _read_ai("r2"), _read_ai("r3")])
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=3, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "no-report"
+    assert result.reason == "round-limit"
+    assert _texts(result.messages).count(_LAST_ROUND) == 1
+    assert bound_per_round[-1] == [REPORT_SUBAGENT_TOOL]
+
+
+def test_subagent_answering_the_last_round_with_text_only_ends_silent(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path)
+    model = ScriptedModel(
+        [_read_ai("r1"), _read_ai("r2"), AIMessage(content="text only")]
+    )
+    bound_per_round: list[list[str]] = []
+
+    result = _run_direct(
+        model, workspace, max_rounds=3, bound_per_round=bound_per_round
+    )
+
+    assert result.status == "no-report"
+    assert result.reason == "silent"
+    assert bound_per_round[-1] == [REPORT_SUBAGENT_TOOL]
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    )
+    return completed.stdout.strip()
+
+
+def test_subagent_reads_a_large_change_completely_with_string_slices(
+    tmp_path: Path,
+) -> None:
+    """`read_change`, then string-argument slices of at most 4,000 each:
+    concatenated, they are the full diff `read_change` capped inline."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "agent@example.test")
+    _git(repo, "config", "user.name", "agent")
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed")
+    base = _git(repo, "rev-parse", "HEAD")
+    added = "".join(
+        f"added line {index:03d} {'x' * 20}\n" for index in range(350)
+    )
+    (repo / "app.py").write_text("VALUE = 1\n" + added, encoding="utf-8")
+
+    store = InMemoryArtifactStore()
+    artifact_id = "read-change-call-1"
+    script = [
+        AIMessage(
+            content="",
+            tool_calls=[_call("read_change", {}, "change-1")],
+        )
+    ]
+    for index, start in enumerate(range(0, 16_000, 4_000)):
+        script.append(
+            AIMessage(
+                content="",
+                tool_calls=[
+                    _call(
+                        "read_result_slice",
+                        {
+                            "artifact_id": artifact_id,
+                            "start": str(start),
+                            "end": str(start + 4_000),
+                        },
+                        f"slice-{index}",
+                    )
+                ],
+            )
+        )
+    script.append(_subagent_report_ai())
+    model = ScriptedModel(script)
+
+    result = run_subagent(
+        model,
+        task=SubagentTask(
+            description="review the change",
+            instructions="review the change",
+            call_id="call-1",
+        ),
+        resources=SubagentResources(workspace=repo, artifact_store=store),
+        limits=SubagentLimits(result_cap_limit=100_000, max_rounds=24),
+        base=SubagentBase(base_revision=base),
+    )
+
+    assert result.status == "reported"
+    tool_contents = [
+        str(message.content)
+        for message in result.messages
+        if isinstance(message, ToolMessage)
+    ]
+    assert artifact_id in tool_contents[0]
+    slices = tool_contents[1:-1]
+    assert slices
+    assert all(len(slice_text) <= 4_000 for slice_text in slices)
+    full_diff = store.read(artifact_id)
+    assert len(full_diff) > 4_000
+    assert "".join(slices) == full_diff
+    assert "added line 000" in full_diff
+    assert "added line 349" in full_diff
