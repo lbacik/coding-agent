@@ -368,6 +368,11 @@ def _workflow_record(
                     if outcome in workflow.relay_max_rounds
                     else {}
                 ),
+                **(
+                    {"note": workflow.relay_notes[outcome]}
+                    if outcome in workflow.relay_notes
+                    else {}
+                ),
             }
             for outcome, target in sorted(workflow.relays.items())
         }
@@ -1619,6 +1624,8 @@ class RelayEntry:
     label: str
     input_type: str = "issue"
     max_rounds: int | None = None
+    note: str | None = None
+    """The declared ``document`` reference this Relay carries, if any (§22)."""
 
 
 def effective_relay_label(record: Mapping[str, Any]) -> str | None:
@@ -1663,8 +1670,20 @@ def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
             and raw_rounds >= 1
             else None
         )
+        raw_note = entry.get("note")
+        note = (
+            raw_note
+            if isinstance(raw_note, str)
+            and len(raw_note.split(".")) == 3
+            and all(raw_note.split("."))
+            else None
+        )
         found[outcome] = RelayEntry(
-            workflow=workflow, label=label, input_type=input_type, max_rounds=max_rounds
+            workflow=workflow,
+            label=label,
+            input_type=input_type,
+            max_rounds=max_rounds,
+            note=note,
         )
     return found
 

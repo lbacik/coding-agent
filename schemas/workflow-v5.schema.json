@@ -762,6 +762,10 @@
                           "minimum": 1,
                           "type": "integer"
                         },
+                        "note": {
+                          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*(?:\\.[a-z0-9]+(?:-[a-z0-9]+)*){2}$",
+                          "type": "string"
+                        },
                         "to": {
                           "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
                           "type": "string"
@@ -773,7 +777,7 @@
                       "type": "object"
                     }
                   ],
-                  "description": "The id of the Workflow that receives the target through its Relay Label, or the mapping {to: <workflow-id>, max-rounds: <positive integer>} bounding how many times the edge may be taken in one series (only on completed, blocked, unfinished and failed; an issue Workflow relays to an issue or pull-request Workflow, a pull-request Workflow only to a pull-request Workflow)."
+                  "description": "The id of the Workflow that receives the target through its Relay Label, or the mapping {to: <workflow-id>, max-rounds: <positive integer>, note: <step>.<result>.<document-field>} bounding how many times the edge may be taken in one series and, from a pull-request sender only, carrying that document as the receiver's {optional: relay.note} input (only on completed, blocked, unfinished and failed; an issue Workflow relays to an issue or pull-request Workflow, a pull-request Workflow only to a pull-request Workflow)."
                 }
               },
               "required": [

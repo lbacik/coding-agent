@@ -39,6 +39,7 @@ from coding_agent.workflow.schema import (
     INPUT_DRAFTS,
     INPUT_LINKED_ISSUE_REF,
     INPUT_TYPES,
+    RELAY_NOTE_REF,
     ROUND_HANDOFF_NOTE_REF,
     TOOL_GROUPS,
     YAML_ENDS,
@@ -206,23 +207,26 @@ def validate_ceiling(
 
 def validate_outcomes(
     problems: Problems, workflow_where: str, raw: Any
-) -> tuple[dict[str, tuple[str, ...]], dict[str, str], dict[str, int]]:
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str], dict[str, int], dict[str, str]]:
     """Parse ``outcomes`` into end labels and per-outcome Relay targets (§3, §22).
 
     ``relay`` is shape-checked here (a Workflow id or the mapping
-    ``{to: <workflow-id>, max-rounds: <positive integer>}``, only on a
-    YAML-selectable outcome); the cross-Workflow rules run over the typed
-    file in :func:`check_relays`. The third return maps an outcome to its
-    declared Relay bound, where one is declared.
+    ``{to: <workflow-id>, max-rounds: <positive integer>, note:
+    <document reference>}``, only on a YAML-selectable outcome); the
+    cross-Workflow rules run over the typed file in :func:`check_relays`
+    and the note's availability proof over the typed Workflow. The third
+    return maps an outcome to its declared Relay bound, where one is
+    declared; the fourth maps an outcome to its declared note reference.
     """
     if raw is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     mapping = mapping_at(raw, f"{workflow_where}.outcomes", problems, "'outcomes'")
     if mapping is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     parsed: dict[str, tuple[str, ...]] = {}
     relays: dict[str, str] = {}
     relay_bounds: dict[str, int] = {}
+    relay_notes: dict[str, str] = {}
     for outcome, entry in mapping.items():
         outcome_where = f"{workflow_where}.outcomes.{outcome}"
         if outcome not in ALL_OUTCOMES:
@@ -246,17 +250,19 @@ def validate_outcomes(
             raw_target = entry_mapping["relay"]
             target: Any = raw_target
             max_rounds: Any = None
+            note: Any = None
             if isinstance(raw_target, Mapping):
                 relay_mapping = check_keys(
                     problems,
                     relay_where,
                     raw_target,
-                    frozenset({"to", "max-rounds"}),
+                    frozenset({"to", "max-rounds", "note"}),
                     frozenset({"to"}),
                 )
                 if relay_mapping is not None:
                     target = relay_mapping.get("to")
                     max_rounds = relay_mapping.get("max-rounds")
+                    note = relay_mapping.get("note")
             if outcome not in YAML_ENDS:
                 problems.add(
                     relay_where,
@@ -282,13 +288,22 @@ def validate_outcomes(
                         )
                     else:
                         relay_bounds[str(outcome)] = int(max_rounds)
+                if note is not None:
+                    if not isinstance(note, str) or not note:
+                        problems.add(
+                            f"{relay_where}.note",
+                            "`note` must name a `document` field "
+                            "(`<step>.<result>.<field>`)",
+                        )
+                    else:
+                        relay_notes[str(outcome)] = note
         labels = str_list_at(
             entry_mapping.get("labels"), f"{outcome_where}.labels", problems, "'labels'"
         )
         if labels is None:
             continue
         parsed[str(outcome)] = tuple(labels)
-    return parsed, relays, relay_bounds
+    return parsed, relays, relay_bounds, relay_notes
 
 def validate_instructions(
     problems: Problems,
@@ -429,6 +444,7 @@ def validate_agent_inputs(
     raw: Any,
     *,
     input_type: str | None,
+    relay_label_declared: bool = False,
 ) -> tuple[InputRef, ...] | None:
     """Validate one agent step's declared inputs (§2.5).
 
@@ -457,6 +473,31 @@ def validate_agent_inputs(
                 "(`<step>.facts` or `<step>.<result>.<field>`); "
                 "expressions are not supported",
             )
+            continue
+        if isinstance(ref, str) and ref.split(".")[0] == "relay":
+            if ref != RELAY_NOTE_REF or not optional:
+                problems.add(
+                    item_where,
+                    f"{ref!r} is not the Relay note input; declare "
+                    f"`{{optional: {RELAY_NOTE_REF}}}`",
+                )
+                continue
+            if input_type != "pull-request":
+                problems.add(
+                    item_where,
+                    f"{ref!r} is available only in pull-request Workflows, "
+                    "not issue Workflows",
+                )
+                continue
+            if not relay_label_declared:
+                problems.add(
+                    item_where,
+                    f"{ref!r} requires the Workflow to declare "
+                    "`input.relay-label` (a Workflow with no Relay Label "
+                    "never receives a Relay, so it never carries a note)",
+                )
+                continue
+            typed.append(InputRef(reference=ref, optional=True))
             continue
         if isinstance(ref, str) and ref.split(".")[0] == "round-handoff":
             if input_type == "pull-request":

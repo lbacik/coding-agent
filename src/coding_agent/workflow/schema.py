@@ -161,6 +161,17 @@ ROUND_HANDOFF_NOTE_REF = "round-handoff.note"
 agent steps of an issue Workflow (§2.5). Absent on a fresh Attempt; rejected
 in pull-request Workflows."""
 
+RELAY_NOTE_REF = "relay.note"
+"""The reserved declared-input reference for a Relay's carried note (§22).
+
+Accepted only as ``{optional: relay.note}`` on an agent step of a
+``pull-request`` Workflow declaring ``input.relay-label``: the note a
+``pull-request`` sender's Relay carried from its declared ``document``
+field, bounded and redacted like a Round Handoff note, pinned at the
+receiver's Claim. Absent — stated as absent like any optional input —
+for a Selection, a CI Resume and a Relay without a note. ``relay`` is a
+reserved step id so the spelling can never name a step (§2.5)."""
+
 INPUT_COMMENTS_REF = "input.comments"
 """The reserved declared-input reference for an issue's Trusted Comments (§7.4).
 
@@ -1397,6 +1408,12 @@ class Workflow:
     """Outcome → receiving Workflow id for each ``outcomes.<o>.relay`` (§22)."""
     relay_max_rounds: dict[str, int] = field(default_factory=dict)
     """Outcome → declared Relay bound for each ``relay.max-rounds`` (§22)."""
+    relay_notes: dict[str, str] = field(default_factory=dict)
+    """Outcome → ``document`` reference carried by that Relay (§22).
+
+    One ``<step>.<result>.<field>`` reference per outcome whose ``relay``
+    mapping declares ``note``; only a `pull-request` sender may declare
+    one (#895)."""
     start: str = described(
         "start",
         "custom",

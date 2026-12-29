@@ -640,6 +640,7 @@ def _open_step_conversation(
         step,
         priors,
         handoff_note=deps.handoff_note,
+        relay_note=deps.relay_note,
         pinned_comments=deps.attempt.comments,
         linked_issue=deps.attempt.linked_issue,
     )

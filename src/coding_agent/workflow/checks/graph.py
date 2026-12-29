@@ -14,6 +14,7 @@ from coding_agent.workflow.checks.refs import (
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
     INPUT_LINKED_ISSUE_REF,
+    RELAY_NOTE_REF,
     ROUND_HANDOFF_NOTE_REF,
     RouteTarget,
     Workflow,
@@ -194,6 +195,7 @@ def required_inputs_for(
                     continue
                 if declared.reference in (
                     ROUND_HANDOFF_NOTE_REF,
+                    RELAY_NOTE_REF,
                     INPUT_COMMENTS_REF,
                     INPUT_LINKED_ISSUE_REF,
                 ):
@@ -245,6 +247,71 @@ def check_required_inputs(
                     f"{workflow_where}.steps.{step_id}",
                     f"required input {ref!r} is not proven: latest {named!r} "
                     f"may be {sorted(got)}; declare it optional",
+                )
+
+def check_relay_notes(
+    problems: Problems,
+    workflow_where: str,
+    workflow: Workflow,
+) -> None:
+    """Every declared Relay note is proven on every path to its End (§22, §3).
+
+    The proof is the required-input proof (§3) aimed at an End instead of
+    a step: for each Route whose target is the note's outcome, the named
+    step's latest result when that Route is taken — the Route's own
+    result where the ending step is the named step, else the entry facts
+    the must-analysis computed for the ending step — must be exactly the
+    note's result. A `note` is declared only by a `pull-request` sender
+    (#895). Skipped where the Workflow already carries faults: a broken
+    graph would otherwise name innocent declarations.
+    """
+    if not workflow.relay_notes or not workflow.start:
+        return
+    if any(
+        fault.path == workflow_where or fault.path.startswith(workflow_where + ".")
+        for fault in problems.items
+    ):
+        return
+    routes = {sid: workflow.effective_routes(sid) for sid in workflow.steps}
+    entry = must_analysis(workflow.start, workflow.steps, routes)
+    for outcome, ref in sorted(workflow.relay_notes.items()):
+        where = f"{workflow_where}.outcomes.{outcome}.relay.note"
+        if workflow.input.type != "pull-request":
+            problems.add(
+                where,
+                f"`note` {ref!r} is available only on a Relay from a "
+                "`pull-request` Workflow, not an `issue` Workflow",
+            )
+            continue
+        parsed = _resolve_required_ref(workflow, ref)
+        if parsed is None:
+            continue
+        named, result, _field = parsed
+        endings = [
+            (sid, res)
+            for sid, step_routes in routes.items()
+            for res, target in step_routes.items()
+            if target.end == outcome
+        ]
+        if not endings:
+            problems.add(
+                where,
+                f"relay note {ref!r} is not proven: no path reaches "
+                f"end {outcome!r}",
+            )
+            continue
+        for sid, res in endings:
+            got = (
+                {res}
+                if named == sid
+                else entry.get(sid, {}).get(named, {"<absent>"})
+            )
+            if got != {result}:
+                problems.add(
+                    where,
+                    f"relay note {ref!r} is not proven: latest {named!r} "
+                    f"may be {sorted(got)} on a path through step {sid!r} "
+                    f"result {res!r} to end {outcome!r}",
                 )
 
 def _relay_cycle(relays: Mapping[str, set[str]]) -> list[str] | None:

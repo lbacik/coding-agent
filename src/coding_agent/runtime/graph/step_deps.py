@@ -289,6 +289,8 @@ class StepRecording:
     """The stop-signal source the step loop and Sub-agents observe (§12)."""
     handoff_note: str | None = None
     """The Continuation's pinned handoff note, where this Attempt picks up (§8)."""
+    relay_note: str | None = None
+    """The Relay note pinned at this Attempt's Claim, where it claimed (§22)."""
 
 
 @dataclass
@@ -414,6 +416,14 @@ class AgentStepDeps:
     @property
     def on_activity(self) -> Callable[[], None] | None:
         return self.recording.on_activity
+
+    @property
+    def relay_note(self) -> str | None:
+        return self.recording.relay_note
+
+    @relay_note.setter
+    def relay_note(self, value: str | None) -> None:
+        object.__setattr__(self.recording, "relay_note", value)
 
     @property
     def handoff_note(self) -> str | None:

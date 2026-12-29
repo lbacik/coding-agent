@@ -52,9 +52,10 @@ class PinStore:
                      pickup_used, pickup_limit,
                      ci_status_result, ci_status_sha,
                      resume_source_attempt, resume_head_sha,
-                     resume_used, resume_limit, resume_reason, relay_rounds)
+                     resume_used, resume_limit, resume_reason, relay_rounds,
+                     relay_note)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pin.attempt_id,
@@ -89,6 +90,7 @@ class PinStore:
                     pin.resume_limit,
                     pin.resume_reason,
                     pin.relay_rounds,
+                    pin.relay_note,
                 ),
             )
             self._ctx.connection.commit()
@@ -110,7 +112,8 @@ class PinStore:
                        pickup_used, pickup_limit,
                        ci_status_result, ci_status_sha,
                        resume_source_attempt, resume_head_sha,
-                       resume_used, resume_limit, resume_reason, relay_rounds
+                       resume_used, resume_limit, resume_reason, relay_rounds,
+                       relay_note
                 FROM attempt_pins WHERE attempt_id = ?
                 """,
                 (attempt_id,),
@@ -150,6 +153,7 @@ class PinStore:
             resume_limit=int(row[28]) if len(row) > 28 and row[28] is not None else None,
             resume_reason=str(row[29]) if len(row) > 29 and row[29] is not None else None,
             relay_rounds=str(row[30]) if len(row) > 30 and row[30] is not None else None,
+            relay_note=str(row[31]) if len(row) > 31 and row[31] is not None else None,
         )
 
     def record_pinned_comments(
