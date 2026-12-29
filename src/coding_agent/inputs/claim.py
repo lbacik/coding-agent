@@ -1173,7 +1173,14 @@ def pin_claim_comments(
     from coding_agent.operator import archive as attempt_archives
 
     comments = inputs.list_comments(number, input_type)
-    owner_id = inputs.fetch_repository_owner_id()
+    # A GitLab tracker has no repository owner (§5.1): no comment is
+    # trusted as the owner's, so ``owner_id`` stays ``None`` and the
+    # owner lookup -- which the GitLab tracker always refuses -- is
+    # never made. Only the issue author and the Agent Identity are
+    # trusted there (§7.4).
+    owner_id: int | None = (
+        None if _is_gitlab_tracker(inputs) else inputs.fetch_repository_owner_id()
+    )
     selected = select_trusted_comments(
         comments,
         issue_author_id=issue_author_id,

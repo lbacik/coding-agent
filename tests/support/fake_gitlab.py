@@ -269,7 +269,16 @@ class FakeGitLabClient:
         notes = self.notes.setdefault(iid, [])
         if len(rest) == 3:
             if method == "GET":
-                return _page([dict(note) for note in notes], query)
+                # GitLab's defaults: ``order_by=created_at``, ``sort=desc``.
+                order_by = query.get("order_by", "created_at")
+                if order_by not in ("created_at", "updated_at"):
+                    order_by = "created_at"
+                ordered = sorted(
+                    (dict(note) for note in notes),
+                    key=lambda note: str(note.get(order_by) or ""),
+                    reverse=query.get("sort", "desc") != "asc",
+                )
+                return _page(ordered, query)
             if method == "POST":
                 note = {
                     "id": self._next_note_id,

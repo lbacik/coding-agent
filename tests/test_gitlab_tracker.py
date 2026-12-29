@@ -312,6 +312,31 @@ def test_notes_follow_pagination_to_the_end() -> None:
     assert len(tracker.list_comments(30, "issue")) == 105
 
 
+def test_notes_are_oldest_first_across_pages() -> None:
+    """§14: GitLab defaults to newest first; the tracker asks for
+    ``sort=asc`` so 105 notes come back oldest first over two pages."""
+    client = seeded_gitlab_client()
+    client.notes[30] = [
+        {
+            "id": 600 + index,
+            "body": "note",
+            "author": {"id": HUMAN_ID, "username": "human"},
+            "system": False,
+            "created_at": f"2026-10-01T{index // 60:02d}:{index % 60:02d}:00Z",
+            "updated_at": f"2026-10-01T{index // 60:02d}:{index % 60:02d}:00Z",
+        }
+        for index in range(105)
+    ]
+    tracker = make_gitlab_tracker(client)
+    comments = tracker.list_comments(30, "issue")
+    assert [comment.comment_id for comment in comments] == list(range(600, 705))
+    assert any("page=2" in call for call in client.calls)
+    assert all("sort=asc" in call for call in client.calls if "/notes?" in call)
+    assert all(
+        "order_by=created_at" in call for call in client.calls if "/notes?" in call
+    )
+
+
 # -- labels (§15.3) -----------------------------------------------------
 
 

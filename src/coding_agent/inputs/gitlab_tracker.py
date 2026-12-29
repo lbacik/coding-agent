@@ -805,7 +805,11 @@ class GitLabTracker:
                 return None
             return self._comment_from_payload(number, entry)
 
-        found = self._list_all(self._notes_path(number), _convert)
+        found = self._list_all(
+            self._notes_path(number),
+            _convert,
+            {"sort": "asc", "order_by": "created_at"},
+        )
         return [comment for comment in found if comment is not None]
 
     def find_comment_by_marker(

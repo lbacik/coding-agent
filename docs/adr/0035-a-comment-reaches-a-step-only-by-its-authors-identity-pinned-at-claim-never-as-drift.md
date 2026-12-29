@@ -28,3 +28,4 @@ An issue Workflow's agent step may declare the input `input.comments`: the **Tru
 - **A comment edited by someone else stays trusted.** Trust follows the author, as it does for the body, which a maintainer can also edit.
 - **A Continuation pins the comments afresh** at its own Claim, so a reporter's answer between rounds reaches it.
 - **Workflows that do not declare the input read no comments,** and their Claim, Archive and Run Ledger records are unchanged.
+- **A GitLab tracker has no repository owner,** so on a GitLab-only project only the issue author and the Agent Identity are trusted; no comment is trusted as the owner's.
