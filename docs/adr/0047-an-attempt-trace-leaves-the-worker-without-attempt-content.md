@@ -78,7 +78,9 @@ section nothing changes.
 - `content: redacted` needs its own decision before it can be accepted: a
   redacted-content mode would have to say exactly which fields may leave,
   through the same allowlist recorder, and until then it is refused rather
-  than silently treated as `none`.
+  than silently treated as `none`. *(That decision is
+  [ADR 0048](0048-an-attempt-trace-may-export-redacted-content-on-explicit-opt-in.md)
+  (#890); the metadata mode above remains the default.)*
 - Widening the export (new kinds, new metadata keys, new run fields) is a
   deliberate allowlist change with a sentinel test, never a consequence of
   an SDK upgrade.

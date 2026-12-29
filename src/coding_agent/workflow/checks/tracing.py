@@ -1,13 +1,15 @@
 """Static validation for the optional file-level `tracing` section.
 
-Contract: ADR 0047. The section is refused -- every fault naming its
-YAML path -- when `kind` or `content` is unknown, when a key is given
-inline (`api-key` instead of the `api-key-env` name), or when both or
-neither of `url` and `url-env` is present. `content: redacted` is a
-recognised future value refused with a message saying a redacted mode
-does not exist yet. The literal `url` passes the same canonicalisation
-the startup resolver applies; a `url-env` value is only a name here --
-the variable is read at `run` startup, never by validation.
+Contract: ADR 0047 and ADR 0048. The section is refused -- every fault
+naming its YAML path -- when `kind` or `content` is unknown, when a key
+is given inline (`api-key` instead of the `api-key-env` name), or when
+both or neither of `url` and `url-env` is present. `content` defaults
+to `metadata`; `none` is the original spelling of that content-free
+mode, and `redacted` (ADR 0048) exports Attempt content after the
+redaction registry has been applied to the whole record. The literal
+`url` passes the same canonicalisation the startup resolver applies; a
+`url-env` value is only a name here -- the variable is read at `run`
+startup, never by validation.
 """
 
 from __future__ import annotations
@@ -69,15 +71,8 @@ def validate_tracing(
         )
         kind = None
 
-    content: str | None = _leaf("content")
-    if content == "redacted":
-        problems.add(
-            "tracing.content",
-            "'content: redacted' is refused: a redacted tracing mode "
-            "does not exist yet; use 'content: none' (ADR 0047)",
-        )
-        content = None
-    elif content is not None and content not in TRACING_CONTENTS:
+    content: str | None = _leaf("content") if "content" in mapping else "metadata"
+    if content is not None and content not in TRACING_CONTENTS:
         problems.add(
             "tracing.content",
             f"unknown tracing content {content!r}: must be one of "

@@ -392,7 +392,7 @@
     },
     "tracing": {
       "additionalProperties": false,
-      "description": "Optional LangSmith Attempt Trace export without Attempt content (ADR 0047). See docs/ops/workflow-configuration.md.",
+      "description": "Optional LangSmith Attempt Trace export (ADR 0047; `content: redacted` exports redacted Attempt content, ADR 0048). See docs/ops/workflow-configuration.md.",
       "properties": {
         "api-key-env": {
           "description": "The environment-variable name holding the LangSmith API key (read once at `run` startup, then cleared). An inline key is refused.",
@@ -400,9 +400,12 @@
           "type": "string"
         },
         "content": {
-          "description": "What Attempt content the export may carry. Only `none` exists today: no prompts, responses, tool arguments, tool results, tool schemas or exception texts leave the Worker.",
+          "default": "metadata",
+          "description": "What Attempt content the export may carry. `metadata` (the default; `none` is the same content-free mode) exports structure only: no prompts, responses, tool arguments, tool results, tool schemas or exception texts leave the Worker. `redacted` exports prompts, responses, tool arguments and results, tool schemas and exception texts after the redaction registry has been applied to the whole record; that mode sends Target Project source code to the configured service, and redaction removes registered secrets only.",
           "enum": [
-            "none"
+            "metadata",
+            "none",
+            "redacted"
           ]
         },
         "kind": {
@@ -424,7 +427,6 @@
       },
       "required": [
         "api-key-env",
-        "content",
         "kind"
       ],
       "type": "object"

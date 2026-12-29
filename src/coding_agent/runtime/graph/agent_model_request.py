@@ -744,9 +744,15 @@ def run_model_request(
     through. With a configured recorder ambient (ADR 0047) the request
     is one `llm` span carrying the pinned model name, the step and
     origin, and -- from the accepted response's reported usage -- the
-    token counts only. Prompts and responses never reach the recorder.
+    token counts. In redacted mode (ADR 0048) the span also records the
+    prompt messages, the tool schemas and the response; export redacts
+    the whole record through the registry before anything leaves.
     """
-    from coding_agent.provider.tracing import current_attempt_recorder
+    from coding_agent.provider.tracing import (
+        current_attempt_recorder,
+        tool_trace_schema,
+        trace_content,
+    )
 
     recorder = current_attempt_recorder()
     if recorder is None:
@@ -780,6 +786,13 @@ def run_model_request(
         "pinned_model": pinned_model,
     }
     with recorder.span(f"llm:{pinned_model}", "llm", metadata) as span:
+        if recorder.exports_content:
+            span.set_inputs(
+                {
+                    "messages": trace_content(messages),
+                    "tools": [tool_trace_schema(tool) for tool in tools],
+                }
+            )
         result = _run_model_request_impl(
             witness,
             step_id,
@@ -809,6 +822,8 @@ def run_model_request(
                 cache_read_tokens=usage.cache_read_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
             )
+            if recorder.exports_content:
+                span.set_content_output("response", trace_content(result))
         return result
 
 

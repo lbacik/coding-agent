@@ -120,6 +120,9 @@ class SecretRegistry:
             escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
             if escaped != secret:
                 yield escaped, marker
+            escaped_ascii = json.dumps(secret)[1:-1]
+            if escaped_ascii not in (secret, escaped):
+                yield escaped_ascii, marker
 
     def redact(self, text: str) -> str:
         """Replace every registered secret in ``text`` with its marker.

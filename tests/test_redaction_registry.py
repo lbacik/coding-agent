@@ -80,6 +80,17 @@ def test_json_escaped_secrets_are_redacted_in_serialized_lines() -> None:
     assert secret.replace('"', '\\"') not in redacted
 
 
+def test_ascii_json_escaped_secrets_are_redacted_in_serialized_lines() -> None:
+    secret = 'päss-"wort"\nzeile\\ende'
+    registry = SecretRegistry({"QUOTED": secret})
+    import json
+    line = json.dumps({"output": f"saw {secret} here"})
+    assert secret not in line  # present only in \\uXXXX/escaped form
+    redacted = registry.redact(line)
+    assert "«redacted:QUOTED»" in redacted
+    assert json.dumps(secret)[1:-1] not in redacted
+
+
 def test_empty_values_never_enter_the_registry() -> None:
     registry = SecretRegistry({"EMPTY": "", "SET": "value"})
     assert registry.names == ("SET",)

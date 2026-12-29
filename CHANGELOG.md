@@ -25,6 +25,16 @@
   logs a warning and never changes an Attempt's outcome. Without the
   section, tracing stays off and Effective Configuration digests are
   unchanged (#889, ADR 0047).
+- `tracing.content: redacted` now exports Attempt content to LangSmith
+  on explicit opt-in (ADR 0048, #890): prompts, responses, tool arguments
+  and results, tool schemas and exception texts, after the whole exported
+  record has been through the redaction registry — registered secrets
+  (including JSON-escaped forms) become `«redacted:<name>»`, and a record
+  that cannot be redacted safely is dropped, never sent raw. The default
+  stays `metadata` (with `none` kept as its original spelling):
+  structure only, no Attempt content. The operator guide warns that
+  redacted mode sends Target Project source code to the configured
+  service and that redaction removes registered secrets only.
 - Added fake GitHub and LiteLLM sidecars plus the remaining harness verbs
   to the verb-protocol Conformance Harness, and emptied
   `conformance/expect-fail.txt`. `setup` now creates a per-instance docker
