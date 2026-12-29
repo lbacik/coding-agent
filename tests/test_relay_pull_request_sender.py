@@ -14,6 +14,8 @@ where the live head has moved. A ``pull-request`` sender to an
 
 from __future__ import annotations
 
+import sqlite3
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 
 import pytest
@@ -23,15 +25,26 @@ from support.markers import terminal_marker_text
 from support.workflow_config import load_config
 
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
-from coding_agent.inputs.port import CiActionsJob, InputComment, TrackedInput
+from coding_agent.inputs.port import (
+    CiActionsJob,
+    InputComment,
+    LabeledEvent,
+    TrackedInput,
+)
 from coding_agent.inputs.queue import list_eligible_inputs
 from coding_agent.inputs.relay import (
     RelayConfig,
     newest_terminal_pr_relay,
     relay_exclusion_reason,
 )
+from coding_agent.inputs.resume import ResumeConfig
 from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.operator.probe import _build_probe_lane_configs
+from coding_agent.runtime.ci_resume import (
+    CiResumeRecord,
+    ResumeOriginAuthorisation,
+    render_ci_resume_section,
+)
 from coding_agent.runtime.relay import (
     OriginAuthorisation,
     RelayRecord,
@@ -49,6 +62,7 @@ from coding_agent.runtime.step_finalisation import (
 from coding_agent.workflow.schema import (
     Agent,
     AttemptCeiling,
+    CiResumeConfig,
     InputDecl,
     RouteTarget,
     Workflow,
@@ -784,6 +798,7 @@ def test_pr_sender_relay_is_claimed_with_origin_authorisation(
     pin = ledger.get_attempt_pin(claimed.attempt_id)
     assert pin is not None
     assert pin.relay_source_attempt == SENDER
+    assert pin.relay_source_issue == ISSUE
     assert (pin.selection_actor, pin.selection_actor_id) == ("alice", 42)
     ledger.close()
 
@@ -855,3 +870,467 @@ def test_queue_and_probe_list_the_relayed_pull_request(
         (PULL, "relay")
     ]
     ledger.close()
+
+
+# --- The source issue pinned at the Relay Claim (#917) ------------------------
+#
+# ``implement`` (issue 7) -> ``review`` -> ``rework`` -> ``review``: every
+# receiver is claimed through the real Relay Claim and finishes through
+# ``finish_attempt``, so each record is produced by the previous receiver's
+# own pin. With one ledger per Workflow the pinned ``relay_source_issue``
+# is the only carrier that reaches the next hop; with one shared ledger the
+# old pin-chain walk also worked, and must keep naming the same issue.
+
+
+def _chain_workflows() -> dict[str, Workflow]:
+    def make(
+        workflow_id: str,
+        input_type: str,
+        target: str | None,
+        end_label: str,
+    ) -> Workflow:
+        return Workflow(
+            id=workflow_id,
+            model="sonnet",
+            input=InputDecl(
+                type=input_type,
+                label=f"agent:{workflow_id}",
+                relay_label=(
+                    f"relay:{workflow_id}" if input_type == "pull-request" else None
+                ),
+            ),
+            ceiling=AttemptCeiling(
+                cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+            ),
+            outcomes={"completed": (end_label,)},
+            relays={"completed": target} if target is not None else {},
+            ci_resume=(
+                CiResumeConfig(
+                    max_resumes=2, label=f"resume:{workflow_id}", entry="work"
+                )
+                if input_type == "pull-request"
+                else None
+            ),
+            start="work",
+            defaults_routes={
+                "error": RouteTarget(end="failed"),
+                "limit-exceeded": RouteTarget(end="unfinished"),
+            },
+            steps={
+                "work": WorkflowStep(
+                    id="work",
+                    agent=Agent(results={"reviewed": {}}),
+                    max_executions=1,
+                    routes={"reviewed": RouteTarget(end="completed")},
+                ),
+            },
+        )
+
+    return {
+        "implement": make("implement", "issue", "review", "implemented"),
+        "review": make("review", "pull-request", "rework", "reviewed"),
+        "rework": make("rework", "pull-request", "review", "reworked"),
+    }
+
+
+def _chain_effective(
+    workflows: dict[str, Workflow], workflow_id: str
+) -> dict[str, object]:
+    return full_effective_configuration(
+        workflows[workflow_id],
+        other_workflows=tuple(
+            workflow
+            for other_id, workflow in workflows.items()
+            if other_id != workflow_id
+        ),
+    )
+
+
+def _chain_claim_config(
+    tracker: FakeStepTracker,
+    workflows: dict[str, Workflow],
+    workflow_id: str,
+) -> ClaimConfig:
+    return ClaimConfig(
+        workflow_id=workflow_id,
+        input_type="pull-request",
+        selection_label=f"agent:{workflow_id}",
+        base_branch="main",
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        effective_configuration=_chain_effective(workflows, workflow_id),
+    )
+
+
+def _claim_relay(
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    workflows: dict[str, Workflow],
+    workflow_id: str,
+) -> ConfirmedClaim:
+    claimed = sweep_and_claim(
+        tracker,
+        tracker,
+        ledger,
+        _chain_claim_config(tracker, workflows, workflow_id),
+        relay=RelayConfig(
+            workflow_id=workflow_id,
+            relay_label=f"relay:{workflow_id}",
+            agent_login=tracker.agent_login,
+            agent_id=tracker.agent_id,
+            base_branch="main",
+            effective_configuration=_chain_effective(workflows, workflow_id),
+        ),
+        merge_base_resolver=lambda _head, _tip: "c" * 40,
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    return claimed
+
+
+def _finish_chain(
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    attempt: str,
+    workflow_id: str,
+) -> RelayRecord:
+    finish_attempt(
+        inputs=tracker,
+        code_host=tracker,
+        ledger=ledger,
+        attempt_id=attempt,
+        target=FinalisationTarget(
+            number=PULL,
+            input_type="pull-request",
+            selection_label=f"agent:{workflow_id}",
+        ),
+        decision=WorkflowEnded(
+            category="completed",
+            reason="ended at end completed after result reviewed of step work",
+            ending_step="work",
+            step_result="reviewed",
+            workflow_end="completed",
+        ),
+        end_labels_for={},
+    )
+    record = parse_relay_block(_terminal_bodies(tracker)[-1])
+    assert record is not None
+    return record
+
+
+def _post_implement_record(tracker: FakeStepTracker) -> None:
+    """The issue sender's terminal comment on its delivery pull request."""
+    record = RelayRecord(
+        source_attempt="implement#7/1",
+        source_workflow="implement",
+        target_workflow="review",
+        issue=ISSUE,
+        outcome="completed",
+        relay_label="relay:review",
+        origin=_origin(),
+        identity_mode="dedicated",
+        pull_request=PULL,
+    )
+    body = render_terminal_comment(
+        attempt_id=record.source_attempt,
+        outcome="completed",
+        marker_text=terminal_marker_text(record.source_attempt),
+        ending_step="work",
+        step_result="reviewed",
+        workflow_end="completed",
+        handoff_section=render_relay_section(record),
+    )
+    _comment(tracker, body)
+
+
+def _drive_chain(
+    tmp_path: Path, *, shared: bool
+) -> tuple[list[RelayRecord], list[AttemptPin]]:
+    workflows = _chain_workflows()
+    tracker = FakeStepTracker()
+    tracker.inputs[PULL] = _pr("relay:review")
+    _post_implement_record(tracker)
+    ledgers: dict[str, RunLedger] = {}
+    opened: list[RunLedger] = []
+    shared_ledger = RunLedger(tmp_path / "shared.db") if shared else None
+    if shared_ledger is not None:
+        opened.append(shared_ledger)
+
+    def ledger_for(workflow_id: str) -> RunLedger:
+        if shared_ledger is not None:
+            return shared_ledger
+        if workflow_id not in ledgers:
+            ledger = RunLedger(tmp_path / f"{workflow_id}.db")
+            ledgers[workflow_id] = ledger
+            opened.append(ledger)
+        return ledgers[workflow_id]
+
+    records: list[RelayRecord] = []
+    pins: list[AttemptPin] = []
+    try:
+        for workflow_id in ("review", "rework", "review"):
+            ledger = ledger_for(workflow_id)
+            claimed = _claim_relay(tracker, ledger, workflows, workflow_id)
+            pin = ledger.get_attempt_pin(claimed.attempt_id)
+            assert pin is not None
+            pins.append(pin)
+            records.append(
+                _finish_chain(tracker, ledger, claimed.attempt_id, workflow_id)
+            )
+    finally:
+        for ledger in opened:
+            ledger.close()
+    return records, pins
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["separate-ledgers", "shared"])
+def test_relay_chain_pins_the_source_issue_at_each_claim(
+    tmp_path: Path, shared: bool
+) -> None:
+    """§22/#917: review -> rework -> review records all name issue 7."""
+    records, pins = _drive_chain(tmp_path, shared=shared)
+
+    assert [record.issue for record in records] == [ISSUE, ISSUE, ISSUE]
+    assert [pin.relay_source_issue for pin in pins] == [ISSUE, ISSUE, ISSUE]
+    assert [record.target_workflow for record in records] == [
+        "rework",
+        "review",
+        "rework",
+    ]
+
+
+def test_human_selected_pull_request_chain_names_no_issue(tmp_path: Path) -> None:
+    """§22/#917: a chain from a human-selected pull request names none."""
+    workflows = _chain_workflows()
+    tracker = FakeStepTracker()
+    tracker.inputs[PULL] = _pr("agent:review")
+    tracker.labeled_events[(PULL, "agent:review")] = LabeledEvent(
+        label="agent:review",
+        actor_login="alice",
+        actor_id=42,
+        actor_type="User",
+        created_at="2026-11-01T00:00:00Z",
+    )
+    review_ledger = RunLedger(tmp_path / "review.db")
+    rework_ledger = RunLedger(tmp_path / "rework.db")
+    try:
+        claimed = sweep_and_claim(
+            tracker,
+            tracker,
+            review_ledger,
+            _chain_claim_config(tracker, workflows, "review"),
+            merge_base_resolver=lambda _head, _tip: "c" * 40,
+        )
+        assert isinstance(claimed, ConfirmedClaim)
+        pin = review_ledger.get_attempt_pin(claimed.attempt_id)
+        assert pin is not None
+        assert pin.relay_source_issue is None
+        first = _finish_chain(tracker, review_ledger, claimed.attempt_id, "review")
+        assert first.issue is None
+
+        claimed = _claim_relay(tracker, rework_ledger, workflows, "rework")
+        pin = rework_ledger.get_attempt_pin(claimed.attempt_id)
+        assert pin is not None
+        assert pin.relay_source_issue is None
+        second = _finish_chain(tracker, rework_ledger, claimed.attempt_id, "rework")
+        assert second.issue is None
+
+        claimed = _claim_relay(tracker, review_ledger, workflows, "review")
+        pin = review_ledger.get_attempt_pin(claimed.attempt_id)
+        assert pin is not None
+        assert pin.relay_source_issue is None
+        third = _finish_chain(tracker, review_ledger, claimed.attempt_id, "review")
+        assert third.issue is None
+    finally:
+        review_ledger.close()
+        rework_ledger.close()
+
+
+def test_ci_resume_between_relay_hops_keeps_the_source_issue(
+    tmp_path: Path,
+) -> None:
+    """§22/§23/#917: a resumed sender relays the issue its source pin named."""
+    workflows = _chain_workflows()
+    tracker = FakeStepTracker()
+    tracker.inputs[PULL] = _pr("relay:review")
+    _post_implement_record(tracker)
+    review_ledger = RunLedger(tmp_path / "review.db")
+    rework_ledger = RunLedger(tmp_path / "rework.db")
+    try:
+        claimed = _claim_relay(tracker, review_ledger, workflows, "review")
+        pin = review_ledger.get_attempt_pin(claimed.attempt_id)
+        assert pin is not None
+        assert pin.relay_source_issue == ISSUE
+
+        offer = CiResumeRecord(
+            source_attempt=claimed.attempt_id,
+            workflow="review",
+            pull_request=PULL,
+            head_sha=HEAD,
+            resume_label="resume:review",
+            origin=ResumeOriginAuthorisation(
+                actor="alice",
+                actor_id=42,
+                actor_type="User",
+                actor_at="2026-11-01T00:00:00Z",
+            ),
+            used=0,
+            limit=2,
+            identity_mode="dedicated",
+        )
+        _comment(
+            tracker,
+            render_terminal_comment(
+                attempt_id=claimed.attempt_id,
+                outcome="unfinished",
+                marker_text=terminal_marker_text(claimed.attempt_id),
+                ending_step="ci",
+                step_result="pending",
+                workflow_end="unfinished",
+                handoff_section=render_ci_resume_section(offer),
+            ),
+        )
+        tracker.inputs[PULL] = dataclass_replace(
+            tracker.inputs[PULL], labels=("resume:review",), assignees=()
+        )
+        tracker.ci_jobs = [
+            CiActionsJob(
+                job_id=1,
+                run_id=11,
+                workflow_name="ci",
+                job_name="test",
+                status="completed",
+                conclusion="success",
+                head_sha=HEAD,
+                details_url="https://example.test/run/11",
+            )
+        ]
+        resumed = sweep_and_claim(
+            tracker,
+            tracker,
+            review_ledger,
+            _chain_claim_config(tracker, workflows, "review"),
+            resume=ResumeConfig(
+                workflow_id="review",
+                resume_label="resume:review",
+                entry="work",
+                limit=2,
+                agent_login=tracker.agent_login,
+                agent_id=tracker.agent_id,
+                base_branch="main",
+                effective_configuration=_chain_effective(workflows, "review"),
+            ),
+            merge_base_resolver=lambda _head, _tip: "c" * 40,
+        )
+        assert isinstance(resumed, ConfirmedClaim)
+        pin = review_ledger.get_attempt_pin(resumed.attempt_id)
+        assert pin is not None
+        assert pin.resume_source_attempt == claimed.attempt_id
+        assert pin.relay_source_issue is None
+
+        record = _finish_chain(tracker, review_ledger, resumed.attempt_id, "review")
+        assert record.issue == ISSUE
+        assert record.target_workflow == "rework"
+
+        claimed = _claim_relay(tracker, rework_ledger, workflows, "rework")
+        pin = rework_ledger.get_attempt_pin(claimed.attempt_id)
+        assert pin is not None
+        assert pin.relay_source_issue == ISSUE
+        record = _finish_chain(tracker, rework_ledger, claimed.attempt_id, "rework")
+        assert record.issue == ISSUE
+    finally:
+        review_ledger.close()
+        rework_ledger.close()
+
+
+def test_ledger_without_the_relay_source_issue_column_opens(tmp_path: Path) -> None:
+    """§22/#917: a pre-existing ledger gains the column and reads ``None``."""
+    path = tmp_path / "old-ledger.db"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE attempt_pins (
+            attempt_id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL,
+            input_type TEXT NOT NULL,
+            input_number INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            base_revision TEXT NOT NULL,
+            base_tip TEXT,
+            input_head TEXT,
+            head_branch TEXT,
+            base_branch TEXT,
+            selection_actor TEXT,
+            selection_actor_id INTEGER,
+            selection_actor_type TEXT,
+            selection_actor_at TEXT,
+            identity_mode TEXT,
+            created_at TEXT NOT NULL,
+            relay_source_attempt TEXT,
+            pickup_source_attempt TEXT,
+            pickup_ref TEXT,
+            pickup_work_commit TEXT,
+            pickup_used INTEGER,
+            pickup_limit INTEGER,
+            ci_status_result TEXT,
+            ci_status_sha TEXT,
+            resume_source_attempt TEXT,
+            resume_head_sha TEXT,
+            resume_used INTEGER,
+            resume_limit INTEGER,
+            resume_reason TEXT,
+            relay_rounds TEXT,
+            relay_note TEXT
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO attempt_pins (
+            attempt_id, workflow_id, input_type, input_number, title, body,
+            fingerprint, base_revision, created_at, relay_source_attempt,
+            relay_rounds
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "review#101/1",
+            "review",
+            "pull-request",
+            PULL,
+            "Review me",
+            "body",
+            "f",
+            "c" * 40,
+            "2026-11-02T00:00:00Z",
+            "implement#7/1",
+            "review.blocked=1/2",
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    ledger = RunLedger(path)
+    try:
+        pin = ledger.get_attempt_pin("review#101/1")
+        assert pin is not None
+        assert pin.relay_source_issue is None
+        assert pin.relay_rounds == "review.blocked=1/2"
+        ledger.record_attempt_pin(
+            dataclass_replace(pin, attempt_id="review#101/2", relay_source_issue=ISSUE)
+        )
+        stored = ledger.get_attempt_pin("review#101/2")
+        assert stored is not None
+        assert stored.relay_source_issue == ISSUE
+    finally:
+        ledger.close()
+
+    connection = sqlite3.connect(path)
+    try:
+        columns = {
+            str(row[1])
+            for row in connection.execute("PRAGMA table_info(attempt_pins)").fetchall()
+        }
+    finally:
+        connection.close()
+    assert "relay_source_issue" in columns

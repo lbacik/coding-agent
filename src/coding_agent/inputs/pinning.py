@@ -91,6 +91,14 @@ class PinnedInput:
 
     ``None`` for a Selection, a CI Resume, and a Relay without a note;
     editing the sender's comment afterwards never reaches this pin."""
+    relay_source_issue: int | None = None
+    """The source issue the claimed Relay record names, pinned at Claim (§22).
+
+    Set only where a Relay Claim takes a pull request: the record's
+    ``issue``, so a chain keeps its origin issue even where every Workflow
+    holds its own ledger and the pin chain cannot reach the first hop.
+    ``None`` for a Selection, a CI Resume, an issue Relay, and a Relay
+    whose record names no issue."""
 
 
 def pin_from_readback(
@@ -180,6 +188,7 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         relay_source_attempt=pin.relay_source_attempt,
         relay_rounds=pin.relay_rounds,
         relay_note=pin.relay_note,
+        relay_source_issue=pin.relay_source_issue,
         pickup_source_attempt=pin.pickup_source_attempt,
         pickup_ref=pin.pickup_ref,
         pickup_work_commit=pin.pickup_work_commit,

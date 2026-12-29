@@ -234,6 +234,7 @@ class SchemaStore:
             ("resume_reason", "TEXT"),
             ("relay_rounds", "TEXT"),
             ("relay_note", "TEXT"),
+            ("relay_source_issue", "INTEGER"),
         ):
             if column not in pin_columns:
                 self._ctx.connection.execute(

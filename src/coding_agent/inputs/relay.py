@@ -709,6 +709,14 @@ def attempt_relay_claim(
             relay_source_attempt=record.source_attempt,
             relay_rounds=rounds,
             relay_note=record.note,
+            # A pull-request receiver pins the issue the record names
+            # (#917): it is the only carrier that reaches a later hop
+            # whose Worker holds a different ledger. A record without an
+            # issue — a chain that started from a human-selected pull
+            # request — pins nothing.
+            relay_source_issue=(
+                record.issue if readback.input_type == "pull-request" else None
+            ),
         )
 
     return execute_claim(
