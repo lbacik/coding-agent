@@ -600,6 +600,62 @@ def test_jira_closing_directive_after_nested_fence_refused(tmp_path: Path) -> No
         ledger.close()
 
 
+def test_open_pull_request_refuses_quick_action_after_indented_closing_fence(
+    tmp_path: Path,
+) -> None:
+    """#927: an indented closing fence must not hide /close from open-pr."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeGitLabTracker(),
+                host,
+                ledger,
+                "```\nx\n  ```\n/close\n```\ny\n```",
+                revision=head,
+            )
+        )
+        assert outcome.result == "error"
+        assert "Quick Action" in outcome.detail
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+def test_jira_closing_directive_after_indented_closing_fence_refused(
+    tmp_path: Path,
+) -> None:
+    """#927: the Jira closing check sees past an indented closing fence."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeJiraTracker(),
+                host,
+                ledger,
+                "```\nx\n  ```\nCloses #1\n```\ny\n```",
+                revision=head,
+            )
+        )
+        assert outcome.result == "error"
+        assert "closing directive" in outcome.detail.lower()
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
 def test_body_limit_preserves_link_and_marker(tmp_path: Path) -> None:
     """Only the document truncates within the host body limit."""
     repo = tmp_path / "repo"

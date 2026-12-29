@@ -724,10 +724,25 @@ def test_quick_action_detector_is_by_shape() -> None:
         # Lines after a never-closed opening stay plain even inside a
         # later closed fence: only a certain fence hides a Quick Action.
         "~~~\n```\n/close\n```",
+        # A closing fence indented by one, two or three spaces still
+        # closes (CommonMark section 4.5), so /close after it is plain (#927).
+        "```\nx\n ```\n/close\n```\ny\n```",
+        "```\nx\n  ```\n/close\n```\ny\n```",
+        "```\nx\n   ```\n/close\n```\ny\n```",
+        # The same with tildes.
+        "~~~\nx\n  ~~~\n/close\n~~~\ny\n~~~",
+        # An opening fence indented by one to three spaces ends the scan:
+        # it and every line after it are plain text (#927).
+        "  ```\nx\n```\n/close\n```",
+        "  ```\n```\n/close\n  ```",
+        # U+2028 and form feed are not Markdown line endings, so the
+        # backticks after them are not at the start of a line (#927).
+        "a\u2028```\n/close\n```",
+        "a\f```\n/close\n```",
     ],
 )
 def test_quick_action_after_unusual_fence_is_found_and_escaped(document: str) -> None:
-    """Only a certain (closed, column-0) fence hides a Quick Action (#914)."""
+    """Only a certain (closed) fence hides a Quick Action (#914, #927)."""
     assert find_gitlab_quick_action(document) == "/close"
     escaped = escape_gitlab_quick_actions(document)
     assert "\\/close" in escaped
@@ -741,14 +756,29 @@ def test_quick_action_after_unusual_fence_is_found_and_escaped(document: str) ->
         "```python\n/close\n```",
         "~~~\n/close\n~~~",
         "~~~python\n/close\n~~~",
+        # A closing fence indented by up to three spaces closes (#927).
+        "```\n/close\n  ```",
+        # Four spaces do not close a fence: /close stays inside it (#927).
+        "```\n    ```\n/close\n```",
     ],
 )
 def test_quick_action_inside_closed_fence_is_not_found_or_escaped(
     document: str,
 ) -> None:
-    """A closed backtick or tilde fence hides a Quick Action (#914)."""
+    """A closed backtick or tilde fence hides a Quick Action (#914, #927)."""
     assert find_gitlab_quick_action(document) is None
     assert escape_gitlab_quick_actions(document) == document
+
+
+def test_quick_action_inside_crlf_fence_is_not_found_or_escaped() -> None:
+    """CRLF is a line ending, so a CRLF fence hides /close (#927).
+
+    Escaping still joins lines with ``\\n``, so the CRLF document comes
+    back with LF endings and the /close line itself unchanged.
+    """
+    document = "```\r\n/close\r\n```"
+    assert find_gitlab_quick_action(document) is None
+    assert escape_gitlab_quick_actions(document) == "```\n/close\n```"
 
 
 def test_escape_neutralises_actions_and_keeps_the_marker_byte_identical() -> None:

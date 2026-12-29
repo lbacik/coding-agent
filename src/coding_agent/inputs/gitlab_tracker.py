@@ -95,6 +95,28 @@ def is_gitlab_tracker(obj: object) -> bool:
     return getattr(obj, "is_gitlab_tracker", False) is True
 
 
+_MARKDOWN_LINE_ENDING_RE = re.compile(r"\r\n|\r|\n")
+"""Markdown line endings only (CommonMark §2.1, #927): LF, CRLF or CR."""
+
+
+def split_markdown_lines(text: str) -> list[str]:
+    """Split ``text`` at Markdown line endings only (#927).
+
+    A line ending is a line feed, a carriage return not followed by a
+    line feed, or a carriage return and a following line feed
+    (CommonMark §2.1). Unlike :meth:`str.splitlines`, characters such
+    as U+2028 or a form feed do not end a line, so a run of backticks
+    after one is not at the start of a line. A trailing line ending
+    does not produce a final empty line, matching ``splitlines``.
+    """
+    if not text:
+        return []
+    lines = _MARKDOWN_LINE_ENDING_RE.split(text)
+    if text[-1] in ("\r", "\n"):
+        lines.pop()
+    return lines
+
+
 def _fence_run(line: str, char: str) -> int:
     """Length of the run of ``char`` at the very start of ``line``."""
     length = 0
@@ -123,31 +145,64 @@ def _opening_fence(line: str) -> tuple[str, int] | None:
     return char, length
 
 
+def _leading_spaces(line: str) -> int:
+    """Count of the spaces at the very start of ``line``."""
+    count = 0
+    while count < len(line) and line[count] == " ":
+        count += 1
+    return count
+
+
 def _is_closing_fence(line: str, char: str, length: int) -> bool:
-    """Whether ``line`` closes a ``char`` fence opened with ``length`` marks."""
-    run = _fence_run(line, char)
+    """Whether ``line`` closes a ``char`` fence opened with ``length`` marks.
+
+    A closing fence may be preceded by up to three spaces of
+    indentation and may be followed only by spaces or tabs
+    (CommonMark §4.5, #927); four spaces do not close it.
+    """
+    indent = _leading_spaces(line)
+    if indent > 3:
+        return False
+    rest = line[indent:]
+    run = _fence_run(rest, char)
     if run < length:
         return False
-    return all(character in (" ", "\t") for character in line[run:])
+    return all(character in (" ", "\t") for character in rest[run:])
+
+
+def _is_indented_opening_fence(line: str) -> bool:
+    """Whether ``line`` would open a fence but for 1-3 leading spaces (#927)."""
+    indent = _leading_spaces(line)
+    if not 1 <= indent <= 3:
+        return False
+    return _opening_fence(line[indent:]) is not None
 
 
 def fenced_line_indices(lines: Sequence[str]) -> set[int]:
-    """Indices of the lines of ``lines`` inside a certain code fence (#914).
+    """Indices of the lines of ``lines`` inside a certain code fence (#914, #927).
 
     A line counts as fenced only when it is certain: an opening fence
     starts at column 0 with a run of at least three backticks or tildes
     (no backtick later on a backtick line), and the first later line
-    starting at column 0 with the same character in a run at least as
-    long, followed only by spaces or tabs, closes it. The opening line,
-    the closing line and the lines between them are fenced. An opening
-    line without a closing line — like an indented fence — is plain
-    text, and so are the lines after it. Everything else is scanned as
-    plain text, so a nested or unusual fence cannot hide a Quick Action
-    or a closing directive behind it.
+    preceded by up to three spaces of indentation with the same
+    character in a run at least as long, followed only by spaces or
+    tabs, closes it. The opening line, the closing line and the lines
+    between them are fenced.
+
+    A line that would be an opening fence but is indented by one to
+    three spaces ends the scan: it and every line after it are plain
+    text, so its closing line at column 0 cannot be taken for an
+    opening fence and hide a Quick Action behind it. An opening fence
+    without a closing line is likewise plain text, and so are the
+    lines after it. Everything else is scanned as plain text, so a
+    nested or unusual fence cannot hide a Quick Action or a closing
+    directive behind it.
     """
     fenced: set[int] = set()
     index = 0
     while index < len(lines):
+        if _is_indented_opening_fence(lines[index]):
+            break
         opening = _opening_fence(lines[index])
         if opening is None:
             index += 1
@@ -172,7 +227,7 @@ def fenced_line_indices(lines: Sequence[str]) -> set[int]:
 
 def _quick_action_lines(body: str) -> list[int]:
     """Indices of the lines of ``body`` outside fences shaped as Quick Actions."""
-    lines = body.splitlines()
+    lines = split_markdown_lines(body)
     fenced = fenced_line_indices(lines)
     return [
         index
@@ -188,8 +243,9 @@ def find_gitlab_quick_action(body: str) -> str | None:
     fence counts, whatever the command word. The returned line is the
     stripped offending line, for the operation's refusal message.
     """
+    lines = split_markdown_lines(body)
     for index in _quick_action_lines(body):
-        return body.splitlines()[index].strip()
+        return lines[index].strip()
     return None
 
 
@@ -203,14 +259,14 @@ def escape_gitlab_quick_actions(body: str) -> str:
     Marker line above all — is byte-identical after escaping, so the
     marker stays findable by exact rendering.
     """
-    lines = body.splitlines()
+    lines = split_markdown_lines(body)
     for index in _quick_action_lines(body):
         match = _QUICK_ACTION_RE.match(lines[index])
         if match is not None:
             indent = match.group(1)
             lines[index] = f"{indent}\\{lines[index][len(indent):]}"
     escaped = "\n".join(lines)
-    if body.endswith("\n"):
+    if body.endswith(("\n", "\r")):
         escaped += "\n"
     return escaped
 
@@ -1040,4 +1096,5 @@ __all__ = [
     "is_gitlab_tracker",
     "make_gitlab_tracker",
     "make_issue_tracker",
+    "split_markdown_lines",
 ]

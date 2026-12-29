@@ -402,9 +402,12 @@ def _reject_jira_closing_directives(document: str, issue_key: str) -> str | None
     """
     import re as _re
 
-    from coding_agent.inputs.gitlab_tracker import fenced_line_indices
+    from coding_agent.inputs.gitlab_tracker import (
+        fenced_line_indices,
+        split_markdown_lines,
+    )
 
-    lines = document.splitlines()
+    lines = split_markdown_lines(document)
     fenced = fenced_line_indices(lines)
     document = "\n".join(
         line for index, line in enumerate(lines) if index not in fenced
