@@ -810,6 +810,37 @@ def test_export_times_out_totally_against_a_slow_drip_server() -> None:
     assert KEY not in warnings[0]
 
 
+def test_export_thread_start_failure_warns_and_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread that cannot start warns once and returns False (#927)."""
+    real_start = threading.Thread.start
+
+    def failing_start(thread: threading.Thread) -> None:
+        if thread.name == "langsmith-export":
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing_start)
+    recorder = _recorder()
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        pass
+    recorder.finish_root(outcome="completed")
+    warnings: list[str] = []
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url="http://127.0.0.1:9"),
+        warn=warnings.append,
+    )
+    assert ok is False
+    assert warnings == [
+        (
+            "tracing export to LangSmith failed (RuntimeError); "
+            "the Attempt outcome is unaffected"
+        )
+    ]
+
+
 def test_export_process_exits_promptly_with_slow_drip_server() -> None:
     """A timed-out export thread is a daemon: process exit does not wait."""
     server = _SlowDripServer()

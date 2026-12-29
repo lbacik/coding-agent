@@ -816,7 +816,14 @@ def export_attempt_trace(
             outcome.append(exc)
 
     poster = threading.Thread(target=_post, daemon=True, name="langsmith-export")
-    poster.start()
+    try:
+        poster.start()
+    except RuntimeError as exc:
+        _warn(
+            "tracing export to LangSmith failed "
+            f"({type(exc).__name__}); the Attempt outcome is unaffected"
+        )
+        return False
     poster.join(timeout_seconds)
     if poster.is_alive():
         _warn(
