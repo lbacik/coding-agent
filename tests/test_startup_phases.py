@@ -95,6 +95,7 @@ workflows:
 _PHASE_ORDER = (
     "configuration",
     "redaction_registry",
+    "tracing",
     "volume_lock",
     "operator_store",
     "toolchain_matrix",
@@ -184,7 +185,7 @@ def _run_prefix_through_operator_store(state: _StartupState, config: Path) -> No
 def test_startup_runs_phases_in_contract_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``start()`` calls the sixteen phases in §4 order on one state."""
+    """``start()`` calls the seventeen phases in §4 order on one state."""
     order: list[str] = []
     seen: list[int] = []
 

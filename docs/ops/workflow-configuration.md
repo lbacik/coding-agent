@@ -133,6 +133,48 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
   continuation into a fresh conversation.
 - `workflows.<id>`: see the next section. Every id matches
   `[a-z0-9-]+` (lowercase segments joined by single hyphens).
+- `tracing` (optional, `version: 4` and `version: 5`): export one
+  content-free Attempt Trace per Attempt to LangSmith — see
+  [Tracing: the Attempt Trace](#tracing-the-attempt-trace). Absent, no
+  trace is exported.
+
+### Tracing: the Attempt Trace
+
+```yaml
+tracing:
+  kind: langsmith
+  content: none
+  api-key-env: LANGSMITH_API_KEY
+  url: https://api.smith.langchain.com   # or: url-env: LANGSMITH_ENDPOINT
+```
+
+- `kind` admits only `langsmith`. `content` admits only `none`: no
+  prompts, responses, tool arguments, tool results, tool schemas or
+  exception texts leave the Worker. `content: redacted` is refused with a
+  message saying a redacted mode does not exist yet.
+- `api-key-env` names the environment variable holding the LangSmith API
+  key; an inline key in the file is refused. Exactly one of `url` (a
+  literal `http`/`https` address) and `url-env` (the variable holding the
+  address) is required.
+- At `run` startup the named variables are read before the environment is
+  cleared, the key joins the redaction registry, and the variables are
+  removed from the Worker process and from child processes. A missing key
+  or a missing/malformed address refuses startup before any Attempt opens;
+  a rejected key or an unreachable LangSmith server only logs a warning
+  and never changes an Attempt's outcome.
+- One Attempt produces one trace: Step Executions as steps containing
+  their model calls (with token counts), tool calls, Sub-agents and
+  Advisors, Runtime Operations as steps, under a root naming the Attempt
+  Id, Workflow, Target Repository, input and Pinned Model. The Provider
+  Capability Assertion and finalisation after a restart are not exported.
+- The section is pinned in the Effective Configuration by its variable
+  names and literal address, never by the key. Without the section,
+  existing digests are unchanged. With the Compose deployment, pass the
+  key through as `LANGSMITH_API_KEY` (see `compose.yaml`).
+- Environment variables alone never enable an export: without a `tracing`
+  section LangSmith tracing stays off however the environment is set
+  (#887), and building a model or calling a tool never turns a configured
+  export off.
 
 ### Gateway pins (Model Gateway)
 

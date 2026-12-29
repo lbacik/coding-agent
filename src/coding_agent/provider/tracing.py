@@ -30,11 +30,11 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -325,9 +325,10 @@ def _clean_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
     """Keep allowlisted scalar metadata only (ADR 0047)."""
     cleaned: dict[str, object] = {}
     for key, value in metadata.items():
-        if key in ALLOWED_METADATA_KEYS or key in _TOKEN_METADATA_KEYS:
-            if value is None or isinstance(value, (str, int, float, bool)):
-                cleaned[key] = value
+        if (key in ALLOWED_METADATA_KEYS or key in _TOKEN_METADATA_KEYS) and (
+            value is None or isinstance(value, (str, int, float, bool))
+        ):
+            cleaned[key] = value
     return cleaned
 
 
@@ -360,7 +361,7 @@ class AttemptTraceRecorder:
         pinned_endpoint: str | None = None,
     ) -> None:
         self._root_id = str(uuid4())
-        self._root_start = datetime.now(timezone.utc)
+        self._root_start = datetime.now(UTC)
         self._root_metadata: dict[str, object] = {
             "attempt_id": attempt_id,
             "workflow": workflow,
@@ -386,7 +387,7 @@ class AttemptTraceRecorder:
     # -- span stack -----------------------------------------------------------
 
     def _stack(self) -> list[str]:
-        stack: list[str] = getattr(self._local, "stack", None)
+        stack: list[str] | None = getattr(self._local, "stack", None)
         if stack is None:
             stack = []
             self._local.stack = stack
@@ -419,7 +420,7 @@ class AttemptTraceRecorder:
             parent_id=parent_id,
             name=name,
             run_type=run_type,
-            start_time=datetime.now(timezone.utc),
+            start_time=datetime.now(UTC),
             metadata=dict(metadata or {}),
         )
         with self._lock:
@@ -431,7 +432,7 @@ class AttemptTraceRecorder:
             record.error_type = type(exc).__name__
             raise
         finally:
-            record.end_time = datetime.now(timezone.utc)
+            record.end_time = datetime.now(UTC)
             stack.pop()
 
     def finish_root(
@@ -442,13 +443,13 @@ class AttemptTraceRecorder:
             self._root_metadata["outcome"] = outcome
         if error_type is not None:
             self._root_error_type = error_type
-        self._root_end = datetime.now(timezone.utc)
+        self._root_end = datetime.now(UTC)
 
     # -- serialisation ---------------------------------------------------------
 
     def run_dicts(self) -> list[dict[str, Any]]:
         """The LangSmith batch records for this trace, allowlist-built."""
-        root_end = self._root_end or datetime.now(timezone.utc)
+        root_end = self._root_end or datetime.now(UTC)
         root = _build_run(
             run_id=self._root_id,
             trace_id=self._root_id,
@@ -587,7 +588,7 @@ def export_attempt_trace(
     *,
     redactions: Redactable = None,
     timeout_seconds: float = EXPORT_TIMEOUT_SECONDS,
-    warn: Any = None,
+    warn: Callable[[str], None] | None = None,
 ) -> bool:
     """Post one Attempt Trace to LangSmith; warn -- never fail -- on error.
 
@@ -623,7 +624,7 @@ def export_attempt_trace(
                     "Content-Type": "application/json",
                 },
             )
-    except Exception as exc:  # noqa: BLE001 - export must never fail an Attempt
+    except Exception as exc:
         _warn(
             "tracing export to LangSmith failed "
             f"({type(exc).__name__}); the Attempt outcome is unaffected"

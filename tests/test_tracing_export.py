@@ -33,7 +33,7 @@ from typing import Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import tool
 from support.agent_step_deps import make_agent_step_deps
 from support.scripted_model import ScriptedModel
 
@@ -58,20 +58,21 @@ from coding_agent.runtime.graph.tool_call_turn import (
 )
 from coding_agent.runtime.redaction import SecretRegistry
 from coding_agent.runtime.result_capping import InMemoryArtifactStore
-from coding_agent.workflow.checks.config import validate_configuration_text
-from coding_agent.workflow.schema import (
-    Advisor,
-    Agent,
-    RouteTarget,
-    TracingSettings,
-    WorkflowStep,
-)
 from coding_agent.worker.startup import (
     StartupRefused,
     _startup_phase_configuration,
     _startup_phase_redaction_registry,
     _startup_phase_tracing,
     _StartupState,
+)
+from coding_agent.workflow.checks.config import validate_configuration_text
+from coding_agent.workflow.effective import _file_record
+from coding_agent.workflow.schema import (
+    Advisor,
+    Agent,
+    RouteTarget,
+    TracingSettings,
+    WorkflowStep,
 )
 
 KEY = "lsapi-sentinel-key-do-not-leak"
@@ -267,6 +268,27 @@ def test_config_validate_refuses_malformed_literal_url(tmp_path: Path) -> None:
     config, faults = _validate(text, tmp_path)
     assert config is None
     assert _faults_at(faults, "tracing.url")
+
+
+def test_effective_configuration_pins_tracing_without_the_key(
+    tmp_path: Path,
+) -> None:
+    """The section is pinned by names/address only; absent, no key at all."""
+    config, faults = _validate(_v5(_TRACING_ENV), tmp_path)
+    assert faults == []
+    assert config is not None
+    record = _file_record(config, config.workflows["implement"])
+    assert record["tracing"] == {
+        "kind": "langsmith",
+        "content": "none",
+        "api_key_env": "MY_TRACING_KEY",
+        "url_env": "LANGSMITH_ENDPOINT",
+    }
+
+    plain, plain_faults = _validate(_v4(), tmp_path)
+    assert plain_faults == []
+    assert plain is not None
+    assert "tracing" not in _file_record(plain, plain.workflows["implement"])
 
 
 def test_config_validate_without_tracing_is_unchanged(tmp_path: Path) -> None:
@@ -484,8 +506,9 @@ def test_export_posts_one_trace_with_allowlisted_runs(
 ) -> None:
     """One Attempt, one trace; fields are allowed by list (ADR 0047)."""
     recorder = _recorder()
-    with recorder.activate():
-        with recorder.span("step:work", "chain", {"step_id": "work", "seq": 1}) as step:
+    with recorder.activate(), recorder.span(
+        "step:work", "chain", {"step_id": "work", "seq": 1}
+    ) as step:
             with recorder.span("llm:claude-sonnet-5", "llm") as llm:
                 llm.set_token_counts(prompt_tokens=11, completion_tokens=4, total_tokens=15)
             step.set_metadata("result", "done")
@@ -530,9 +553,8 @@ def test_export_failure_only_warns_and_never_logs_the_key(
     """An unreachable server: warning without the outcome changing, and
     the key absent from the log even in part."""
     recorder = _recorder()
-    with recorder.activate():
-        with recorder.span("step:work", "chain"):
-            pass
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        pass
     recorder.finish_root(outcome="failed")
     registry = SecretRegistry({"LANGSMITH_API_KEY": KEY})
     started = time.monotonic()
@@ -558,9 +580,8 @@ def test_export_rejected_key_warns_without_side_effects(
     server = _FakeLangSmithServer(status=401)
     try:
         recorder = _recorder()
-        with recorder.activate():
-            with recorder.span("step:work", "chain"):
-                pass
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
         recorder.finish_root(outcome="completed")
         ok = export_attempt_trace(
             recorder, ResolvedTracing(api_key=KEY, api_url=server.endpoint)
@@ -654,35 +675,34 @@ def test_tool_span_carries_no_arguments_results_schemas_or_errors(
     """Sentinels in tool args, result, schema and exception text stay home."""
     recorder = _recorder()
     registry = SecretRegistry({})
-    with recorder.activate():
-        with recorder.span("step:work", "chain"):
-            execute_tool_call(
-                _call("sentinel_tool", {"q": ARG_SENTINEL}, "c1"),
-                index=0,
-                tools_by_name={"sentinel_tool": _sentinel_tool},
-                registry=registry,
-                limit=10_000,
-                store=InMemoryArtifactStore(),
-            )
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        execute_tool_call(
+            _call("sentinel_tool", {"q": ARG_SENTINEL}, "c1"),
+            index=0,
+            tools_by_name={"sentinel_tool": _sentinel_tool},
+            registry=registry,
+            limit=10_000,
+            store=InMemoryArtifactStore(),
+        )
 
-            @tool
-            def _boom(q: str = "") -> str:
-                """Raise with a sentinel exception text."""
+        @tool
+        def _boom(q: str = "") -> str:
+            """Raise with a sentinel exception text."""
+            raise RuntimeError(EXCEPTION_SENTINEL)
+
+        execute_tool_call(
+            _call("boom", {"q": ARG_SENTINEL}, "c2"),
+            index=1,
+            tools_by_name={"boom": _boom},
+            registry=registry,
+            limit=10_000,
+            store=InMemoryArtifactStore(),
+        )
+        try:
+            with recorder.span("llm:claude-sonnet-5", "llm"):
                 raise RuntimeError(EXCEPTION_SENTINEL)
-
-            execute_tool_call(
-                _call("boom", {"q": ARG_SENTINEL}, "c2"),
-                index=1,
-                tools_by_name={"boom": _boom},
-                registry=registry,
-                limit=10_000,
-                store=InMemoryArtifactStore(),
-            )
-            try:
-                with recorder.span("llm:claude-sonnet-5", "llm"):
-                    raise RuntimeError(EXCEPTION_SENTINEL)
-            except RuntimeError:
-                pass
+        except RuntimeError:
+            pass
     recorder.finish_root(outcome="error")
     assert export_attempt_trace(
         recorder, ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint)
@@ -818,13 +838,16 @@ def test_step_execution_trace_hierarchy_and_no_attempt_content(
     ):
         assert sentinel not in body, sentinel
 
-    runs = {run["name"]: run for run in fake_langsmith.posts()}
+    all_runs = fake_langsmith.posts()
+    runs = {run["name"]: run for run in all_runs}
     root = runs[f"attempt:{recorder.attempt_id}"]
     step_run = runs["step:process"]
     assert step_run["parent_run_id"] == root["id"]
     assert step_run["extra"]["metadata"]["result"] == "done"
 
-    llm_runs = [r for r in runs.values() if r["run_type"] == "llm"]
+    # Keyed by name the llm runs would collapse into one (they share a
+    # name), so select them from the full run list.
+    llm_runs = [r for r in all_runs if r["run_type"] == "llm"]
     assert llm_runs
     for llm_run in llm_runs:
         assert llm_run["outputs"]["prompt_tokens"] == 10
@@ -835,7 +858,7 @@ def test_step_execution_trace_hierarchy_and_no_attempt_content(
     tool_runs = {r["name"]: r for r in runs.values() if r["run_type"] == "tool"}
     assert tool_runs["tool:write_file"]["parent_run_id"] == step_run["id"]
 
-    subagent_runs = [r for r in runs.values() if r["name"] == "subagent"]
+    subagent_runs = [r for r in all_runs if r["name"] == "subagent"]
     assert len(subagent_runs) == 1
     subagent_run = subagent_runs[0]
     assert subagent_run["parent_run_id"] == step_run["id"]
