@@ -418,6 +418,97 @@ def test_removing_an_absent_label_succeeds() -> None:
     assert tracker.fetch_input(30, "issue").labels == (LABEL,)
 
 
+def test_add_labels_sends_only_add_labels_without_reading_the_issue() -> None:
+    client = seeded_gitlab_client()
+    client.issues[30]["labels"] = [LABEL, "keep"]
+    tracker = make_gitlab_tracker(client)
+    bodies: list[Any] = []
+    calls: list[tuple[str, str]] = []
+    original_request = client.request
+
+    def recording_request(method: str, path: str, **kwargs: Any) -> Any:
+        calls.append((method, path))
+        if method == "PUT":
+            bodies.append(kwargs.get("json"))
+        return original_request(method, path, **kwargs)
+
+    client.request = recording_request  # type: ignore[method-assign]
+    try:
+        tracker.add_labels(30, "issue", ())
+        assert bodies == []
+        assert calls == []
+        tracker.add_labels(30, "issue", ("done", "review"))
+    finally:
+        client.request = original_request  # type: ignore[method-assign]
+    assert bodies == [{"add_labels": "done,review"}]
+    assert [method for method, _path in calls] == ["PUT"]
+
+
+def test_remove_label_sends_only_remove_labels() -> None:
+    client = seeded_gitlab_client()
+    client.issues[30]["labels"] = [LABEL, "keep"]
+    tracker = make_gitlab_tracker(client)
+    bodies: list[Any] = []
+    original_request = client.request
+
+    def recording_request(method: str, path: str, **kwargs: Any) -> Any:
+        if method == "PUT":
+            bodies.append(kwargs.get("json"))
+        return original_request(method, path, **kwargs)
+
+    client.request = recording_request  # type: ignore[method-assign]
+    try:
+        tracker.remove_label(30, "issue", "no-such-label")
+        assert bodies == []
+        tracker.remove_label(30, "issue", LABEL)
+    finally:
+        client.request = original_request  # type: ignore[method-assign]
+    assert bodies == [{"remove_labels": LABEL}]
+    assert tracker.fetch_input(30, "issue").labels == ("keep",)
+
+
+def test_add_labels_preserves_a_concurrent_human_change() -> None:
+    client = seeded_gitlab_client()
+    client.issues[30]["labels"] = [LABEL, "keep"]
+    tracker = make_gitlab_tracker(client)
+    original_request = client.request
+
+    def human_then_put(method: str, path: str, **kwargs: Any) -> Any:
+        if method == "PUT":
+            client.issues[30]["labels"] = ["keep", "human-added"]
+        return original_request(method, path, **kwargs)
+
+    client.request = human_then_put  # type: ignore[method-assign]
+    try:
+        tracker.add_labels(30, "issue", ("done",))
+    finally:
+        client.request = original_request  # type: ignore[method-assign]
+    assert tracker.fetch_input(30, "issue").labels == (
+        "keep",
+        "human-added",
+        "done",
+    )
+
+
+def test_remove_label_preserves_a_concurrent_human_change() -> None:
+    client = seeded_gitlab_client()
+    client.issues[30]["labels"] = [LABEL, "keep"]
+    tracker = make_gitlab_tracker(client)
+    original_request = client.request
+
+    def human_then_put(method: str, path: str, **kwargs: Any) -> Any:
+        if method == "PUT":
+            client.issues[30]["labels"] = ["human-added"]
+        return original_request(method, path, **kwargs)
+
+    client.request = human_then_put  # type: ignore[method-assign]
+    try:
+        tracker.remove_label(30, "issue", LABEL)
+    finally:
+        client.request = original_request  # type: ignore[method-assign]
+    assert tracker.fetch_input(30, "issue").labels == ("human-added",)
+
+
 # -- failure mapping (§14.4) --------------------------------------------
 
 

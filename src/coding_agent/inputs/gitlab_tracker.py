@@ -906,14 +906,9 @@ class GitLabTracker:
         the named label changes; every other label is kept.
         """
         _ = input_type
-        current = self._current_labels(number)
-        if label not in current:
+        if label not in self._current_labels(number):
             return
-        remaining = [entry for entry in current if entry != label]
-        self._put_labels(
-            number,
-            {"labels": ",".join(remaining), "remove_labels": label},
-        )
+        self._put_labels(number, {"remove_labels": label})
 
     def add_labels(
         self, number: int, input_type: InputType, labels: tuple[str, ...]
@@ -926,12 +921,7 @@ class GitLabTracker:
         _ = input_type
         if not labels:
             return
-        current = list(self._current_labels(number))
-        merged = [*current, *[entry for entry in labels if entry not in current]]
-        self._put_labels(
-            number,
-            {"labels": ",".join(merged), "add_labels": ",".join(labels)},
-        )
+        self._put_labels(number, {"add_labels": ",".join(labels)})
 
 def make_gitlab_tracker(
     *,
