@@ -248,9 +248,10 @@ def render_relay_block(record: RelayRecord) -> str:
         # The note rides last, below its own line, mirroring the Round
         # Handoff record (§8): a line that would close the block is
         # escaped, so the note can never close or forge the record.
+        normalized = "\n".join(record.note.splitlines())
         escaped = "\n".join(
             "-- >" if line == RELAY_FENCE_CLOSE else line
-            for line in record.note.split("\n")
+            for line in normalized.split("\n")
         )
         body += "\nnote:\n" + escaped
     return body + "\n" + RELAY_FENCE_CLOSE

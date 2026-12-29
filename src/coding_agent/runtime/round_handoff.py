@@ -686,9 +686,10 @@ def render_handoff_block(offer: RoundHandoffOffer) -> str:
     if offer.identity_mode:
         fields.append(f"identity_mode: {offer.identity_mode}")
     fields.append("note:")
+    normalized = "\n".join(offer.note.splitlines())
     escaped = "\n".join(
         "-- >" if line == ROUND_HANDOFF_FENCE_CLOSE else line
-        for line in offer.note.split("\n")
+        for line in normalized.split("\n")
     )
     return (
         ROUND_HANDOFF_FENCE

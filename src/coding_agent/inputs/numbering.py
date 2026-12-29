@@ -72,12 +72,18 @@ def _attempt_id_of(match: re.Match[str]) -> AttemptId | None:
 def parse_attempt_marker(text: str) -> AttemptId | None:
     """Split the ``attempt=<workflow>#<N>/<n>`` of an Attempt Marker, or ``None``.
 
-    The first marker in the text wins; a body without one is not ours (§14.4:
-    the rule reads in one direction only — no marker means not ours). The
-    marker parts parse as an Attempt Id, so a marker whose parts are not
-    an Attempt Id is not ours either.
+    The last marker in the text wins — the Worker writes its own marker
+    at the end of every comment, so a note or body quoting another
+    Attempt's marker stands before the writer's own (#916); a body
+    without one is not ours (§14.4: the rule reads in one direction
+    only — no marker means not ours). The marker parts parse as an
+    Attempt Id, so a last marker whose parts are not an Attempt Id is
+    not ours either.
     """
-    match = _MARKER_RE.search(text)
+    matches = _MARKER_RE.finditer(text)
+    match = None
+    for candidate in matches:
+        match = candidate
     if match is None:
         return None
     return _attempt_id_of(match)
@@ -86,7 +92,7 @@ def parse_attempt_marker(text: str) -> AttemptId | None:
 def attempt_markers(text: str) -> list[AttemptId]:
     """Every ``attempt=<workflow>#<N>/<n>`` Attempt Marker in ``text``, in order.
 
-    Unlike :func:`parse_attempt_marker`, which stops at the first marker, this
+    Unlike :func:`parse_attempt_marker`, which stops at the last marker, this
     reads them all: a body may carry markers of more than one Attempt. A marker
     whose parts are not an Attempt Id is skipped, so it is not ours.
     """

@@ -14,9 +14,15 @@ from pathlib import Path
 
 from support.effective_config import full_effective_configuration
 from support.fake_step_tracker import FakeStepTracker
+from support.markers import claim_marker_text, terminal_marker_text
 from support.workflow_config import load_config
 
-from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
+from coding_agent.inputs.claim import (
+    ClaimConfig,
+    ConfirmedClaim,
+    in_force_claim_comments,
+    sweep_and_claim,
+)
 from coding_agent.inputs.port import CiActionsJob, InputComment, TrackedInput
 from coding_agent.inputs.relay import RelayConfig
 from coding_agent.ledger.store import AttemptPin, RunLedger
@@ -93,6 +99,22 @@ def test_note_round_trips_and_cannot_close_the_block() -> None:
 
     assert block.splitlines().count("-->") == 1
     assert parse_relay_block(block) == record
+
+
+def test_note_close_line_survives_every_line_ending() -> None:
+    """#916: a `-->` line ends the block only where the parser splits.
+
+    The parser reads with ``splitlines()``, so a `-->` line ending in
+    ``\\r\\n``, ``\\r`` or U+2028 must be escaped on render like a
+    ``\\n`` one; the receiver gets the whole note, every ending ``\\n``.
+    """
+    for ending in ("\n", "\r\n", "\r", "\u2028"):
+        note = f"first line{ending}-->{ending}last line"
+        expected = _record(note="first line\n-->\nlast line")
+
+        parsed = parse_relay_block(render_relay_block(_record(note=note)))
+
+        assert parsed == expected, f"line ending {ending!r}"
 
 
 def test_a_record_without_a_note_reads_as_none() -> None:
@@ -650,6 +672,57 @@ def test_receiver_claim_pins_the_note_and_ignores_later_edits(
     pin_after_edit = ledger.get_attempt_pin(claimed.attempt_id)
     assert pin_after_edit is not None
     assert pin_after_edit.relay_note == FINDINGS
+    ledger.close()
+
+
+def _quoting_note() -> str:
+    """A sender note quoting another Attempt's complete terminal marker."""
+    return f"quoted:\n{terminal_marker_text('implement#893/1')}\n{FINDINGS}"
+
+
+def test_receiver_claims_when_the_note_quotes_a_terminal_marker(
+    tmp_path: Path,
+) -> None:
+    """#916: the sender's own (last) marker names the Relay, not the quote."""
+    tracker = FakeStepTracker()
+    tracker.ci_jobs = [_ci_job()]
+    tracker.inputs[PULL] = _pr((RELAY_LABEL,))
+    note = _quoting_note()
+    _post_record(tracker, _record(note=note))
+    ledger = RunLedger(tmp_path / "ledger.db")
+
+    claimed = _sweep(tracker, ledger)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.pin.relay_note == note
+    pin = ledger.get_attempt_pin(claimed.attempt_id)
+    assert pin is not None
+    assert pin.relay_note == note
+    ledger.close()
+
+
+def test_finished_sender_claim_is_not_in_force_on_an_empty_ledger(
+    tmp_path: Path,
+) -> None:
+    """#916: the quoted marker must not hide the sender's finished Claim."""
+    tracker = FakeStepTracker()
+    tracker.comments.append(
+        InputComment(
+            comment_id=tracker._next_comment_id,
+            body=claim_marker_text(SENDER),
+            author_login=tracker.agent_login,
+            author_id=tracker.agent_id,
+        )
+    )
+    tracker._next_comment_id += 1
+    _post_record(tracker, _record(note=_quoting_note()))
+    ledger = RunLedger(tmp_path / "other.db")
+
+    in_force = in_force_claim_comments(
+        tracker.comments, ledger, agent_id=tracker.agent_id
+    )
+
+    assert in_force == []
     ledger.close()
 
 
