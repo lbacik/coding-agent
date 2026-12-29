@@ -27,6 +27,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -34,6 +35,7 @@ from typing import Any, cast
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from langsmith.run_trees import _parse_dotted_order
 from support.agent_step_deps import make_agent_step_deps
 from support.scripted_model import ScriptedModel
 
@@ -606,6 +608,45 @@ def test_export_posts_one_trace_with_allowlisted_runs(
     for run in runs:
         assert run["inputs"] == {}
         assert "should-not-export" not in json.dumps(run)
+
+
+def test_export_dotted_order_matches_langsmith_format(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Every exported ``dotted_order`` parses with the SDK's own parser
+    (#912): segments are ``%Y%m%dT%H%M%S%fZ`` plus the run id, joined by
+    ``.`` from the root down to the run itself."""
+    recorder = _recorder()
+    with (
+        recorder.activate(),
+        recorder.span("step:work", "chain"),
+        recorder.span("llm:claude-sonnet-5", "llm") as llm,
+    ):
+        llm.set_token_counts(prompt_tokens=11, completion_tokens=4, total_tokens=15)
+    recorder.finish_root(outcome="completed")
+
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+    )
+    assert ok is True
+
+    runs = fake_langsmith.posts()
+    assert len(runs) == 3
+    by_id: dict[str, dict[str, Any]] = {run["id"]: run for run in runs}
+    for run in runs:
+        parsed = _parse_dotted_order(run["dotted_order"])
+        parsed_ids = [str(parsed_id) for _parsed_time, parsed_id in parsed]
+        assert parsed_ids[-1] == run["id"]
+        assert parsed_ids[0] == run["trace_id"]
+        ancestors: list[str] = []
+        parent_id = run["parent_run_id"]
+        while parent_id is not None:
+            ancestors.append(parent_id)
+            parent_id = by_id[parent_id]["parent_run_id"]
+        assert parsed_ids[:-1] == list(reversed(ancestors))
+        last_time, _last_id = parsed[-1]
+        assert last_time.replace(tzinfo=UTC) == datetime.fromisoformat(run["start_time"])
 
 
 def test_export_failure_only_warns_and_never_logs_the_key(

@@ -575,7 +575,7 @@ class AttemptTraceRecorder:
             run_id=self._root_id,
             trace_id=self._root_id,
             parent_run_id=None,
-            dotted_order=_dotted(self._root_start, self._root_id, prefix=""),
+            dotted_order=_dotted(self._root_start, self._root_id),
             name=f"attempt:{self.attempt_id}",
             run_type="chain",
             start_time=self._root_start,
@@ -590,7 +590,7 @@ class AttemptTraceRecorder:
         runs: list[dict[str, Any]] = [root]
         for record in self._spans:
             parent = by_id.get(record.parent_id or "", root)
-            dotted = f"{parent['dotted_order']}.{_dotted(record.start_time, record.id, prefix='')}"
+            dotted = f"{parent['dotted_order']}.{_dotted(record.start_time, record.id)}"
             run = _build_run(
                 run_id=record.id,
                 trace_id=self._root_id,
@@ -616,8 +616,9 @@ class AttemptTraceRecorder:
         return [_allowlisted_record(run) for run in runs]
 
 
-def _dotted(moment: datetime, run_id: str, *, prefix: str) -> str:
-    return f"{prefix}{moment.isoformat()}{run_id}"
+def _dotted(moment: datetime, run_id: str) -> str:
+    utc_moment = moment if moment.tzinfo is None else moment.astimezone(UTC)
+    return f"{utc_moment.strftime('%Y%m%dT%H%M%S%fZ')}{run_id}"
 
 
 def _build_run(
