@@ -41,6 +41,7 @@ from coding_agent.runtime.relay import RelayRecord, parse_relay_block
 from coding_agent.runtime.round_handoff import (
     RoundHandoffOffer,
     parse_handoff_block,
+    render_handoff_block,
     render_handoff_section,
 )
 from coding_agent.runtime.step_finalisation import (
@@ -450,3 +451,33 @@ def test_relayed_attempt_starts_at_zero_after_an_exhausted_series(
     assert decided.limit == 2
     assert decided.limit != seed.limit
     _check_fresh_series(tracker, decided, relay)
+
+
+def test_handoff_note_close_line_survives_every_line_ending() -> None:
+    """#916: a `-->` line ends the block only where the parser splits.
+
+    The parser reads with ``splitlines()``, so a `-->` line ending in
+    ``\\r\\n``, ``\\r`` or U+2028 must be escaped on render like a
+    ``\\n`` one; the receiver gets the whole note, every ending ``\\n``.
+    """
+    for ending in ("\n", "\r\n", "\r", "\u2028"):
+        offer = RoundHandoffOffer(
+            workflow_id="implement",
+            issue=NUMBER,
+            attempt="implement#7/1",
+            work_commit=WORK,
+            ref="agent/implement-7-1-work",
+            base_revision=BASE,
+            note_kind="hard",
+            note=f"first line{ending}-->{ending}last line",
+            pickup_label=PICKUP_LABEL,
+            used=0,
+            limit=2,
+        )
+
+        parsed = parse_handoff_block(render_handoff_block(offer))
+
+        assert parsed is not None, f"line ending {ending!r}"
+        assert parsed.note == "first line\n-->\nlast line", (
+            f"line ending {ending!r}"
+        )

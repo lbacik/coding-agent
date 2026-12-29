@@ -54,6 +54,27 @@ def test_branch_and_marker_round_trip() -> None:
     assert AttemptId.parse("review#42/1") == AttemptId("review", 42, 1)
 
 
+def test_parse_attempt_marker_returns_the_last_marker() -> None:
+    """#916: a note quoting a marker stands before the writer's own marker.
+
+    The Worker's own Attempt Marker is written last, so the last marker
+    in the text is the comment's Attempt; a last marker whose parts are
+    not an Attempt Id reads as no marker at all.
+    """
+    text = (
+        "quoted attempt=implement#893/1 kind=terminal step=- n=0 ordinal=0\n"
+        "<!-- coding-agent attempt=review#101/1 kind=terminal step=- "
+        "n=0 ordinal=0 -->"
+    )
+    assert parse_attempt_marker(text) == AttemptId("review", 101, 1)
+    assert (
+        parse_attempt_marker(
+            "attempt=review#101/1 kind=terminal\nattempt=implement#042/1"
+        )
+        is None
+    )
+
+
 def test_next_n_counts_per_workflow_and_input() -> None:
     """INP-13: ``n`` counts per (Workflow, input); numbers are never reused."""
     assert next_n("implement", 42, ledger_n=2) == 3
