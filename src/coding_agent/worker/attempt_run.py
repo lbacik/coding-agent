@@ -656,32 +656,40 @@ def run_attempt(
         if recorder is not None:
             assert ready.tracing is not None
             recorder.finish_root(outcome=result.outcome)
-            export_attempt_trace(recorder, ready.tracing, redactions=registry)
-        _finalise_live_attempt(
-            inputs=ready.tracker,
-            code_host=ready.code_host,
-            ledger=ready.ledger,
-            result=result,
-            number=claimed.input_number,
-            input_type=pin_facts.input_type,
-            selection_label=ready.workflow.input.label,
-            end_labels_for=ready.workflow.outcomes,
-            workspace_path=workspace.path,
-            workflow=ready.workflow,
-            attempt_branch=working_branch,
-            canonical_remote=canonical_remote,
-            helper=helper,
-            redact=registry,
-            gate=_live_gate(
-                ready.tracker,
-                ready.code_host,
-                claimed.pin,
+        # Finalise before exporting (#913): a slow LangSmith server must
+        # not delay the terminal comment and labels. The ``finally``
+        # exports the trace exactly once whether finalisation returns
+        # or raises; a finalisation exception then propagates unchanged.
+        try:
+            _finalise_live_attempt(
+                inputs=ready.tracker,
+                code_host=ready.code_host,
+                ledger=ready.ledger,
+                result=result,
+                number=claimed.input_number,
+                input_type=pin_facts.input_type,
                 selection_label=ready.workflow.input.label,
-                base_branch=claimed.pin.base_branch
-                or ready.config.target.base_branch,
-            ),
-            shutdown_grace_seconds=ready.config.worker.shutdown_grace_seconds,
-        )
+                end_labels_for=ready.workflow.outcomes,
+                workspace_path=workspace.path,
+                workflow=ready.workflow,
+                attempt_branch=working_branch,
+                canonical_remote=canonical_remote,
+                helper=helper,
+                redact=registry,
+                gate=_live_gate(
+                    ready.tracker,
+                    ready.code_host,
+                    claimed.pin,
+                    selection_label=ready.workflow.input.label,
+                    base_branch=claimed.pin.base_branch
+                    or ready.config.target.base_branch,
+                ),
+                shutdown_grace_seconds=ready.config.worker.shutdown_grace_seconds,
+            )
+        finally:
+            if recorder is not None:
+                assert ready.tracing is not None
+                export_attempt_trace(recorder, ready.tracing, redactions=registry)
         from coding_agent.operator.runlog import print_line
 
         try:

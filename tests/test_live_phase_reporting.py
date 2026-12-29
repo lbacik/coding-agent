@@ -35,6 +35,7 @@ from coding_agent.inputs.claim import ConfirmedClaim, sweep_and_claim
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
+from coding_agent.provider.tracing import ResolvedTracing
 from coding_agent.runtime.graph.agent_step import (
     REPORT_TOOL_NAME,
     AgentStepDeps,
@@ -42,6 +43,7 @@ from coding_agent.runtime.graph.agent_step import (
 )
 from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult, run_workflow
+from coding_agent.worker import attempt_run as attempt_run_module
 from coding_agent.worker import supervisor
 from coding_agent.worker.attempt_run import run_attempt
 from coding_agent.worker.startup import Ready
@@ -607,3 +609,110 @@ def test_production_attempt_without_archive_still_writes_transcript(
         if line.strip()
     ]
     assert [record["kind"] for record in records] == ["request", "response"]
+
+
+def _run_attempt_with_tracing_recorders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    *,
+    finalise_error: BaseException | None = None,
+) -> WorkflowResult:
+    """Run one stubbed Attempt with tracing on and order recorders in place.
+
+    ``_finalise_live_attempt`` and ``export_attempt_trace`` are replaced
+    by recorders appending to ``events``; the stub Workflow runner
+    returns normally (and records the terminal outcome, as the real run
+    would) unless finalisation raises via ``finalise_error``.
+    """
+    _with_env(monkeypatch)
+    tracker = _tracker_with((40, "2026-10-01T00:00:00Z"))
+    remote = _bare_remote(tmp_path)
+    tracker.base_tip = _remote_head(remote)
+    fakes = make_worker_ports(
+        model=ScriptedModel([]), tracker=tracker, repository_url=str(remote)
+    )
+    from coding_agent.worker import startup as startup_module
+
+    started = startup_module.start(
+        config=_write_run_config(tmp_path),
+        workflow="implement",
+        state_dir=tmp_path / "state",
+        skill_deployment=supervisor.SkillDeploymentCheck(
+            policy=tmp_path / "skill-policy.json",
+            bundle_dir=tmp_path / "bundle",
+            home=tmp_path / "home",
+        ),
+        toolchain_matrix_path=_write_run_matrix(tmp_path),
+        ports=fakes.ports,
+    )
+    assert isinstance(started, Ready)
+
+    def _stub_runner(**kwargs: Any) -> WorkflowResult:
+        attempt_id = str(kwargs["attempt_id"])
+        ledger_arg: RunLedger = kwargs["ledger"]
+        ledger_arg.record_terminal_outcome(
+            attempt_id, outcome="completed", reason="verified-completion"
+        )
+        return WorkflowResult(
+            attempt_id=attempt_id,
+            outcome="completed",
+            reason="verified-completion",
+            ending_step="work",
+            step_result="done",
+            workflow_end="completed",
+            ended=True,
+        )
+
+    def _fake_finalise(**kwargs: Any) -> None:
+        _ = kwargs
+        events.append("finalise")
+        if finalise_error is not None:
+            raise finalise_error
+
+    def _fake_export(*args: Any, **kwargs: Any) -> bool:
+        _ = (args, kwargs)
+        events.append("export")
+        return True
+
+    monkeypatch.setattr(
+        attempt_run_module, "_finalise_live_attempt", _fake_finalise
+    )
+    monkeypatch.setattr(attempt_run_module, "export_attempt_trace", _fake_export)
+
+    with started as ready:
+        ready.tracing = ResolvedTracing(
+            api_key="lsapi-test-key", api_url="http://127.0.0.1:9"
+        )
+        claimed = sweep_and_claim(tracker, tracker, ready.ledger, ready.claim_config)
+        assert isinstance(claimed, ConfirmedClaim)
+        return run_attempt(ready, claimed, workflow_runner=_stub_runner)
+
+
+def test_finalisation_precedes_trace_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On normal return the Attempt is finalised before the trace leaves (#913).
+
+    A slow LangSmith server must not delay the terminal comment and
+    labels, so with tracing configured and both seams replaced by
+    recorders, finalisation comes first and exactly one export follows.
+    """
+    events: list[str] = []
+    result = _run_attempt_with_tracing_recorders(tmp_path, monkeypatch, events)
+    assert result.outcome == "completed"
+    assert events == ["finalise", "export"]
+
+
+def test_trace_exported_once_when_finalisation_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finalisation failure still exports the trace once, then propagates."""
+    events: list[str] = []
+    boom = RuntimeError("finalise-boom")
+    with pytest.raises(RuntimeError) as excinfo:
+        _run_attempt_with_tracing_recorders(
+            tmp_path, monkeypatch, events, finalise_error=boom
+        )
+    assert excinfo.value is boom
+    assert events == ["finalise", "export"]

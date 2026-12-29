@@ -62,12 +62,24 @@ section nothing changes.
   (retry backoff) and its failure logging printing a partially masked API
   key — both violating this decision's bounds. The Worker instead posts the
   SDK's batch body shape (`{"post": [...]}` to `{url}/runs/batch`) directly
-  over a short-timeout HTTP client: one synchronous attempt, 2 seconds, no
-  retries, no background thread, so process exit is never delayed. A
-  rejected key (401/403) or an unreachable server logs one warning naming
-  the status or exception type only — never the key, never in part, never a
-  server body — and the Attempt ends with the same outcome it would have
-  had; SIGTERM completion stays within `worker.shutdown-grace-seconds`.
+  over a short-timeout HTTP client: one attempt, no retries, with one total
+  2-second bound on the whole request (#913). httpx's timeout limits each
+  connect, read and write separately, so a server dripping one byte at a
+  time could otherwise hold the POST open indefinitely (12.1 s observed
+  against a local drip server); the POST therefore runs in a daemon thread
+  joined for at most 2 seconds, while building and redacting the records
+  stays in the calling thread. On timeout the export returns failure with
+  one warning naming `TimeoutError`; a request that finishes later prints
+  and raises nothing, and the daemon thread never delays process exit. The
+  export also runs after the Attempt is finalised on the normal path —
+  root finished, then finalisation (terminal comment and labels), then
+  export — and still runs exactly once if finalisation raises, after which
+  that exception propagates unchanged; on the workflow-error path it runs
+  after the root is finished with the error, before re-raising. A rejected
+  key (401/403) or an unreachable server logs one warning naming the status
+  or exception type only — never the key, never in part, never a server
+  body — and the Attempt ends with the same outcome it would have had;
+  SIGTERM completion stays within `worker.shutdown-grace-seconds`.
 - **The section is pinned without the key.** The Effective Configuration
   records the section's kind, content, the variable *names* and the literal
   `url` when one is set, never the key value. Without the section, existing
