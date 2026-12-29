@@ -269,6 +269,28 @@ def _relay_cycle(relays: Mapping[str, set[str]]) -> list[str] | None:
             return found
     return None
 
+def _relay_cycle_through(
+    relays: Mapping[str, set[str]], start: str
+) -> list[str] | None:
+    """One Relay cycle through ``start`` as ``[start, ..., start]``, or ``None``."""
+
+    def visit(node: str, path: list[str]) -> list[str] | None:
+        if node == start:
+            return [*path, start] if path else None
+        if node in path:
+            return None
+        for nxt in sorted(relays.get(node, ())):
+            found = visit(nxt, [*path, node])
+            if found is not None:
+                return found
+        return None
+
+    for nxt in sorted(relays.get(start, ())):
+        found = visit(nxt, [start])
+        if found is not None:
+            return found
+    return None
+
 def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
     """Prove the Relay declarations of one file (§3, §22).
 
@@ -281,11 +303,14 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
     sender to an ``issue`` receiver is refused); ``relay`` on
     ``unfinished`` is refused under Round Handoff and under CI Resume
     (both would claim the same ending). Per file:
-    the Relay graph is acyclic and every Relay Label is distinct from every
+    every Relay cycle contains at least one edge declaring ``max-rounds``
+    (a self-Relay never does), a cycle containing an ``issue`` Workflow
+    stays refused, and every Relay Label is distinct from every
     Selection Label, end label, Pickup Label, other Relay Label and the
     receiver's own filters.
     """
     graph: dict[str, set[str]] = {}
+    unbounded_graph: dict[str, set[str]] = {}
     for wid, workflow in workflows.items():
         for outcome, target in workflow.relays.items():
             where = f"workflows.{wid}.outcomes.{outcome}.relay"
@@ -330,11 +355,29 @@ def check_relays(problems: Problems, workflows: Mapping[str, Workflow]) -> None:
                     "CI Resume enabled",
                 )
             graph.setdefault(wid, set()).add(target)
-    cycle = _relay_cycle(graph)
+            if outcome not in workflow.relay_max_rounds:
+                unbounded_graph.setdefault(wid, set()).add(target)
+    issue_cycle: list[str] | None = None
+    for wid in sorted(workflows):
+        if workflows[wid].input.type == "issue":
+            issue_cycle = _relay_cycle_through(graph, wid)
+            if issue_cycle is not None:
+                break
+    if issue_cycle is not None:
+        problems.add(
+            f"workflows.{issue_cycle[0]}.outcomes",
+            "Relay cycle: "
+            + " -> ".join(issue_cycle)
+            + ": a cycle containing an `issue` Workflow stays refused",
+        )
+    cycle = _relay_cycle(unbounded_graph)
     if cycle is not None:
         problems.add(
             f"workflows.{cycle[0]}.outcomes",
-            "Relay cycle: " + " -> ".join(cycle),
+            "Relay cycle: "
+            + " -> ".join(cycle)
+            + ": no edge in the cycle declares `max-rounds`; declare a "
+            "positive `max-rounds` on at least one relay edge of the cycle",
         )
 
     relay_labels = {

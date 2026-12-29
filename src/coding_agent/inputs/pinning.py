@@ -55,6 +55,8 @@ class PinnedInput:
     selection_actor_at: str | None = None
     identity_mode: IdentityMode | None = None
     relay_source_attempt: str | None = None
+    relay_rounds: str | None = None
+    """The bounded-edge round counters the claimed Relay record carries (§22)."""
     pickup_source_attempt: str | None = None
     """The source Attempt of the pickup Claim this Continuation consumed, if any (§17).
 
@@ -171,6 +173,7 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         selection_actor_at=pin.selection_actor_at,
         identity_mode=pin.identity_mode,
         relay_source_attempt=pin.relay_source_attempt,
+        relay_rounds=pin.relay_rounds,
         pickup_source_attempt=pin.pickup_source_attempt,
         pickup_ref=pin.pickup_ref,
         pickup_work_commit=pin.pickup_work_commit,

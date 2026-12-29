@@ -838,11 +838,33 @@ def build_workflow_json_schema() -> dict[str, Any]:
                             "items": {"type": "string", "minLength": 1},
                         },
                         "relay": {
-                            "type": "string",
-                            "pattern": ID_PATTERN,
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "pattern": ID_PATTERN,
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "to": {
+                                            "type": "string",
+                                            "pattern": ID_PATTERN,
+                                        },
+                                        "max-rounds": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                        },
+                                    },
+                                    "required": ["to"],
+                                    "additionalProperties": False,
+                                },
+                            ],
                             "description": (
                                 "The id of the Workflow that receives "
-                                "the target through its Relay Label "
+                                "the target through its Relay Label, or the "
+                                "mapping {to: <workflow-id>, max-rounds: "
+                                "<positive integer>} bounding how many times "
+                                "the edge may be taken in one series "
                                 "(only on completed, blocked, unfinished and "
                                 "failed; an issue Workflow relays to an issue "
                                 "or pull-request Workflow, a pull-request "

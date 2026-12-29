@@ -61,6 +61,7 @@ STRUCTURAL_FIXTURES: tuple[str, ...] = (
     "54-soft-threshold-on-operation",
     "83-ci-resume-missing-max-resumes",
     "84-ci-resume-non-positive-max-resumes",
+    "90-relay-max-rounds-non-positive",
 )
 
 # Every other invalid fixture, with a one-line reason why its refusal is not
@@ -84,7 +85,8 @@ NOT_STRUCTURAL: dict[str, str] = {
     "25-publish-review-in-issue-workflow": "input-type/operation pairing: publish-review needs a pull-request Workflow",
     "26-open-pr-in-pr-workflow": "input-type/operation pairing: open-pull-request needs an issue Workflow",
     "68-update-from-base-in-issue-workflow": "input-type/operation pairing: update-from-base needs a pull-request Workflow",
-    "69-relay-cycle": "graph: the Relay graph across Workflows must be acyclic",
+    "69-relay-cycle": "graph: an unbounded Relay cycle across Workflows is refused",
+    "89-relay-cycle-through-issue": "graph: a Relay cycle through an issue Workflow stays refused",
     "70-relay-to-self": "graph: a Workflow cannot relay to itself",
     "71-relay-on-runtime-outcome": "cross-reference: `relay` is allowed only on the YAML-selectable outcomes",
     "72-relay-unknown-target": "cross-reference: a relay target must name a declared Workflow",

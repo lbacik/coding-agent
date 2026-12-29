@@ -71,8 +71,16 @@ from coding_agent.inputs.port import (
 from coding_agent.inputs.selection import open_agent_pr_for_issue
 from coding_agent.ledger.protocols import AttemptLookup, ClaimLedger
 from coding_agent.operator.commands import CommandRecord
-from coding_agent.runtime.relay import RELAY_REASONS, RelayRecord, parse_relay_block
-from coding_agent.workflow.effective import effective_relay_declared
+from coding_agent.runtime.relay import (
+    RELAY_REASONS,
+    RelayRecord,
+    format_relay_rounds,
+    parse_relay_block,
+)
+from coding_agent.workflow.effective import (
+    effective_relay_bound,
+    effective_relay_declared,
+)
 
 __all__ = [
     "RELAY_REASONS",
@@ -325,6 +333,7 @@ def relay_exclusion_reason(
     ci_allowed: Sequence[str] | None = None,
     drafts: str = "exclude",
     head_sha: str | None = None,
+    counter_valid: bool = True,
 ) -> RelayExclusionReason | None:
     """The reason ``candidate`` is ineligible for a Relay, or ``None`` (§22).
 
@@ -347,6 +356,8 @@ def relay_exclusion_reason(
         return "relay-replaced"
     if not declared:
         return "relay-undeclared"
+    if not counter_valid:
+        return "relay-replaced"
     # A pull-request sender's record names the head its Attempt ended
     # on; a different live head means someone else pushed after the
     # Relay, so it reads as replaced (§22, as a Resume Offer).
@@ -386,6 +397,29 @@ def _declared(relay: RelayConfig, record: RelayRecord | None) -> bool:
         return False
     return effective_relay_declared(
         relay.effective_configuration, record.source_workflow, record.outcome
+    )
+
+
+def _counter_valid(relay: RelayConfig, record: RelayRecord | None) -> bool:
+    """Whether the record carries the counter its bounded edge requires (§22).
+
+    The counter is required only in the record that takes a declared
+    bounded edge; in any other record its absence means the edge has not
+    been taken in this series. A present counter was already validated
+    (``1 <= used <= limit``) by the record parser, and its limit is the
+    series-fixed one, so it is not compared with the deployed bound.
+    """
+    if record is None:
+        return False
+    bound = effective_relay_bound(
+        relay.effective_configuration, record.source_workflow, record.outcome
+    )
+    if bound is None:
+        return True
+    return any(
+        entry.source_workflow == record.source_workflow
+        and entry.outcome == record.outcome
+        for entry in record.rounds
     )
 
 
@@ -488,6 +522,7 @@ def _relay_guard_reason(
         ci_allowed=ci_allowed,
         drafts=claim_config.drafts,
         head_sha=record.head_sha if record is not None else None,
+        counter_valid=_counter_valid(relay, record),
     )
 
 
@@ -668,7 +703,12 @@ def attempt_relay_claim(
         )
         if ci_result is not None:
             pin = replace(pin, ci_status_result=ci_result, ci_status_sha=ci_sha)
-        return replace(pin, relay_source_attempt=record.source_attempt)
+        rounds = format_relay_rounds(record.rounds) if record.rounds else None
+        return replace(
+            pin,
+            relay_source_attempt=record.source_attempt,
+            relay_rounds=rounds,
+        )
 
     return execute_claim(
         inputs,

@@ -363,6 +363,11 @@ def _workflow_record(
                 "workflow": target,
                 "label": config.workflows[target].input.relay_label,
                 "input_type": config.workflows[target].input.type,
+                **(
+                    {"max_rounds": workflow.relay_max_rounds[outcome]}
+                    if outcome in workflow.relay_max_rounds
+                    else {}
+                ),
             }
             for outcome, target in sorted(workflow.relays.items())
         }
@@ -378,6 +383,17 @@ def _workflow_record(
                 sources[source_id] = outcomes
         if sources:
             record["relay_sources"] = sources
+        bounds: dict[str, dict[str, int]] = {}
+        for source_id, source in sorted(config.workflows.items()):
+            declared = {
+                outcome: source.relay_max_rounds[outcome]
+                for outcome, target in sorted(source.relays.items())
+                if target == workflow.id and outcome in source.relay_max_rounds
+            }
+            if declared:
+                bounds[source_id] = declared
+        if bounds:
+            record["relay_round_bounds"] = bounds
     return record
 
 
@@ -1588,6 +1604,7 @@ class RelayEntry:
     workflow: str
     label: str
     input_type: str = "issue"
+    max_rounds: int | None = None
 
 
 def effective_relay_label(record: Mapping[str, Any]) -> str | None:
@@ -1624,8 +1641,16 @@ def effective_relay_entries(record: Mapping[str, Any]) -> dict[str, RelayEntry]:
             continue
         raw_type = entry.get("input_type", "issue")
         input_type = raw_type if raw_type in ("issue", "pull-request") else "issue"
+        raw_rounds = entry.get("max_rounds")
+        max_rounds = (
+            raw_rounds
+            if isinstance(raw_rounds, int)
+            and not isinstance(raw_rounds, bool)
+            and raw_rounds >= 1
+            else None
+        )
         found[outcome] = RelayEntry(
-            workflow=workflow, label=label, input_type=input_type
+            workflow=workflow, label=label, input_type=input_type, max_rounds=max_rounds
         )
     return found
 
@@ -1669,6 +1694,26 @@ def effective_relay_declared(
         return False
     outcomes = sources.get(source_workflow)
     return isinstance(outcomes, (list, tuple)) and outcome in outcomes
+
+
+def effective_relay_bound(
+    record: Mapping[str, Any], source_workflow: str, outcome: str
+) -> int | None:
+    """The bound the receiver's record declares for a Relay edge (§22).
+
+    Reads ``relay_round_bounds`` defensively: ``None`` where the edge
+    declares no bound or the pinned value is malformed.
+    """
+    bounds = _workflow_section(record).get("relay_round_bounds")
+    if not isinstance(bounds, Mapping):
+        return None
+    declared = bounds.get(source_workflow)
+    if not isinstance(declared, Mapping):
+        return None
+    value = declared.get(outcome)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return int(value)
 
 
 @dataclass(frozen=True)
