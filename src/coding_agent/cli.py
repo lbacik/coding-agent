@@ -1277,8 +1277,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # After the env files load (they may carry LANGSMITH_* from a local
     # ``.env``): no command exports a run to LangSmith on environment
-    # variables alone (issue #887).
-    disable_langsmith_tracing()
+    # variables alone (issue #887). The `run` command is the one exception
+    # to the timing, not the rule: Worker startup resolves a configured
+    # `tracing` section from the environment first (ADR 0047) and clears
+    # the same variables immediately after, before any model is built.
+    if args.command != "run":
+        disable_langsmith_tracing()
 
     if args.command == "config":
         if args.config_command == "validate":

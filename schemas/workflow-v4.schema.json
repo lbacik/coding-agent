@@ -326,6 +326,45 @@
       ],
       "type": "object"
     },
+    "tracing": {
+      "additionalProperties": false,
+      "description": "Optional LangSmith Attempt Trace export without Attempt content (ADR 0047). See docs/ops/workflow-configuration.md.",
+      "properties": {
+        "api-key-env": {
+          "description": "The environment-variable name holding the LangSmith API key (read once at `run` startup, then cleared). An inline key is refused.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "content": {
+          "description": "What Attempt content the export may carry. Only `none` exists today: no prompts, responses, tool arguments, tool results, tool schemas or exception texts leave the Worker.",
+          "enum": [
+            "none"
+          ]
+        },
+        "kind": {
+          "description": "The tracing export kind. Only `langsmith` exists.",
+          "enum": [
+            "langsmith"
+          ]
+        },
+        "url": {
+          "description": "The LangSmith API base URL (http or https, with a host; no userinfo, query or fragment). Exactly one of `url` and `url-env` is required.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "url-env": {
+          "description": "The environment-variable name holding the LangSmith API base URL (read once at `run` startup, then cleared). Exactly one of `url` and `url-env` is required.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "api-key-env",
+        "content",
+        "kind"
+      ],
+      "type": "object"
+    },
     "version": {
       "const": 4,
       "description": "Must be `4`. See docs/ops/workflow-configuration.md."

@@ -43,6 +43,7 @@ from coding_agent.provider.observed_identity import (
     PinViolation,
 )
 from coding_agent.provider.pin_witness import PinWitness
+from coding_agent.provider.tracing import trace_span
 from coding_agent.runtime.conversation_context import (
     ConversationContext,
     ConversationContextState,
@@ -443,7 +444,12 @@ class _StepConversation:
         if name == ASK_ADVISOR_TOOL:
             return self._run_advisor(turn)
         if name == REPORT_TOOL_NAME:
-            self._validate_report(turn)
+            with trace_span(
+                f"tool:{REPORT_TOOL_NAME}",
+                "tool",
+                {"tool_name": REPORT_TOOL_NAME},
+            ):
+                self._validate_report(turn)
             return None
         self.ordinary.run_next(turn)
         return None
@@ -541,15 +547,20 @@ class _StepConversation:
             turn.results.append(ToolMessage(content=invalid, tool_call_id=call_id))
             return None
         assert isinstance(question, str)
-        text, consultation, billable, fact = _run_advisor_call(
-            self.deps,
-            self.step,
-            self.seq,
-            self.opening,
-            self.deps.advisor_tally.next_call_id(),
-            question,
-            self.tally.record_event,
-        )
+        with trace_span(
+            "advisor",
+            "chain",
+            {"step_id": self.step.id, "seq": self.seq, "origin": "advisor"},
+        ):
+            text, consultation, billable, fact = _run_advisor_call(
+                self.deps,
+                self.step,
+                self.seq,
+                self.opening,
+                self.deps.advisor_tally.next_call_id(),
+                question,
+                self.tally.record_event,
+            )
         turn.results.append(ToolMessage(content=text, tool_call_id=call_id))
         self.scratch.advisor_billable += billable
         self.tally.advisor_consultations.append(consultation)
@@ -791,14 +802,19 @@ def _run_spawn_group(
                 queued.discard_before_start()
             raise ShutdownRequested(step_id=step.id, seq=seq)
         try:
-            outcome = member.run(
-                deps.model_access,
-                deps.limits,
-                deps.workspace_git,
-                deps.recording,
-                step,
-                record_event,
-            )
+            with trace_span(
+                "subagent",
+                "chain",
+                {"step_id": step.id, "seq": seq, "origin": "subagent"},
+            ):
+                outcome = member.run(
+                    deps.model_access,
+                    deps.limits,
+                    deps.workspace_git,
+                    deps.recording,
+                    step,
+                    record_event,
+                )
         except PinViolation:
             # A pin-violating member ends with no report and its own
             # ``pin-violation`` ended event recorded by the member itself;

@@ -95,6 +95,52 @@ def execute_tool_call(
     store: ArtifactStore,
     exempt_tool_names: Collection[str] = frozenset(),
 ) -> ToolMessage:
+    """Run one ordinary tool call, recording its Attempt Trace span if any.
+
+    The shared validate/invoke/redact/cap sequence is
+    :func:`_execute_tool_call_impl`; this wrapper records a `tool` span
+    (ADR 0047) carrying only the resolved tool's name -- never its
+    arguments, its result or its schema.
+    """
+    from coding_agent.provider.tracing import current_attempt_recorder
+
+    recorder = current_attempt_recorder()
+    if recorder is None:
+        return _execute_tool_call_impl(
+            call,
+            index=index,
+            tools_by_name=tools_by_name,
+            registry=registry,
+            limit=limit,
+            store=store,
+            exempt_tool_names=exempt_tool_names,
+        )
+    tool = tools_by_name.get(str(call.get("name")))
+    tool_name = tool.name if tool is not None else "unknown"
+    with recorder.span(
+        f"tool:{tool_name}", "tool", {"tool_name": tool_name}
+    ):
+        return _execute_tool_call_impl(
+            call,
+            index=index,
+            tools_by_name=tools_by_name,
+            registry=registry,
+            limit=limit,
+            store=store,
+            exempt_tool_names=exempt_tool_names,
+        )
+
+
+def _execute_tool_call_impl(
+    call: Mapping[str, Any],
+    *,
+    index: int,
+    tools_by_name: Mapping[str, BaseTool],
+    registry: SecretRegistry,
+    limit: int,
+    store: ArtifactStore,
+    exempt_tool_names: Collection[str] = frozenset(),
+) -> ToolMessage:
     """Run one ordinary tool call to its redacted, capped :class:`ToolMessage`.
 
     Unknown tool names and unknown arguments never run the tool: each

@@ -85,6 +85,11 @@ from coding_agent.provider.pinned_model import (
     resolve_gateway_url as _real_resolve_gateway_url,
 )
 from coding_agent.provider.price_table import PriceTable, TokenPrices
+from coding_agent.provider.tracing import (
+    ResolvedTracing,
+    disable_langsmith_tracing,
+    resolve_tracing,
+)
 from coding_agent.runtime.ceilings import LoopCeilings
 from coding_agent.runtime.conversation_context import ContextWindowConfig
 from coding_agent.runtime.redaction import SecretRegistry, install_stream_redaction
@@ -436,6 +441,13 @@ class Ready:
     ``None`` where the selected Workflow leaves Round Handoff disabled or
     takes a pull-request input.
     """
+    tracing: ResolvedTracing | None = field(default=None, repr=False)
+    """The resolved LangSmith destination (ADR 0047).
+
+    ``None`` where the configuration declares no `tracing` section: no
+    Attempt Trace is exported. The API key lives only here (never in the
+    environment after startup) and is excluded from `repr`.
+    """
     _stack: ExitStack = field(default_factory=ExitStack, repr=False)
     """The startup resources, closed in reverse order on exit."""
 
@@ -733,6 +745,7 @@ class _StartupState:
     store: OperatorStore | None = None
     token: str = None  # type: ignore[assignment]
     token_env: str = None  # type: ignore[assignment]
+    tracing: Any = None
     api_base_url: str = None  # type: ignore[assignment]
     tracker: Any = None
     code_host: Any = None
@@ -850,6 +863,9 @@ def _startup_phase_redaction_registry(state: _StartupState, config: Path) -> Non
                     state.cfg.target.token_env,
                     tracker.token_env,
                     tracker.email_env,
+                    state.cfg.tracing.api_key_env
+                    if state.cfg.tracing is not None
+                    else None,
                     *(decl.api_key_env for decl in state.referenced_decls),
                 )
             )
@@ -857,11 +873,53 @@ def _startup_phase_redaction_registry(state: _StartupState, config: Path) -> Non
             state.early_registry = SecretRegistry.from_environment(
                 credential_env_vars(
                     state.cfg.target.token_env,
+                    state.cfg.tracing.api_key_env
+                    if state.cfg.tracing is not None
+                    else None,
                     *(decl.api_key_env for decl in state.referenced_decls),
                 )
             )
     except Exception:
         state.early_registry = SecretRegistry({})
+
+
+def _startup_phase_tracing(state: _StartupState) -> None:
+    """Resolve the configured `tracing` section, then clear the environment.
+
+    Contract: ADR 0047. Runs right after the redaction registry phase --
+    which has already captured the tracing key's value under its
+    configured name -- and before anything builds a model or asserts
+    provider capability. The variables named by `api-key-env` and
+    `url-env` (including `LANGSMITH_API_KEY` / `LANGSMITH_ENDPOINT`) are
+    read into startup state here; a missing key or a missing or
+    malformed address refuses startup with no Attempt opened. The
+    environment is then cleared exactly as #887 requires, so neither
+    LangChain's native tracing nor a child process can resurrect an
+    export the configuration did not declare, and building a model or
+    calling a tool afterwards cannot turn the configured one off.
+    """
+    _log_startup_phase_started("tracing")
+    assert state.cfg is not None
+    settings = state.cfg.tracing
+    if settings is None:
+        disable_langsmith_tracing()
+        _log_startup_phase_ok("tracing")
+        return
+    try:
+        resolved = resolve_tracing(settings, os.environ)
+    except ValueError as exc:
+        raise StartupRefused("tracing", f"tracing: {exc}") from exc
+    state.tracing = resolved
+    disable_langsmith_tracing()
+    os.environ.pop(settings.api_key_env, None)
+    if settings.url_env is not None:
+        os.environ.pop(settings.url_env, None)
+    print(
+        "run: tracing export configured (content: none); "
+        "environment cleared",
+        file=sys.stderr,
+    )
+    _log_startup_phase_ok("tracing")
 
 
 def _startup_phase_volume_lock(state: _StartupState, state_dir: Path, stack: ExitStack) -> None:
@@ -2045,6 +2103,9 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
             state.gitlab_token_env,
             state.tracker_token_env,
             state.tracker_email_env,
+            state.cfg.tracing.api_key_env
+            if state.cfg.tracing is not None
+            else None,
             *(decl.api_key_env for decl in state.referenced_decls),
         )
     elif _is_gitlab_only_arrangement(state):
@@ -2053,11 +2114,17 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         assert state.gitlab_token_env is not None
         _runner_envs = credential_env_vars(
             state.gitlab_token_env,
+            state.cfg.tracing.api_key_env
+            if state.cfg.tracing is not None
+            else None,
             *(decl.api_key_env for decl in state.referenced_decls),
         )
     else:
         _runner_envs = credential_env_vars(
             state.token_env,
+            state.cfg.tracing.api_key_env
+            if state.cfg.tracing is not None
+            else None,
             *(decl.api_key_env for decl in state.referenced_decls),
         )
     state.command_runner = CredentialStrippedCommandRunner(
@@ -2291,6 +2358,7 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         pickup_config=state.pickup_config,
         relay_config=state.relay_config,
         resume_config=state.resume_config,
+        tracing=state.tracing,
         _stack=stack,
     )
 
@@ -2335,6 +2403,7 @@ def start(
     try:
         _startup_phase_configuration(state, config=config, workflow=workflow)
         _startup_phase_redaction_registry(state, config=config)
+        _startup_phase_tracing(state)
         _startup_phase_volume_lock(state, state_dir=state_dir, stack=state.stack)
         _startup_phase_operator_store(state, state_dir=state_dir, stack=state.stack)
         _startup_phase_toolchain_matrix(state, toolchain_matrix_path=toolchain_matrix_path)

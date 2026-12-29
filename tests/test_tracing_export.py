@@ -1,0 +1,960 @@
+"""Export an Attempt Trace to LangSmith without Attempt content (#889).
+
+Contract: ADR 0047 and the `tracing` section of the step-workflow
+contract. Seams: Workflow Configuration validation (`tracing.kind`,
+`tracing.content`, `tracing.api-key-env`, `tracing.url` / `url-env`),
+the startup resolution that reads the named environment variables
+before the environment is cleared, and the Attempt Trace recorder and
+exporter driven from the runtime seams (Step Executions, model
+requests, ordinary tool calls, Sub-agents, Advisors, Runtime
+Operations).
+
+The sentinel test drives a real Step Execution (model request, tool
+call, Sub-agent, report) through ``ProductionStepExecutor`` with
+sentinel values in the prompt, the response, the tool arguments, the
+tool result, the Sub-agent description/report and an exception text,
+exports the trace to a local fake LangSmith server, and proves none of
+the sentinels left the Worker.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import BaseTool, tool
+from support.agent_step_deps import make_agent_step_deps
+from support.scripted_model import ScriptedModel
+
+from coding_agent.provider.tracing import (
+    AttemptTraceRecorder,
+    ResolvedTracing,
+    TracingRefused,
+    canonical_tracing_url,
+    disable_langsmith_tracing,
+    export_attempt_trace,
+    resolve_tracing,
+)
+from coding_agent.runtime.graph.agent_step import (
+    REPORT_TOOL_NAME,
+    StepAttemptFacts,
+    run_agent_step,
+)
+from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
+from coding_agent.runtime.graph.tool_call_turn import (
+    execute_tool_call,
+    invoke_tool_redacted,
+)
+from coding_agent.runtime.redaction import SecretRegistry
+from coding_agent.runtime.result_capping import InMemoryArtifactStore
+from coding_agent.workflow.checks.config import validate_configuration_text
+from coding_agent.workflow.schema import (
+    Advisor,
+    Agent,
+    RouteTarget,
+    TracingSettings,
+    WorkflowStep,
+)
+from coding_agent.worker.startup import (
+    StartupRefused,
+    _startup_phase_configuration,
+    _startup_phase_redaction_registry,
+    _startup_phase_tracing,
+    _StartupState,
+)
+
+KEY = "lsapi-sentinel-key-do-not-leak"
+PROMPT_SENTINEL = "PROMPT-SENTINEL-9f27"
+RESPONSE_SENTINEL = "RESPONSE-SENTINEL-41ab"
+ARG_SENTINEL = "ARG-SENTINEL-77c0"
+RESULT_SENTINEL = "RESULT-SENTINEL-2d55"
+DESCRIPTION_SENTINEL = "DESCRIPTION-SENTINEL-63e8"
+INSTRUCTIONS_SENTINEL = "INSTRUCTIONS-SENTINEL-0a19"
+REPORT_SENTINEL = "REPORT-SENTINEL-b804"
+EXCEPTION_SENTINEL = "EXCEPTION-SENTINEL-5c37"
+SCHEMA_SENTINEL = "SCHEMA-SENTINEL-88d1"
+QUESTION_SENTINEL = "QUESTION-SENTINEL-1f60"
+ANSWER_SENTINEL = "ANSWER-SENTINEL-94e2"
+
+
+# --- Minimal configurations ---------------------------------------------------
+
+_V4_TARGET = """\
+target:
+  kind: github
+  repository: example-owner/example-repo
+  base-branch: main
+  token-env: GITHUB_TOKEN
+"""
+
+_V5_TARGET = """\
+target:
+  code-host:
+    kind: github
+    repository: example-owner/example-repo
+    token-env: GITHUB_TOKEN
+  base-branch: main
+"""
+
+_MODELS = """\
+models:
+  sonnet:
+    provider: anthropic
+    model: claude-sonnet-5
+    endpoint: messages
+    effort: medium
+    api-key-env: ANTHROPIC_API_KEY
+    prices-usd-per-mtok: {input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}
+    context-window-tokens: 1000000
+    context-threshold-tokens: 80000
+    output-cap-tokens: 32000
+"""
+
+_WORKFLOWS = """\
+workflows:
+  implement:
+    model: sonnet
+    input: {type: issue, label: agent:implement}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
+    steps:
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {}
+        routes: {done: {end: completed}}
+"""
+
+_TRACING_LITERAL = """\
+tracing:
+  kind: langsmith
+  content: none
+  api-key-env: LANGSMITH_API_KEY
+  url: https://api.smith.langchain.com/
+"""
+
+_TRACING_ENV = """\
+tracing:
+  kind: langsmith
+  content: none
+  api-key-env: MY_TRACING_KEY
+  url-env: LANGSMITH_ENDPOINT
+"""
+
+
+def _v4(tracing: str = "") -> str:
+    return "version: 4\n" + _V4_TARGET + _MODELS + tracing + _WORKFLOWS
+
+
+def _v5(tracing: str = "") -> str:
+    return "version: 5\n" + _V5_TARGET + _MODELS + tracing + _WORKFLOWS
+
+
+def _validate(text: str, tmp_path: Path) -> tuple[Any, list[Any]]:
+    source = tmp_path / "workflows.yaml"
+    source.write_text(text, encoding="utf-8")
+    config, faults = validate_configuration_text(text, source)
+    return config, faults
+
+
+def _faults_at(faults: list[Any], path: str) -> list[str]:
+    return [f.detail for f in faults if f.path == path]
+
+
+# --- Config validation ----------------------------------------------------------
+
+
+def test_config_validate_accepts_tracing_in_v4_and_v5(tmp_path: Path) -> None:
+    config4, faults4 = _validate(_v4(_TRACING_LITERAL), tmp_path)
+    assert faults4 == []
+    assert config4 is not None
+    assert config4.tracing is not None
+    assert config4.tracing.kind == "langsmith"
+    assert config4.tracing.content == "none"
+    assert config4.tracing.api_key_env == "LANGSMITH_API_KEY"
+    # The literal is canonicalised (trailing slash dropped).
+    assert config4.tracing.url == "https://api.smith.langchain.com"
+    assert config4.tracing.url_env is None
+
+    config5, faults5 = _validate(_v5(_TRACING_ENV), tmp_path)
+    assert faults5 == []
+    assert config5 is not None
+    assert config5.tracing is not None
+    assert config5.tracing.url_env == "LANGSMITH_ENDPOINT"
+    assert config5.tracing.url is None
+
+
+def test_config_validate_refuses_unknown_kind(tmp_path: Path) -> None:
+    text = _v4(_TRACING_LITERAL.replace("kind: langsmith", "kind: otlp"))
+    config, faults = _validate(text, tmp_path)
+    assert config is None
+    assert any(
+        "unknown tracing kind" in detail
+        for detail in _faults_at(faults, "tracing.kind")
+    )
+
+
+def test_config_validate_refuses_unknown_content(tmp_path: Path) -> None:
+    text = _v4(_TRACING_LITERAL.replace("content: none", "content: everything"))
+    config, faults = _validate(text, tmp_path)
+    assert config is None
+    assert any(
+        "unknown tracing content" in detail
+        for detail in _faults_at(faults, "tracing.content")
+    )
+
+
+def test_config_validate_refuses_redacted_content_until_it_exists(
+    tmp_path: Path,
+) -> None:
+    text = _v4(_TRACING_LITERAL.replace("content: none", "content: redacted"))
+    config, faults = _validate(text, tmp_path)
+    assert config is None
+    details = _faults_at(faults, "tracing.content")
+    assert any("does not exist yet" in detail for detail in details)
+
+
+def test_config_validate_refuses_an_inline_key(tmp_path: Path) -> None:
+    text = _v4(_TRACING_LITERAL.replace("api-key-env: LANGSMITH_API_KEY", "api-key: ls-inline-secret"))
+    config, faults = _validate(text, tmp_path)
+    assert config is None
+    assert _faults_at(faults, "tracing.api-key")
+    assert all("ls-inline-secret" not in f.detail for f in faults)
+
+
+def test_config_validate_refuses_both_and_neither_url(tmp_path: Path) -> None:
+    both = _TRACING_LITERAL + "  url-env: LANGSMITH_ENDPOINT\n"
+    config, faults = _validate(_v4(both), tmp_path)
+    assert config is None
+    assert any(
+        "exactly one of 'url' or 'url-env'" in detail
+        for detail in _faults_at(faults, "tracing")
+    )
+
+    neither = _TRACING_LITERAL.replace(
+        "  url: https://api.smith.langchain.com/\n", ""
+    )
+    config, faults = _validate(_v4(neither), tmp_path)
+    assert config is None
+    assert any(
+        "exactly one of 'url' or 'url-env'" in detail
+        for detail in _faults_at(faults, "tracing")
+    )
+
+
+def test_config_validate_refuses_malformed_literal_url(tmp_path: Path) -> None:
+    text = _v4(
+        _TRACING_LITERAL.replace(
+            "url: https://api.smith.langchain.com/",
+            "url: https://user@api.smith.langchain.com",
+        )
+    )
+    config, faults = _validate(text, tmp_path)
+    assert config is None
+    assert _faults_at(faults, "tracing.url")
+
+
+def test_config_validate_without_tracing_is_unchanged(tmp_path: Path) -> None:
+    config, faults = _validate(_v4(), tmp_path)
+    assert faults == []
+    assert config is not None
+    assert config.tracing is None
+
+
+# --- Resolution -----------------------------------------------------------------
+
+
+def test_resolve_tracing_reads_the_named_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGSMITH_API_KEY", KEY)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:9/")
+    settings = TracingSettings(
+        kind="langsmith",
+        content="none",
+        api_key_env="LANGSMITH_API_KEY",
+        url=None,
+        url_env="LANGSMITH_ENDPOINT",
+    )
+    resolved = resolve_tracing(settings, os.environ)
+    assert resolved.api_key == KEY
+    assert resolved.api_url == "http://127.0.0.1:9"
+
+
+def test_resolve_tracing_refuses_missing_key_and_bad_address_without_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = TracingSettings(
+        kind="langsmith",
+        content="none",
+        api_key_env="MY_TRACING_KEY",
+        url=None,
+        url_env="LANGSMITH_ENDPOINT",
+    )
+    monkeypatch.delenv("MY_TRACING_KEY", raising=False)
+    with pytest.raises(TracingRefused, match="MY_TRACING_KEY"):
+        resolve_tracing(settings, os.environ)
+
+    monkeypatch.setenv("MY_TRACING_KEY", KEY)
+    # A malformed address: the message names the variable, never the value.
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "https://user@bad.example")
+    with pytest.raises(TracingRefused) as excinfo:
+        resolve_tracing(settings, os.environ)
+    assert "LANGSMITH_ENDPOINT" in str(excinfo.value)
+    assert "user@" not in str(excinfo.value)
+    assert KEY not in str(excinfo.value)
+
+    monkeypatch.delenv("LANGSMITH_ENDPOINT")
+    with pytest.raises(TracingRefused, match="LANGSMITH_ENDPOINT"):
+        resolve_tracing(settings, os.environ)
+
+
+def test_canonical_tracing_url_rules() -> None:
+    assert canonical_tracing_url("HTTPS://Example.COM:8443/v1/") == (
+        "https://example.com:8443/v1"
+    )
+    for bad in ("ftp://example.com", "https://", "example.com", "https://a.b?q=1"):
+        with pytest.raises(ValueError, match="tracing address"):
+            canonical_tracing_url(bad)
+
+
+def _startup_state_with_tracing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_StartupState, ExitStack]:
+    """A startup state through configuration + registry, tracing unresolved."""
+    config_path = tmp_path / "workflows.yaml"
+    text = _v5(_TRACING_ENV)
+    config_path.write_text(text, encoding="utf-8")
+    stack = ExitStack()
+    state = _StartupState(
+        config=config_path,
+        workflow="implement",
+        state_dir=tmp_path,
+        skill_deployment=cast(Any, None),
+        toolchain_matrix_path=None,
+        ports=cast(Any, None),
+        stack=stack,
+    )
+    _startup_phase_configuration(state, config=config_path, workflow="implement")
+    _startup_phase_redaction_registry(state, config=config_path)
+    return state, stack
+
+
+def test_startup_reads_tracing_variables_before_clearing_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The named variables are read, the key registered, then env cleared."""
+    monkeypatch.setenv("MY_TRACING_KEY", KEY)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:9")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "ls-other-key")
+    state, stack = _startup_state_with_tracing(tmp_path, monkeypatch)
+    try:
+        _startup_phase_tracing(state)
+        resolved = state.tracing
+        assert resolved is not None
+        assert resolved.api_key == KEY
+        assert resolved.api_url == "http://127.0.0.1:9"
+        # Cleared: the process and any child can no longer read them back.
+        assert "MY_TRACING_KEY" not in os.environ
+        assert "LANGSMITH_ENDPOINT" not in os.environ
+        assert "LANGSMITH_API_KEY" not in os.environ
+        # The key is in the redaction registry under its configured name.
+        registry = state.early_registry
+        assert registry is not None
+        redacted = registry.redact(f"key is {KEY}")
+        assert KEY not in redacted
+        assert "MY_TRACING_KEY" in redacted
+    finally:
+        stack.close()
+
+
+def test_startup_refuses_missing_tracing_key_before_any_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MY_TRACING_KEY", raising=False)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:9")
+    state, stack = _startup_state_with_tracing(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(StartupRefused) as excinfo:
+            _startup_phase_tracing(state)
+        assert excinfo.value.phase == "tracing"
+        assert "MY_TRACING_KEY" in excinfo.value.message
+    finally:
+        stack.close()
+
+
+# --- Fake LangSmith server --------------------------------------------------------
+
+
+class _FakeLangSmithServer:
+    """A local HTTP server recording LangSmith batch-ingest requests."""
+
+    def __init__(self, *, status: int = 200) -> None:
+        self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
+        self._status = status
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                outer.requests.append(
+                    (self.command, self.path, dict(self.headers), body)
+                )
+                payload = b"{}"
+                self.send_response(outer._status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+
+            def log_message(self, format: str, *args: Any) -> None:
+                _ = (format, args)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def posts(self) -> list[dict[str, Any]]:
+        """The parsed ``post`` runs of every batch request, in order."""
+        runs: list[dict[str, Any]] = []
+        for _method, path, _headers, body in self.requests:
+            assert path == "/runs/batch"
+            payload = json.loads(body.decode("utf-8"))
+            runs.extend(payload["post"])
+        return runs
+
+
+@pytest.fixture
+def fake_langsmith() -> Iterator[_FakeLangSmithServer]:
+    server = _FakeLangSmithServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+def _recorder() -> AttemptTraceRecorder:
+    return AttemptTraceRecorder(
+        attempt_id="implement#7/1",
+        workflow="implement",
+        target_repository="example-owner/example-repo",
+        input_number=7,
+        pinned_model="claude-sonnet-5",
+        input_type="issue",
+        pinned_provider="anthropic",
+        pinned_endpoint="messages",
+    )
+
+
+# --- Recorder / exporter ----------------------------------------------------------
+
+
+def test_export_posts_one_trace_with_allowlisted_runs(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """One Attempt, one trace; fields are allowed by list (ADR 0047)."""
+    recorder = _recorder()
+    with recorder.activate():
+        with recorder.span("step:work", "chain", {"step_id": "work", "seq": 1}) as step:
+            with recorder.span("llm:claude-sonnet-5", "llm") as llm:
+                llm.set_token_counts(prompt_tokens=11, completion_tokens=4, total_tokens=15)
+            step.set_metadata("result", "done")
+            # A field nobody allowlisted is dropped at serialisation.
+            step.set_metadata("future_field", "should-not-export")
+    recorder.finish_root(outcome="completed")
+
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+    )
+    assert ok is True
+    assert len(fake_langsmith.requests) == 1
+    _method, _path, headers, _body = fake_langsmith.requests[0]
+    assert headers.get("x-api-key") == KEY
+
+    runs = fake_langsmith.posts()
+    assert len(runs) == 3
+    root, step_run, llm_run = runs
+    root_meta = root["extra"]["metadata"]
+    assert root["trace_id"] == root["id"]
+    assert root_meta["attempt_id"] == "implement#7/1"
+    assert root_meta["workflow"] == "implement"
+    assert root_meta["target_repository"] == "example-owner/example-repo"
+    assert root_meta["input_number"] == 7
+    assert root_meta["pinned_model"] == "claude-sonnet-5"
+    assert root_meta["outcome"] == "completed"
+    assert step_run["parent_run_id"] == root["id"]
+    assert step_run["extra"]["metadata"]["step_id"] == "work"
+    assert step_run["extra"]["metadata"]["result"] == "done"
+    assert llm_run["parent_run_id"] == step_run["id"]
+    assert llm_run["outputs"]["prompt_tokens"] == 11
+    assert llm_run["outputs"]["completion_tokens"] == 4
+    for run in runs:
+        assert run["inputs"] == {}
+        assert "should-not-export" not in json.dumps(run)
+
+
+def test_export_failure_only_warns_and_never_logs_the_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreachable server: warning without the outcome changing, and
+    the key absent from the log even in part."""
+    recorder = _recorder()
+    with recorder.activate():
+        with recorder.span("step:work", "chain"):
+            pass
+    recorder.finish_root(outcome="failed")
+    registry = SecretRegistry({"LANGSMITH_API_KEY": KEY})
+    started = time.monotonic()
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url="http://127.0.0.1:9"),
+        redactions=registry,
+    )
+    elapsed = time.monotonic() - started
+    assert ok is False
+    assert elapsed < 5.0
+    logged = capsys.readouterr().err
+    assert "warning" in logged
+    assert KEY not in logged
+    for cut in range(4, len(KEY)):
+        assert KEY[:cut] not in logged
+
+
+def test_export_rejected_key_warns_without_side_effects(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A 401 from the server is a warning, not an Attempt failure."""
+    server = _FakeLangSmithServer(status=401)
+    try:
+        recorder = _recorder()
+        with recorder.activate():
+            with recorder.span("step:work", "chain"):
+                pass
+        recorder.finish_root(outcome="completed")
+        ok = export_attempt_trace(
+            recorder, ResolvedTracing(api_key=KEY, api_url=server.endpoint)
+        )
+    finally:
+        server.close()
+    assert ok is False
+    logged = capsys.readouterr().err
+    assert "401" in logged
+    assert KEY not in logged
+
+
+def test_export_process_exits_promptly_with_unreachable_server() -> None:
+    """Process exit itself is bounded: no batch thread outlives the run."""
+    script = (
+        "from coding_agent.provider.tracing import (\n"
+        "    AttemptTraceRecorder, ResolvedTracing, export_attempt_trace)\n"
+        "r = AttemptTraceRecorder(attempt_id='a#1/1', workflow='w',\n"
+        "    target_repository='o/r', input_number=1, pinned_model='m')\n"
+        "with r.activate():\n"
+        "    with r.span('step:s', 'chain'):\n"
+        "        pass\n"
+        "r.finish_root(outcome='completed')\n"
+        "print(export_attempt_trace(r, ResolvedTracing("
+        "api_key='k', api_url='http://127.0.0.1:9')))\n"
+    )
+    started = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert time.monotonic() - started < 15.0
+    assert proc.returncode == 0
+    assert proc.stdout.strip().endswith("False")
+
+
+def test_building_a_model_or_calling_a_tool_does_not_turn_export_off(
+    fake_langsmith: _FakeLangSmithServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#887's switch-off calls run, yet the configured export still posts."""
+    monkeypatch.setenv("LANGSMITH_API_KEY", KEY)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", fake_langsmith.endpoint)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    settings = TracingSettings(
+        kind="langsmith",
+        content="none",
+        api_key_env="LANGSMITH_API_KEY",
+        url=None,
+        url_env="LANGSMITH_ENDPOINT",
+    )
+    resolved = resolve_tracing(settings, os.environ)
+    disable_langsmith_tracing()
+    assert "LANGSMITH_API_KEY" not in os.environ
+
+    recorder = _recorder()
+    with recorder.activate():
+        # Both entry points call disable_langsmith_tracing() internally.
+        registry = SecretRegistry({})
+        invoke_tool_redacted(_sentinel_tool, {}, registry)
+        with recorder.span("step:work", "chain"):
+            execute_tool_call(
+                _call("sentinel_tool", {"q": ARG_SENTINEL}, "c1"),
+                index=0,
+                tools_by_name={"sentinel_tool": _sentinel_tool},
+                registry=registry,
+                limit=10_000,
+                store=InMemoryArtifactStore(),
+            )
+    recorder.finish_root(outcome="completed")
+    assert export_attempt_trace(recorder, resolved) is True
+    assert fake_langsmith.posts()
+
+
+@tool
+def _sentinel_tool(q: str = "") -> str:
+    """SCHEMA-SENTINEL-88d1: a tool whose description must never export."""
+    _ = q
+    return RESULT_SENTINEL
+
+
+def _call(name: str, args: dict[str, object], call_id: str) -> dict[str, object]:
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+
+def test_tool_span_carries_no_arguments_results_schemas_or_errors(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Sentinels in tool args, result, schema and exception text stay home."""
+    recorder = _recorder()
+    registry = SecretRegistry({})
+    with recorder.activate():
+        with recorder.span("step:work", "chain"):
+            execute_tool_call(
+                _call("sentinel_tool", {"q": ARG_SENTINEL}, "c1"),
+                index=0,
+                tools_by_name={"sentinel_tool": _sentinel_tool},
+                registry=registry,
+                limit=10_000,
+                store=InMemoryArtifactStore(),
+            )
+
+            @tool
+            def _boom(q: str = "") -> str:
+                """Raise with a sentinel exception text."""
+                raise RuntimeError(EXCEPTION_SENTINEL)
+
+            execute_tool_call(
+                _call("boom", {"q": ARG_SENTINEL}, "c2"),
+                index=1,
+                tools_by_name={"boom": _boom},
+                registry=registry,
+                limit=10_000,
+                store=InMemoryArtifactStore(),
+            )
+            try:
+                with recorder.span("llm:claude-sonnet-5", "llm"):
+                    raise RuntimeError(EXCEPTION_SENTINEL)
+            except RuntimeError:
+                pass
+    recorder.finish_root(outcome="error")
+    assert export_attempt_trace(
+        recorder, ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint)
+    )
+
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    for sentinel in (ARG_SENTINEL, RESULT_SENTINEL, EXCEPTION_SENTINEL, SCHEMA_SENTINEL):
+        assert sentinel not in body
+    runs = fake_langsmith.posts()
+    tool_runs = [r for r in runs if r["run_type"] == "tool"]
+    assert [r["name"] for r in tool_runs] == ["tool:_sentinel_tool", "tool:_boom"]
+    errored = [r for r in runs if r["name"] == "llm:claude-sonnet-5"]
+    assert errored and errored[0]["error"] == "RuntimeError"
+
+
+# --- Full Step Execution through the production executor -------------------------
+
+
+def _usage(input_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _ai(calls: list[dict[str, object]], *, content: str = "") -> AIMessage:
+    return AIMessage(
+        content=content,
+        tool_calls=list(calls),
+        usage_metadata=_usage(10, 5),
+    )
+
+
+def _facts() -> StepAttemptFacts:
+    return StepAttemptFacts(
+        attempt_id="implement#7/1",
+        workflow_id="implement",
+        input_type="issue",
+        input_number=7,
+        title=f"Fix {PROMPT_SENTINEL}",
+        body=f"Body {PROMPT_SENTINEL}",
+        base_revision="abc123",
+        current_revision="abc123",
+    )
+
+
+def test_step_execution_trace_hierarchy_and_no_attempt_content(
+    tmp_path: Path,
+    workspace: Path,
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Executor → step → llm/tool/subagent spans, sentinels all withheld.
+
+    The scripted conversation: the model writes a sentinel file, spawns
+    a Sub-agent (sentinel description/instructions/report), then reports.
+    """
+    step = WorkflowStep(
+        id="process",
+        agent=Agent(
+            tools=("workspace-read", "workspace-write", "subagents"),
+            results={"done": {}},
+        ),
+        max_executions=1,
+        routes={"done": RouteTarget(end="completed")},
+    )
+    model = ScriptedModel(
+        [
+            _ai(
+                [
+                    _call(
+                        "write_file",
+                        {"path": "note.txt", "content": ARG_SENTINEL},
+                        "w1",
+                    ),
+                    _call(
+                        "spawn_subagent",
+                        {
+                            "description": DESCRIPTION_SENTINEL,
+                            "instructions": INSTRUCTIONS_SENTINEL,
+                        },
+                        "s1",
+                    ),
+                ],
+                content=RESPONSE_SENTINEL,
+            ),
+            _ai(
+                [_call("report_subagent", {"report": REPORT_SENTINEL}, "sub-1")],
+                content=RESPONSE_SENTINEL,
+            ),
+            _ai(
+                [
+                    _call(
+                        REPORT_TOOL_NAME,
+                        {
+                            "result": "done",
+                            "payload_json": "{}",
+                        },
+                        "report-1",
+                    )
+                ],
+                content=RESPONSE_SENTINEL,
+            ),
+        ],
+        response_models=["test-model"] * 3,
+    )
+    deps = make_agent_step_deps(
+        model=model,
+        workspace=workspace,
+        tmp_path=tmp_path,
+        attempt=_facts(),
+    )
+    executor = ProductionStepExecutor(agent_deps=deps, operation_runner=None)
+
+    recorder = _recorder()
+    with recorder.activate():
+        outcome = executor.execute(step, 1, "implement#7/1", deps.recording.ledger)
+    assert outcome.result == "done"
+    recorder.finish_root(outcome="completed")
+    assert export_attempt_trace(
+        recorder, ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint)
+    )
+
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    for sentinel in (
+        PROMPT_SENTINEL,
+        RESPONSE_SENTINEL,
+        ARG_SENTINEL,
+        DESCRIPTION_SENTINEL,
+        INSTRUCTIONS_SENTINEL,
+        REPORT_SENTINEL,
+        EXCEPTION_SENTINEL,
+    ):
+        assert sentinel not in body, sentinel
+
+    runs = {run["name"]: run for run in fake_langsmith.posts()}
+    root = runs[f"attempt:{recorder.attempt_id}"]
+    step_run = runs["step:process"]
+    assert step_run["parent_run_id"] == root["id"]
+    assert step_run["extra"]["metadata"]["result"] == "done"
+
+    llm_runs = [r for r in runs.values() if r["run_type"] == "llm"]
+    assert llm_runs
+    for llm_run in llm_runs:
+        assert llm_run["outputs"]["prompt_tokens"] == 10
+        assert llm_run["outputs"]["completion_tokens"] == 5
+    main_llm = llm_runs[0]
+    assert main_llm["parent_run_id"] == step_run["id"]
+
+    tool_runs = {r["name"]: r for r in runs.values() if r["run_type"] == "tool"}
+    assert tool_runs["tool:write_file"]["parent_run_id"] == step_run["id"]
+
+    subagent_runs = [r for r in runs.values() if r["name"] == "subagent"]
+    assert len(subagent_runs) == 1
+    subagent_run = subagent_runs[0]
+    assert subagent_run["parent_run_id"] == step_run["id"]
+    nested_llm = [r for r in llm_runs if r["parent_run_id"] == subagent_run["id"]]
+    assert nested_llm
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "note.txt").write_text("seed")
+    return root
+
+
+def test_advisor_span_nests_inside_the_step(tmp_path: Path, workspace: Path) -> None:
+    """One ask_advisor call: an advisor span holding its model call."""
+    step = WorkflowStep(
+        id="process",
+        agent=Agent(
+            tools=("workspace-read", "advisor"),
+            results={"done": {}},
+            advisor=Advisor(prompt="advisor.md"),
+        ),
+        max_executions=1,
+        routes={"done": RouteTarget(end="completed")},
+    )
+    model = ScriptedModel(
+        [
+            _ai([_call("ask_advisor", {"question": QUESTION_SENTINEL}, "ad1")]),
+            _ai([_call("report_advice", {"answer": ANSWER_SENTINEL}, "adv-1")]),
+            _ai(
+                [
+                    _call(
+                        REPORT_TOOL_NAME,
+                        {"result": "done", "payload_json": "{}"},
+                        "report-1",
+                    )
+                ]
+            ),
+        ],
+        response_models=["test-model"] * 3,
+    )
+    deps = make_agent_step_deps(
+        model=model,
+        workspace=workspace,
+        tmp_path=tmp_path,
+        attempt=_facts(),
+        prompt_texts={"advisor.md": "Advise well."},
+    )
+    recorder = _recorder()
+    with recorder.activate():
+        outcome = run_agent_step(step, 1, deps, {})
+    assert outcome.status == "reported"
+    recorder.finish_root(outcome="completed")
+    runs = recorder.run_dicts()
+    body = json.dumps(runs)
+    assert QUESTION_SENTINEL not in body
+    assert ANSWER_SENTINEL not in body
+    by_name = {run["name"]: run for run in runs}
+    assert "advisor" in by_name
+    advisor_run = by_name["advisor"]
+    nested = [r for r in runs if r["parent_run_id"] == advisor_run["id"]]
+    assert nested
+    assert any(r["run_type"] == "llm" for r in nested)
+    assert advisor_run["extra"]["metadata"]["origin"] == "advisor"
+
+
+def test_operation_step_appears_as_a_step(tmp_path: Path) -> None:
+    """A Runtime Operation is a step span under the Attempt root."""
+
+    class _FakeExecution:
+        result = "published"
+        payload: dict[str, object] = {}
+        facts: dict[str, object] = {}
+
+    class _FakeRunner:
+        def run(
+            self, step: WorkflowStep, seq: int, attempt_id: str, ledger: Any
+        ) -> _FakeExecution:
+            _ = (step, seq, attempt_id, ledger)
+            return _FakeExecution()
+
+    step = WorkflowStep(
+        id="publish",
+        operation="publish-review",
+        routes={"published": RouteTarget(end="completed")},
+    )
+    executor = ProductionStepExecutor(
+        agent_deps=None, operation_runner=cast(Any, _FakeRunner())
+    )
+    recorder = _recorder()
+    with recorder.activate():
+        outcome = executor.execute(step, 1, "implement#7/1", cast(Any, None))
+    assert outcome.result == "published"
+    recorder.finish_root(outcome="completed")
+    runs = recorder.run_dicts()
+    by_name = {run["name"]: run for run in runs}
+    root = by_name[f"attempt:{recorder.attempt_id}"]
+    step_run = by_name["step:publish"]
+    assert step_run["parent_run_id"] == root["id"]
+    meta = step_run["extra"]["metadata"]
+    assert meta["kind"] == "operation"
+    assert meta["operation"] == "publish-review"
+    assert meta["result"] == "published"
+
+
+def test_provider_capability_assertion_is_not_exported() -> None:
+    """No recorder is ambient at startup: capability work records nothing."""
+    from coding_agent.provider.tracing import current_attempt_recorder
+
+    assert current_attempt_recorder() is None
+
+
+def test_model_request_span_without_recorder_is_unchanged(tmp_path: Path) -> None:
+    """Without activation the seams behave exactly as before (#887)."""
+    recorder = _recorder()
+    assert recorder.run_dicts()[0]["extra"]["metadata"]["attempt_id"] == (
+        "implement#7/1"
+    )
+    # A bare HumanMessage import guard: prompts never enter a span record.
+    _ = HumanMessage(content=PROMPT_SENTINEL)

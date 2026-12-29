@@ -22,6 +22,7 @@ from typing import Protocol
 from langchain_core.messages import BaseMessage
 
 from coding_agent.ledger.store import RunLedger
+from coding_agent.provider.tracing import current_attempt_recorder
 from coding_agent.runtime.exchange import ExchangeUnit
 from coding_agent.runtime.graph.agent_step import (
     AgentStepDeps,
@@ -101,6 +102,39 @@ class ProductionStepExecutor:
     operation_runner: OperationRunner | PublishingOperationRunner | None = None
 
     def execute(
+        self,
+        step: WorkflowStep,
+        seq: int,
+        attempt_id: str,
+        ledger: RunLedger,
+        inherited: InheritedConversation | None = None,
+    ) -> StepOutcome:
+        """Answer one Step Execution for real (§9, §10).
+
+        With a configured Attempt Trace recorder ambient (ADR 0047) the
+        execution -- agent or Runtime Operation alike -- is one step span
+        carrying only the step id, sequence number, operation name and
+        Step Result name; its model calls, tool calls, Sub-agents and
+        Advisors nest inside it.
+        """
+        recorder = current_attempt_recorder()
+        if recorder is None:
+            return self._execute(
+                step, seq, attempt_id, ledger, inherited
+            )
+        metadata: dict[str, object] = {
+            "step_id": step.id,
+            "seq": seq,
+            "kind": "agent" if step.agent is not None else "operation",
+        }
+        if step.operation is not None:
+            metadata["operation"] = step.operation
+        with recorder.span(f"step:{step.id}", "chain", metadata) as span:
+            outcome = self._execute(step, seq, attempt_id, ledger, inherited)
+            span.set_metadata("result", outcome.result)
+            return outcome
+
+    def _execute(
         self,
         step: WorkflowStep,
         seq: int,

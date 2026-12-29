@@ -10,6 +10,7 @@ credential-free form).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
@@ -27,6 +28,10 @@ from coding_agent.profile.services import SocketServiceProber
 from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
 from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
+from coding_agent.provider.tracing import (
+    AttemptTraceRecorder,
+    export_attempt_trace,
+)
 from coding_agent.runtime.ceilings import UsageTotals
 from coding_agent.runtime.ci_resume import (
     CiResumeRecord,
@@ -605,15 +610,45 @@ def run_attempt(
                 "read-base-conflict",
             ):
                 start_step = entry
-        result = workflow_runner(
-            workflow=ready.workflow,
-            attempt_id=claimed.attempt_id,
-            ledger=ready.ledger,
-            step_executor=step_executor,
-            budgets=attempt_budgets,
-            phase_hook=phase_hook,
-            start_step=start_step,
-        )
+        # One content-free Attempt Trace per Attempt when a `tracing`
+        # section is configured (ADR 0047): the recorder is ambient only
+        # around the Workflow run itself, so the Provider Capability
+        # Assertion (startup) and finalisation after a restart, both
+        # outside this block, are never exported. Export failure only
+        # warns; it cannot change the Attempt's outcome.
+        recorder: AttemptTraceRecorder | None = None
+        if ready.tracing is not None:
+            recorder = AttemptTraceRecorder(
+                attempt_id=claimed.attempt_id,
+                workflow=ready.workflow.id,
+                target_repository=ready.config.target.repository,
+                input_number=claimed.input_number,
+                pinned_model=ready.pin.model,
+                input_type=pin_facts.input_type,
+                pinned_provider=ready.pin.provider,
+                pinned_endpoint=ready.pin.endpoint,
+            )
+        try:
+            with recorder.activate() if recorder is not None else nullcontext():
+                result = workflow_runner(
+                    workflow=ready.workflow,
+                    attempt_id=claimed.attempt_id,
+                    ledger=ready.ledger,
+                    step_executor=step_executor,
+                    budgets=attempt_budgets,
+                    phase_hook=phase_hook,
+                    start_step=start_step,
+                )
+        except BaseException as exc:
+            if recorder is not None:
+                assert ready.tracing is not None
+                recorder.finish_root(error_type=type(exc).__name__)
+                export_attempt_trace(recorder, ready.tracing, redactions=registry)
+            raise
+        if recorder is not None:
+            assert ready.tracing is not None
+            recorder.finish_root(outcome=result.outcome)
+            export_attempt_trace(recorder, ready.tracing, redactions=registry)
         _finalise_live_attempt(
             inputs=ready.tracker,
             code_host=ready.code_host,

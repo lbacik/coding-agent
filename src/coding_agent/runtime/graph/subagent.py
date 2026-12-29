@@ -39,6 +39,7 @@ from coding_agent.provider.pinned_model import (
     InvokableToolModel,
 )
 from coding_agent.provider.price_table import TokenPrices
+from coding_agent.provider.tracing import trace_span
 from coding_agent.runtime.ceilings import (
     OriginCell,
     UsageTotals,
@@ -896,11 +897,16 @@ class _SubagentConversation:
         report_tool = self.ordinary.by_name.get(self.task.report_tool_name)
         if report_tool is not None and str(call.get("name")) == report_tool.name:
             raw_args = call.get("args", {})
-            content = invoke_tool_redacted(
-                report_tool,
-                raw_args if isinstance(raw_args, Mapping) else {},
-                self.ordinary.registry,
-            )
+            with trace_span(
+                f"tool:{report_tool.name}",
+                "tool",
+                {"tool_name": report_tool.name},
+            ):
+                content = invoke_tool_redacted(
+                    report_tool,
+                    raw_args if isinstance(raw_args, Mapping) else {},
+                    self.ordinary.registry,
+                )
             turn.results.append(
                 ToolMessage(
                     content=content, tool_call_id=tool_call_id_for(call, turn.index)
