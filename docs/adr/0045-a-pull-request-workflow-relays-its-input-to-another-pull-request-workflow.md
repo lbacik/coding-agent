@@ -94,8 +94,17 @@ the two pull-request Workflows even though both already ran on it.
   The existing `pull_request` field already names the handed-over pull
   request in both shapes; the trusted terminal marker says whose input
   it was. A second field would let the two disagree.
-- **Pinning the source issue on the Attempt pin.** The pin chain
-  (Relay source, then CI Resume source, then that Attempt's pin)
-  already names every hop; deriving the origin issue from it needs no
-  new ledger column, and an unresolvable chain omits the issue rather
-  than guessing.
+- **Pinning the source issue on the Attempt pin.** Originally rejected
+  on the ground that the pin chain (Relay source, then CI Resume
+  source, then that Attempt's pin) already names every hop, so deriving
+  the origin issue from it needs no new ledger column, and an
+  unresolvable chain omits the issue rather than guessing. **Now done
+  (#917), because that ground is wrong across ledgers:** a Worker with
+  its own state volume does not hold another Workflow's pins, so the
+  walk stops after one hop and a chain longer than
+  `issue -> pull-request -> pull-request` loses its source issue. A
+  Relay Claim that takes a pull request therefore pins the issue the
+  consumed record names (`relay_source_issue`), and the origin walk
+  returns the first such pin it meets — its own first, then the resumed
+  Attempt's for a CI Resume. Pins written before the column existed
+  read as `None` and the walk proceeds exactly as it did.

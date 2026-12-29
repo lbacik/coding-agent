@@ -321,6 +321,12 @@ class AttemptPin:
 
     The exact bounded text from the consumed record, ``None`` for a
     Selection, a CI Resume, and a Relay without a note."""
+    relay_source_issue: int | None = None
+    """The source issue the claimed Relay record names, pinned at Claim (§22).
+
+    Set only where a Relay Claim takes a pull request, so the origin
+    issue survives a chain whose Workflows hold separate ledgers; the
+    rows of a ledger written before this column read as ``None``."""
 
 
 @dataclass(frozen=True)

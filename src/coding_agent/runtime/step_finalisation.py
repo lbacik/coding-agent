@@ -421,10 +421,21 @@ def _relay_origin_issue(
     Resume source), which started from no issue. ``None`` where the
     chain is broken or unresolvable: the Relay record then simply
     omits the issue, never guesses one.
+
+    A pin a Relay Claim took for a pull request also carries the issue
+    its record named (``relay_source_issue``, #917); the first such pin
+    on the walk — starting with this Attempt's own — answers at once,
+    so the issue survives a chain whose Workflows hold separate
+    ledgers and the walk cannot reach an earlier hop's pin. A CI
+    Resume Attempt pins none, so it is answered by the pin of the
+    Attempt it resumes. Pins written before the column existed carry
+    ``None`` and the walk proceeds exactly as it did.
     """
     seen: set[str] = set()
     current: AttemptPin | None = pin
     while current is not None:
+        if current.relay_source_issue is not None:
+            return current.relay_source_issue
         source = current.relay_source_attempt or current.resume_source_attempt
         if not source or source in seen:
             return None
