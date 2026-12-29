@@ -4,9 +4,10 @@ import base64
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from langchain_core.tools import BaseTool, StructuredTool, tool
+from pydantic import WithJsonSchema
 
 from coding_agent.profile.schema import ProjectProfile
 from coding_agent.runtime.footprint import (
@@ -28,6 +29,7 @@ from coding_agent.runtime.result_capping import (
     DEFAULT_RESULT_CAP_LIMIT,
     ArtifactStore,
     InMemoryArtifactStore,
+    coerce_range_integer,
 )
 from coding_agent.runtime.run_check import IN_LOOP_CHECKS_EVIDENCE_SUBDIR
 from coding_agent.validate.diagnostics import TargetedTestAdapter
@@ -328,19 +330,26 @@ def build_file_tools(workspace_root: Path) -> tuple[BaseTool, ...]:
         return _page(matches, cursor, 2)
 
     @tool
-    def read_lines(path: str, start_line: object, end_line: object | None = None) -> str:
+    def read_lines(
+        path: str,
+        start_line: Annotated[object, WithJsonSchema({"type": "integer"})],
+        end_line: Annotated[object | None, WithJsonSchema({"type": "integer"})] = None,
+    ) -> str:
         """Read an inclusive, one-based line range from one UTF-8 workspace
         file. The response names its total line count and `next_start_line`
         whenever a fixed line or byte cap stops the requested range."""
+        start_value = coerce_range_integer(start_line)
+        end_value = coerce_range_integer(end_line) if end_line is not None else None
         if (
-            isinstance(start_line, bool)
-            or not isinstance(start_line, int)
-            or start_line <= 0
-            or (end_line is not None and (isinstance(end_line, bool) or not isinstance(end_line, int)))
-            or (end_line is not None and end_line <= 0)
-            or (end_line is not None and end_line < start_line)
+            start_value is None
+            or start_value <= 0
+            or (end_line is not None and (end_value is None or end_value <= 0))
+            or (end_value is not None and start_value is not None and end_value < start_value)
         ):
             return "Error: invalid line range; use positive one-based inclusive integers"
+        assert start_value is not None
+        start_line = start_value
+        end_line = end_value
         resolved = _resolve_or_error(workspace_root, path)
         if isinstance(resolved, str):
             return resolved

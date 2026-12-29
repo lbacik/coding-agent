@@ -418,7 +418,10 @@ def test_round_two_refused_when_headroom_fits_only_round_one(
     # for round 2, so the bigger second round cannot fit.
     probe = _bound_for(instructions, workspace)
     main_actual = 15
-    first_actual = 550
+    # 560, not the older 550: the range parameters' integer schemas widened
+    # the computed bounds by a few tokens, and the window below leaves the
+    # next round less than that bound.
+    first_actual = 560
     limit = float(_main_bound(workspace, tmp_path) + 50)
     assert probe <= limit - main_actual
     assert limit - main_actual - first_actual < probe
@@ -429,7 +432,7 @@ def test_round_two_refused_when_headroom_fits_only_round_one(
             _ai([_spawn_call("look", instructions, "s1")], usage=_usage(10, 5)),
             _ai(
                 [_call("read_file", {"path": "README.md"}, "r1")],
-                usage=_usage(500, 50),
+                usage=_usage(510, 50),
             ),
             _ai([_report_subagent_call("nothing to report")], usage=_usage(100, 10)),
             _report_ai("done", {}, _usage(10, 5)),

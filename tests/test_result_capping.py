@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from coding_agent.runtime.result_capping import (
     ArtifactNotFound,
@@ -10,6 +11,7 @@ from coding_agent.runtime.result_capping import (
     InMemoryArtifactStore,
     build_read_result_slice_tool,
     cap_tool_result,
+    coerce_range_integer,
 )
 
 # --- cap_tool_result: L3-IMP-5 ---------------------------------------------
@@ -153,6 +155,99 @@ def test_read_result_slice_rejects_invalid_character_ranges(start: object, end: 
     result = tool.invoke({"artifact_id": "call-1", "start": start, "end": end})
 
     assert result.startswith("Error: invalid character range")
+
+
+def test_read_result_slice_schema_declares_integer_range_parameters() -> None:
+    """The model receives an integer type for `start`/`end`, not `{}`."""
+    tool = build_read_result_slice_tool(InMemoryArtifactStore())
+
+    definition = convert_to_openai_tool(tool)
+    function = definition["function"]
+    assert isinstance(function, dict)
+    parameters = function["parameters"]
+    assert isinstance(parameters, dict)
+    properties = parameters["properties"]
+    assert isinstance(properties, dict)
+    assert properties["start"] == {"type": "integer"}
+    assert properties["end"] == {"type": "integer"}
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (0, 0),
+        (42, 42),
+        ("0", 0),
+        ("600", 600),
+        (" 600 ", 600),
+        ('"600"', 600),
+        (' "600" ', 600),
+        (True, None),
+        (False, None),
+        (1.5, None),
+        (4000.0, None),
+        ("4000.0", None),
+        ("-1", None),
+        ("", None),
+        (" ", None),
+        ('""', None),
+        ('""600""', None),
+        ("60a", None),
+        ("+600", None),
+        (None, None),
+        ([600], None),
+    ],
+)
+def test_coerce_range_integer_accepts_only_ints_and_digit_strings(
+    value: object, expected: int | None
+) -> None:
+    assert coerce_range_integer(value) == expected
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [("0", "5"), ('"0"', '"5"'), (" 0 ", " 5 ")],
+)
+def test_read_result_slice_accepts_string_range_arguments(
+    start: object, end: object
+) -> None:
+    store = InMemoryArtifactStore()
+    store.store("call-1", "abcdefghij")
+    tool = build_read_result_slice_tool(store)
+
+    result = tool.invoke({"artifact_id": "call-1", "start": start, "end": end})
+
+    assert result == "abcde"
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (True, 5),
+        (0, True),
+        (1.5, 5),
+        (0, 1.5),
+        ("4000.0", 5000),
+        (0, "4000.0"),
+        ("-1", 5),
+        (0, "-1"),
+        ("", 5),
+        (0, ""),
+    ],
+)
+def test_read_result_slice_rejects_non_integer_range_arguments_with_its_error(
+    start: object, end: object
+) -> None:
+    store = InMemoryArtifactStore()
+    store.store("call-1", "abcdefghij")
+    tool = build_read_result_slice_tool(store)
+
+    result = tool.invoke({"artifact_id": "call-1", "start": start, "end": end})
+
+    assert (
+        result
+        == "Error: invalid character range; use non-negative start and end >= start"
+    )
 
 
 def test_read_result_slice_round_trips_a_capped_results_full_content() -> None:

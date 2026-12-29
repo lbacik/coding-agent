@@ -835,14 +835,63 @@ class _SubagentConversation:
     started: float = field(default_factory=time.monotonic)
     billable_total: int = 0
     response_index: int = 0
+    rounds_started: int = 0
 
     def before_request(self) -> Ended[SubagentResult] | None:
-        """Observe the stop signal, then the usable-context guard."""
+        """Steer the round, observe the stop signal, then the context guard."""
+        self._steer_round()
         if self._stopped():
             return self._no_report("stopped")
         if self._over_context():
             return self._context_window()
         return None
+
+    def _steer_round(self) -> None:
+        """Append this round's steering message, where the bound brings one.
+
+        Before the round in which four rounds are left (that round
+        included, and never the first) one reminder; before the last round
+        one last-round request, which also binds the report tool alone —
+        with no forced choice. A single-round run is unsteered. This runs
+        before the context guard, so the guard measures the conversation
+        the model is about to see.
+        """
+        self.rounds_started += 1
+        max_rounds = self.limits.max_rounds
+        if max_rounds <= 1:
+            return
+        report_tool_name = self.task.report_tool_name
+        if self.rounds_started == max_rounds:
+            self.messages.append(
+                HumanMessage(
+                    content=(
+                        f"This is your last round. Only {report_tool_name} is "
+                        "available. Call it now with what you have found so "
+                        "far and name what you did not check."
+                    )
+                )
+            )
+            self._bind_report_tool_only()
+        elif self.rounds_started == max_rounds - 3 and self.rounds_started > 1:
+            self.messages.append(
+                HumanMessage(
+                    content=(
+                        "4 rounds left, this one included. Finish your reading "
+                        f"and call {report_tool_name}. In the last round only "
+                        f"{report_tool_name} is available."
+                    )
+                )
+            )
+
+    def _bind_report_tool_only(self) -> None:
+        """Rebind the model and the measured tool set to the report tool."""
+        report_tool = self.ordinary.by_name.get(self.task.report_tool_name)
+        if report_tool is None:
+            return
+        self.tools = [report_tool]
+        bind_tools = getattr(self.bound_model, "bind_tools", None)
+        if callable(bind_tools):
+            self.bound_model = bind_tools([report_tool])
 
     def request(self) -> BaseMessage | Ended[SubagentResult]:
         """Send one request, anchoring the context on its response."""
@@ -1031,7 +1080,9 @@ def run_subagent(
 
     A bounded tool loop over the fixed read-only tool set: each round binds
     the same tools with no forced choice, invokes once, and runs the
-    requested calls. ``report_subagent`` with an accepted report ends the run
+    requested calls — except the last round, which binds only the report
+    tool (again with no forced choice), after a reminder before the round
+    in which four rounds are left. ``report_subagent`` with an accepted report ends the run
     as ``reported``; a response with no tool calls ends it ``no-report`` /
     ``silent``, and the round bound without a report ends it ``no-report`` /
     ``round-limit``. The bound in force is ``max_rounds`` — the answering
