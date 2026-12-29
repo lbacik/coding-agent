@@ -55,6 +55,7 @@ from coding_agent.workflow.checks.refs import (
 from coding_agent.workflow.checks.thresholds import (
     check_step_thresholds,
 )
+from coding_agent.workflow.checks.tracing import validate_tracing
 from coding_agent.workflow.checks.workflows import (
     validate_workflow,
 )
@@ -102,9 +103,9 @@ def check_graph_compilation(
 
 # --- `skills` declaration (one more phase, same orchestration) ---------------
 
-ROOT_FIELDS_V4 = frozenset({"version", "target", "models", "worker", "workflows", "skills"})
+ROOT_FIELDS_V4 = frozenset({"version", "target", "models", "worker", "workflows", "skills", "tracing"})
 ROOT_REQUIRED_V4 = frozenset({"version", "target", "models", "workflows"})
-ROOT_FIELDS_V5 = frozenset({"version", "target", "models", "worker", "workflows", "skills"})
+ROOT_FIELDS_V5 = frozenset({"version", "target", "models", "worker", "workflows", "skills", "tracing"})
 ROOT_REQUIRED_V5 = frozenset({"version", "target", "models", "workflows"})
 SKILLS_FIELDS = section_keys(SkillBundleRequirement)
 """Allowed `skills` entry keys, derived from its field descriptors."""
@@ -232,6 +233,7 @@ def validate_configuration_text(
         target = validate_target(problems, data, base)
     models = validate_models(problems, data)
     worker = validate_worker(problems, data)
+    tracing = validate_tracing(problems, data)
 
     raw_workflows = data.get("workflows")
     workflows_mapping = mapping_at(raw_workflows, "workflows", problems, "'workflows'")
@@ -426,6 +428,7 @@ def validate_configuration_text(
         workflows=typed_workflows,
         skills=skills,
         source=source,
+        tracing=tracing,
     )
     check_graph_compilation(problems, config)
     if problems:

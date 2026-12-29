@@ -236,6 +236,10 @@ _Avoid_: run, iteration, pass, try
 The canonical text form of an Attempt's identity: its Workflow, its input number and its sequence number, written `<workflow>#<N>/<n>`. A string that does not have this form, or the legacy form, is not an Attempt Id and never identifies an Attempt. It is distinct from an Attempt Marker, which carries an Attempt Id in an artifact's own format.
 _Avoid_: attempt key, attempt ref, attempt number
 
+**Attempt Trace**:
+The one content-free LangSmith trace exported per Attempt when the Workflow Configuration declares a `tracing` section ([ADR 0047](docs/adr/0047-an-attempt-trace-leaves-the-worker-without-attempt-content.md)): the Attempt's structure — its Step Executions, model calls with token counts, tool calls, Sub-agents, Advisors and Runtime Operations, under a root naming the Attempt Id, Workflow, Target Repository, input and Pinned Model — with no Attempt content: no prompts, responses, tool arguments or results, tool schemas or exception texts. The Provider Capability Assertion and finalisation after a restart are not part of it.
+_Avoid_: LangSmith run, trace export, telemetry
+
 **Legacy Attempt Id**:
 An Attempt Id written by the MVP runtime, `#<N>/<n>`, with no Workflow. It identifies only finished history, or an unfinished MVP Attempt, which refuses startup; no Attempt is opened under one.
 _Avoid_: old id, MVP id

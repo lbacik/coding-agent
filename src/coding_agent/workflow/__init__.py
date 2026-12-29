@@ -58,6 +58,7 @@ __all__ = [
     "RouteTarget",
     "SkillBundleRequirement",
     "TargetRepository",
+    "TracingSettings",
     "WorkerSettings",
     "Workflow",
     "WorkflowConfigError",

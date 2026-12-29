@@ -737,6 +737,102 @@ def run_model_request(
     usable_threshold: int | None = None,
     request_pin: RequestPin | None = None,
 ) -> BaseMessage | ModelRequestEnding:
+    """Run one model request, recording its Attempt Trace span if any.
+
+    The shared lifecycle is :func:`_run_model_request_impl`; this wrapper
+    is the one seam every conversation (main, Sub-agent, Advisor) passes
+    through. With a configured recorder ambient (ADR 0047) the request
+    is one `llm` span carrying the pinned model name, the step and
+    origin, and -- from the accepted response's reported usage -- the
+    token counts only. Prompts and responses never reach the recorder.
+    """
+    from coding_agent.provider.tracing import current_attempt_recorder
+
+    recorder = current_attempt_recorder()
+    if recorder is None:
+        return _run_model_request_impl(
+            witness,
+            step_id,
+            seq,
+            bound_model,
+            messages,
+            tools,
+            model_access=model_access,
+            limits=limits,
+            attempt=attempt,
+            recording=recording,
+            first_hold=first_hold,
+            record_main_context=record_main_context,
+            on_model_call=on_model_call,
+            origin=origin,
+            context_state=context_state,
+            premeasured=premeasured,
+            usable_threshold=usable_threshold,
+            request_pin=request_pin,
+        )
+    pinned_model = (
+        request_pin.pin.model if request_pin is not None else recorder.pinned_model
+    )
+    metadata: dict[str, object] = {
+        "step_id": step_id,
+        "seq": seq,
+        "origin": origin,
+        "pinned_model": pinned_model,
+    }
+    with recorder.span(f"llm:{pinned_model}", "llm", metadata) as span:
+        result = _run_model_request_impl(
+            witness,
+            step_id,
+            seq,
+            bound_model,
+            messages,
+            tools,
+            model_access=model_access,
+            limits=limits,
+            attempt=attempt,
+            recording=recording,
+            first_hold=first_hold,
+            record_main_context=record_main_context,
+            on_model_call=on_model_call,
+            origin=origin,
+            context_state=context_state,
+            premeasured=premeasured,
+            usable_threshold=usable_threshold,
+            request_pin=request_pin,
+        )
+        if isinstance(result, BaseMessage):
+            usage = response_usage(result, None)
+            span.set_token_counts(
+                prompt_tokens=usage.input_tokens,
+                completion_tokens=usage.output_tokens,
+                total_tokens=usage.input_tokens + usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+            )
+        return result
+
+
+def _run_model_request_impl(
+    witness: PinWitness,
+    step_id: str,
+    seq: int,
+    bound_model: object,
+    messages: list[BaseMessage],
+    tools: Sequence[BaseTool],
+    *,
+    model_access: StepModelAccess,
+    limits: StepLimits,
+    attempt: StepAttemptFacts,
+    recording: StepRecording,
+    first_hold: AdmissionHold | None = None,
+    record_main_context: bool = True,
+    on_model_call: Callable[[], None] | None = None,
+    origin: UsageOrigin = "main",
+    context_state: ConversationContextState | None = None,
+    premeasured: ConversationContext | None = None,
+    usable_threshold: int | None = None,
+    request_pin: RequestPin | None = None,
+) -> BaseMessage | ModelRequestEnding:
     """Run one model request to its accepted response or its ending.
 
     Owns the whole life of one model request, in the step loop's order: the

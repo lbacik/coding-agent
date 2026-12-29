@@ -293,6 +293,16 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 600.0
 MAX_COMMAND_TIMEOUT_SECONDS = 3600.0
 """Code-owned upper bound for the per-command timeout (§2.1, §11.5)."""
 
+TRACING_KINDS: tuple[str, ...] = ("langsmith",)
+"""The admissible `tracing.kind` values (ADR 0047)."""
+
+TRACING_CONTENTS: tuple[str, ...] = ("none",)
+"""The admissible `tracing.content` values today (ADR 0047).
+
+`redacted` is a recognised future value, refused until a redacted
+export mode exists; it is deliberately not listed here.
+"""
+
 
 # --- Typed shape ---------------------------------------------------------------
 
@@ -775,6 +785,74 @@ class WorkerSettings:
             "times out a correct tree."
         ),
         default=DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    )
+
+
+@dataclass(frozen=True)
+class TracingSettings:
+    """The optional file-level `tracing` section (ADR 0047).
+
+    One Attempt Trace per Attempt exported to LangSmith without any
+    Attempt content. The credential is only ever named here
+    (`api-key-env`); an inline key is refused. Exactly one of `url` /
+    `url-env` gives the LangSmith address.
+    """
+
+    kind: str = described(
+        "kind",
+        "custom",
+        required=True,
+        description="The tracing export kind. Only `langsmith` exists.",
+        label="'tracing.kind'",
+        schema={"enum": sorted(TRACING_KINDS)},
+    )
+    content: str = described(
+        "content",
+        "custom",
+        required=True,
+        description=(
+            "What Attempt content the export may carry. Only `none` "
+            "exists today: no prompts, responses, tool arguments, tool "
+            "results, tool schemas or exception texts leave the Worker."
+        ),
+        label="'tracing.content'",
+        schema={"enum": sorted(TRACING_CONTENTS)},
+    )
+    api_key_env: str = described(
+        "api-key-env",
+        "nonempty_str",
+        required=True,
+        description=(
+            "The environment-variable name holding the LangSmith API "
+            "key (read once at `run` startup, then cleared). An inline "
+            "key is refused."
+        ),
+        label="'tracing.api-key-env'",
+    )
+    url: str | None = described(
+        "url",
+        "custom",
+        required=False,
+        description=(
+            "The LangSmith API base URL (http or https, with a host; no "
+            "userinfo, query or fragment). Exactly one of `url` and "
+            "`url-env` is required."
+        ),
+        label="'tracing.url'",
+        schema={"type": "string", "minLength": 1},
+        default=None,
+    )
+    url_env: str | None = described(
+        "url-env",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The environment-variable name holding the LangSmith API "
+            "base URL (read once at `run` startup, then cleared). "
+            "Exactly one of `url` and `url-env` is required."
+        ),
+        label="'tracing.url-env'",
+        default=None,
     )
 
 
@@ -1513,6 +1591,13 @@ class WorkflowConfiguration:
     workflows: dict[str, Workflow]
     skills: tuple[SkillBundleRequirement, ...]
     source: Path
+    tracing: TracingSettings | None = None
+    """The optional `tracing` section; absent in files that predate it.
+
+    Absent means no export and no change to any pinned digest (ADR
+    0047); present, its non-secret fields are pinned in the Effective
+    Configuration without the key.
+    """
 
 
 def skill_membership(config: WorkflowConfiguration) -> dict[str, tuple[str, str | None]]:

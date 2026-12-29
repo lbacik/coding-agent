@@ -40,6 +40,8 @@ from coding_agent.workflow.checks import (
     STEP_THRESHOLD_FIELDS,
     TARGET_FIELDS,
     TARGET_V5_FIELDS,
+    TRACING_FIELDS,
+    TRACING_REQUIRED,
     TRACKER_FIELDS,
     UNDECLARED_SKILL_LABEL,
     UNSUPPORTED_STEP_KEYS,
@@ -125,6 +127,7 @@ from coding_agent.workflow.checks import (
     validate_step,
     validate_target,
     validate_target_v5,
+    validate_tracing,
     validate_worker,
     validate_workflow,
 )
@@ -163,6 +166,8 @@ __all__ = [
     "STEP_THRESHOLD_FIELDS",
     "TARGET_FIELDS",
     "TARGET_V5_FIELDS",
+    "TRACING_FIELDS",
+    "TRACING_REQUIRED",
     "TRACKER_FIELDS",
     "UNDECLARED_SKILL_LABEL",
     "UNSUPPORTED_STEP_KEYS",
@@ -248,6 +253,7 @@ __all__ = [
     "validate_step",
     "validate_target",
     "validate_target_v5",
+    "validate_tracing",
     "validate_worker",
     "validate_workflow",
 ]

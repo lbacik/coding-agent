@@ -45,6 +45,8 @@ from coding_agent.workflow._checks import (
     ROOT_REQUIRED_V5,
     STEP_FIELDS,
     STEP_REQUIRED,
+    TRACING_FIELDS,
+    TRACING_REQUIRED,
     WITH_FIELDS,
     WORKER_FIELDS,
     WORKFLOW_FIELDS,
@@ -80,6 +82,7 @@ from coding_agent.workflow.schema import (
     TargetRepository,
     TargetTracker,
     TargetV5,
+    TracingSettings,
     WorkerSettings,
     Workflow,
     WorkflowStep,
@@ -609,6 +612,25 @@ def _skills_schema() -> dict[str, Any]:
     }
 
 
+def _tracing_schema() -> dict[str, Any]:
+    """The optional `tracing` section (ADR 0047).
+
+    Structure only: exactly one of `url`/`url-env` and the `redacted`
+    refusal are proven by `agent config validate`.
+    """
+    assert set(schema_properties(TracingSettings)) == set(TRACING_FIELDS)
+    return {
+        "type": "object",
+        "description": (
+            "Optional LangSmith Attempt Trace export without Attempt "
+            f"content (ADR 0047). See {GUIDE}."
+        ),
+        "properties": schema_properties(TracingSettings),
+        "required": _sorted_required(TRACING_REQUIRED),
+        "additionalProperties": False,
+    }
+
+
 def _ci_schema() -> dict[str, Any]:
     """The optional pull-request-only ``ci`` mapping (ADR 0040).
 
@@ -1025,6 +1047,7 @@ def build_workflow_json_schema() -> dict[str, Any]:
                 "additionalProperties": workflow_schema,
             },
             "skills": _skills_schema(),
+            "tracing": _tracing_schema(),
         },
         "required": _sorted_required(ROOT_REQUIRED_V4),
         "additionalProperties": False,
@@ -1032,7 +1055,7 @@ def build_workflow_json_schema() -> dict[str, Any]:
     # Touch the remaining imported field sets so a rename breaks loudly
     # instead of silently widening the schema.
     assert ROOT_FIELDS_V4 == frozenset(
-        {"version", "target", "models", "worker", "workflows", "skills"}
+        {"version", "target", "models", "worker", "workflows", "skills", "tracing"}
     )
     assert ROOT_REQUIRED_V4 == frozenset({"version", "target", "models", "workflows"})
     assert set(schema["properties"]) == set(ROOT_FIELDS_V4)

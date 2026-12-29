@@ -128,6 +128,12 @@ services:
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Only read when the Workflow Configuration's `tracing` section names
+      # it via `api-key-env` (and `url-env: LANGSMITH_ENDPOINT` for the
+      # address); without that section it is cleared at startup and no
+      # trace is exported (#889, ADR 0047).
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-}
     volumes:
       - state:/var/lib/coding-agent
     # The operator control socket directory (adoption step 4, #248): a

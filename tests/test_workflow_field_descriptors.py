@@ -71,6 +71,7 @@ from coding_agent.workflow.schema import (
     RoundHandoffConfig,
     SkillBundleRequirement,
     TargetRepository,
+    TracingSettings,
     WorkerSettings,
     Workflow,
     WorkflowStep,
@@ -102,8 +103,12 @@ SLICE_3: tuple[type[object], ...] = (
 # the issue-only `round-handoff` mapping, described on RoundHandoffConfig.
 SLICE_4: tuple[type[object], ...] = (RoundHandoffConfig,)
 
-# Every described dataclass: the full file vocabulary after slice 4.
-ALL_DESCRIBED: tuple[type[object], ...] = (*SLICE_2, *SLICE_3, *SLICE_4)
+# Slice 5 adds the `tracing` section (#889, ADR 0047): the five leaves of
+# the optional LangSmith Attempt Trace export mapping.
+SLICE_5: tuple[type[object], ...] = (TracingSettings,)
+
+# Every described dataclass: the full file vocabulary after slice 5.
+ALL_DESCRIBED: tuple[type[object], ...] = (*SLICE_2, *SLICE_3, *SLICE_4, *SLICE_5)
 
 
 def _custom_leaves() -> set[tuple[str, str]]:
@@ -192,17 +197,27 @@ def test_custom_leaves_are_pinned() -> None:
         # carries no `got` payload (contract §2.9 pins the text), so the
         # generic `bool` kind — which appends one — does not fit.
         ("WorkflowStep", "reserved"),
+        # `tracing.kind`: non-empty check plus the closed `langsmith`
+        # membership refusal, in its exact position (ADR 0047).
+        ("TracingSettings", "kind"),
+        # `tracing.content`: non-empty check plus the closed `none`
+        # membership refusal (and the recognised-but-refused `redacted`),
+        # in its exact position (ADR 0047).
+        ("TracingSettings", "content"),
+        # `tracing.url`: URL canonicalisation, whose refusal text comes
+        # from the canonicaliser, plus the exactly-one-of-the-pair refusal.
+        ("TracingSettings", "url"),
     }
 
 
 def test_custom_total_is_reported() -> None:
-    """Running custom total after slice 4: 16 of the file's 51 leaves.
+    """Running custom total after slice 5: 19 of the file's 56 leaves.
 
     The #466 tripwire fires past about a quarter; byte-identity (the
     committed schema must stay byte-identical) and the bespoke contract
     fault texts (§2.9 pins every refusal, including the `got`-less
     `reserved` text and the `minLength`-less direct-pin identity) force
-    16/51. Each custom above carries its reason; any growth fails here and
+    19/56. Each custom above carries its reason; any growth fails here and
     in the pinned set — report back on #466 instead of adding more customs.
 
     The 43rd leaf is the ``context-window-tokens`` Model Context Window
@@ -223,10 +238,15 @@ def test_custom_total_is_reported() -> None:
     and 51st leaves are the ``target.api-url`` (``custom``) fake-sidecar base URL
     and ``target.api-url-env`` (``nonempty_str``) variable name (#815) — the literal
     needs the bespoke canonicalisation refusal, so the custom count becomes 16.
+    Slice 5 adds the 52nd to 56th leaves — the ``tracing`` section
+    (``kind``/``content``/``api-key-env``/``url``/``url-env``, #889,
+    ADR 0047): ``kind``, ``content`` and ``url`` are ``custom`` (closed
+    membership resp. URL canonicalisation with bespoke refusals), so the
+    custom count becomes 19.
     """
     found = _custom_leaves()
-    assert len(found) == 16, f"custom set changed: {sorted(found)}"
-    assert _leaf_total() == 51, f"leaf total changed: {_leaf_total()}"
+    assert len(found) == 19, f"custom set changed: {sorted(found)}"
+    assert _leaf_total() == 56, f"leaf total changed: {_leaf_total()}"
 
 
 def test_containers_are_pinned() -> None:
@@ -280,12 +300,13 @@ def test_containers_are_pinned() -> None:
 def test_custom_share_stays_small() -> None:
     """Custom leaves stay near a quarter of the file's leaves (#466).
 
-    The denominator is the whole file's leaf total (51 after the Round
+    The denominator is the whole file's leaf total (56 after the Round
     Handoff enablement leaves, the ``max-rounds`` pin leaf, the Relay
     opt-in, the ``command-timeout-seconds`` worker timeout and the
-    ``ci-status`` CI Status filter and the ``target.api-url`` pair), not a slice
+    ``ci-status`` CI Status filter, the ``target.api-url`` pair and the
+    ``tracing`` section), not a slice
     subtotal. Byte-identity and the bespoke contract fault texts force
-    16/51 — past a strict quarter, so this bound documents the deliberate
+    19/56 — past a strict quarter, so this bound documents the deliberate
     exception rather than the original tripwire: any growth past it fails
     here and in the pinned set above. If that happens, stop and report back
     on #466 instead of adding more customs: the descriptor language may
@@ -293,7 +314,7 @@ def test_custom_share_stays_small() -> None:
     """
     customs = len(_custom_leaves())
     total = _leaf_total()
-    assert total == 51, f"leaf total changed: {total}"
+    assert total == 56, f"leaf total changed: {total}"
     assert customs / total <= 0.35, (
         f"{customs}/{total} leaves are custom: report back on #466"
     )

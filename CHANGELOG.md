@@ -11,6 +11,20 @@
   direct an export at every entry point that builds a model, asserts
   provider capability, dispatches a CLI command, or invokes a tool, so
   environment variables alone never enable tracing (#887).
+- Added an optional `tracing` section to the Workflow Configuration
+  (`version: 4` and `version: 5`): with `kind: langsmith` and
+  `content: none`, the Worker exports one content-free Attempt Trace per
+  Attempt to LangSmith — the Attempt's structure (Step Executions, model
+  calls with token counts, tool calls, Sub-agents, Advisors, Runtime
+  Operations) under a root naming the Attempt, Workflow, Target
+  Repository, input and Pinned Model, with no prompts, responses, tool
+  arguments or results, tool schemas or exception texts. The key is named
+  by `api-key-env` (never inline), resolved at startup before the
+  environment is cleared and registered for redaction; a missing key or
+  address refuses startup, while a rejected key or unreachable server only
+  logs a warning and never changes an Attempt's outcome. Without the
+  section, tracing stays off and Effective Configuration digests are
+  unchanged (#889, ADR 0047).
 - Added fake GitHub and LiteLLM sidecars plus the remaining harness verbs
   to the verb-protocol Conformance Harness, and emptied
   `conformance/expect-fail.txt`. `setup` now creates a per-instance docker

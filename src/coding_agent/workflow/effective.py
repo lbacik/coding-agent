@@ -450,7 +450,7 @@ def _file_record(config: WorkflowConfiguration, workflow: Workflow) -> dict[str,
         target_record["api_url"] = config.target.api_url
     if config.target.api_url_env is not None:
         target_record["api_url_env"] = config.target.api_url_env
-    return {
+    record: dict[str, object] = {
         "target": target_record,
         "model": workflow.model,
         "worker": {
@@ -460,6 +460,20 @@ def _file_record(config: WorkflowConfiguration, workflow: Workflow) -> dict[str,
         },
         "skills": _requirements_record(config),
     }
+    if config.tracing is not None:
+        # ADR 0047: pinned without the key (only its env-var name); the
+        # section's absence keeps every existing digest unchanged.
+        tracing_record: dict[str, object] = {
+            "kind": config.tracing.kind,
+            "content": config.tracing.content,
+            "api_key_env": config.tracing.api_key_env,
+        }
+        if config.tracing.url is not None:
+            tracing_record["url"] = config.tracing.url
+        if config.tracing.url_env is not None:
+            tracing_record["url_env"] = config.tracing.url_env
+        record["tracing"] = tracing_record
+    return record
 
 
 def _prompts_record(prompt_texts: Mapping[str, str]) -> dict[str, object]:
