@@ -25,6 +25,7 @@ import pytest
 from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
+    claim_marker_for,
     recover_unconfirmed_claim,
     sweep_and_claim,
 )
@@ -727,6 +728,43 @@ def test_jira_competing_claim_keeps_assignment(tmp_path: Path) -> None:
     assert inputs.calls.count("delete_comment") == 1
     # A competing Claim Comment stays in force, so the assignment stays.
     assert inputs.calls.count("unassign_input") == 0
+
+
+def test_jira_kind_claim_sentence_does_not_block_claim(tmp_path: Path) -> None:
+    """On Jira (no numeric id) ``kind=claim`` in a sentence is no Claim."""
+    inputs = _FakeJiraInputs()
+    inputs.inputs[42] = _jira_issue()
+    inputs.labeled[(42, SELECTION_LABEL)] = _event("human-1", "human", "atlassian")
+    inputs.comments.append(
+        InputComment(
+            comment_id=1,
+            body="I think kind=claim is read first.",
+            author_login="someone-else",
+            author_id=None,
+        )
+    )
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed = sweep_and_claim(inputs, _FakeCodeHost(), ledger, _jira_config(inputs))  # type: ignore[arg-type]
+    assert isinstance(claimed, ConfirmedClaim)
+
+
+def test_jira_complete_claim_marker_counts_whoever_wrote_it(tmp_path: Path) -> None:
+    """On Jira (no numeric id) a complete Claim marker counts regardless."""
+    inputs = _FakeJiraInputs()
+    inputs.inputs[42] = _jira_issue()
+    inputs.labeled[(42, SELECTION_LABEL)] = _event("human-1", "human", "atlassian")
+    inputs.comments.append(
+        InputComment(
+            comment_id=1,
+            body=format_jira_marker(claim_marker_for("implement#42/9")),
+            author_login="someone-else",
+            author_id=None,
+        )
+    )
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed = sweep_and_claim(inputs, _FakeCodeHost(), ledger, _jira_config(inputs))  # type: ignore[arg-type]
+    assert claimed is None
+    assert inputs.calls.count("post_claim_comment") == 0
 
 
 def test_jira_valid_human_readdition_confirms(tmp_path: Path) -> None:

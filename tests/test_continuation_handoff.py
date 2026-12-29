@@ -1112,8 +1112,8 @@ def test_lost_claim_consumes_no_pickup(
             "rival-intent",
             claim_marker_text(f"{WORKFLOW}#{NUMBER}/9"),
         ),
-        author_login="rival",
-        author_id=999,
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
     )
     real_list = tracker.list_comments
     injected = False
