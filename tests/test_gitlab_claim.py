@@ -130,7 +130,7 @@ def _tracker(client: FakeGitLabClient) -> Any:
     return make_gitlab_tracker(client)
 
 
-def _config(tracker: Any) -> ClaimConfig:
+def _config(tracker: Any, *, comments_declared: bool = False) -> ClaimConfig:
     effective: Mapping[str, object] = {"workflow": "implement"}
     return ClaimConfig(
         workflow_id="implement",
@@ -140,6 +140,7 @@ def _config(tracker: Any) -> ClaimConfig:
         agent_login=tracker.agent_login,
         agent_id=tracker.agent_id,
         effective_configuration=effective,
+        comments_declared=comments_declared,
     )
 
 
@@ -471,6 +472,177 @@ def test_human_assignment_between_selection_and_readback_is_kept(
     assert ledger.get_attempt("implement#30/1").state == "released"
 
 
+# --- §7.4 input.comments on a GitLab-only project ----------------------------
+
+
+def _note(
+    note_id: int,
+    body: str,
+    author_id: int,
+    username: str,
+    created_at: str,
+    *,
+    system: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": note_id,
+        "body": body,
+        "author": {"id": author_id, "username": username},
+        "system": system,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+
+
+def _publication_body() -> str:
+    marker = format_attempt_marker(
+        AttemptMarker(
+            attempt="triage#7/1",
+            kind="post-comment",
+            step="brief",
+            execution_number=2,
+            ordinal=0,
+        )
+    )
+    return (
+        "## Agent Brief\n\nDo the thing.\n\n"
+        "---\nAttempt: triage#7/1\nWorkflow: triage\nStep: brief\n\n"
+        f"{marker}\n"
+    )
+
+
+def test_gitlab_claim_with_comments_declared_pins_only_trusted_notes(
+    ledger: RunLedger,
+) -> None:
+    """§7.4: no repository owner, so only the issue author and the Agent
+    Identity's publication are trusted; the Claim note, a stranger and a
+    system note are left out, oldest first."""
+    client = _claimable_client()
+    # The Worker's own Claim note is posted during the Claim itself and
+    # is among the notes read back at pinning; it must be left out too.
+    client.notes[NUMBER] = [
+        _note(600, "First answer.", HUMAN_ID, HUMAN_LOGIN, "2026-10-01T00:01:00Z"),
+        _note(601, "Second answer.", HUMAN_ID, HUMAN_LOGIN, "2026-10-01T00:02:00Z"),
+        _note(602, "Stranger note.", HUMAN2_ID, HUMAN2_LOGIN, "2026-10-01T00:03:00Z"),
+        _note(604, _publication_body(), AGENT_ID, AGENT_LOGIN, "2026-10-01T00:05:00Z"),
+        _note(
+            605,
+            "system note",
+            HUMAN_ID,
+            HUMAN_LOGIN,
+            "2026-10-01T00:06:00Z",
+            system=True,
+        ),
+    ]
+    tracker = _tracker(client)
+    claimed = sweep_and_claim(
+        tracker,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _config(tracker, comments_declared=True),
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert [comment.comment_id for comment in claimed.pinned_comments] == [
+        600,
+        601,
+        604,
+    ]
+    assert [comment.role for comment in claimed.pinned_comments] == [
+        "issue-author",
+        "issue-author",
+        "worker-publication",
+    ]
+    assert claimed.pinned_comments[-1].body == "## Agent Brief\n\nDo the thing."
+    stored_set = ledger.get_pinned_comment_set(claimed.attempt_id)
+    assert stored_set is not None
+    assert stored_set.comment_count == 3
+    assert stored_set.issue_author_id == HUMAN_ID
+    assert stored_set.owner_id is None
+    assert stored_set.agent_id == AGENT_ID
+
+
+def test_gitlab_claim_leaves_out_same_username_different_id(
+    ledger: RunLedger,
+) -> None:
+    """§7.4: trust is by numeric id; a stranger reusing the author's
+    username is not trusted."""
+    client = _claimable_client()
+    client.notes[NUMBER] = [
+        _note(610, "Impostor note.", 9999, HUMAN_LOGIN, "2026-10-01T00:01:00Z"),
+        _note(611, "Author note.", HUMAN_ID, HUMAN_LOGIN, "2026-10-01T00:02:00Z"),
+    ]
+    tracker = _tracker(client)
+    claimed = sweep_and_claim(
+        tracker,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _config(tracker, comments_declared=True),
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert [comment.comment_id for comment in claimed.pinned_comments] == [611]
+
+
+def test_gitlab_claim_with_comments_declared_and_no_notes_pins_empty_set(
+    ledger: RunLedger,
+) -> None:
+    """§7.4: an issue without notes confirms with an empty pinned set."""
+    client = _claimable_client()
+    tracker = _tracker(client)
+    claimed = sweep_and_claim(
+        tracker,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _config(tracker, comments_declared=True),
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.pinned_comments == ()
+    stored_set = ledger.get_pinned_comment_set(claimed.attempt_id)
+    assert stored_set is not None
+    assert stored_set.comment_count == 0
+    assert stored_set.owner_id is None
+
+
+def test_gitlab_unreadable_notes_during_pinning_release_the_claim(
+    ledger: RunLedger,
+) -> None:
+    """§7.4: a failed notes read while pinning releases the Claim as
+    ``comments-unreadable``."""
+    client = _claimable_client()
+    client.notes[NUMBER] = [
+        _note(620, "Author note.", HUMAN_ID, HUMAN_LOGIN, "2026-10-01T00:01:00Z"),
+    ]
+    tracker = _tracker(client)
+    armed = {"value": False}
+    original_list_comments = tracker.list_comments
+
+    def flaky_list_comments(number: int, input_type: Any) -> Any:
+        if armed["value"]:
+            armed["value"] = False
+            raise RuntimeError("notes unreadable")
+        return original_list_comments(number, input_type)
+
+    tracker.list_comments = flaky_list_comments
+
+    def arm(_result: Any) -> None:
+        armed["value"] = True
+
+    # The Base Tip is fetched immediately before the comments are
+    # pinned, after the read-back revalidation that also lists notes.
+    code_host: Any = _FakeCodeHost()
+    _wrap_after(code_host, "fetch_base_tip", arm)
+    claimed = attempt_claim(
+        tracker,
+        code_host,
+        ledger,
+        _config(tracker, comments_declared=True),
+        tracker.fetch_input(NUMBER, "issue"),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "comments-unreadable"
+    assert ledger.get_pinned_comment_set("implement#30/1") is None
+
+
 # --- §6.3 numbering after a ledger loss --------------------------------------
 
 
@@ -714,7 +886,7 @@ def test_interrupt_after_each_finalisation_write_repeats_nothing(
 ) -> None:
     """§14.2/§15.2: restart settles each landed write and repeats no write."""
     client, tracker, claimed = _confirm_claim(ledger)
-    code_host = _FakeCodeHost()
+    code_host: Any = _FakeCodeHost()
     kwargs: dict[str, Any] = {
         "inputs": tracker,
         "code_host": code_host,

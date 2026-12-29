@@ -1067,7 +1067,9 @@ agent:
   framed the issue's Trusted Comments pinned at Claim, oldest first, each
   capped with a pointer to the full copy in the Attempt Archive: comments
   by the issue author, the Target Repository owner and the Agent Identity
-  (by numeric id, never login), with the Worker's own Claim and terminal
+  (by numeric id, never login) — a GitLab tracker has no repository
+  owner, so there only the issue author and the Agent Identity are
+  trusted — with the Worker's own Claim and terminal
   comments excluded by Attempt Marker and `post-comment` publications kept
   as the publishing Workflow's document. Comments posted after Claim are
   never Drift and never reach the Attempt; the terminal comment discloses
