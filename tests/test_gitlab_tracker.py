@@ -199,10 +199,16 @@ def test_labeled_event_other_labels_do_not_revoke() -> None:
 
 
 def _link(link_type: str, state: str) -> dict[str, Any]:
+    # The flat shape GET /projects/:id/issues/:iid/links really returns:
+    # ``iid``/``project_id``/``state`` belong to the other linked issue.
     return {
+        "id": 84,
+        "iid": 40,
+        "issue_link_id": 1,
+        "project_id": 77,
+        "title": "Issues with auth",
+        "state": state,
         "link_type": link_type,
-        "source_issue": {"iid": 30, "state": "opened"},
-        "target_issue": {"iid": 40, "state": state},
     }
 
 
@@ -225,13 +231,69 @@ def test_has_open_blocker_counts_only_open_is_blocked_by(
     assert tracker.has_open_blocker(30, "issue") is expected
 
 
-def test_blocker_links_follow_pagination() -> None:
+def test_blocker_links_are_read_in_one_unpaginated_get() -> None:
+    # The links endpoint is not paginated: GitLab returns every link in
+    # one response, so 150 links still take exactly one GET, with no
+    # ``page``/``per_page`` parameters, and the last entry counts.
     client = seeded_gitlab_client()
-    client.links[30] = [_link("relates_to", "opened")] * 100 + [
+    client.links[30] = [_link("relates_to", "opened")] * 149 + [
         _link("is_blocked_by", "opened")
     ]
+    client.calls.clear()
     tracker = make_gitlab_tracker(client)
     assert tracker.has_open_blocker(30, "issue") is True
+    link_calls = [call for call in client.calls if "/issues/30/links" in call]
+    assert len(link_calls) == 1
+    assert "page=" not in link_calls[0]
+    assert "per_page=" not in link_calls[0]
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        ["not-an-object"],
+        [{"state": "opened"}],
+        [{"link_type": 123, "state": "opened"}],
+        [{"link_type": "is_blocked_by"}],
+        [{"link_type": "is_blocked_by", "state": 123}],
+        [_link("is_blocked_by", "opened"), {"state": "opened"}],
+    ],
+    ids=[
+        "entry-not-an-object",
+        "missing-link_type",
+        "non-string-link_type",
+        "blocked-by-missing-state",
+        "blocked-by-non-string-state",
+        "malformed-after-open-blocker",
+    ],
+)
+def test_malformed_blocker_links_raise_gitlab_tracker_error(
+    links: list[Any],
+) -> None:
+    client = seeded_gitlab_client()
+    client.links[30] = links
+    tracker = make_gitlab_tracker(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        tracker.has_open_blocker(30, "issue")
+    assert excinfo.value.failure_class == "gitlab"
+
+
+def test_blocker_links_non_200_raises_gitlab_tracker_error() -> None:
+    client = seeded_gitlab_client()
+    client.forced[("GET", "/projects/77/issues/30/links")] = (404, {})
+    tracker = make_gitlab_tracker(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        tracker.has_open_blocker(30, "issue")
+    assert excinfo.value.failure_class == "gitlab"
+
+
+def test_blocker_links_body_not_a_list_raises_gitlab_tracker_error() -> None:
+    client = seeded_gitlab_client()
+    client.malformed_prefixes.add("/projects/77/issues/30/links")
+    tracker = make_gitlab_tracker(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        tracker.has_open_blocker(30, "issue")
+    assert excinfo.value.failure_class == "gitlab"
 
 
 # -- assignment (§6) ----------------------------------------------------

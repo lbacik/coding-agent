@@ -616,32 +616,62 @@ class GitLabTracker:
 
         An ``is_blocked_by`` link whose other issue is not closed counts;
         ``blocks`` and ``relates_to`` links and closed blockers do not.
+
+        The list endpoint returns the linked issues themselves, flat:
+        ``iid``/``project_id``/``state`` belong to the other issue and
+        ``link_type`` is seen from this issue. It is not paginated, so
+        exactly one GET (without ``page``/``per_page``) reads every link.
+        A non-200 status or a malformed body/entry raises instead of
+        counting as "no blocker": every entry is validated, so a
+        malformed entry raises even when an open blocker was already seen.
         """
         _ = input_type
         path = f"{self._issue_path(number)}/links"
-        links = self._list_all(path, lambda entry: entry)
-        for link in links:
-            if link.get("link_type") != "is_blocked_by":
+        response = self._request("GET", path)
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        payload = self._json_body(response, "GET", path)
+        if not isinstance(payload, list):
+            raise StepTrackerError(
+                f"GET {path} returned an unexpected body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        blocked = False
+        for entry in payload:
+            if not isinstance(entry, dict):
+                raise StepTrackerError(
+                    f"GET {path} returned a malformed link entry",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            link_type = entry.get("link_type")
+            if not isinstance(link_type, str):
+                raise StepTrackerError(
+                    f"GET {path} returned a link entry without a link_type",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            if link_type != "is_blocked_by":
                 continue
-            source = link.get("source_issue")
-            target = link.get("target_issue")
-            source_map = source if isinstance(source, dict) else None
-            target_map = target if isinstance(target, dict) else None
-            blocker: dict[str, Any] | None = None
-            if source_map is not None and _user_id_of_issue(source_map) == number:
-                blocker = target_map
-            elif target_map is not None and _user_id_of_issue(target_map) == number:
-                blocker = source_map
-            elif target_map is not None:
-                blocker = target_map
-            else:
-                blocker = source_map
-            if blocker is None:
-                continue
-            if blocker.get("state") == "closed":
-                continue
-            return True
-        return False
+            state = entry.get("state")
+            if not isinstance(state, str):
+                raise StepTrackerError(
+                    f"GET {path} returned a blocker link without a state",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            if state != "closed":
+                blocked = True
+        return blocked
 
     # --- Claim writes (§6) ---
 
@@ -898,12 +928,6 @@ class GitLabTracker:
             number,
             {"labels": ",".join(merged), "add_labels": ",".join(labels)},
         )
-
-def _user_id_of_issue(issue: dict[str, Any]) -> int | None:
-    """The ``iid`` of one linked issue record."""
-    value = issue.get("iid", issue.get("number"))
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
 
 def make_gitlab_tracker(
     *,
