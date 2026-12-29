@@ -15,11 +15,18 @@ direct one and disables LangSmith's own tracing process-wide.
 
 The one exception is a configured ``tracing`` section (ADR 0047): startup
 resolves its key and address from the environment *before* the clearing
-above runs, and the Worker then exports one content-free Attempt Trace
-per Attempt through :class:`AttemptTraceRecorder` and
-:func:`export_attempt_trace`. That exporter never re-enables LangSmith's
-native callbacks -- building a model or calling a tool (both of which
-call :func:`disable_langsmith_tracing`) cannot turn a configured export
+above runs, and the Worker then exports one Attempt Trace per Attempt
+through :class:`AttemptTraceRecorder` and :func:`export_attempt_trace`.
+With the default ``content: metadata`` (``none`` is its original
+spelling) the trace is content-free. With the explicit opt-in
+``content: redacted`` (ADR 0048) the seams also record prompts,
+responses, tool arguments and results, tool schemas and exception
+texts, and :func:`export_attempt_trace` runs the whole record through
+the redaction registry before anything is serialised -- a record that
+cannot be redacted safely is dropped, never exported raw. That
+exporter never re-enables LangSmith's native callbacks -- building a
+model or calling a tool (both of which call
+:func:`disable_langsmith_tracing`) cannot turn a configured export
 off, because the resolved key and address are held by the Worker, not
 read back from the environment.
 """
@@ -59,6 +66,8 @@ __all__ = [
     "disable_langsmith_tracing",
     "export_attempt_trace",
     "resolve_tracing",
+    "tool_trace_schema",
+    "trace_content",
     "trace_span",
 ]
 
@@ -125,6 +134,11 @@ class ResolvedTracing:
 
     api_url: str
     """The canonical LangSmith API base URL (no trailing ``/``)."""
+
+    content: str = "metadata"
+    """What the export may carry: `metadata`/`none` (structure only, the
+    default) or `redacted` (ADR 0048, content after whole-record
+    redaction)."""
 
 
 def canonical_tracing_url(raw: str) -> str:
@@ -211,7 +225,9 @@ def resolve_tracing(
             api_url = canonical_tracing_url(raw_url)
         except ValueError as exc:
             raise TracingRefused(f"tracing.url-env: {url_env}: {exc}") from None
-    return ResolvedTracing(api_key=api_key, api_url=api_url)
+    return ResolvedTracing(
+        api_key=api_key, api_url=api_url, content=settings.content
+    )
 
 
 # --- The Attempt Trace recorder -----------------------------------------------
@@ -277,6 +293,68 @@ default rather than exported.
 """
 
 
+def trace_content(value: object) -> object:
+    """One piece of Attempt content as plain, JSON-shaped data (ADR 0048).
+
+    Messages become their type/content/tool-calls, mappings and
+    sequences recurse, scalars pass through, and anything else becomes
+    its text. Only the model/tool seams call this, and only in
+    ``content: redacted`` mode; the result is still raw until
+    :func:`export_attempt_trace` runs the whole record through the
+    redaction registry.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    message_type = getattr(value, "type", None)
+    if isinstance(message_type, str) and hasattr(value, "content"):
+        message: Any = value
+        plain: dict[str, object] = {
+            "type": message_type,
+            "content": trace_content(message.content),
+        }
+        tool_calls = getattr(message, "tool_calls", None)
+        if tool_calls:
+            plain["tool_calls"] = trace_content(tool_calls)
+        return plain
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped: object = model_dump()
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            return {str(key): trace_content(item) for key, item in dumped.items()}
+    if isinstance(value, Mapping):
+        return {str(key): trace_content(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [trace_content(item) for item in value]
+    return str(value)
+
+
+def tool_trace_schema(tool: object) -> dict[str, object]:
+    """One tool's name, description and argument schema as plain data.
+
+    The schema a model or tool seam saw (ADR 0048): exported only in
+    ``content: redacted`` mode, and only after whole-record redaction,
+    so a secret in a description or schema is replaced there too.
+    """
+    name = str(getattr(tool, "name", "unknown") or "unknown")
+    description = str(getattr(tool, "description", "") or "")
+    schema: object = {}
+    args_schema = getattr(tool, "args_schema", None)
+    json_schema = getattr(args_schema, "model_json_schema", None)
+    if callable(json_schema):
+        try:
+            schema = trace_content(json_schema())
+        except Exception:
+            schema = {}
+    if not schema:
+        args = getattr(tool, "args", None)
+        if isinstance(args, Mapping):
+            schema = trace_content(args)
+    return {"name": name, "description": description, "args_schema": schema}
+
+
 @dataclass
 class TraceSpan:
     """One recorded span of an Attempt Trace, before serialisation."""
@@ -290,10 +368,24 @@ class TraceSpan:
     metadata: dict[str, object] = field(default_factory=dict)
     outputs: dict[str, object] = field(default_factory=dict)
     error_type: str | None = None
+    inputs: dict[str, object] = field(default_factory=dict)
+    """Attempt content inputs (ADR 0048): serialised only in redacted mode."""
+    content_outputs: dict[str, object] = field(default_factory=dict)
+    """Attempt content outputs (ADR 0048): serialised only in redacted mode."""
+    error_text: str | None = None
+    """The exception text (ADR 0048): serialised only in redacted mode."""
 
     def set_metadata(self, key: str, value: object) -> None:
         """Record one metadata scalar (allowlist-filtered at export)."""
         self.metadata[key] = value
+
+    def set_inputs(self, inputs: Mapping[str, object]) -> None:
+        """Record content inputs (ADR 0048; dropped unless redacted mode)."""
+        self.inputs.update(inputs)
+
+    def set_content_output(self, key: str, value: object) -> None:
+        """Record one content output (ADR 0048; dropped unless redacted mode)."""
+        self.content_outputs[key] = value
 
     def set_token_counts(
         self,
@@ -333,14 +425,19 @@ def _clean_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
 
 
 class AttemptTraceRecorder:
-    """Records one Attempt's structure for LangSmith -- never its content.
+    """Records one Attempt for LangSmith: structure, plus content if asked.
 
     Spans are recorded at the Worker's own seams (Step Executions, model
     requests, ordinary tool calls, Sub-agents, Advisors and Runtime
-    Operations, the last two as step spans). Callers pass identifiers and
-    counts only: no prompt, response, tool argument or result, tool
-    schema or exception text is ever accepted here, and serialisation
-    emits ``inputs: {}`` for every run.
+    Operations, the last two as step spans). In the default
+    ``content: metadata`` mode (``none`` is its original spelling)
+    callers pass identifiers and counts only, and serialisation emits
+    ``inputs: {}`` for every run. In ``content: redacted`` mode
+    (ADR 0048) the model and tool seams also record prompts, responses,
+    tool arguments and results, tool schemas and exception texts on the
+    span; they are serialised here and redacted as part of the whole
+    record by :func:`export_attempt_trace` -- never before, and never
+    through any second redaction path.
 
     The recorder is ambient while an Attempt runs (a context variable set
     by :meth:`activate` around the Workflow run), because the seams are
@@ -359,6 +456,7 @@ class AttemptTraceRecorder:
         input_type: str | None = None,
         pinned_provider: str | None = None,
         pinned_endpoint: str | None = None,
+        content: str = "metadata",
     ) -> None:
         self._root_id = str(uuid4())
         self._root_start = datetime.now(UTC)
@@ -378,11 +476,18 @@ class AttemptTraceRecorder:
         self.attempt_id = attempt_id
         self.workflow = workflow
         self.pinned_model = pinned_model
+        self.content = content
         self._spans: list[TraceSpan] = []
         self._root_end: datetime | None = None
         self._root_error_type: str | None = None
+        self._root_error_text: str | None = None
         self._lock = threading.Lock()
         self._local = threading.local()
+
+    @property
+    def exports_content(self) -> bool:
+        """Whether this recorder may carry Attempt content (ADR 0048)."""
+        return self.content == "redacted"
 
     # -- span stack -----------------------------------------------------------
 
@@ -411,8 +516,12 @@ class AttemptTraceRecorder:
         name: str,
         run_type: str,
         metadata: Mapping[str, object] | None = None,
+        inputs: Mapping[str, object] | None = None,
     ) -> Iterator[TraceSpan]:
-        """Record one child span of the currently open span (or the root)."""
+        """Record one child span of the currently open span (or the root).
+
+        ``inputs`` is Attempt content and is kept only in redacted mode.
+        """
         stack = self._stack()
         parent_id = stack[-1] if stack else self._root_id
         record = TraceSpan(
@@ -422,6 +531,7 @@ class AttemptTraceRecorder:
             run_type=run_type,
             start_time=datetime.now(UTC),
             metadata=dict(metadata or {}),
+            inputs=dict(inputs or {}) if self.exports_content else {},
         )
         with self._lock:
             self._spans.append(record)
@@ -430,19 +540,30 @@ class AttemptTraceRecorder:
             yield record
         except BaseException as exc:
             record.error_type = type(exc).__name__
+            if self.exports_content:
+                record.error_text = f"{type(exc).__name__}: {exc}"
             raise
         finally:
             record.end_time = datetime.now(UTC)
             stack.pop()
 
     def finish_root(
-        self, *, outcome: str | None = None, error_type: str | None = None
+        self,
+        *,
+        outcome: str | None = None,
+        error_type: str | None = None,
+        error_text: str | None = None,
     ) -> None:
-        """Close the root span, recording the Terminal Outcome name only."""
+        """Close the root span, recording the Terminal Outcome name only.
+
+        ``error_text`` is kept only in redacted mode (ADR 0048).
+        """
         if outcome is not None:
             self._root_metadata["outcome"] = outcome
         if error_type is not None:
             self._root_error_type = error_type
+        if error_text is not None and self.exports_content:
+            self._root_error_text = error_text
         self._root_end = datetime.now(UTC)
 
     # -- serialisation ---------------------------------------------------------
@@ -462,6 +583,7 @@ class AttemptTraceRecorder:
             metadata={**self._root_metadata, "status": "ok"},
             outputs={},
             error_type=self._root_error_type,
+            error_text=self._root_error_text,
             session_name="coding-agent",
         )
         by_id: dict[str, dict[str, Any]] = {self._root_id: root}
@@ -479,8 +601,14 @@ class AttemptTraceRecorder:
                 start_time=record.start_time,
                 end_time=record.end_time or record.start_time,
                 metadata=_clean_metadata(record.metadata),
-                outputs=dict(record.outputs),
+                inputs=dict(record.inputs) if self.exports_content else {},
+                outputs=(
+                    {**record.outputs, **record.content_outputs}
+                    if self.exports_content
+                    else dict(record.outputs)
+                ),
                 error_type=record.error_type,
+                error_text=record.error_text if self.exports_content else None,
                 session_name="coding-agent",
             )
             runs.append(run)
@@ -506,12 +634,16 @@ def _build_run(
     outputs: dict[str, object],
     error_type: str | None,
     session_name: str,
+    inputs: Mapping[str, object] | None = None,
+    error_text: str | None = None,
 ) -> dict[str, Any]:
     """Build one run dict from the allowlist fields alone (ADR 0047).
 
-    ``inputs`` is always empty: with `content: none` no run carries
-    Attempt content. ``error`` carries the exception *class name* only,
-    never its text.
+    ``inputs`` is empty unless the recorder is in redacted mode
+    (ADR 0048), in which case the caller passes the recorded content.
+    ``error`` carries the exception *class name* only, unless
+    ``error_text`` is given (redacted mode), when it carries the text
+    that whole-record redaction at export will replace secrets in.
     """
     run: dict[str, Any] = {
         "id": run_id,
@@ -522,13 +654,13 @@ def _build_run(
         "run_type": run_type,
         "start_time": start_time.isoformat(),
         "end_time": end_time.isoformat(),
-        "inputs": {},
+        "inputs": dict(inputs or {}),
         "outputs": outputs,
         "extra": {"metadata": _clean_metadata(metadata)},
         "session_name": session_name,
     }
-    if error_type is not None:
-        run["error"] = error_type
+    if error_type is not None or error_text is not None:
+        run["error"] = error_text if error_text is not None else error_type
         run["extra"]["metadata"]["status"] = "error"
         run["extra"]["metadata"]["error_type"] = error_type
     return run
@@ -544,6 +676,7 @@ def trace_span(
     name: str,
     run_type: str,
     metadata: Mapping[str, object] | None = None,
+    inputs: Mapping[str, object] | None = None,
 ) -> Iterator[TraceSpan | None]:
     """Open a span on the ambient recorder, or nothing when there is none.
 
@@ -551,12 +684,13 @@ def trace_span(
     configured Attempt run (ADR 0047): outside one -- the Provider
     Capability Assertion, finalisation after a restart, every
     unconfigured run -- this is a no-op and nothing is exported.
+    ``inputs`` is content and is kept only in redacted mode (ADR 0048).
     """
     recorder = current_attempt_recorder()
     if recorder is None:
         yield None
         return
-    with recorder.span(name, run_type, metadata) as span:
+    with recorder.span(name, run_type, metadata, inputs) as span:
         yield span
 
 
@@ -592,6 +726,14 @@ def export_attempt_trace(
 ) -> bool:
     """Post one Attempt Trace to LangSmith; warn -- never fail -- on error.
 
+    Every record is redacted whole -- inputs, outputs, error text,
+    tool schemas, metadata, name, the lot -- through the one redaction
+    registry (ADR 0048, §18) before serialisation, in both export
+    modes. If redacting or serialising a record fails, or a registered
+    secret (raw or JSON-escaped) is still present afterwards, that
+    record is dropped and never exported raw; the remaining records
+    still post.
+
     The payload mirrors the LangSmith SDK's batch-ingest ``post`` body
     (the SDK client itself is not used: its retry backoff blocked for
     ~15 s against a closed port in probing, and its failure logging
@@ -604,15 +746,43 @@ def export_attempt_trace(
     from coding_agent.runtime.redaction import registry_from
 
     registry = registry_from(redactions)
-    runs = recorder.run_dicts()
-    body = json.dumps({"post": runs}).encode("utf-8")
 
     def _warn(message: str) -> None:
-        text = registry.redact(message)
+        try:
+            text = registry.redact(message)
+        except Exception:
+            text = "tracing export to LangSmith failed; the Attempt outcome is unaffected"
         if warn is not None:
             warn(text)
         else:
             print(f"run: warning: {text}", file=sys.stderr)
+
+    try:
+        raw_runs = recorder.run_dicts()
+    except Exception:
+        _warn(
+            "tracing export to LangSmith failed to build its records; "
+            "the Attempt outcome is unaffected"
+        )
+        return False
+
+    runs: list[dict[str, Any]] = []
+    for run in raw_runs:
+        try:
+            redacted = registry.redact_json(run)
+            if not isinstance(redacted, dict):
+                raise TypeError("redacted trace record is not a mapping")
+            serialized = json.dumps(redacted)
+            if registry.redact(serialized) != serialized:
+                raise ValueError("registered secret survived redaction")
+        except Exception:
+            _warn(
+                "tracing export dropped a record that could not be "
+                "redacted safely; the Attempt outcome is unaffected"
+            )
+            continue
+        runs.append(redacted)
+    body = json.dumps({"post": runs}).encode("utf-8")
 
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_seconds)) as client:

@@ -134,7 +134,8 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
 - `workflows.<id>`: see the next section. Every id matches
   `[a-z0-9-]+` (lowercase segments joined by single hyphens).
 - `tracing` (optional, `version: 4` and `version: 5`): export one
-  content-free Attempt Trace per Attempt to LangSmith — see
+  Attempt Trace per Attempt to LangSmith (content-free unless
+  `content: redacted` is set — see the warning there) — see
   [Tracing: the Attempt Trace](#tracing-the-attempt-trace). Absent, no
   trace is exported.
 
@@ -143,15 +144,25 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
 ```yaml
 tracing:
   kind: langsmith
-  content: none
+  content: metadata   # the default; `redacted` is the explicit opt-in below
   api-key-env: LANGSMITH_API_KEY
   url: https://api.smith.langchain.com   # or: url-env: LANGSMITH_ENDPOINT
 ```
 
-- `kind` admits only `langsmith`. `content` admits only `none`: no
-  prompts, responses, tool arguments, tool results, tool schemas or
-  exception texts leave the Worker. `content: redacted` is refused with a
-  message saying a redacted mode does not exist yet.
+- `kind` admits only `langsmith`. `content` defaults to `metadata`
+  (`none` is accepted as the same mode): no prompts, responses, tool
+  arguments, tool results, tool schemas or exception texts leave the
+  Worker. `content: redacted` is an explicit opt-in to export that
+  content after the redaction registry has been applied to the whole
+  exported record. **That mode sends Target Project source code to the
+  configured service** — prompts, responses, tool arguments and
+  results (including file contents tools read or wrote), tool schemas
+  and exception texts all leave the Worker. **Redaction removes
+  registered secrets only**: a registered secret is replaced by
+  `«redacted:<name>»`, and everything else — source code, comments,
+  unregistered credentials or tokens that happen to appear in content —
+  is sent as-is. If a record cannot be redacted safely it is dropped
+  and never exported raw.
 - `api-key-env` names the environment variable holding the LangSmith API
   key; an inline key in the file is refused. Exactly one of `url` (a
   literal `http`/`https` address) and `url-env` (the variable holding the

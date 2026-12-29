@@ -296,11 +296,13 @@ MAX_COMMAND_TIMEOUT_SECONDS = 3600.0
 TRACING_KINDS: tuple[str, ...] = ("langsmith",)
 """The admissible `tracing.kind` values (ADR 0047)."""
 
-TRACING_CONTENTS: tuple[str, ...] = ("none",)
-"""The admissible `tracing.content` values today (ADR 0047).
+TRACING_CONTENTS: tuple[str, ...] = ("metadata", "none", "redacted")
+"""The admissible `tracing.content` values (ADR 0047, ADR 0048).
 
-`redacted` is a recognised future value, refused until a redacted
-export mode exists; it is deliberately not listed here.
+`metadata` is the default: structure only, no Attempt content. `none`
+is accepted as the original spelling of that same content-free mode.
+`redacted` exports Attempt content after the redaction registry has
+been applied to the whole record.
 """
 
 
@@ -790,12 +792,15 @@ class WorkerSettings:
 
 @dataclass(frozen=True)
 class TracingSettings:
-    """The optional file-level `tracing` section (ADR 0047).
+    """The optional file-level `tracing` section (ADR 0047, ADR 0048).
 
-    One Attempt Trace per Attempt exported to LangSmith without any
-    Attempt content. The credential is only ever named here
-    (`api-key-env`); an inline key is refused. Exactly one of `url` /
-    `url-env` gives the LangSmith address.
+    One Attempt Trace per Attempt exported to LangSmith. By default
+    (`content: metadata`, or its original spelling `none`) it carries
+    no Attempt content; `content: redacted` exports Attempt content
+    after the redaction registry has been applied to the whole record.
+    The credential is only ever named here (`api-key-env`); an inline
+    key is refused. Exactly one of `url` / `url-env` gives the
+    LangSmith address.
     """
 
     kind: str = described(
@@ -809,14 +814,22 @@ class TracingSettings:
     content: str = described(
         "content",
         "custom",
-        required=True,
+        required=False,
         description=(
-            "What Attempt content the export may carry. Only `none` "
-            "exists today: no prompts, responses, tool arguments, tool "
-            "results, tool schemas or exception texts leave the Worker."
+            "What Attempt content the export may carry. `metadata` "
+            "(the default; `none` is the same content-free mode) "
+            "exports structure only: no prompts, responses, tool "
+            "arguments, tool results, tool schemas or exception texts "
+            "leave the Worker. `redacted` exports prompts, responses, "
+            "tool arguments and results, tool schemas and exception "
+            "texts after the redaction registry has been applied to "
+            "the whole record; that mode sends Target Project source "
+            "code to the configured service, and redaction removes "
+            "registered secrets only."
         ),
         label="'tracing.content'",
         schema={"enum": sorted(TRACING_CONTENTS)},
+        default="metadata",
     )
     api_key_env: str = described(
         "api-key-env",
@@ -828,6 +841,7 @@ class TracingSettings:
             "key is refused."
         ),
         label="'tracing.api-key-env'",
+        default="",
     )
     url: str | None = described(
         "url",

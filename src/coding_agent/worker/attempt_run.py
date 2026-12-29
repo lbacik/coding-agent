@@ -610,8 +610,9 @@ def run_attempt(
                 "read-base-conflict",
             ):
                 start_step = entry
-        # One content-free Attempt Trace per Attempt when a `tracing`
-        # section is configured (ADR 0047): the recorder is ambient only
+        # One Attempt Trace per Attempt when a `tracing` section is
+        # configured (ADR 0047; redacted content only on the ADR 0048
+        # opt-in): the recorder is ambient only
         # around the Workflow run itself, so the Provider Capability
         # Assertion (startup) and finalisation after a restart, both
         # outside this block, are never exported. Export failure only
@@ -627,6 +628,7 @@ def run_attempt(
                 input_type=pin_facts.input_type,
                 pinned_provider=ready.pin.provider,
                 pinned_endpoint=ready.pin.endpoint,
+                content=ready.tracing.content,
             )
         try:
             with recorder.activate() if recorder is not None else nullcontext():
@@ -642,7 +644,10 @@ def run_attempt(
         except BaseException as exc:
             if recorder is not None:
                 assert ready.tracing is not None
-                recorder.finish_root(error_type=type(exc).__name__)
+                recorder.finish_root(
+                    error_type=type(exc).__name__,
+                    error_text=f"{type(exc).__name__}: {exc}",
+                )
                 export_attempt_trace(recorder, ready.tracing, redactions=registry)
             raise
         if recorder is not None:

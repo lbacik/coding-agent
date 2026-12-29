@@ -99,10 +99,16 @@ def execute_tool_call(
 
     The shared validate/invoke/redact/cap sequence is
     :func:`_execute_tool_call_impl`; this wrapper records a `tool` span
-    (ADR 0047) carrying only the resolved tool's name -- never its
-    arguments, its result or its schema.
+    (ADR 0047) carrying the resolved tool's name. In redacted mode
+    (ADR 0048) it also records the tool's arguments and schema before
+    the call and its (already registry-redacted) result afterwards;
+    export redacts the whole record again through the same registry.
     """
-    from coding_agent.provider.tracing import current_attempt_recorder
+    from coding_agent.provider.tracing import (
+        current_attempt_recorder,
+        tool_trace_schema,
+        trace_content,
+    )
 
     recorder = current_attempt_recorder()
     if recorder is None:
@@ -119,8 +125,19 @@ def execute_tool_call(
     tool_name = tool.name if tool is not None else "unknown"
     with recorder.span(
         f"tool:{tool_name}", "tool", {"tool_name": tool_name}
-    ):
-        return _execute_tool_call_impl(
+    ) as span:
+        if recorder.exports_content:
+            span.set_inputs(
+                {
+                    "arguments": trace_content(call.get("args", {})),
+                    "tool_schema": (
+                        tool_trace_schema(tool)
+                        if tool is not None
+                        else {"name": tool_name}
+                    ),
+                }
+            )
+        message = _execute_tool_call_impl(
             call,
             index=index,
             tools_by_name=tools_by_name,
@@ -129,6 +146,9 @@ def execute_tool_call(
             store=store,
             exempt_tool_names=exempt_tool_names,
         )
+        if recorder.exports_content:
+            span.set_content_output("result", trace_content(message.content))
+        return message
 
 
 def _execute_tool_call_impl(

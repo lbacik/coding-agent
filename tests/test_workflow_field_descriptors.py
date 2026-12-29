@@ -200,9 +200,9 @@ def test_custom_leaves_are_pinned() -> None:
         # `tracing.kind`: non-empty check plus the closed `langsmith`
         # membership refusal, in its exact position (ADR 0047).
         ("TracingSettings", "kind"),
-        # `tracing.content`: non-empty check plus the closed `none`
-        # membership refusal (and the recognised-but-refused `redacted`),
-        # in its exact position (ADR 0047).
+        # `tracing.content`: non-empty check plus the closed
+        # `metadata`/`none`/`redacted` membership refusal, in its exact
+        # position (ADR 0047, ADR 0048).
         ("TracingSettings", "content"),
         # `tracing.url`: URL canonicalisation, whose refusal text comes
         # from the canonicaliser, plus the exactly-one-of-the-pair refusal.

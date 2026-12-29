@@ -87,6 +87,11 @@ EXCEPTION_SENTINEL = "EXCEPTION-SENTINEL-5c37"
 SCHEMA_SENTINEL = "SCHEMA-SENTINEL-88d1"
 QUESTION_SENTINEL = "QUESTION-SENTINEL-1f60"
 ANSWER_SENTINEL = "ANSWER-SENTINEL-94e2"
+# A registered secret whose value JSON escapes (quote, newline, backslash
+# and non-ASCII): raw, ensure_ascii=False-escaped and ensure_ascii=True-
+# escaped forms must all be gone from an exported payload.
+REDACTED_SECRET = 'päss-"secret"\nsecond\\line'
+REDACTED_MARKER = "«redacted:MY_SECRET»"
 
 
 # --- Minimal configurations ---------------------------------------------------
@@ -220,14 +225,41 @@ def test_config_validate_refuses_unknown_content(tmp_path: Path) -> None:
     )
 
 
-def test_config_validate_refuses_redacted_content_until_it_exists(
+def test_config_validate_accepts_redacted_and_metadata_content(
     tmp_path: Path,
 ) -> None:
-    text = _v4(_TRACING_LITERAL.replace("content: none", "content: redacted"))
+    redacted, redacted_faults = _validate(
+        _v4(_TRACING_LITERAL.replace("content: none", "content: redacted")),
+        tmp_path,
+    )
+    assert redacted_faults == []
+    assert redacted is not None
+    assert redacted.tracing is not None
+    assert redacted.tracing.content == "redacted"
+    record = _file_record(redacted, redacted.workflows["implement"])
+    tracing_record = record["tracing"]
+    assert isinstance(tracing_record, dict)
+    assert tracing_record["content"] == "redacted"
+
+    metadata, metadata_faults = _validate(
+        _v4(_TRACING_LITERAL.replace("content: none", "content: metadata")),
+        tmp_path,
+    )
+    assert metadata_faults == []
+    assert metadata is not None
+    assert metadata.tracing is not None
+    assert metadata.tracing.content == "metadata"
+
+
+def test_config_validate_defaults_tracing_content_to_metadata(
+    tmp_path: Path,
+) -> None:
+    text = _v4(_TRACING_LITERAL.replace("  content: none\n", ""))
     config, faults = _validate(text, tmp_path)
-    assert config is None
-    details = _faults_at(faults, "tracing.content")
-    assert any("does not exist yet" in detail for detail in details)
+    assert faults == []
+    assert config is not None
+    assert config.tracing is not None
+    assert config.tracing.content == "metadata"
 
 
 def test_config_validate_refuses_an_inline_key(tmp_path: Path) -> None:
@@ -485,7 +517,7 @@ def fake_langsmith() -> Iterator[_FakeLangSmithServer]:
         server.close()
 
 
-def _recorder() -> AttemptTraceRecorder:
+def _recorder(content: str = "metadata") -> AttemptTraceRecorder:
     return AttemptTraceRecorder(
         attempt_id="implement#7/1",
         workflow="implement",
@@ -495,7 +527,36 @@ def _recorder() -> AttemptTraceRecorder:
         input_type="issue",
         pinned_provider="anthropic",
         pinned_endpoint="messages",
+        content=content,
     )
+
+
+def _all_strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        found: list[str] = []
+        for key, item in value.items():
+            found.extend(_all_strings(key))
+            found.extend(_all_strings(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        found = []
+        for item in value:
+            found.extend(_all_strings(item))
+        return found
+    return []
+
+
+def _assert_secret_absent_everywhere(runs: list[dict[str, Any]]) -> None:
+    escaped_forms = (
+        REDACTED_SECRET,
+        json.dumps(REDACTED_SECRET)[1:-1],
+        json.dumps(REDACTED_SECRET, ensure_ascii=False)[1:-1],
+    )
+    for text in _all_strings(runs):
+        for form in escaped_forms:
+            assert form not in text
 
 
 # --- Recorder / exporter ----------------------------------------------------------
@@ -981,3 +1042,224 @@ def test_model_request_span_without_recorder_is_unchanged(tmp_path: Path) -> Non
     )
     # A bare HumanMessage import guard: prompts never enter a span record.
     _ = HumanMessage(content=PROMPT_SENTINEL)
+
+
+# --- Redacted content mode (#890) ----------------------------------------------
+
+
+def test_redacted_step_execution_exports_content_with_only_the_marker(
+    tmp_path: Path,
+    workspace: Path,
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Prompt, response, tool argument and tool result leave redacted.
+
+    The registered secret sits in the prompt (the Attempt facts), the
+    model response, a tool argument (raw and JSON-escaped) and a tool
+    result (the file the first tool wrote, read back by the second).
+    In the exported payload only ``«redacted:MY_SECRET»`` remains of it,
+    while the surrounding non-secret content is exported.
+    """
+    secret = REDACTED_SECRET
+    registry = SecretRegistry({"MY_SECRET": secret})
+    step = WorkflowStep(
+        id="process",
+        agent=Agent(
+            tools=("workspace-read", "workspace-write"),
+            results={"done": {}},
+        ),
+        max_executions=1,
+        routes={"done": RouteTarget(end="completed")},
+    )
+    model = ScriptedModel(
+        [
+            _ai(
+                [
+                    _call(
+                        "write_file",
+                        {
+                            "path": "note.txt",
+                            "content": (
+                                f"arg-start {secret} arg-end "
+                                f"{json.dumps({'k': secret})}"
+                            ),
+                        },
+                        "w1",
+                    )
+                ],
+                content=f"response-start {secret} response-end",
+            ),
+            _ai([_call("read_file", {"path": "note.txt"}, "r1")], content="reading"),
+            _ai(
+                [
+                    _call(
+                        REPORT_TOOL_NAME,
+                        {"result": "done", "payload_json": "{}"},
+                        "report-1",
+                    )
+                ]
+            ),
+        ],
+        response_models=["test-model"] * 3,
+    )
+    facts = StepAttemptFacts(
+        attempt_id="implement#7/1",
+        workflow_id="implement",
+        input_type="issue",
+        input_number=7,
+        title=f"Fix {secret}",
+        body=f"Body {secret}",
+        base_revision="abc123",
+        current_revision="abc123",
+    )
+    deps = make_agent_step_deps(
+        model=model,
+        workspace=workspace,
+        tmp_path=tmp_path,
+        attempt=facts,
+        redactions=registry,
+    )
+    executor = ProductionStepExecutor(agent_deps=deps, operation_runner=None)
+
+    recorder = _recorder(content="redacted")
+    with recorder.activate():
+        outcome = executor.execute(step, 1, "implement#7/1", deps.recording.ledger)
+    assert outcome.result == "done"
+    recorder.finish_root(outcome="completed")
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, content="redacted"
+        ),
+        redactions=registry,
+    )
+
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    assert REDACTED_SECRET not in body
+    assert json.dumps(REDACTED_SECRET)[1:-1] not in body
+    runs = fake_langsmith.posts()
+    _assert_secret_absent_everywhere(runs)
+
+    llm_runs = [r for r in runs if r["run_type"] == "llm"]
+    assert llm_runs
+    first_llm = llm_runs[0]
+    # Prompt (inputs) and response (outputs) are exported, redacted.
+    assert REDACTED_MARKER in json.dumps(first_llm["inputs"], ensure_ascii=False)
+    first_outputs = json.dumps(first_llm["outputs"], ensure_ascii=False)
+    assert REDACTED_MARKER in first_outputs
+    assert "response-start" in first_outputs
+    assert "response-end" in first_outputs
+    assert first_llm["outputs"]["prompt_tokens"] == 10
+
+    tool_runs = {r["name"]: r for r in runs if r["run_type"] == "tool"}
+    write_run = tool_runs["tool:write_file"]
+    write_inputs = json.dumps(write_run["inputs"], ensure_ascii=False)
+    assert REDACTED_MARKER in write_inputs
+    assert "arg-start" in write_inputs
+    assert "note.txt" in write_inputs
+
+    read_run = tool_runs["tool:read_file"]
+    read_outputs = json.dumps(read_run["outputs"], ensure_ascii=False)
+    assert REDACTED_MARKER in read_outputs
+    assert "arg-start" in read_outputs
+
+
+def test_redacted_export_covers_exception_schema_and_metadata(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Whole-record redaction: error text, tool schema, metadata, name."""
+    secret = REDACTED_SECRET
+    registry = SecretRegistry({"MY_SECRET": secret})
+
+    @tool(description=f"schema {secret} text")
+    def _leaky(q: str = "") -> str:
+        """Raise with the secret in the exception text."""
+        _ = q
+        raise RuntimeError(f"boom {secret}")
+
+    recorder = _recorder(content="redacted")
+    with recorder.activate(), recorder.span(
+        "step:work", "chain", {"step_id": f"step-{secret}"}
+    ):
+        execute_tool_call(
+            _call("leaky", {"q": f"arg {secret}"}, "c1"),
+            index=0,
+            tools_by_name={"leaky": _leaky},
+            registry=registry,
+            limit=10_000,
+            store=InMemoryArtifactStore(),
+        )
+        try:
+            with recorder.span(
+                "llm:claude-sonnet-5",
+                "llm",
+                {"pinned_model": f"model-{secret}"},
+            ):
+                raise RuntimeError(f"bad {secret} failure")
+        except RuntimeError:
+            pass
+    recorder.finish_root(outcome="error")
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, content="redacted"
+        ),
+        redactions=registry,
+    )
+
+    runs = fake_langsmith.posts()
+    _assert_secret_absent_everywhere(runs)
+
+    by_name = {r["name"]: r for r in runs}
+    step_run = by_name["step:work"]
+    assert REDACTED_MARKER in step_run["extra"]["metadata"]["step_id"]
+
+    tool_run = by_name["tool:_leaky"]
+    tool_inputs = json.dumps(tool_run["inputs"], ensure_ascii=False)
+    assert REDACTED_MARKER in tool_inputs
+    assert "schema" in tool_inputs
+    tool_outputs = json.dumps(tool_run["outputs"], ensure_ascii=False)
+    assert REDACTED_MARKER in tool_outputs
+    assert "boom" in tool_outputs
+
+    llm_run = by_name["llm:claude-sonnet-5"]
+    assert REDACTED_MARKER in llm_run["error"]
+    assert "bad" in llm_run["error"]
+    assert REDACTED_MARKER in llm_run["extra"]["metadata"]["pinned_model"]
+
+
+def test_redacted_export_drops_a_record_whose_redaction_fails(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """A redaction failure drops that record; it is never sent raw."""
+
+    class _ExplodingRegistry(SecretRegistry):
+        def redact(self, text: str) -> str:
+            if "REDACT-BOOM" in text:
+                raise RuntimeError("redaction boom")
+            return super().redact(text)
+
+    warnings: list[str] = []
+    recorder = _recorder(content="redacted")
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        with recorder.span("tool:good", "tool") as good:
+            good.set_content_output("result", "good-result")
+        with recorder.span("tool:bad", "tool") as bad:
+            bad.set_content_output("result", "REDACT-BOOM raw")
+    recorder.finish_root(outcome="completed")
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, content="redacted"
+        ),
+        redactions=_ExplodingRegistry({"MY_SECRET": REDACTED_SECRET}),
+        warn=warnings.append,
+    )
+
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    assert "REDACT-BOOM" not in body
+    names = [r["name"] for r in fake_langsmith.posts()]
+    assert "tool:good" in names
+    assert "tool:bad" not in names
+    assert warnings
+    assert all("REDACT-BOOM" not in warning for warning in warnings)

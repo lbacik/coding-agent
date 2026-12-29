@@ -915,7 +915,7 @@ def _startup_phase_tracing(state: _StartupState) -> None:
     if settings.url_env is not None:
         os.environ.pop(settings.url_env, None)
     print(
-        "run: tracing export configured (content: none); "
+        f"run: tracing export configured (content: {settings.content}); "
         "environment cleared",
         file=sys.stderr,
     )

@@ -613,17 +613,18 @@ def _skills_schema() -> dict[str, Any]:
 
 
 def _tracing_schema() -> dict[str, Any]:
-    """The optional `tracing` section (ADR 0047).
+    """The optional `tracing` section (ADR 0047, ADR 0048).
 
-    Structure only: exactly one of `url`/`url-env` and the `redacted`
-    refusal are proven by `agent config validate`.
+    Structure only: exactly one of `url`/`url-env` is proven by
+    `agent config validate`.
     """
     assert set(schema_properties(TracingSettings)) == set(TRACING_FIELDS)
     return {
         "type": "object",
         "description": (
-            "Optional LangSmith Attempt Trace export without Attempt "
-            f"content (ADR 0047). See {GUIDE}."
+            "Optional LangSmith Attempt Trace export (ADR 0047; "
+            "`content: redacted` exports redacted Attempt content, "
+            f"ADR 0048). See {GUIDE}."
         ),
         "properties": schema_properties(TracingSettings),
         "required": _sorted_required(TRACING_REQUIRED),
