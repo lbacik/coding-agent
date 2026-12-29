@@ -206,20 +206,23 @@ def validate_ceiling(
 
 def validate_outcomes(
     problems: Problems, workflow_where: str, raw: Any
-) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str], dict[str, int]]:
     """Parse ``outcomes`` into end labels and per-outcome Relay targets (§3, §22).
 
-    ``relay`` is shape-checked here (a Workflow id, only on a YAML-selectable
-    outcome); the cross-Workflow rules run over the typed file in
-    :func:`check_relays`.
+    ``relay`` is shape-checked here (a Workflow id or the mapping
+    ``{to: <workflow-id>, max-rounds: <positive integer>}``, only on a
+    YAML-selectable outcome); the cross-Workflow rules run over the typed
+    file in :func:`check_relays`. The third return maps an outcome to its
+    declared Relay bound, where one is declared.
     """
     if raw is None:
-        return {}, {}
+        return {}, {}, {}
     mapping = mapping_at(raw, f"{workflow_where}.outcomes", problems, "'outcomes'")
     if mapping is None:
-        return {}, {}
+        return {}, {}, {}
     parsed: dict[str, tuple[str, ...]] = {}
     relays: dict[str, str] = {}
+    relay_bounds: dict[str, int] = {}
     for outcome, entry in mapping.items():
         outcome_where = f"{workflow_where}.outcomes.{outcome}"
         if outcome not in ALL_OUTCOMES:
@@ -239,27 +242,53 @@ def validate_outcomes(
         if entry_mapping is None:
             continue
         if "relay" in entry_mapping:
-            target = entry_mapping["relay"]
+            relay_where = f"{outcome_where}.relay"
+            raw_target = entry_mapping["relay"]
+            target: Any = raw_target
+            max_rounds: Any = None
+            if isinstance(raw_target, Mapping):
+                relay_mapping = check_keys(
+                    problems,
+                    relay_where,
+                    raw_target,
+                    frozenset({"to", "max-rounds"}),
+                    frozenset({"to"}),
+                )
+                if relay_mapping is not None:
+                    target = relay_mapping.get("to")
+                    max_rounds = relay_mapping.get("max-rounds")
             if outcome not in YAML_ENDS:
                 problems.add(
-                    f"{outcome_where}.relay",
+                    relay_where,
                     f"`relay` is not allowed on the runtime-only outcome "
                     f"{outcome!r}: only {', '.join(YAML_ENDS)} may relay",
                 )
             elif not isinstance(target, str) or not target:
                 problems.add(
-                    f"{outcome_where}.relay",
+                    relay_where,
                     "`relay` must name a receiving workflow id",
                 )
             else:
                 relays[str(outcome)] = target
+                if max_rounds is not None:
+                    if (
+                        isinstance(max_rounds, bool)
+                        or not isinstance(max_rounds, int)
+                        or max_rounds < 1
+                    ):
+                        problems.add(
+                            f"{relay_where}.max-rounds",
+                            "`max-rounds` must be a positive integer",
+                        )
+                    else:
+                        relay_bounds[str(outcome)] = int(max_rounds)
         labels = str_list_at(
             entry_mapping.get("labels"), f"{outcome_where}.labels", problems, "'labels'"
         )
         if labels is None:
             continue
         parsed[str(outcome)] = tuple(labels)
-    return parsed, relays
+    return parsed, relays, relay_bounds
 
 def validate_instructions(
     problems: Problems,

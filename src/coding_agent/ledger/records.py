@@ -286,6 +286,12 @@ class AttemptPin:
     the ``selection_actor`` fields hold the originating human authorisation
     carried unchanged from the chain's first Claim.
     """
+    relay_rounds: str | None = None
+    """The bounded-edge round counters the claimed Relay record carries (§22).
+
+    The ``rounds`` encoding of the consumed record (``edge=used/limit``),
+    ``None`` where the record carried no counters or the Claim is no Relay.
+    """
     pickup_source_attempt: str | None = None
     """The source Attempt of the pickup Claim this Continuation consumed, if any (§17).
 

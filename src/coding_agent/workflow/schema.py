@@ -1317,6 +1317,8 @@ class Workflow:
     )
     relays: dict[str, str] = field(default_factory=dict)
     """Outcome → receiving Workflow id for each ``outcomes.<o>.relay`` (§22)."""
+    relay_max_rounds: dict[str, int] = field(default_factory=dict)
+    """Outcome → declared Relay bound for each ``relay.max-rounds`` (§22)."""
     start: str = described(
         "start",
         "custom",

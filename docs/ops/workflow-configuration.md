@@ -694,12 +694,52 @@ workflows:
 - **`outcomes.<outcome>.relay`** on the sender names one receiving Workflow,
   next to `labels`, on `completed`, `blocked`, `unfinished` or `failed`.
   There is one target per outcome, and never one on a runtime-only outcome.
+  The bare form is `relay: <workflow-id>`; the mapping form
+  `relay: {to: <workflow-id>, max-rounds: <positive integer>}` names the
+  same target and additionally bounds the edge (only `to` and
+  `max-rounds` may appear, and `to` is required).
+
+**Bounding a cycle.** A cycle of Relays (`review -> rework -> review`)
+is allowed when at least one edge in every cycle declares `max-rounds`;
+a cycle with no bounded edge is refused naming the cycle and the missing
+`max-rounds` key, a cycle through an `issue` Workflow stays refused, and
+a self-Relay stays refused bound or not. `max-rounds` is how many times
+the edge may be taken in one series, and a series starts with a
+human-applied Selection Label. The counters travel in the Relay record
+as `used/limit` per bounded edge: taking the edge writes `used + 1`,
+every other Relay in the series carries them on unchanged, and the
+limit is fixed when the series first takes the edge, so a changed
+deployed limit applies to the next series. While the edge is live, the
+Relay Label *replaces* the outcome's configured end labels -- with
+`ready-for-human` applied, the receiver's `exclude` would skip the pull
+request. Once exhausted there is no Relay, the configured labels apply
+and the terminal comment says the bound is exhausted. An edge without
+`max-rounds` keeps the earlier behaviour, where both labels apply. A
+lost Claim, a replayed terminal write or a recovered Attempt neither
+consumes nor grants a round, and a CI Resume inside a series keeps its
+own counter while leaving the round counters unchanged.
+
+```yaml
+outcomes:
+  blocked:
+    labels: [ready-for-human]
+    relay: {to: rework, max-rounds: 2}
+```
+
+With `max-rounds: 2`, a pull request that is always rejected gets
+exactly two `rework` Attempts and three reviews, then `ready-for-human`
+and no Relay Label. Budget for the worst case: the rounds multiply the
+Attempt Ceilings of both Workflows in the cycle -- a series can cost up
+to `max-rounds` times the sum of the two Workflows' Attempt Ceilings
+(the bounded edge's receiver and sender), plus the final exhausting
+Attempt of the sender.
 
 **What happens.** When an Attempt ends with an outcome that declares `relay`,
 its terminal comment carries a versioned Relay record (the source Attempt,
 the source and target Workflow, the issue, the outcome, the Relay Label and
 the originating human authorisation), and the receiver's Relay Label is
-applied together with the configured end labels. Where the receiver is a
+applied together with the configured end labels (except while a bounded
+edge is live, where it replaces them -- see **Bounding a cycle** below). Where the receiver is a
 `pull-request` Workflow, the Relay Label and the Relay comment (the record,
 which also names the delivery pull request, plus the source terminal marker)
 land on the delivery pull request instead — never on the issue — while the
@@ -746,14 +786,16 @@ human removes it, or applies the Selection Label for an ordinary Attempt.
 **Validation** refuses, naming the key: a `relay` on a runtime-only outcome;
 a target that does not exist, is the sender itself or declares no
 `input.relay-label`; a `pull-request` Workflow relaying to an `issue`
-Workflow; a cycle of
-Relays (a self-Relay included; the message names the cycle); a Relay Label
+Workflow; a Relay cycle with no bounded edge (the message names the cycle
+and the missing `max-rounds` key), a cycle through an `issue` Workflow, a
+self-Relay, and a non-positive or non-integer `max-rounds` or an unknown
+key in the `relay` mapping; a Relay Label
 equal to any Selection Label, end label, Pickup Label or other Relay Label
 in the file or to the receiver's own filters; an end label equal to any
 Relay Label; and `relay` on `unfinished` in a Workflow with Round Handoff
 enabled or with CI Resume enabled (both would claim the same ending). An end label equal to another Workflow's Selection Label is still
-refused: a Relay does not relax that. Loop protection is that static
-acyclicity only; there is no runtime counter, and Relays work only inside
+refused: a Relay does not relax that. Loop protection is the declared
+bound, counted at run time in the Relay record; Relays work only inside
 one file.
 
 ## Steps
@@ -1408,7 +1450,7 @@ The errors operators meet most, grouped:
 | Unsupported constructs | A list of Route targets (fan-out); a per-step `model`; conditions or expressions (`when`, `if`, ...); a wildcard Route; `retry` or limit-handler keys (use Routes). |
 | Graph | A step unreachable from `start`; a cycle of `limit-exceeded` Routes; a required input not proven present on every path (declare it `{optional: ...}`). |
 | Ends | `error` or `limit-exceeded` routed directly to `completed` or `blocked`; an unknown end category; a runtime-only outcome used as `{end: ...}`; end labels for an unknown Terminal Outcome, `canceled` included; an end label equal to any Workflow's Selection Label, Pickup Label or Relay Label in the file. |
-| Relay | `relay` on a runtime-only outcome or on `unfinished` under Round Handoff or CI Resume; a target that is unknown, the sender itself or without `input.relay-label`; a `pull-request` Workflow relaying to an `issue` Workflow; a Relay cycle; a Relay Label equal to any other label in the file or to the receiver's own filters. |
+| Relay | `relay` on a runtime-only outcome or on `unfinished` under Round Handoff or CI Resume; a target that is unknown, the sender itself or without `input.relay-label`; a `pull-request` Workflow relaying to an `issue` Workflow; a Relay cycle with no bounded edge, a cycle through an `issue` Workflow or a self-Relay; a non-positive or non-integer `max-rounds` or an unknown key in the `relay` mapping; a Relay Label equal to any other label in the file or to the receiver's own filters. |
 | Limits | `limits` on an operation step; a Reserved Step missing a meter; reserves not below the Attempt Ceiling; a Step Allowance larger than the Work Pool; the Attempt Ceiling, the Work Pool, or a Step Allowance below one maximal Admission hold in a meter it declares. |
 | Input type | `publish-review` in an `issue` Workflow; `open-pull-request` or `enable-auto-merge` in a `pull-request` Workflow. |
 | Tools and data | A tool group outside the six (GitHub tools especially); declaring an always-present tool; declaring a reserved result name; a publication `body` that is not a `document` field or is a `<step>.facts`; an expression where a reference is expected; a facts-mode comment; a pull-request title in `with`; `input.comments` in a pull-request Workflow or as an operation `with.body` reference; `input.linked-issue` required, in an `issue` Workflow, or as an operation `with.body` reference; a step id of `input`; the `advisor` group without an `agent.advisor` mapping (or the mapping without the group); an `agent.advisor` with an unknown `model` id, a missing or untrusted prompt file, an unknown key or an instructions list; a per-step `model`. |

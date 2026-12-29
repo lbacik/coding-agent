@@ -190,7 +190,7 @@ def validate_workflow(
         if isinstance(max_parallel_raw, int) and not isinstance(max_parallel_raw, bool)
         else DEFAULT_MAX_PARALLEL_SUBAGENTS
     )
-    outcomes, relays = validate_outcomes(
+    outcomes, relays, relay_max_rounds = validate_outcomes(
         problems, workflow_where, mapping.get("outcomes")
     )
     enabled: tuple[str, int] | None = None
@@ -334,6 +334,7 @@ def validate_workflow(
         max_parallel_subagents=max_parallel,
         outcomes=outcomes,
         relays=relays,
+        relay_max_rounds=relay_max_rounds,
         start=start,
         defaults_max_executions=(
             defaults_max

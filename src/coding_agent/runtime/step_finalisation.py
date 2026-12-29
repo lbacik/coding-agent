@@ -74,12 +74,15 @@ from coding_agent.runtime.effects.driver import (
 from coding_agent.runtime.effects.modules import TerminalCommentTarget
 from coding_agent.runtime.effects.registry import TERMINAL_COMMENT, module_for_intent
 from coding_agent.runtime.relay import (
+    RELAY_EXHAUSTED,
     RELAY_MISSING_AUTHORISATION,
     RELAY_MISSING_DELIVERY_PR,
     RELAY_MISSING_HEAD_SHA,
     OriginAuthorisation,
     RelayRecord,
+    RelayRound,
     parse_relay_block,
+    parse_relay_rounds,
     render_relay_diagnostic,
     render_relay_section,
 )
@@ -433,6 +436,38 @@ def _relay_origin_issue(
     return None
 
 
+def _series_rounds(
+    ledger: FinalisationLedger, pin: AttemptPin
+) -> tuple[RelayRound, ...]:
+    """The bounded-edge counters this Attempt's series carries into its end (§22).
+
+    Walks the pin chain — this pin, then its Relay, CI Resume or pickup
+    source — to the nearest pin a confirmed Relay Claim captured its
+    counters on, so a CI Resume or pickup inside the series leaves the
+    round counters unchanged. ``()`` where no pin in the chain carries
+    counters: a fresh Selection starts the series at zero.
+    """
+    seen: set[str] = set()
+    current: AttemptPin | None = pin
+    while current is not None:
+        if current.relay_rounds:
+            parsed = parse_relay_rounds(current.relay_rounds)
+            return parsed if parsed is not None else ()
+        source = (
+            current.relay_source_attempt
+            or current.resume_source_attempt
+            or current.pickup_source_attempt
+        )
+        if not source or source in seen:
+            return ()
+        seen.add(source)
+        try:
+            current = ledger.get_attempt_pin(source)
+        except Exception:
+            return ()
+    return ()
+
+
 def _ended_head_sha(ledger: FinalisationLedger, pin: AttemptPin) -> str | None:
     """The head SHA this Attempt ended on (§22).
 
@@ -490,6 +525,7 @@ def _prepare_relay(
     delivery_pull: int | None = None,
     origin_issue: int | None = None,
     ended_head_sha: str | None = None,
+    incoming_rounds: tuple[RelayRound, ...] = (),
 ) -> tuple[str, str | None, RelayRecord | None]:
     """The Relay section, the issue Relay Label and the pull-request Relay (§22).
 
@@ -553,6 +589,34 @@ def _prepare_relay(
     sender_is_pr = pin.input_type == "pull-request"
     if sender_is_pr and not target_is_pr:
         return "", None, None
+    # The round bound (§22): taking this edge increments its counter --
+    # the limit fixed by the series' first take where the counters carry
+    # one, else this Attempt's pinned deployed bound -- and every other
+    # counter rides unchanged. An exhausted edge records no Relay: the
+    # configured end labels apply and the comment says why.
+    outgoing_rounds = incoming_rounds
+    if entry.max_rounds is not None:
+        carried = {
+            f"{entry_round.source_workflow}.{entry_round.outcome}": entry_round
+            for entry_round in incoming_rounds
+        }
+        edge_key = f"{source_workflow}.{outcome}"
+        existing = carried.get(edge_key)
+        limit = existing.limit if existing is not None else entry.max_rounds
+        used = existing.used if existing is not None else 0
+        if used >= limit:
+            return (
+                render_relay_diagnostic(
+                    RELAY_EXHAUSTED,
+                    f"{attempt_id} exhausted the Relay bound {used}/{limit} "
+                    f"to workflow {target_workflow}; no Relay Label is "
+                    "applied and the configured end labels apply",
+                ),
+                None,
+                None,
+            )
+        carried[edge_key] = RelayRound(source_workflow, outcome, used + 1, limit)
+        outgoing_rounds = tuple(carried[key] for key in sorted(carried))
     if sender_is_pr:
         ended_head = ended_head_sha or pin.input_head
         if not ended_head:
@@ -586,6 +650,7 @@ def _prepare_relay(
             identity_mode=pin.identity_mode or "",
             pull_request=pin.input_number,
             head_sha=ended_head,
+            rounds=outgoing_rounds,
         )
         return render_relay_section(relay), relay_label, None
     if target_is_pr and delivery_pull is None:
@@ -613,6 +678,7 @@ def _prepare_relay(
         ),
         identity_mode=pin.identity_mode or "",
         pull_request=delivery_pull if target_is_pr else None,
+        rounds=outgoing_rounds,
     )
     if target_is_pr:
         return render_relay_section(relay), None, relay
@@ -1126,7 +1192,29 @@ def _resolve_terminal_labels(
                 end_labels = (resume,)
     relay = _replay_relay_label(stored_comment)
     if relay is not None:
-        end_labels = (*end_labels, relay)
+        # A live bounded edge's Relay Label replaces the configured end
+        # labels (§22); an unbounded edge keeps both, and an exhausted
+        # edge recorded no Relay at all, so the configured labels stand.
+        stored_record = parse_relay_block(stored_comment)
+        entry = None
+        if record is not None:
+            try:
+                entry = effective_relay_target_entry(record, outcome)
+            except Exception:
+                entry = None
+        if (
+            entry is not None
+            and entry.max_rounds is not None
+            and stored_record is not None
+            and any(
+                counter.source_workflow == stored_record.source_workflow
+                and counter.outcome == stored_record.outcome
+                for counter in stored_record.rounds
+            )
+        ):
+            end_labels = (relay,)
+        else:
+            end_labels = (*end_labels, relay)
     return selection, end_labels, (*_relay_consumed(record), *_resume_consumed(record))
 
 
@@ -1726,6 +1814,7 @@ def finish_attempt(
         live_delivery_pull = None
     live_origin_issue: int | None = None
     live_ended_head: str | None = None
+    live_rounds: tuple[RelayRound, ...] = ()
     if live_pin is not None and live_pin.input_type == "pull-request":
         try:
             live_origin_issue = _relay_origin_issue(ledger, live_pin)
@@ -1735,6 +1824,11 @@ def finish_attempt(
             live_ended_head = _ended_head_sha(ledger, live_pin)
         except Exception:
             live_ended_head = None
+    if live_pin is not None:
+        try:
+            live_rounds = _series_rounds(ledger, live_pin)
+        except Exception:
+            live_rounds = ()
     relay_section, _, live_pr_relay = _prepare_relay(
         live_record,
         live_pin,
@@ -1743,6 +1837,7 @@ def finish_attempt(
         delivery_pull=live_delivery_pull,
         origin_issue=live_origin_issue,
         ended_head_sha=live_ended_head,
+        incoming_rounds=live_rounds,
     )
     resume_section = ""
     if resolved.outcome == "unfinished":

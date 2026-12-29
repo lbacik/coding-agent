@@ -711,9 +711,30 @@
                   "type": "array"
                 },
                 "relay": {
-                  "description": "The id of the Workflow that receives the target through its Relay Label (only on completed, blocked, unfinished and failed; an issue Workflow relays to an issue or pull-request Workflow, a pull-request Workflow only to a pull-request Workflow).",
-                  "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "max-rounds": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "to": {
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "to"
+                      ],
+                      "type": "object"
+                    }
+                  ],
+                  "description": "The id of the Workflow that receives the target through its Relay Label, or the mapping {to: <workflow-id>, max-rounds: <positive integer>} bounding how many times the edge may be taken in one series (only on completed, blocked, unfinished and failed; an issue Workflow relays to an issue or pull-request Workflow, a pull-request Workflow only to a pull-request Workflow)."
                 }
               },
               "required": [

@@ -79,6 +79,11 @@ RELAY_MISSING_HEAD_SHA = "missing-head-sha"
 Attempt ended on could not be determined, so the record could not name
 the head it hands over (§22)."""
 
+RELAY_EXHAUSTED = "relay-exhausted"
+"""The reason a sender records no Relay: the outcome's declared Relay
+bound is exhausted in this series, so the configured end labels apply
+and no Relay Label is written (§22)."""
+
 
 @dataclass(frozen=True)
 class OriginAuthorisation:
@@ -92,6 +97,69 @@ class OriginAuthorisation:
     actor_id: int
     actor_type: str = ""
     actor_at: str = ""
+
+
+@dataclass(frozen=True)
+class RelayRound:
+    """One bounded Relay edge's counter in a series (§22).
+
+    ``used`` counts how many times the edge (``source_workflow`` /
+    ``outcome``) has been taken in this series including the take this
+    record carries; ``limit`` is the bound fixed when the series first
+    took the edge.
+    """
+
+    source_workflow: str
+    outcome: str
+    used: int
+    limit: int
+
+    @property
+    def key(self) -> str:
+        """The edge's record key, ``<source-workflow>.<outcome>``."""
+        return f"{self.source_workflow}.{self.outcome}"
+
+
+def format_relay_rounds(rounds: tuple[RelayRound, ...]) -> str:
+    """Render round counters as ``edge=used/limit …`` (§22)."""
+    return " ".join(f"{entry.key}={entry.used}/{entry.limit}" for entry in rounds)
+
+
+def parse_relay_rounds(value: str) -> tuple[RelayRound, ...] | None:
+    """Parse a ``rounds`` field value, or ``None`` where malformed (§22).
+
+    Strict: every space-separated token is ``<workflow>.<outcome>=
+    <used>/<limit>`` with id-shaped names, decimal counters, ``used`` at
+    least 1, ``limit`` at least 1 and ``used`` not over ``limit``; a
+    repeated edge is malformed.
+    """
+    tokens = value.split()
+    if not tokens:
+        return None
+    found: list[RelayRound] = []
+    seen: set[str] = set()
+    for token in tokens:
+        key, separator, counter = token.partition("=")
+        workflow, dot, outcome = key.partition(".")
+        used_text, slash, limit_text = counter.partition("/")
+        if (
+            not separator
+            or not dot
+            or not slash
+            or not workflow
+            or not outcome
+            or "." in outcome
+            or not used_text.isdigit()
+            or not limit_text.isdigit()
+            or key in seen
+        ):
+            return None
+        seen.add(key)
+        used, limit = int(used_text), int(limit_text)
+        if used < 1 or limit < 1 or used > limit:
+            return None
+        found.append(RelayRound(workflow, outcome, used, limit))
+    return tuple(found)
 
 
 @dataclass(frozen=True)
@@ -120,6 +188,13 @@ class RelayRecord:
     identity_mode: str = ""
     pull_request: int | None = None
     head_sha: str | None = None
+    rounds: tuple[RelayRound, ...] = ()
+    """The bounded-edge counters this series carries (§22).
+
+    One counter per bounded edge already taken in the series; empty where
+    the edge this record takes is unbounded and no bounded edge was taken
+    yet, so records of files without ``max-rounds`` are unchanged.
+    """
 
 
 def render_relay_block(record: RelayRecord) -> str:
@@ -148,6 +223,8 @@ def render_relay_block(record: RelayRecord) -> str:
         fields.append(f"pull_request: {record.pull_request}")
     if record.head_sha:
         fields.append(f"head_sha: {record.head_sha}")
+    if record.rounds:
+        fields.append(f"rounds: {format_relay_rounds(record.rounds)}")
     if record.origin.actor_type:
         fields.append(f"origin_actor_type: {record.origin.actor_type}")
     if record.origin.actor_at:
@@ -266,6 +343,12 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         not head_sha or any(character.isspace() for character in head_sha)
     ):
         return None
+    rounds: tuple[RelayRound, ...] = ()
+    if "rounds" in fields:
+        parsed_rounds = parse_relay_rounds(fields["rounds"])
+        if parsed_rounds is None:
+            return None
+        rounds = parsed_rounds
     if (
         not source_attempt
         or not source_workflow
@@ -293,4 +376,5 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         identity_mode=fields.get("identity_mode", ""),
         pull_request=pull_request,
         head_sha=head_sha,
+        rounds=rounds,
     )
