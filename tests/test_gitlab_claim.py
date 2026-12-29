@@ -531,6 +531,54 @@ def test_quick_action_detector_is_by_shape() -> None:
     assert find_gitlab_quick_action("no actions here") is None
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        # A ```python line inside a ```md fence is not the closing fence
+        # (it carries an info string), so /close after the real close runs.
+        "```md\n```python\nx\n```\n\n/close",
+        # Tildes inside a backtick fence do not toggle it.
+        "```\n~~~\n```\n/close",
+        # Four backticks open; three do not close a four-backtick fence.
+        "````\n```\n````\n/close",
+        # Three backticks with a backtick later in the line are not a fence.
+        "```code``` inline\n/close",
+        # An indented fence is plain text, never a certain fence.
+        "    ```\n\n/close",
+        # A fence opening on a list item's line is plain text.
+        "- ```\n  x\n  ```\n\n/close",
+        # A fence that is never closed is plain text and so are its lines.
+        "```\n/close",
+        # Lines after a never-closed opening stay plain even inside a
+        # later closed fence: only a certain fence hides a Quick Action.
+        "~~~\n```\n/close\n```",
+    ],
+)
+def test_quick_action_after_unusual_fence_is_found_and_escaped(document: str) -> None:
+    """Only a certain (closed, column-0) fence hides a Quick Action (#914)."""
+    assert find_gitlab_quick_action(document) == "/close"
+    escaped = escape_gitlab_quick_actions(document)
+    assert "\\/close" in escaped
+    assert find_gitlab_quick_action(escaped) is None
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "```\n/close\n```",
+        "```python\n/close\n```",
+        "~~~\n/close\n~~~",
+        "~~~python\n/close\n~~~",
+    ],
+)
+def test_quick_action_inside_closed_fence_is_not_found_or_escaped(
+    document: str,
+) -> None:
+    """A closed backtick or tilde fence hides a Quick Action (#914)."""
+    assert find_gitlab_quick_action(document) is None
+    assert escape_gitlab_quick_actions(document) == document
+
+
 def test_escape_neutralises_actions_and_keeps_the_marker_byte_identical() -> None:
     """Composed-note escaping: the slash is escaped, the marker untouched."""
     marker_text = format_attempt_marker(claim_marker_for("implement#30/1"))

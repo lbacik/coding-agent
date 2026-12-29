@@ -546,6 +546,60 @@ def test_rejects_jira_closing_directives_before_intent(tmp_path: Path) -> None:
         ledger.close()
 
 
+def test_open_pull_request_refuses_quick_action_after_nested_fence(
+    tmp_path: Path,
+) -> None:
+    """#914: a nested fence must not hide /close from open-pull-request."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeGitLabTracker(),
+                host,
+                ledger,
+                "```md\n```python\nx\n```\n\n/close",
+                revision=head,
+            )
+        )
+        assert outcome.result == "error"
+        assert "Quick Action" in outcome.detail
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
+def test_jira_closing_directive_after_nested_fence_refused(tmp_path: Path) -> None:
+    """#914: the Jira closing check uses the same certain-fence scanner."""
+    repo, bare, head = _setup_repo(tmp_path)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        host = _FakeGitLabHost()
+        host.client.next_head_sha = head
+        outcome = run_open_pull_request(
+            **_open_kwargs(
+                repo,
+                bare,
+                _FakeJiraTracker(),
+                host,
+                ledger,
+                "```md\n```python\nx\n```\n\nCloses #1",
+                revision=head,
+            )
+        )
+        assert outcome.result == "error"
+        assert "closing directive" in outcome.detail.lower()
+        assert ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0) is None
+        assert host.client.posts == 0
+    finally:
+        ledger.close()
+
+
 def test_body_limit_preserves_link_and_marker(tmp_path: Path) -> None:
     """Only the document truncates within the host body limit."""
     repo = tmp_path / "repo"

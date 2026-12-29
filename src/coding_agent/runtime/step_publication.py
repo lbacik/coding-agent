@@ -402,21 +402,13 @@ def _reject_jira_closing_directives(document: str, issue_key: str) -> str | None
     """
     import re as _re
 
-    visible: list[str] = []
-    fence: str | None = None
-    for line in document.splitlines():
-        stripped = line.lstrip()
-        marker: str | None = None
-        if stripped.startswith("```"):
-            marker = "```"
-        elif stripped.startswith("~~~"):
-            marker = "~~~"
-        if marker is not None:
-            fence = None if fence == marker else marker
-            continue
-        if fence is None:
-            visible.append(line)
-    document = "\n".join(visible)
+    from coding_agent.inputs.gitlab_tracker import fenced_line_indices
+
+    lines = document.splitlines()
+    fenced = fenced_line_indices(lines)
+    document = "\n".join(
+        line for index, line in enumerate(lines) if index not in fenced
+    )
 
     project_prefix = issue_key.split("-")[0] if "-" in issue_key else ""
     patterns = [

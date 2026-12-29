@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from urllib.parse import quote, urlencode
@@ -95,25 +95,90 @@ def is_gitlab_tracker(obj: object) -> bool:
     return getattr(obj, "is_gitlab_tracker", False) is True
 
 
+def _fence_run(line: str, char: str) -> int:
+    """Length of the run of ``char`` at the very start of ``line``."""
+    length = 0
+    for character in line:
+        if character != char:
+            break
+        length += 1
+    return length
+
+
+def _opening_fence(line: str) -> tuple[str, int] | None:
+    """The ``(char, length)`` of an opening fence on ``line``, or ``None``.
+
+    An opening fence starts at column 0 with a run of at least three
+    backticks or at least three tildes; after a run of backticks the
+    rest of the line contains no backtick.
+    """
+    if not line or line[0] not in ("`", "~"):
+        return None
+    char = line[0]
+    length = _fence_run(line, char)
+    if length < 3:
+        return None
+    if char == "`" and "`" in line[length:]:
+        return None
+    return char, length
+
+
+def _is_closing_fence(line: str, char: str, length: int) -> bool:
+    """Whether ``line`` closes a ``char`` fence opened with ``length`` marks."""
+    run = _fence_run(line, char)
+    if run < length:
+        return False
+    return all(character in (" ", "\t") for character in line[run:])
+
+
+def fenced_line_indices(lines: Sequence[str]) -> set[int]:
+    """Indices of the lines of ``lines`` inside a certain code fence (#914).
+
+    A line counts as fenced only when it is certain: an opening fence
+    starts at column 0 with a run of at least three backticks or tildes
+    (no backtick later on a backtick line), and the first later line
+    starting at column 0 with the same character in a run at least as
+    long, followed only by spaces or tabs, closes it. The opening line,
+    the closing line and the lines between them are fenced. An opening
+    line without a closing line — like an indented fence — is plain
+    text, and so are the lines after it. Everything else is scanned as
+    plain text, so a nested or unusual fence cannot hide a Quick Action
+    or a closing directive behind it.
+    """
+    fenced: set[int] = set()
+    index = 0
+    while index < len(lines):
+        opening = _opening_fence(lines[index])
+        if opening is None:
+            index += 1
+            continue
+        char, length = opening
+        closing = next(
+            (
+                candidate
+                for candidate in range(index + 1, len(lines))
+                if _is_closing_fence(lines[candidate], char, length)
+            ),
+            None,
+        )
+        if closing is None:
+            # Rule 4: an unclosed opening and every line after it are
+            # plain text, so no later line can hide behind a fence.
+            break
+        fenced.update(range(index, closing + 1))
+        index = closing + 1
+    return fenced
+
+
 def _quick_action_lines(body: str) -> list[int]:
     """Indices of the lines of ``body`` outside fences shaped as Quick Actions."""
-    found: list[int] = []
-    fence: str | None = None
-    for index, line in enumerate(body.splitlines()):
-        stripped = line.lstrip()
-        marker: str | None = None
-        if stripped.startswith("```"):
-            marker = "```"
-        elif stripped.startswith("~~~"):
-            marker = "~~~"
-        if marker is not None:
-            fence = None if fence == marker else marker
-            continue
-        if fence is not None:
-            continue
-        if _QUICK_ACTION_RE.match(line):
-            found.append(index)
-    return found
+    lines = body.splitlines()
+    fenced = fenced_line_indices(lines)
+    return [
+        index
+        for index, line in enumerate(lines)
+        if index not in fenced and _QUICK_ACTION_RE.match(line)
+    ]
 
 
 def find_gitlab_quick_action(body: str) -> str | None:
@@ -975,6 +1040,7 @@ __all__ = [
     "GitLabIssueTracker",
     "GitLabTracker",
     "escape_gitlab_quick_actions",
+    "fenced_line_indices",
     "find_gitlab_quick_action",
     "gitlab_issue_tracker",
     "is_gitlab_tracker",
