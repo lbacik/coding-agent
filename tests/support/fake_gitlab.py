@@ -3,7 +3,8 @@
 The fake serves the slice of the GitLab REST API the issue tracker and
 the merge-request code host read and write: issues, notes, resource
 label events, issue links, users and merge requests, with ``page`` /
-``per_page`` pagination on every listing. It is a test double at the
+``per_page`` pagination on every listing except issue links, which
+GitLab returns unpaginated in one response. It is a test double at the
 HTTP boundary only: the adapters run their real request, classification
 and payload code against it.
 """
@@ -222,7 +223,9 @@ class FakeGitLabClient:
         if rest[2] == "resource_label_events" and method == "GET":
             return _page(list(self.label_events.get(iid, [])), query)
         if rest[2] == "links" and method == "GET":
-            return _page(list(self.links.get(iid, [])), query)
+            # GitLab's links endpoint is not paginated: it ignores
+            # ``page``/``per_page`` and returns every link at once.
+            return FakeGitLabResponse(200, list(self.links.get(iid, [])))
         return FakeGitLabResponse(404, {"message": "404 Not Found"})
 
     def _apply_issue_update(

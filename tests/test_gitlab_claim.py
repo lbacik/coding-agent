@@ -275,9 +275,13 @@ def _refused_scenarios() -> dict[str, Callable[[FakeGitLabClient], None]]:
     def open_blocker(client: FakeGitLabClient) -> None:
         client.links[NUMBER] = [
             {
+                "id": 84,
+                "iid": 31,
+                "issue_link_id": 1,
+                "project_id": 77,
+                "title": "Issues with auth",
+                "state": "opened",
                 "link_type": "is_blocked_by",
-                "source_issue": {"iid": 31, "state": "opened"},
-                "target_issue": {"iid": NUMBER, "state": "opened"},
             }
         ]
 
