@@ -66,31 +66,47 @@ _CLAIM_KIND = "claim"
 _TERMINAL_KIND = "terminal"
 
 _KIND_RE = re.compile(r"kind=([A-Za-z0-9_-]+)")
+_ATTEMPT_RE = re.compile(r"attempt=(?P<workflow>\S+?)#(?P<number>\d+)/(?P<n>\d+)")
 _WORKFLOW_LINE_RE = re.compile(r"^Workflow:\s*(\S+)\s*$", re.MULTILINE)
-_FOOTER_SPLIT_RE = re.compile(r"\n+---\nAttempt: ")
+_FOOTER_RE = re.compile(r"\n+---\nAttempt: ")
 _MARKER_FRAGMENT = "coding-agent attempt="
 _INTENT_FRAGMENT = "effect-intent"
 
 
 def _marker_kind(body: str) -> str | None:
-    """The Attempt Marker kind in ``body``, or ``None`` where unmarked."""
+    """The Attempt Marker kind in ``body``, or ``None`` where unmarked.
+
+    The kind belongs to the marker :func:`parse_attempt_marker` reads —
+    the last one in the text, the Worker's own, written last — so it is
+    the first ``kind=`` after the last ``attempt=<workflow>#<N>/<n>``.
+    A ``kind=`` quoted earlier in the text is the document's, not the
+    marker's.
+    """
     if parse_attempt_marker(body) is None:
         return None
-    match = _KIND_RE.search(body)
-    return match.group(1) if match is not None else None
+    last_attempt: re.Match[str] | None = None
+    for attempt_match in _ATTEMPT_RE.finditer(body):
+        last_attempt = attempt_match
+    if last_attempt is None:
+        return None
+    kind_match = _KIND_RE.search(body, pos=last_attempt.end())
+    return kind_match.group(1) if kind_match is not None else None
 
 
 def strip_publication_body(body: str) -> str:
     """Reduce a Worker publication comment to its ``document`` (§10.7, §14.4).
 
-    Drops the provenance footer and every Attempt Marker line, keeping the
-    ``document`` verbatim. A body without a footer keeps its text minus
-    marker lines.
+    Cuts at the last provenance footer — the Worker's own, written last —
+    keeping everything before it verbatim, quoted markers and footers
+    included, minus surrounding whitespace. A body without a footer
+    keeps its text minus marker and intent lines.
     """
-    document = _FOOTER_SPLIT_RE.split(body, maxsplit=1)[0]
+    footers = list(_FOOTER_RE.finditer(body))
+    if footers:
+        return body[: footers[-1].start()].strip()
     lines = [
         line
-        for line in document.splitlines()
+        for line in body.splitlines()
         if _MARKER_FRAGMENT not in line and _INTENT_FRAGMENT not in line
     ]
     return "\n".join(lines).strip()
