@@ -82,6 +82,29 @@ PUBLICATION_MARKER = format_attempt_marker(
         ordinal=0,
     )
 )
+QUOTED_CLAIM_MARKER = format_attempt_marker(
+    AttemptMarker(
+        attempt="implement#7/1", kind="claim", step="", execution_number=0, ordinal=1
+    )
+)
+QUOTED_TERMINAL_MARKER = format_attempt_marker(
+    AttemptMarker(
+        attempt="implement#7/1",
+        kind="terminal",
+        step="",
+        execution_number=0,
+        ordinal=0,
+    )
+)
+QUOTED_POST_COMMENT_MARKER = format_attempt_marker(
+    AttemptMarker(
+        attempt="implement#7/1",
+        kind="post-comment",
+        step="brief",
+        execution_number=2,
+        ordinal=0,
+    )
+)
 
 PUBLICATION_BODY = (
     "## Agent Brief\n\nDo the thing.\n\n"
@@ -180,6 +203,98 @@ def test_publication_is_reduced_to_its_document() -> None:
     ]
     assert publication.body == "## Agent Brief\n\nDo the thing."
     assert publication.workflow_id == "triage"
+
+
+def _publication_body(document: str) -> str:
+    return (
+        f"{document}\n\n"
+        "---\n"
+        "Attempt: triage#7/1\n"
+        "Workflow: triage\n"
+        "Step: brief\n"
+        "Configuration: abc123\n"
+        f"{PUBLICATION_MARKER}"
+    )
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "## Agent Brief\n\nThe reader stops at kind=claim.",
+        "## Agent Brief\n\nThe reader stops at kind=terminal.",
+        (
+            "## Agent Brief\n\n"
+            f"{QUOTED_CLAIM_MARKER}\n"
+            "Text after the quoted marker."
+        ),
+        (
+            "## Agent Brief\n\n"
+            f"{QUOTED_TERMINAL_MARKER}\n"
+            "Text after the quoted marker."
+        ),
+        (
+            "## Agent Brief\n\n"
+            "---\n"
+            "Attempt: implement#7/1\n"
+            "Text after the quoted footer."
+        ),
+        "## Agent Brief\n\nA line mentioning effect-intent stays.",
+    ],
+)
+def test_publication_quoting_markers_is_kept_complete(document: str) -> None:
+    comment = _comment(
+        30,
+        _publication_body(document),
+        author_id=AGENT_ID,
+        author_login="coding-agent",
+    )
+    (selected,) = _select([comment])
+    assert selected.role == "worker-publication"
+    assert selected.workflow_id == "triage"
+    assert selected.body == document
+
+
+def test_terminal_quoting_a_post_comment_marker_is_still_excluded() -> None:
+    comment = _comment(
+        31,
+        f"Relay note quoting {QUOTED_POST_COMMENT_MARKER}\n\n{TERMINAL_MARKER}",
+        author_id=AGENT_ID,
+        author_login="coding-agent",
+    )
+    assert _select([comment]) == []
+
+
+def test_claim_quoting_a_post_comment_marker_is_still_excluded() -> None:
+    comment = _comment(
+        32,
+        f"Note quoting {QUOTED_POST_COMMENT_MARKER}\n\n{CLAIM_MARKER}",
+        author_id=AGENT_ID,
+        author_login="coding-agent",
+    )
+    assert _select([comment]) == []
+
+
+def test_issue_author_quoting_a_claim_marker_keeps_role_and_text() -> None:
+    body = f"I quote {CLAIM_MARKER} here.\nThe text after it stays."
+    comment = _comment(33, body, author_id=ISSUE_AUTHOR_ID)
+    (selected,) = _select([comment])
+    assert selected.role == "issue-author"
+    assert selected.body == body
+
+
+def test_publication_without_a_footer_drops_marker_and_intent_lines() -> None:
+    body = (
+        "Hand-written text.\n"
+        "A line mentioning effect-intent.\n"
+        f"{PUBLICATION_MARKER}"
+    )
+    comment = _comment(
+        34, body, author_id=AGENT_ID, author_login="coding-agent"
+    )
+    (selected,) = _select([comment])
+    assert selected.role == "worker-publication"
+    assert selected.workflow_id == "triage"
+    assert selected.body == "Hand-written text."
 
 
 def test_claim_and_terminal_comments_are_excluded() -> None:
