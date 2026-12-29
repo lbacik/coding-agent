@@ -708,6 +708,7 @@ def attempt_relay_claim(
             pin,
             relay_source_attempt=record.source_attempt,
             relay_rounds=rounds,
+            relay_note=record.note,
         )
 
     return execute_claim(

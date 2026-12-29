@@ -86,6 +86,11 @@ class PinnedInput:
     """The human-authorised limit the claimed offer's series keeps (§23)."""
     resume_reason: str | None = None
     """Why this CI Resume was claimed: ``base-conflict`` or ``ci-settled`` (ADR 0043, §23)."""
+    relay_note: str | None = None
+    """The note the claimed Relay record carries, pinned at Claim (§22).
+
+    ``None`` for a Selection, a CI Resume, and a Relay without a note;
+    editing the sender's comment afterwards never reaches this pin."""
 
 
 def pin_from_readback(
@@ -174,6 +179,7 @@ def attempt_pin_from_pin(pin: PinnedInput, attempt: str) -> AttemptPin:
         identity_mode=pin.identity_mode,
         relay_source_attempt=pin.relay_source_attempt,
         relay_rounds=pin.relay_rounds,
+        relay_note=pin.relay_note,
         pickup_source_attempt=pin.pickup_source_attempt,
         pickup_ref=pin.pickup_ref,
         pickup_work_commit=pin.pickup_work_commit,

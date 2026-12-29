@@ -390,6 +390,7 @@ def _pin_to_input(pin: AttemptPin) -> PinnedInput:
         resume_used=pin.resume_used,
         resume_limit=pin.resume_limit,
         resume_reason=pin.resume_reason,
+        relay_note=pin.relay_note,
         ci_status_result=pin.ci_status_result,
         ci_status_sha=pin.ci_status_sha,
     )

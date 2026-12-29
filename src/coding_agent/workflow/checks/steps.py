@@ -56,6 +56,7 @@ from coding_agent.workflow.schema import (
     INPUT_LINKED_ISSUE_REF,
     METERS,
     OPERATIONS,
+    RELAY_NOTE_REF,
     REQUIRABLE,
     RESERVED_RESULTS,
     ROUND_HANDOFF_NOTE_REF,
@@ -84,6 +85,7 @@ class _StepContext:
     opted_in: bool
     undeclared_skill_label: str | None
     models: Mapping[str, ModelDecl] | None
+    relay_label: str | None = None
 
 
 @dataclass
@@ -174,6 +176,7 @@ def _validate_agent_step(
         problems, f"{step_where}.agent.inputs", ctx.steps_raw,
         agent_mapping.get("inputs"),
         input_type=ctx.input_type,
+        relay_label_declared=ctx.relay_label is not None,
     )
     results = check_payload(
         problems,
@@ -267,7 +270,17 @@ def _validate_operation_step(
         problems.add(f"{step_where}.with", f"{operation!r} needs `body`")
     if "body" in with_mapping:
         body_raw = with_mapping["body"]
-        if isinstance(body_raw, str) and body_raw.split(".")[0] == "round-handoff":
+        if (
+            (isinstance(body_raw, str) and body_raw.split(".")[0] == "relay")
+            or body_raw == {"optional": RELAY_NOTE_REF}
+        ):
+            problems.add(
+                f"{step_where}.with.body",
+                f"{body_raw!r} is available only as an optional agent input "
+                f"(`{{optional: {RELAY_NOTE_REF}}}`), "
+                "never as an operation body",
+            )
+        elif isinstance(body_raw, str) and body_raw.split(".")[0] == "round-handoff":
             problems.add(
                 f"{step_where}.with.body",
                 f"{body_raw!r} is available only as an optional agent input "
@@ -632,6 +645,7 @@ def validate_step(
     *,
     undeclared_skill_label: str | None = None,
     models: Mapping[str, ModelDecl] | None = None,
+    relay_label: str | None = None,
 ) -> WorkflowStep | None:
 
     """Validate one step and read its typed form: the single read (§3).
@@ -656,6 +670,7 @@ def validate_step(
         opted_in=opted_in,
         undeclared_skill_label=undeclared_skill_label,
         models=models,
+        relay_label=relay_label,
     )
     outcome = _STEP_EXECUTOR_VALIDATORS[kind](problems, step_where, mapping, ctx)
     if outcome is None:

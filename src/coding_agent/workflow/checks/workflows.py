@@ -33,6 +33,7 @@ from coding_agent.workflow.checks.inputs import (
     validate_outcomes,
 )
 from coding_agent.workflow.checks.refs import (
+    check_ref,
     parse_route_target,
 )
 from coding_agent.workflow.checks.steps import (
@@ -190,7 +191,7 @@ def validate_workflow(
         if isinstance(max_parallel_raw, int) and not isinstance(max_parallel_raw, bool)
         else DEFAULT_MAX_PARALLEL_SUBAGENTS
     )
-    outcomes, relays, relay_max_rounds = validate_outcomes(
+    outcomes, relays, relay_max_rounds, relay_notes = validate_outcomes(
         problems, workflow_where, mapping.get("outcomes")
     )
     enabled: tuple[str, int] | None = None
@@ -241,6 +242,13 @@ def validate_workflow(
                 "`input.linked-issue` declared inputs and cannot be a step id",
             )
             continue
+        if step_id == "relay":
+            problems.add(
+                f"{workflow_where}.steps.{step_id}",
+                "'relay' is reserved for the `relay.note` declared input "
+                "and cannot be a step id",
+            )
+            continue
     start_raw = mapping.get("start")
     if start_raw not in steps_raw:
         problems.add(f"{workflow_where}.start", f"{start_raw!r} is not a step id")
@@ -256,7 +264,7 @@ def validate_workflow(
     for step_id, step_raw in steps_raw.items():
         if not isinstance(step_id, str) or ID_RE.fullmatch(step_id) is None:
             continue
-        if step_id == "input":
+        if step_id in ("input", "relay"):
             continue
         typed = validate_step(
             problems,
@@ -271,9 +279,23 @@ def validate_workflow(
             bundle_names,
             undeclared_skill_label=undeclared_skill_label,
             models=models,
+            relay_label=(
+                input_decl.relay_label if input_decl is not None else None
+            ),
         )
         if typed is not None:
             typed_steps[str(step_id)] = typed
+
+    # A Relay `note` names a `document` field of this Workflow (§22): the
+    # reference resolves against the raw steps like an operation body.
+    for note_outcome, note_ref in sorted(relay_notes.items()):
+        check_ref(
+            problems,
+            f"{workflow_where}.outcomes.{note_outcome}.relay.note",
+            steps_raw,
+            note_ref,
+            document_only=True,
+        )
 
     ci_exclude: tuple[str, ...] = ()
     if "ci" in mapping:
@@ -335,6 +357,7 @@ def validate_workflow(
         outcomes=outcomes,
         relays=relays,
         relay_max_rounds=relay_max_rounds,
+        relay_notes=relay_notes,
         start=start,
         defaults_max_executions=(
             defaults_max

@@ -195,6 +195,13 @@ class RelayRecord:
     the edge this record takes is unbounded and no bounded edge was taken
     yet, so records of files without ``max-rounds`` are unchanged.
     """
+    note: str | None = None
+    """The carried note text, bounded and redacted at publication (§22).
+
+    ``None`` where the sender's Relay declared no ``note`` (or the sender
+    is an `issue` Workflow, which carries none). Rendered last in the
+    block, below a ``note:`` line, with any line that would close the
+    block escaped — a note can never close or forge the record."""
 
 
 def render_relay_block(record: RelayRecord) -> str:
@@ -236,7 +243,17 @@ def render_relay_block(record: RelayRecord) -> str:
         if record.head_sha or record.issue is None
         else RELAY_FENCE
     )
-    return fence + "\n" + "\n".join(fields) + "\n" + RELAY_FENCE_CLOSE
+    body = fence + "\n" + "\n".join(fields)
+    if record.note:
+        # The note rides last, below its own line, mirroring the Round
+        # Handoff record (§8): a line that would close the block is
+        # escaped, so the note can never close or forge the record.
+        escaped = "\n".join(
+            "-- >" if line == RELAY_FENCE_CLOSE else line
+            for line in record.note.split("\n")
+        )
+        body += "\nnote:\n" + escaped
+    return body + "\n" + RELAY_FENCE_CLOSE
 
 
 def render_relay_section(record: RelayRecord) -> str:
@@ -307,7 +324,14 @@ def parse_relay_block(body: str) -> RelayRecord | None:
     except ValueError:
         return None
     fields: dict[str, str] = {}
+    note_lines: list[str] | None = None
     for line in lines[:close_at]:
+        if note_lines is not None:
+            note_lines.append(RELAY_FENCE_CLOSE if line == "-- >" else line)
+            continue
+        if line == "note:":
+            note_lines = []
+            continue
         key, separator, value = line.partition(": ")
         if not separator or not key or " " in key or key in fields:
             return None
@@ -377,4 +401,5 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         pull_request=pull_request,
         head_sha=head_sha,
         rounds=rounds,
+        note="\n".join(note_lines) if note_lines is not None else None,
     )

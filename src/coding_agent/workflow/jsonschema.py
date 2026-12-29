@@ -854,6 +854,13 @@ def build_workflow_json_schema() -> dict[str, Any]:
                                             "type": "integer",
                                             "minimum": 1,
                                         },
+                                        "note": {
+                                            "type": "string",
+                                            "pattern": (
+                                                "^[a-z0-9]+(?:-[a-z0-9]+)*"
+                                                "(?:\\.[a-z0-9]+(?:-[a-z0-9]+)*){2}$"
+                                            ),
+                                        },
                                     },
                                     "required": ["to"],
                                     "additionalProperties": False,
@@ -863,8 +870,12 @@ def build_workflow_json_schema() -> dict[str, Any]:
                                 "The id of the Workflow that receives "
                                 "the target through its Relay Label, or the "
                                 "mapping {to: <workflow-id>, max-rounds: "
-                                "<positive integer>} bounding how many times "
-                                "the edge may be taken in one series "
+                                "<positive integer>, note: "
+                                "<step>.<result>.<document-field>} bounding how "
+                                "many times the edge may be taken in one series "
+                                "and, from a pull-request sender only, carrying "
+                                "that document as the receiver's "
+                                "{optional: relay.note} input "
                                 "(only on completed, blocked, unfinished and "
                                 "failed; an issue Workflow relays to an issue "
                                 "or pull-request Workflow, a pull-request "

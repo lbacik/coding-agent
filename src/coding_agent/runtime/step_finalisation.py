@@ -92,6 +92,11 @@ from coding_agent.runtime.round_handoff import (
     parse_handoff_block,
     render_diagnostic_section,
     render_handoff_section,
+    truncate_note,
+)
+from coding_agent.runtime.step_publication import (
+    DocumentResolutionError,
+    resolve_document,
 )
 from coding_agent.workflow.effective import (
     effective_ci_resume,
@@ -516,6 +521,26 @@ def _ended_head_sha(ledger: FinalisationLedger, pin: AttemptPin) -> str | None:
     return pin.input_head
 
 
+def _resolve_relay_note(
+    ledger: FinalisationLedger, attempt_id: str, note_ref: str
+) -> str | None:
+    """Resolve a Relay's declared note from the ledger, bounded (§22).
+
+    The document is read from the latest matching Step Execution — the
+    same resolution an operation body uses — already redacted at rest,
+    then bounded exactly like a Round Handoff note. ``None`` where the
+    reference resolves to no document: the Relay records without a note
+    rather than failing finalisation (static validation proves the
+    document on every path to the End, so this is defence, not a path).
+    """
+    try:
+        text, _pointer = resolve_document(ledger, attempt_id, note_ref)
+    except DocumentResolutionError:
+        return None
+    bounded, _cut = truncate_note(text)
+    return bounded or None
+
+
 def _prepare_relay(
     record: Mapping[str, Any] | None,
     pin: AttemptPin | None,
@@ -526,6 +551,7 @@ def _prepare_relay(
     origin_issue: int | None = None,
     ended_head_sha: str | None = None,
     incoming_rounds: tuple[RelayRound, ...] = (),
+    ledger: FinalisationLedger | None = None,
 ) -> tuple[str, str | None, RelayRecord | None]:
     """The Relay section, the issue Relay Label and the pull-request Relay (§22).
 
@@ -651,6 +677,11 @@ def _prepare_relay(
             pull_request=pin.input_number,
             head_sha=ended_head,
             rounds=outgoing_rounds,
+            note=(
+                _resolve_relay_note(ledger, attempt_id, entry.note)
+                if ledger is not None and entry.note
+                else None
+            ),
         )
         return render_relay_section(relay), relay_label, None
     if target_is_pr and delivery_pull is None:
@@ -1838,6 +1869,7 @@ def finish_attempt(
         origin_issue=live_origin_issue,
         ended_head_sha=live_ended_head,
         incoming_rounds=live_rounds,
+        ledger=ledger,
     )
     resume_section = ""
     if resolved.outcome == "unfinished":

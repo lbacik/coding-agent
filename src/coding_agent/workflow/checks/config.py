@@ -27,6 +27,7 @@ from coding_agent.workflow.checks.graph import (
     check_enable_auto_merge_placement,
     check_limit_exceeded_acyclic,
     check_reachability,
+    check_relay_notes,
     check_relays,
     check_required_inputs,
 )
@@ -292,6 +293,7 @@ def validate_configuration_text(
         if len(problems) != before:
             continue
         check_required_inputs(problems, workflow_where, workflow)
+        check_relay_notes(problems, workflow_where, workflow)
         check_round_handoff_notes(problems, workflow_where, workflow)
         check_round_handoff_enablement(problems, workflow_where, workflow)
         check_ci_resume_enablement(problems, workflow_where, workflow)

@@ -31,6 +31,7 @@ from coding_agent.skillbundle.activation import (
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
     INPUT_LINKED_ISSUE_REF,
+    RELAY_NOTE_REF,
     ROUND_HANDOFF_NOTE_REF,
     EnumType,
     FieldType,
@@ -159,6 +160,7 @@ def resolve_step_inputs(
     step: WorkflowStep,
     priors: Mapping[str, PriorStepExecution],
     handoff_note: str | None = None,
+    relay_note: str | None = None,
     pinned_comments: Sequence[PinnedComment] = (),
     linked_issue: LinkedIssuePin | None = None,
 ) -> tuple[dict[str, object | None], str | None]:
@@ -202,6 +204,17 @@ def resolve_step_inputs(
                 resolved[text] = None
             else:
                 return {}, f"required input {text!r} is absent: no handoff note"
+            continue
+        if text == RELAY_NOTE_REF:
+            # The Relay note pinned at this Attempt's Claim (§22): data
+            # only, carrying no instruction or authority channel. Absent
+            # for a Selection, a CI Resume and a Relay without a note.
+            if relay_note is not None:
+                resolved[text] = relay_note
+            elif ref.optional:
+                resolved[text] = None
+            else:
+                return {}, f"required input {text!r} is absent: no relay note"
             continue
         match = _REF_RE.fullmatch(text)
         if match is None:

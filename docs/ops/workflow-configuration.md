@@ -695,9 +695,43 @@ workflows:
   next to `labels`, on `completed`, `blocked`, `unfinished` or `failed`.
   There is one target per outcome, and never one on a runtime-only outcome.
   The bare form is `relay: <workflow-id>`; the mapping form
-  `relay: {to: <workflow-id>, max-rounds: <positive integer>}` names the
-  same target and additionally bounds the edge (only `to` and
-  `max-rounds` may appear, and `to` is required).
+  `relay: {to: <workflow-id>, max-rounds: <positive integer>, note:
+  <step>.<result>.<document-field>}` names the
+  same target and additionally bounds the edge and/or carries a note (only
+  `to`, `max-rounds` and `note` may appear, and `to` is required).
+
+**Carrying a note.** A `pull-request` sender may also carry one of its own
+`document` fields to the receiver, so `rework` gets the findings `review`
+reported:
+
+```yaml
+review:
+  outcomes:
+    blocked: {labels: [ready-for-human], relay: {to: rework, note: review.rejected.findings}}
+rework:
+  steps:
+    rework:
+      agent:
+        inputs:
+          - optional: relay.note
+```
+
+`note` names a `document` field (`<step>.<result>.<field>`) of the
+sender, proven available on every path to that End (the same proof as a
+required input) or validation refuses it naming the offending Route. The
+note text rides the Relay record on the sender's terminal comment —
+bounded to 8,000 characters and redacted like a Round Handoff note, with
+the same visible truncation marker, and escaped so it cannot close or
+forge the record block — and the receiver pins it at its Claim, archived
+in the pin: editing the sender's comment later changes nothing for the
+running Attempt, and recovery replays the recorded note without composing
+it again. The receiver reads it only as the declared data
+input `{optional: relay.note}`, framed with no instruction or authority channel;
+it is absent — stated as absent like any optional input — for a
+Selection, a CI Resume and a Relay without a note. It is never read from
+the pull request: pull-request conversation comments, review bodies and
+inline review comments are not supplied. Notes on Relays from an `issue`
+Workflow are refused, and `relay` is a reserved step id.
 
 **Bounding a cycle.** A cycle of Relays (`review -> rework -> review`)
 is allowed when at least one edge in every cycle declares `max-rounds`;
@@ -793,7 +827,12 @@ key in the `relay` mapping; a Relay Label
 equal to any Selection Label, end label, Pickup Label or other Relay Label
 in the file or to the receiver's own filters; an end label equal to any
 Relay Label; and `relay` on `unfinished` in a Workflow with Round Handoff
-enabled or with CI Resume enabled (both would claim the same ending). An end label equal to another Workflow's Selection Label is still
+enabled or with CI Resume enabled (both would claim the same ending); a
+`relay.note` that is not a `document` field, is not proven on every path
+to its End, or rides a Relay from an `issue` Workflow; a `relay.note`
+declared other than as `{optional: relay.note}`, outside a `pull-request`
+Workflow with `input.relay-label`, or as an operation `with.body`; and a
+step id `relay`. An end label equal to another Workflow's Selection Label is still
 refused: a Relay does not relax that. Loop protection is the declared
 bound, counted at run time in the Relay record; Relays work only inside
 one file.
@@ -959,6 +998,14 @@ agent:
   pull-request Workflow. It is absent on a fresh Attempt and carries the
   published handoff note on a Continuation ([Round Handoff and
   Continuation](#round-handoff-and-continuation)). The special input
+  `{optional: relay.note}` is accepted only on agent steps of a
+  `pull-request` Workflow with `input.relay-label` — the required form, a
+  Workflow with no Relay Label, an `issue` Workflow and an operation
+  `with.body` reference are refused, and `relay` is reserved as a step id.
+  It carries the note the Relay this Attempt was claimed with carried
+  from the sender's declared `document` field, pinned at Claim
+  ([Relay](#relay-from-one-workflow-to-another)); it is absent for a
+  Selection, a CI Resume and a Relay without a note. The special input
   `input.comments` is accepted on any agent step of an issue Workflow,
   required or `{optional: input.comments}` — the input is always present
   (an empty list where the pin held no Trusted Comments), so both validate
@@ -1453,7 +1500,7 @@ The errors operators meet most, grouped:
 | Relay | `relay` on a runtime-only outcome or on `unfinished` under Round Handoff or CI Resume; a target that is unknown, the sender itself or without `input.relay-label`; a `pull-request` Workflow relaying to an `issue` Workflow; a Relay cycle with no bounded edge, a cycle through an `issue` Workflow or a self-Relay; a non-positive or non-integer `max-rounds` or an unknown key in the `relay` mapping; a Relay Label equal to any other label in the file or to the receiver's own filters. |
 | Limits | `limits` on an operation step; a Reserved Step missing a meter; reserves not below the Attempt Ceiling; a Step Allowance larger than the Work Pool; the Attempt Ceiling, the Work Pool, or a Step Allowance below one maximal Admission hold in a meter it declares. |
 | Input type | `publish-review` in an `issue` Workflow; `open-pull-request` or `enable-auto-merge` in a `pull-request` Workflow. |
-| Tools and data | A tool group outside the six (GitHub tools especially); declaring an always-present tool; declaring a reserved result name; a publication `body` that is not a `document` field or is a `<step>.facts`; an expression where a reference is expected; a facts-mode comment; a pull-request title in `with`; `input.comments` in a pull-request Workflow or as an operation `with.body` reference; `input.linked-issue` required, in an `issue` Workflow, or as an operation `with.body` reference; a step id of `input`; the `advisor` group without an `agent.advisor` mapping (or the mapping without the group); an `agent.advisor` with an unknown `model` id, a missing or untrusted prompt file, an unknown key or an instructions list; a per-step `model`. |
+| Tools and data | A tool group outside the six (GitHub tools especially); declaring an always-present tool; declaring a reserved result name; a publication `body` that is not a `document` field or is a `<step>.facts`; an expression where a reference is expected; a facts-mode comment; a pull-request title in `with`; `input.comments` in a pull-request Workflow or as an operation `with.body` reference; `input.linked-issue` required, in an `issue` Workflow, or as an operation `with.body` reference; `relay.note` required, in an `issue` Workflow, without `input.relay-label`, or as an operation `with.body` reference; a step id of `input` or `relay`; the `advisor` group without an `agent.advisor` mapping (or the mapping without the group); an `agent.advisor` with an unknown `model` id, a missing or untrusted prompt file, an unknown key or an instructions list; a per-step `model`. |
 
 Each error is a targeted message naming the offending path (for example
 `workflows.implement.steps.process.routes`).

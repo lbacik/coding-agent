@@ -316,6 +316,11 @@ class AttemptPin:
     resume_used: int | None = None
     resume_limit: int | None = None
     resume_reason: str | None = None
+    relay_note: str | None = None
+    """The note the claimed Relay record carries, pinned at Claim (§22).
+
+    The exact bounded text from the consumed record, ``None`` for a
+    Selection, a CI Resume, and a Relay without a note."""
 
 
 @dataclass(frozen=True)

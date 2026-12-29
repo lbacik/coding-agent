@@ -190,6 +190,7 @@ class StepRecordingInputs:
     redactions: Redactable
     on_activity: Callable[[], None] | None = None
     handoff_note: str | None = None
+    relay_note: str | None = None
 
 
 def build_agent_step_deps(
@@ -252,6 +253,7 @@ def build_agent_step_deps(
         redactions=recording.redactions,
         on_activity=recording.on_activity,
         handoff_note=recording.handoff_note,
+        relay_note=recording.relay_note,
     )
     deps = AgentStepDeps(
         model_access=model_access,
@@ -564,6 +566,7 @@ def run_attempt(
                 redactions=registry,
                 on_activity=(live.touch if live is not None else None),
                 handoff_note=continuation_note,
+                relay_note=claimed.pin.relay_note,
             ),
             transcript=transcript,
         )
