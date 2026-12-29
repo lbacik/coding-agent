@@ -517,6 +517,63 @@ def fake_langsmith() -> Iterator[_FakeLangSmithServer]:
         server.close()
 
 
+class _SlowDripServer:
+    """A local server that drips its response body one byte at a time.
+
+    One byte every 0.2 s for 6 s: every individual httpx read is well
+    inside a 2-second per-operation timeout, so only a total bound on
+    the whole request can cut the export off.
+    """
+
+    def __init__(self, *, interval: float = 0.2, size: int = 30) -> None:
+        self._stop = threading.Event()
+        self._interval = interval
+        self._size = size
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                payload = b"x" * outer._size
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    for index in range(len(payload)):
+                        self.wfile.write(payload[index : index + 1])
+                        self.wfile.flush()
+                        if outer._stop.wait(outer._interval):
+                            break
+                except OSError:
+                    pass
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+
+            def log_message(self, format: str, *args: Any) -> None:
+                _ = (format, args)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def close(self) -> None:
+        self._stop.set()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
 def _recorder(content: str = "metadata") -> AttemptTraceRecorder:
     return AttemptTraceRecorder(
         attempt_id="implement#7/1",
@@ -680,6 +737,70 @@ def test_export_process_exits_promptly_with_unreachable_server() -> None:
     assert time.monotonic() - started < 15.0
     assert proc.returncode == 0
     assert proc.stdout.strip().endswith("False")
+
+
+def test_export_times_out_totally_against_a_slow_drip_server() -> None:
+    """One total bound: a byte every 0.2 s cannot stretch the export (#913).
+
+    httpx's per-operation timeout alone would let this server hold the
+    POST for its full 6 s; the export must still return ``False`` inside
+    3 s with exactly one warning naming ``TimeoutError`` and no key.
+    """
+    server = _SlowDripServer()
+    warnings: list[str] = []
+    try:
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        started = time.monotonic()
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=warnings.append,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert ok is False
+    assert elapsed < 3.0
+    assert len(warnings) == 1
+    assert "TimeoutError" in warnings[0]
+    assert KEY not in warnings[0]
+
+
+def test_export_process_exits_promptly_with_slow_drip_server() -> None:
+    """A timed-out export thread is a daemon: process exit does not wait."""
+    server = _SlowDripServer()
+    try:
+        script = (
+            "from coding_agent.provider.tracing import (\n"
+            "    AttemptTraceRecorder, ResolvedTracing, export_attempt_trace)\n"
+            "r = AttemptTraceRecorder(attempt_id='a#1/1', workflow='w',\n"
+            "    target_repository='o/r', input_number=1, pinned_model='m')\n"
+            "with r.activate():\n"
+            "    with r.span('step:s', 'chain'):\n"
+            "        pass\n"
+            "r.finish_root(outcome='completed')\n"
+            "print(export_attempt_trace(r, ResolvedTracing("
+            f"api_key={KEY!r}, api_url={server.endpoint!r})))\n"
+        )
+        started = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert elapsed < 5.0
+    assert proc.returncode == 0
+    assert proc.stdout.strip().endswith("False")
+    assert KEY not in proc.stderr
+    assert KEY not in proc.stdout
 
 
 def test_building_a_model_or_calling_a_tool_does_not_turn_export_off(

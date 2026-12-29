@@ -707,12 +707,16 @@ def current_attempt_recorder() -> AttemptTraceRecorder | None:
 # --- Export ---------------------------------------------------------------------
 
 EXPORT_TIMEOUT_SECONDS = 2.0
-"""Bound on one synchronous trace export (ADR 0047).
+"""Bound on one whole trace export (ADR 0047).
 
-A single attempt with a short timeout and no retries: an unreachable
-server costs at most this long, well inside the default
-``worker.shutdown-grace-seconds``, and no background thread can delay
-process exit.
+A single attempt with no retries, bounded in total rather than per
+operation: httpx's timeout limits each connect, read and write
+separately, so a server dripping one byte at a time could hold the
+POST far past this bound. The POST therefore runs in a daemon thread
+that the caller joins for at most this long (#913); a server that
+keeps dripping loses the race, the caller warns once, and process
+exit never waits for the thread. Building and redacting the records
+stays in the calling thread.
 """
 
 
@@ -784,25 +788,55 @@ def export_attempt_trace(
         runs.append(redacted)
     body = json.dumps({"post": runs}).encode("utf-8")
 
-    try:
-        with httpx.Client(timeout=httpx.Timeout(timeout_seconds)) as client:
-            response = client.post(
-                f"{resolved.api_url}/runs/batch",
-                content=body,
-                headers={
-                    "x-api-key": resolved.api_key,
-                    "Content-Type": "application/json",
-                },
-            )
-    except Exception as exc:
+    # One total bound on the POST (#913): httpx's timeout limits each
+    # connect, read and write separately, so a server dripping bytes
+    # could hold the request open indefinitely. Run the POST in a
+    # daemon thread and join it for at most ``timeout_seconds``; the
+    # records above were built and redacted in this thread. A request
+    # that finishes after the join only appends to ``outcome`` -- it
+    # prints nothing and raises nothing -- and a daemon thread never
+    # delays process exit.
+    outcome: list[httpx.Response | Exception] = []
+
+    def _post() -> None:
+        try:
+            with httpx.Client(timeout=httpx.Timeout(timeout_seconds)) as client:
+                outcome.append(
+                    client.post(
+                        f"{resolved.api_url}/runs/batch",
+                        content=body,
+                        headers={
+                            "x-api-key": resolved.api_key,
+                            "Content-Type": "application/json",
+                        },
+                    )
+                )
+        except Exception as exc:
+            outcome.append(exc)
+
+    poster = threading.Thread(target=_post, daemon=True, name="langsmith-export")
+    poster.start()
+    poster.join(timeout_seconds)
+    if poster.is_alive():
         _warn(
             "tracing export to LangSmith failed "
-            f"({type(exc).__name__}); the Attempt outcome is unaffected"
+            "(TimeoutError); the Attempt outcome is unaffected"
         )
         return False
-    if response.status_code >= 300:
+    result = (
+        outcome[0]
+        if outcome
+        else RuntimeError("export thread produced no result")
+    )
+    if isinstance(result, Exception):
         _warn(
-            f"tracing export to LangSmith refused (HTTP {response.status_code}); "
+            "tracing export to LangSmith failed "
+            f"({type(result).__name__}); the Attempt outcome is unaffected"
+        )
+        return False
+    if result.status_code >= 300:
+        _warn(
+            f"tracing export to LangSmith refused (HTTP {result.status_code}); "
             "the Attempt outcome is unaffected"
         )
         return False
