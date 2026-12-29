@@ -33,9 +33,8 @@ if TYPE_CHECKING:
 
 from coding_agent.attempt_id import AttemptId
 from coding_agent.inputs.claim import (
-    attempt_finished_in_ledger,
+    in_force_claim_comments,
     terminal_marker_for,
-    trusted_terminal_attempt_ids,
 )
 from coding_agent.inputs.numbering import attempt_markers, parse_attempt_marker
 from coding_agent.inputs.port import (
@@ -980,44 +979,21 @@ def other_claim_in_force(
 ) -> bool:
     """Whether another Claim Comment is still in force (§15.3, §6.1).
 
-    The assignment is removed only when no other Claim is in force. A
-    Claim Comment stops being in force when its Attempt is over
-    (``finished``/``released`` or an outcome recorded) or — where the Worker
-    holds no local record, e.g. an independent state volume — where a trusted
-    terminal comment ends its exact Attempt id; unknown ids without trusted
-    terminal evidence stay in force.
+    The assignment is removed only when no other Claim is in force, judged
+    by :func:`in_force_claim_comments` (the Agent Identity's rendered Claim
+    Comments whose Attempt is not over; where ``agent_id`` is ``None``, as
+    on Jira, the author condition is skipped) with this Attempt's own Claim
+    Comments left out.
     """
     comments = _tracker_comments(inputs, number, input_type)
     narrowed: list[InputComment] = [
         comment for comment in comments if isinstance(comment, InputComment)
     ]
-    trusted: set[str] = trusted_terminal_attempt_ids(
-        narrowed, inputs.agent_id, inputs.format_marker
-    )
-    for comment in comments:
-        body = getattr(comment, "body", "")
-        if not isinstance(body, str) or "kind=claim" not in body:
-            continue
-        parsed = parse_attempt_marker(body)
-        if parsed is None:
-            return True
-        raw = str(parsed)
-        if raw == attempt_id:
-            continue
-        comment_id = getattr(comment, "comment_id", None)
-        if isinstance(comment_id, bool):
-            comment_id = None
-        if not isinstance(comment_id, int):
-            try:
-                comment_id = int(str(comment_id)) if comment_id is not None else None
-            except (TypeError, ValueError):
-                comment_id = None
-        if isinstance(comment_id, int):
-            if attempt_finished_in_ledger(ledger, raw, comment_id):
-                continue
-        elif attempt_finished_in_ledger(ledger, raw):
-            continue
-        if raw in trusted:
+    for comment in in_force_claim_comments(
+        narrowed, ledger, inputs.agent_id, inputs.format_marker
+    ):
+        parsed = parse_attempt_marker(comment.body)
+        if parsed is None or str(parsed) == attempt_id:
             continue
         return True
     return False

@@ -21,12 +21,20 @@ from coding_agent.inputs.claim import (
     ReleasedClaim,
     attempt_claim,
     check_eligibility,
+    claim_comment_body,
     claim_marker_for,
+    in_force_claim_comments,
     recover_unconfirmed_claim,
     sweep_and_claim,
 )
 from coding_agent.inputs.github import format_attempt_marker
-from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
+from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.port import (
+    InputComment,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
 from coding_agent.ledger.store import RunLedger, step_effect_key
 
 LABEL = "agent:implement"
@@ -94,6 +102,31 @@ def _human_event(number: int, label: str = LABEL) -> LabeledEvent:
         actor_type="User",
         created_at="2026-10-01T00:00:00Z",
     )
+
+
+def _rendered_claim_body(attempt: str) -> str:
+    return claim_comment_body(
+        attempt,
+        step_effect_key(attempt, "", 0, 1),
+        format_attempt_marker(claim_marker_for(attempt)),
+    )
+
+
+def _append_comment(
+    tracker: FakeStepTracker,
+    *,
+    body: str,
+    author_id: int | None,
+    author_login: str = "someone-else",
+) -> InputComment:
+    comment = InputComment(
+        comment_id=len(tracker.comments) + 1,
+        body=body,
+        author_login=author_login,
+        author_id=author_id,
+    )
+    tracker.comments.append(comment)
+    return comment
 
 
 def _config(
@@ -333,6 +366,108 @@ def test_competing_claim_lowest_comment_id_wins(
     assert second_ledger.get_outcome("implement#42/1") is None
     assert [comment.comment_id for comment in tracker.comments] == [1]
     assert tracker.inputs[42].assignees == ("coding-agent",)
+
+
+@pytest.mark.parametrize(
+    "body,author_id,author_login",
+    [
+        pytest.param(
+            "an ordinary comment",
+            424242,
+            "someone-else",
+            id="ordinary-other-account",
+        ),
+        pytest.param(
+            "I think kind=claim is read first.",
+            424242,
+            "someone-else",
+            id="kind-claim-sentence-other-account",
+        ),
+        pytest.param(
+            _rendered_claim_body("implement#42/2"),
+            424242,
+            "someone-else",
+            id="complete-marker-other-account",
+        ),
+        pytest.param("kind=claim", None, "deleted", id="kind-claim-deleted-account"),
+        pytest.param("kind=claim", 7, "human", id="kind-claim-issue-author"),
+    ],
+)
+def test_non_agent_claim_text_does_not_block_claim(
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    body: str,
+    author_id: int | None,
+    author_login: str,
+) -> None:
+    """Only the Agent Identity's complete Claim marker blocks (§6.1, #930)."""
+    _append_comment(tracker, body=body, author_id=author_id, author_login=author_login)
+    claimed = sweep_and_claim(tracker, tracker, ledger, _config(tracker))
+    assert isinstance(claimed, ConfirmedClaim)
+
+
+def test_agent_sentence_with_post_comment_marker_does_not_block_claim(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """The Agent Identity's sentence plus a post-comment marker is no Claim."""
+    marker = AttemptMarker(
+        attempt="implement#42/1",
+        kind="post-comment",
+        step="work",
+        execution_number=1,
+        ordinal=0,
+    )
+    body = f"I think kind=claim is read first.\n{format_attempt_marker(marker)}"
+    _append_comment(
+        tracker,
+        body=body,
+        author_id=tracker.agent_id,
+        author_login=tracker.agent_login,
+    )
+    claimed = sweep_and_claim(tracker, tracker, ledger, _config(tracker))
+    assert isinstance(claimed, ConfirmedClaim)
+
+
+def test_agent_rendered_claim_for_unknown_attempt_blocks_claim(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """A rendered Claim by the Agent Identity for an unknown Attempt holds."""
+    _append_comment(
+        tracker,
+        body=_rendered_claim_body("implement#42/2"),
+        author_id=tracker.agent_id,
+        author_login=tracker.agent_login,
+    )
+    claimed = sweep_and_claim(tracker, tracker, ledger, _config(tracker))
+    assert claimed is None
+    assert len(tracker.comments) == 1
+
+
+def test_no_agent_id_complete_marker_counts_and_sentence_does_not(
+    ledger: RunLedger,
+) -> None:
+    """With no numeric Agent Identity id the author check is skipped (§6.1)."""
+    complete = InputComment(
+        comment_id=1,
+        body=_rendered_claim_body("implement#42/2"),
+        author_login="anyone",
+        author_id=999999,
+    )
+    sentence = InputComment(
+        comment_id=2,
+        body="I think kind=claim is read first.",
+        author_login="anyone",
+        author_id=999999,
+    )
+    assert [
+        comment.comment_id
+        for comment in in_force_claim_comments(
+            [complete], ledger, None, format_attempt_marker
+        )
+    ] == [1]
+    assert (
+        in_force_claim_comments([sentence], ledger, None, format_attempt_marker) == []
+    )
 
 
 def test_readback_failure_releases_and_cleans_up(
@@ -589,7 +724,7 @@ def test_recovery_keeps_assignment_while_another_claim_holds(
     tracker.post_claim_comment(
         42,
         "issue",
-        "other worker claim kind=claim marker",
+        _rendered_claim_body("implement#42/2"),
         claim_marker_for("implement#42/2"),
     )
     ledger.open_attempt(

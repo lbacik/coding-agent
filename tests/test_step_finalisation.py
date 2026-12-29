@@ -20,15 +20,16 @@ from support.fake_step_tracker import FakeStepTracker
 from support.markers import terminal_marker_text
 
 from coding_agent.github.errors import CredentialFailure
-from coding_agent.inputs.claim import claim_marker_for
+from coding_agent.inputs.claim import claim_comment_body, claim_marker_for
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.github import format_attempt_marker
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputComment, InputType, TrackedInput
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.store import RunLedger, step_effect_key
 from coding_agent.runtime.step_finalisation import (
     count_uncommitted_files,
     filter_end_labels,
+    other_claim_in_force,
     perform_terminal_writes,
     render_terminal_comment,
     terminal_writes_for_outcome,
@@ -137,6 +138,31 @@ def _open_attempt(ledger: RunLedger, attempt: str = ATTEMPT) -> None:
         )
 
 
+def _rendered_claim_body(attempt: str) -> str:
+    return claim_comment_body(
+        attempt,
+        step_effect_key(attempt, "", 0, 1),
+        format_attempt_marker(claim_marker_for(attempt)),
+    )
+
+
+def _append_comment(
+    tracker: FakeStepTracker,
+    *,
+    body: str,
+    author_id: int | None,
+    author_login: str = "someone-else",
+) -> None:
+    tracker.comments.append(
+        InputComment(
+            comment_id=len(tracker.comments) + 1,
+            body=body,
+            author_login=author_login,
+            author_id=author_id,
+        )
+    )
+
+
 def _comment_intent(
     ledger: RunLedger,
     attempt: str,
@@ -236,9 +262,19 @@ def test_assignment_kept_while_another_claim_in_force(
     tracker.inputs[NUMBER] = _issue(
         labels=(LABEL,), assignees=("coding-agent",)
     )
-    tracker.seed_comments(["other worker claim kind=claim marker"])
+    other_attempt = "implement#7/2"
+    tracker.post_claim_comment(
+        NUMBER,
+        "issue",
+        claim_comment_body(
+            other_attempt,
+            step_effect_key(other_attempt, "", 0, 1),
+            format_attempt_marker(claim_marker_for(other_attempt)),
+        ),
+        claim_marker_for(other_attempt),
+    )
     _open_attempt(ledger)
-    _open_attempt(ledger, "implement#7/2")
+    _open_attempt(ledger, other_attempt)
     comment = render_terminal_comment(
         attempt_id=ATTEMPT,
         outcome="completed",
@@ -256,6 +292,71 @@ def test_assignment_kept_while_another_claim_in_force(
         writes=terminal_writes_for_outcome(),
     )
     assert tracker.inputs[NUMBER].assignees == ("coding-agent",)
+
+
+@pytest.mark.parametrize(
+    "body,author_id,author_login",
+    [
+        pytest.param(
+            "an ordinary comment",
+            424242,
+            "someone-else",
+            id="ordinary-other-account",
+        ),
+        pytest.param(
+            "I think kind=claim is read first.",
+            424242,
+            "someone-else",
+            id="kind-claim-sentence-other-account",
+        ),
+        pytest.param(
+            _rendered_claim_body("implement#7/2"),
+            424242,
+            "someone-else",
+            id="complete-marker-other-account",
+        ),
+        pytest.param("kind=claim", None, "deleted", id="kind-claim-deleted-account"),
+        pytest.param("kind=claim", 7, "human", id="kind-claim-issue-author"),
+        pytest.param(
+            _rendered_claim_body(ATTEMPT),
+            1001,
+            "coding-agent",
+            id="own-claim",
+        ),
+    ],
+)
+def test_other_claim_in_force_false_for_non_agent_or_own_claim(
+    ledger: RunLedger,
+    body: str,
+    author_id: int | None,
+    author_login: str,
+) -> None:
+    """Only another Attempt's rendered Agent Claim holds the assignment."""
+    tracker = FakeStepTracker()
+    tracker.inputs[NUMBER] = _issue(
+        labels=(LABEL,), assignees=("coding-agent",)
+    )
+    _append_comment(
+        tracker, body=body, author_id=author_id, author_login=author_login
+    )
+    assert other_claim_in_force(tracker, ledger, ATTEMPT, NUMBER, "issue") is False
+
+
+def test_other_claim_in_force_true_for_agent_rendered_other_claim(
+    ledger: RunLedger,
+) -> None:
+    """A rendered Claim of another Attempt by the Agent Identity holds."""
+    tracker = FakeStepTracker()
+    tracker.inputs[NUMBER] = _issue(
+        labels=(LABEL,), assignees=("coding-agent",)
+    )
+    _append_comment(
+        tracker,
+        body=_rendered_claim_body("implement#7/2"),
+        author_id=tracker.agent_id,
+        author_login=tracker.agent_login,
+    )
+    assert other_claim_in_force(tracker, ledger, ATTEMPT, NUMBER, "issue") is True
 
 
 # --- REC-26: runtime guard ------------------------------------------------------

@@ -441,14 +441,22 @@ def in_force_claim_comments(
     agent_id: int | None = None,
     format_marker: Callable[[AttemptMarker], str] | None = None,
 ) -> list[InputComment]:
-    """The Claim Comments still in force: kind=claim, Attempt not over (§6.1).
+    """The Claim Comments still in force: the Agent Identity's, Attempt not over (§6.1).
 
-    An Attempt is over where the local Run Ledger says so (``finished`` /
-    ``released`` or a recorded outcome) or — where the Worker holds no local
-    record of the old Claim, e.g. an independent state volume — where a
-    trusted terminal comment on the Workflow Input ends its exact Attempt id
-    (the Agent Identity's numeric author id plus the canonical terminal
-    marker). Unknown ids without trusted terminal evidence stay in force.
+    A comment counts only where its ``author_id`` equals the numeric Agent
+    Identity id (the author condition is skipped where ``agent_id`` is
+    ``None``, always so on Jira; logins and display names are never
+    compared), ``parse_attempt_marker`` reads an Attempt Id from it, and it
+    carries the exact rendered Claim marker for that Attempt Id
+    (``format_marker(claim_marker_for(...))``). For now all Workers of one
+    Target Repository share one Agent Identity, so only that identity's
+    Claims arbitrate. An Attempt is over where the local Run Ledger says so
+    (``finished`` / ``released`` or a recorded outcome) or — where the
+    Worker holds no local record of the old Claim, e.g. an independent
+    state volume — where a trusted terminal comment on the Workflow Input
+    ends its exact Attempt id (the Agent Identity's numeric author id plus
+    the canonical terminal marker). Unknown ids without trusted terminal
+    evidence stay in force.
     """
     if format_marker is None:
         from coding_agent.inputs.marker import format_attempt_marker as _fmt
@@ -457,13 +465,14 @@ def in_force_claim_comments(
     trusted = trusted_terminal_attempt_ids(comments, agent_id, format_marker)
     in_force: list[InputComment] = []
     for comment in comments:
-        if f"kind={CLAIM_KIND}" not in comment.body:
+        if agent_id is not None and comment.author_id != agent_id:
             continue
         parsed = parse_attempt_marker(comment.body)
         if parsed is None:
-            in_force.append(comment)
             continue
         raw_attempt_id = str(parsed)
+        if format_marker(claim_marker_for(raw_attempt_id)) not in comment.body:
+            continue
         if attempt_finished_in_ledger(ledger, raw_attempt_id, comment.comment_id):
             continue
         if raw_attempt_id in trusted:
