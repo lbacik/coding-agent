@@ -86,7 +86,7 @@ every round, and loop protection was that static acyclicity only.
 ## Consequences
 
 - Contract §3 and §22, the operator guide, the glossary (`CONTEXT.md`),
-  both JSON schemas and the acceptance matrix (CFG-50, INP-27, REC-29)
+  both JSON schemas and the acceptance matrix (CFG-52, INP-29, REC-30)
   are updated with this change.
 - The worst case of a bounded cycle is part of the operator guide: the
   rounds multiply the Attempt Ceilings of the Workflows in the cycle.
