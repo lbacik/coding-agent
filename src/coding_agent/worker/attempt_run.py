@@ -59,6 +59,7 @@ from coding_agent.runtime.graph.workflow_graph import (
     WorkflowResult,
     run_workflow,
 )
+from coding_agent.runtime.push_settlement import own_head_for_gate
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
     Redactable,
@@ -140,13 +141,17 @@ def _live_gate(
     *,
     selection_label: str,
     base_branch: str,
+    ledger: RunLedger,
+    attempt_id: str,
 ) -> GateCheck:
     """The live SIGTERM-finalisation Gate over the Claim pin (§12, §7.3).
 
     Mirrors the restart Gate: re-reads the input and the base tip and
     answers Drift or withdrawal through :func:`check_gate`, so the shutdown
     finalisation ends ``withdrawn`` where the input was withdrawn meanwhile
-    instead of ``interrupted`` / ``shutdown``.
+    instead of ``interrupted`` / ``shutdown``. The expected head is the
+    Attempt's own reconstructed head (§7.2, #987), with an inconsistent
+    own-push chain failing closed as ``head-changed`` Drift.
     """
 
     def gate() -> GateResult:
@@ -155,12 +160,26 @@ def _live_gate(
             base_tip_now = code_host.fetch_base_tip(base_branch)
         except Exception:
             base_tip_now = None
-        return check_gate(
+        own = own_head_for_gate(
+            ledger,
+            attempt_id,
+            claimed_head=pin.input_head,
+            head_branch=pin.head_branch,
+            live_head=current.head_sha,
+            live_branch=current.head_branch,
+        )
+        result = check_gate(
             current,
             pin,
             selection_label=selection_label,
+            expected_head=own.head,
             base_tip_now=base_tip_now,
         )
+        if own.inconsistent and result.status == "ok":
+            return GateResult(
+                status="drift", reason="head-changed", base_moved=result.base_moved
+            )
+        return result
 
     return gate
 
@@ -716,7 +735,11 @@ def run_attempt(
                     selection_label=ready.workflow.input.label,
                     base_branch=claimed.pin.base_branch
                     or ready.config.target.base_branch,
+                    ledger=ready.ledger,
+                    attempt_id=result.attempt_id,
                 ),
+                push_remote_sha=workspace_git.remote_sha,
+                push_ref=workspace_git.push_ref,
                 shutdown_grace_seconds=ready.config.worker.shutdown_grace_seconds,
             )
         finally:
@@ -1085,6 +1108,8 @@ def _finalise_live_attempt(
     redact: Redactable = None,
     gate: GateCheck | None = None,
     shutdown_grace_seconds: float | None = None,
+    push_remote_sha: Callable[[str], str | None] | None = None,
+    push_ref: Callable[[str, str], None] | None = None,
 ) -> None:
     """Publish the live Attempt's terminal writes after the Workflow run.
 
@@ -1125,6 +1150,8 @@ def _finalise_live_attempt(
             step_result=result.step_result,
             workflow_end=result.workflow_end,
             deadline=deadline,
+            push_remote_sha=push_remote_sha,
+            push_ref=push_ref,
         )
         return
     if result.ended:

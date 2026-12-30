@@ -478,6 +478,8 @@ def finalise_shutdown(
     workflow_end: str = "",
     workspace: Path | None = None,
     deadline: float | None = None,
+    push_remote_sha: Callable[[str], str | None] | None = None,
+    push_ref: Callable[[str, str], None] | None = None,
 ) -> RecoveredAttempt:
     """Finalise the live Attempt on SIGTERM within the shutdown grace (REC-24).
 
@@ -489,10 +491,13 @@ def finalise_shutdown(
     ``interrupted`` / ``shutdown``, or ``withdrawn`` where the input was
     withdrawn meanwhile. Whatever the grace does not finish is finished by
     recovery at the next start (§16.1): where ``deadline`` (a
-    :func:`shutdown_grace_deadline` bound) is already past — at entry or
+    :func:`shutdown_grace_deadline` bound) is already past — at entry,
+    immediately before settling, or
     after settling — the Attempt is returned unfinished with that ending
     named but unrecorded, so the next start finishes it. A second signal is
-    an ordinary process loss.
+    an ordinary process loss. Push probes, where supplied, settle an
+    in-flight push from the workspace (§14.2, #987): a landed push records
+    its receipt and is never pushed twice.
     """
     _ = workspace
     if deadline is not None and time.monotonic() >= deadline:
@@ -523,6 +528,15 @@ def finalise_shutdown(
     target = FinalisationTarget(
         number=number, input_type=input_type, selection_label=selection_label
     )
+    if deadline is not None and time.monotonic() >= deadline:
+        # The grace ran out before settlement: leave every intent open
+        # for restart settlement (§16.1, #987).
+        return RecoveredAttempt(
+            attempt_id=attempt_id,
+            outcome="interrupted",
+            reason=SHUTDOWN_REASON,
+            finished=False,
+        )
     try:
         settle_open_step_effects(
             inputs=inputs, code_host=code_host,
@@ -532,6 +546,8 @@ def finalise_shutdown(
             input_type=input_type,
             gate=gate,
             claim_active=True,
+            push_remote_sha=push_remote_sha,
+            push_ref=push_ref,
         )
     except CredentialFailure:
         finish_attempt(

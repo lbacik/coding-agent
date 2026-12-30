@@ -65,6 +65,7 @@ from coding_agent.operator.live import LiveView
 from coding_agent.provider.observed_identity import PIN_VIOLATION_REASON
 from coding_agent.runtime.git import GitFailure
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
+from coding_agent.runtime.push_settlement import own_head_for_gate
 from coding_agent.runtime.step_finalisation import (
     AttemptDecision,
     CredentialFailed,
@@ -404,8 +405,16 @@ def _recovery_gate(
     *,
     selection_label: str,
     base_branch: str,
+    ledger: RunLedger,
+    attempt_id: str,
 ) -> GateCheck:
-    """The restart Gate over the live input and the Claim pin (§7.3, §16.1)."""
+    """The restart Gate over the live input and the Claim pin (§7.3, §16.1).
+
+    The expected head is the Attempt's own reconstructed head (§7.2,
+    #987): its own landed push is not Drift, a foreign head still is, and
+    an inconsistent own-push chain fails closed as ``head-changed`` Drift
+    without disturbing withdrawal or earlier Drift verdicts.
+    """
 
     def gate() -> GateResult:
         current: TrackedInput = inputs.fetch_input(pin.input_number, pin.input_type)
@@ -413,12 +422,26 @@ def _recovery_gate(
             base_tip_now: str | None = code_host.fetch_base_tip(base_branch)
         except Exception:
             base_tip_now = None
-        return check_gate(
+        own = own_head_for_gate(
+            ledger,
+            attempt_id,
+            claimed_head=pin.input_head,
+            head_branch=pin.head_branch,
+            live_head=current.head_sha,
+            live_branch=current.head_branch,
+        )
+        result = check_gate(
             current,
             pin,
             selection_label=selection_label,
+            expected_head=own.head,
             base_tip_now=base_tip_now,
         )
+        if own.inconsistent and result.status == "ok":
+            return GateResult(
+                status="drift", reason="head-changed", base_moved=result.base_moved
+            )
+        return result
 
     return gate
 
@@ -548,6 +571,8 @@ def recover_unfinished_step_attempts(
                     pin,
                     selection_label=selection_label,
                     base_branch=base_branch,
+                    ledger=ledger,
+                    attempt_id=record.attempt_id,
                 )
             recover_attempt(
                 inputs=inputs,
@@ -574,6 +599,8 @@ def recover_unfinished_step_attempts(
                 pin,
                 selection_label=selection_label,
                 base_branch=base_branch,
+                ledger=ledger,
+                attempt_id=record.attempt_id,
             )
             gate_result = pre_gate()
             pre_gate = (lambda _r=gate_result: _r)
