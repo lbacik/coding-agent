@@ -38,7 +38,9 @@ from coding_agent.provider.observed_identity import (
 from coding_agent.provider.pin_witness import PinWitness
 from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
+from coding_agent.runtime.budget_charges import cell_from_totals, worst_case_cell
 from coding_agent.runtime.ceilings import (
+    OriginCell,
     UsageOrigin,
     UsageTotals,
     response_has_complete_usage,
@@ -232,6 +234,17 @@ def _output_cap_for(
     return limits.output_cap
 
 
+SettledSpendSink = Callable[[OriginCell], None]
+"""Receives the exact per-origin cell one settlement booked (§13.2).
+
+A concurrent Sub-agent member attributes its spend through this sink
+instead of diffing the shared step cell around its run, which overlap
+would corrupt. The cell handed over is the cell the settlement booked —
+see :func:`coding_agent.runtime.budget_charges.cell_from_totals` and
+:func:`coding_agent.runtime.budget_charges.worst_case_cell`.
+"""
+
+
 def _flush_snapshot(
     budgets: AttemptBudgets, ledger: RunLedger, attempt_id: str
 ) -> None:
@@ -241,18 +254,26 @@ def _flush_snapshot(
     own flush sink: the Attempt totals (the restore source), the Attempt
     wall clock, the main conversation's context and cache counters, and
     ``by_origin`` where per-origin tracking is enabled.
+
+    Flushes are serialised on the budgets' flush lock (ADR 0020): the
+    whole snapshot is captured under the meter lock, released, and only
+    then written under the flush lock, so a stale snapshot captured
+    earlier can never land after a newer one and no flush ever writes
+    while holding the meter lock.
     """
     try:
-        ledger.record_usage(
-            attempt_id,
-            BudgetSnapshot(
-                elapsed_seconds=budgets.elapsed_seconds(),
-                usage=budgets.attempt_totals(),
-                context=budgets.main_context_snapshot(),
-                by_origin=budgets.attempt_by_origin(),
-            ),
-            detail="attempt usage flush",
-        )
+        with budgets.flush_lock:
+            elapsed, usage, context, by_origin = budgets.capture_usage_snapshot()
+            ledger.record_usage(
+                attempt_id,
+                BudgetSnapshot(
+                    elapsed_seconds=elapsed,
+                    usage=usage,
+                    context=context,
+                    by_origin=by_origin,
+                ),
+                detail="attempt usage flush",
+            )
     except Exception:
         pass
 
@@ -398,6 +419,7 @@ def _settle_response_spend(
     *,
     origin: UsageOrigin = "main",
     request_pin: RequestPin | None = None,
+    settled_spend_sink: SettledSpendSink | None = None,
 ) -> None:
     """Settle one responded request's scoped hold with its actual spend.
 
@@ -412,11 +434,13 @@ def _settle_response_spend(
     else the Attempt's). One call: the hold mirrors to the Run Ledger and
     flushes Attempt usage internally.
     """
+    was_open = not hold.closed
     if isinstance(getattr(response, "usage_metadata", None), dict):
         delta = response_usage(response, _prices_for(limits, request_pin))
-        hold.settle(
-            replace(delta, tool_calls=0), step_id, origin=origin, responses=1
-        )
+        booked = replace(delta, tool_calls=0)
+        hold.settle(booked, step_id, origin=origin, responses=1)
+        if was_open and settled_spend_sink is not None:
+            settled_spend_sink(cell_from_totals(booked, responses=1))
     else:
         hold.settle(
             UsageTotals(),
@@ -425,6 +449,12 @@ def _settle_response_spend(
             responses=1,
             responses_without_usage=1,
         )
+        if was_open and settled_spend_sink is not None:
+            settled_spend_sink(
+                cell_from_totals(
+                    UsageTotals(), responses=1, responses_without_usage=1
+                )
+            )
     _note_activity(recording)
 
 
@@ -736,6 +766,7 @@ def run_model_request(
     premeasured: ConversationContext | None = None,
     usable_threshold: int | None = None,
     request_pin: RequestPin | None = None,
+    settled_spend_sink: SettledSpendSink | None = None,
 ) -> BaseMessage | ModelRequestEnding:
     """Run one model request, recording its Attempt Trace span if any.
 
@@ -775,6 +806,7 @@ def run_model_request(
             premeasured=premeasured,
             usable_threshold=usable_threshold,
             request_pin=request_pin,
+            settled_spend_sink=settled_spend_sink,
         )
     pinned_model = (
         request_pin.pin.model if request_pin is not None else recorder.pinned_model
@@ -812,6 +844,7 @@ def run_model_request(
             premeasured=premeasured,
             usable_threshold=usable_threshold,
             request_pin=request_pin,
+            settled_spend_sink=settled_spend_sink,
         )
         if isinstance(result, BaseMessage):
             usage = response_usage(result, None)
@@ -847,6 +880,7 @@ def _run_model_request_impl(
     premeasured: ConversationContext | None = None,
     usable_threshold: int | None = None,
     request_pin: RequestPin | None = None,
+    settled_spend_sink: SettledSpendSink | None = None,
 ) -> BaseMessage | ModelRequestEnding:
     """Run one model request to its accepted response or its ending.
 
@@ -903,6 +937,18 @@ def _run_model_request_impl(
     if usable_threshold is None:
         usable_threshold = _usable_threshold_for(limits, request_pin)
     anchor_count = len(messages)
+
+    def _sink_charged(hold_to_charge: AdmissionHold, *, response_arrived: bool) -> None:
+        """Attribute one worst-case charge to the caller's settled-spend sink."""
+        if settled_spend_sink is not None:
+            settled_spend_sink(
+                worst_case_cell(
+                    hold_to_charge.bound_tokens,
+                    hold_to_charge.bound_cost_usd,
+                    response_arrived=response_arrived,
+                )
+            )
+
     hold: AdmissionHold | None = first_hold
     if limits.budgets.remaining_wall_seconds(step_id) <= 0:
         if hold is not None:
@@ -947,8 +993,12 @@ def _run_model_request_impl(
         except _ModelError as exc:
             failed_hold = pending_charge
             if pending_charge is not None:
+                was_open = not pending_charge.closed
+                charged_hold = pending_charge
                 pending_charge.charge(origin=origin)
                 pending_charge = None
+                if was_open:
+                    _sink_charged(charged_hold, response_arrived=False)
             # A failed gateway request carrying retry or fallback
             # evidence above 0 fails closed (§9.1): the hold is
             # already charged at worst case above, the evidence
@@ -1018,7 +1068,11 @@ def _run_model_request_impl(
         elapsed = limits.budgets.clock() - started
         if elapsed >= timeout:
             if pending_charge is not None:
+                was_open = not pending_charge.closed
+                timed_out_hold = pending_charge
                 pending_charge.charge(origin=origin)
+                if was_open:
+                    _sink_charged(timed_out_hold, response_arrived=False)
             return ModelRequestEnding(
                 kind="deadline",
                 fact=None,
@@ -1035,6 +1089,7 @@ def _run_model_request_impl(
             _settle_response_spend(
                 limits, recording, step_id, pending_charge, response, origin=origin,
                 request_pin=request_pin,
+                settled_spend_sink=settled_spend_sink,
             )
         if request_pin.pin.is_gateway and response_has_unreported_gateway_cache_write(
             response, is_gateway=True
@@ -1053,6 +1108,7 @@ def _run_model_request_impl(
             _settle_response_spend(
                 limits, recording, step_id, pending_charge, response, origin=origin,
                 request_pin=request_pin,
+                settled_spend_sink=settled_spend_sink,
             )
         raise witness.violation_from_response(
             response, context=compared, usable_threshold=usable_threshold
@@ -1089,9 +1145,12 @@ def _run_model_request_impl(
             # below, LIM-9): the provider usage settles tokens and cost
             # only, so one turn is never charged twice (LIM-13).
             meter_delta = replace(delta, tool_calls=0)
+            was_open = not pending_charge.closed
             pending_charge.settle(
                 meter_delta, step_id, origin=origin, responses=1
             )
+            if was_open and settled_spend_sink is not None:
+                settled_spend_sink(cell_from_totals(meter_delta, responses=1))
             _note_activity(recording)
         else:
             # A response without usage — or with partial usage — settles
@@ -1099,7 +1158,11 @@ def _run_model_request_impl(
             # failed (§11.4). Missing usage is not a pin violation: the
             # caller continues and the hold settles as ``charged``. The
             # response did arrive, so it still counts as a turn.
+            was_open = not pending_charge.closed
+            missing_usage_hold = pending_charge
             pending_charge.charge(origin=origin, response_arrived=True)
+            if was_open:
+                _sink_charged(missing_usage_hold, response_arrived=True)
             _record_missing_usage(recording, attempt.attempt_id)
             _note_activity(recording)
         if cutting_context:

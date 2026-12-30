@@ -488,7 +488,9 @@ def test_two_members_share_the_last_tool_call_unit(
     ended = [
         event for event in outcome.events if event["kind"] == "subagent_ended"
     ]
-    assert [event["payload"]["call_id"] for event in ended] == [
+    # Both members end (one admitted, one crossing); under ADR 0020 their
+    # ended order is completion order, not call order.
+    assert sorted(str(event["payload"]["call_id"]) for event in ended) == [
         "spawn-1",
         "spawn-2",
     ]

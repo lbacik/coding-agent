@@ -43,6 +43,7 @@ __all__ = [
     "restore_counter",
     "should_record_origin_cell",
     "usage_totals_from_readable",
+    "worst_case_cell",
 ]
 
 
@@ -116,6 +117,30 @@ def cell_from_totals(
         responses=responses,
         responses_without_usage=responses_without_usage,
         requests_without_response=requests_without_response,
+    )
+
+
+def worst_case_cell(
+    bound_tokens: int,
+    bound_cost_usd: float,
+    *,
+    response_arrived: bool,
+) -> OriginCell:
+    """Build the per-origin cell charging one admitted worst case (§11.4).
+
+    Booked in the input bucket and counted in responses without usage; a
+    request that never responded also counts as a request without response.
+    The one construction shared by :meth:`SpendLedger.book_worst_case` and a
+    caller attributing settled spend per member (a concurrent Sub-agent's
+    own cell, §13.2).
+    """
+    return OriginCell(
+        input_tokens=bound_tokens,
+        cost_input_usd=bound_cost_usd,
+        effective_tokens=bound_tokens,
+        responses=1,
+        responses_without_usage=1,
+        requests_without_response=0 if response_arrived else 1,
     )
 
 
@@ -206,13 +231,10 @@ class SpendLedger:
         self._add_origin_cell(
             step_id,
             origin,
-            OriginCell(
-                input_tokens=bound_tokens,
-                cost_input_usd=bound_cost_usd,
-                effective_tokens=bound_tokens,
-                responses=1,
-                responses_without_usage=1,
-                requests_without_response=0 if response_arrived else 1,
+            worst_case_cell(
+                bound_tokens,
+                bound_cost_usd,
+                response_arrived=response_arrived,
             ),
         )
         return self.attempt

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,7 @@ from coding_agent.provider.observed_identity import (
 )
 from coding_agent.provider.pin_witness import PinWitness
 from coding_agent.provider.pinned_model import DEFAULT_MAX_ROUNDS
+from coding_agent.runtime.budget_charges import cell_from_totals, worst_case_cell
 from coding_agent.runtime.ceilings import OriginCell, response_usage
 from coding_agent.runtime.conversation_context import ConversationContextState
 from coding_agent.runtime.graph.agent_model_request import (
@@ -110,10 +112,11 @@ class SubagentMember:
     hold), then runs each admitted member through :meth:`run`. Invalid and
     refused spawns never run: :meth:`admit` records their outcome on the
     returned instance as :attr:`early_outcome`, and :meth:`run` returns it
-    without further events. Members that never start (the stop observed
-    before their run) settle through :meth:`discard_before_start` with no
-    queued/started/ended events — a group-only concern, no member instance
-    runs.
+    without further events. An admitted member's ``queued`` event is emitted
+    at admission, so the ledger shows the time it waits for a slot. Members
+    that never start (the stop or a peer's pin violation observed before
+    their run) settle through :meth:`discard_before_start`: the hold settles
+    empty and exactly one ``ended``/``stopped`` event is recorded.
     """
 
     call_id: str
@@ -138,6 +141,16 @@ class SubagentMember:
         default_factory=ConversationContextState
     )
     """This member's anchoring state: peaks survive a pin violation."""
+    attempt_id: str = ""
+    """The Attempt this member belongs to (its discarded-before-start ending)."""
+    bound_max_rounds: int = DEFAULT_MAX_ROUNDS
+    """The Pinned Model's round bound in force at admission (§9.8)."""
+    queued_emitted: bool = False
+    """Whether admission already emitted this member's ``queued`` event."""
+    started_emitted: bool = False
+    """Whether :meth:`run` already emitted this member's ``started`` event."""
+    discarded: bool = False
+    """Whether this member already settled through :meth:`discard_before_start`."""
 
     @classmethod
     def admit(
@@ -159,8 +172,11 @@ class SubagentMember:
         refused admission emits the ``queued`` (refused) and ``ended``
         (``refused``) events and settles nothing — the member never runs.
         An admitted member holds its first hold open so later admissions in
-        the same pass see it in force (LIM-7); its toolset is built once
-        here and reused by :meth:`run`, never rebuilt.
+        the same pass see it in force (LIM-7), emits its ``queued`` event
+        here (after the hold, mirroring the refused branch) so the ledger
+        shows its wait for a run slot, and carries the Attempt id and the
+        round bound its discarded-before-start ending needs. Its toolset is
+        built once here and reused by :meth:`run`, never rebuilt.
         """
         error = validate_spawn_args(description, instructions)
         if error is not None:
@@ -237,6 +253,17 @@ class SubagentMember:
                 ),
             )
         assert hold is not None
+        record_event(
+            SUBAGENT_QUEUED_KIND,
+            f"sub-agent queued {call_id!r}",
+            {
+                "attempt_id": workspace.attempt.attempt_id,
+                "step_id": step.id,
+                "seq": seq,
+                "call_id": call_id,
+                "description": description,
+            },
+        )
         return cls(
             call_id=call_id,
             description=description,
@@ -246,18 +273,47 @@ class SubagentMember:
             tools=tools,
             record=record,
             hold=hold,
+            attempt_id=workspace.attempt.attempt_id,
+            bound_max_rounds=model_access.pin.max_rounds,
+            queued_emitted=True,
         )
 
-    def discard_before_start(self) -> None:
-        """Settle an admitted member that never starts (stop observed).
+    def discard_before_start(
+        self,
+        record_event: Callable[[str, str, dict[str, object]], None],
+    ) -> None:
+        """Settle an admitted member that never starts (stop or pin abort).
 
         The spawn-time hold settles empty — the member spent nothing — and
-        no queued/started/ended event is recorded. No-op where there is no
-        open hold (invalid, refused, or already run members).
+        exactly one ``ended``/``stopped`` event is recorded: a zero cell, a
+        zero duration and the round bound in force, mirroring the refused
+        ending. No ``started`` event, ever. Idempotent: a member already
+        discarded, already started, invalid or refused settles nothing more
+        (a refused member already recorded its own ending at admission).
         """
         if self.hold is not None:
-            self.hold.close()
-        self.hold = None
+            hold = self.hold
+            self.hold = None
+            hold.close()
+        if (
+            self.discarded
+            or self.early_outcome is not None
+            or not self.queued_emitted
+            or self.started_emitted
+        ):
+            return
+        self.discarded = True
+        record_event(
+            SUBAGENT_ENDED_KIND,
+            f"sub-agent ended {self.call_id!r}",
+            stopped_before_start_subagent_ended_payload(
+                attempt_id=self.attempt_id,
+                step_id=self.step_id,
+                seq=self.seq,
+                call_id=self.call_id,
+                max_rounds=self.bound_max_rounds,
+            ),
+        )
 
     def run(
         self,
@@ -273,45 +329,65 @@ class SubagentMember:
             BaseMessage | ModelRequestEnding,
         ]
         | None = None,
+        is_stopped: Callable[[], bool] | None = None,
+        start_gate: Callable[[], AbstractContextManager[bool]] | None = None,
+        on_pin_violation: Callable[[], None] | None = None,
     ) -> SubagentMemberOutcome:
         """Run this admitted member to its ending and settle it.
 
-        Emits the member's own ``queued``/``started``/``ended`` events,
-        settles its holds, and returns the single rich outcome — no
-        caller-side tuple unpacking. ``request_model`` injects the
-        model-request lifecycle (the scripted seam tests drive the member
-        through); production leaves it ``None`` so every round and every
-        provider retry runs through the shared lifecycle under its own
-        hold. The only stop input threaded to the conversation runner is
-        the single stop predicate: stop points are wired by construction.
+        Emits the member's own ``started``/``ended`` events (``queued`` was
+        emitted at admission), settles its holds, and returns the single
+        rich outcome — no caller-side tuple unpacking. ``request_model``
+        injects the model-request lifecycle (the scripted seam tests drive
+        the member through); production leaves it ``None`` so every round
+        and every provider retry runs through the shared lifecycle under
+        its own hold. The only stop input threaded to the conversation
+        runner is the single stop predicate: stop points are wired by
+        construction. ``is_stopped`` overrides that predicate where the
+        group must also stop on a peer's pin violation (ADR 0020).
+        ``start_gate`` is the group's FIFO start gate: its context yields
+        whether this member may start, held across the ``started`` emission
+        so started order stays call order; a member the gate refuses never
+        starts and settles through :meth:`discard_before_start` instead.
+        ``on_pin_violation`` fires first in the pin-violation ending, so
+        the group can close its gate before any slower ending work.
         """
         if self.early_outcome is not None:
             return self.early_outcome
         assert self.tools is not None and self.record is not None
         assert self.hold is not None
-        record_event(
-            SUBAGENT_QUEUED_KIND,
-            f"sub-agent queued {self.call_id!r}",
-            {
-                "attempt_id": workspace.attempt.attempt_id,
-                "step_id": self.step_id,
-                "seq": self.seq,
-                "call_id": self.call_id,
-                "description": self.description,
-            },
-        )
-        record_event(
-            SUBAGENT_STARTED_KIND,
-            f"sub-agent started {self.call_id!r}",
-            {
-                "attempt_id": workspace.attempt.attempt_id,
-                "step_id": self.step_id,
-                "seq": self.seq,
-                "call_id": self.call_id,
-                "description": self.description,
-            },
-        )
-        before_cell = limits.budgets.step_by_origin(self.step_id)["subagent"]
+
+        def _emit_started() -> None:
+            record_event(
+                SUBAGENT_STARTED_KIND,
+                f"sub-agent started {self.call_id!r}",
+                {
+                    "attempt_id": workspace.attempt.attempt_id,
+                    "step_id": self.step_id,
+                    "seq": self.seq,
+                    "call_id": self.call_id,
+                    "description": self.description,
+                },
+            )
+            self.started_emitted = True
+
+        if start_gate is not None:
+            with start_gate() as allowed:
+                if not allowed:
+                    self.discard_before_start(record_event)
+                    return SubagentMemberOutcome(
+                        text=(
+                            f"Sub-agent {self.description!r}: stopped before "
+                            "it started. The request was not sent."
+                        ),
+                        report=None,
+                        ok=False,
+                        billable_tool_calls=0,
+                        limit_fact=None,
+                    )
+                _emit_started()
+        else:
+            _emit_started()
         member_started = time.monotonic()
         first_hold: AdmissionHold | None = self.hold
         self.hold = None
@@ -324,6 +400,16 @@ class SubagentMember:
             call_id=self.call_id,
         )
         response_models: list[str | None] = []
+        # This member's own spend cell (§13.2): every settlement the shared
+        # lifecycle books for this member arrives through ``_book``, and
+        # each billable tool batch adds its count here — never a diff of
+        # the shared step cell, which concurrent peers would corrupt.
+        member_cell = OriginCell()
+
+        def _book(cell: OriginCell) -> None:
+            nonlocal member_cell
+            if limits.budgets.origins_enabled():
+                member_cell = member_cell + cell
 
         def _note_response(response: BaseMessage) -> None:
             # The shared lifecycle already asserted the response against the
@@ -357,12 +443,14 @@ class SubagentMember:
                 record_main_context=False,
                 origin="subagent",
                 context_state=self.member_state,
+                settled_spend_sink=_book,
             )
 
         def _charge_tool_calls(count: int) -> LimitFact | None:
             fact = limits.budgets.note_tool_calls(
                 self.step_id, count, origin="subagent"
             )
+            _book(OriginCell(tool_calls=count))
             _flush_attempt_usage(limits, recording, workspace.attempt)
             return fact
 
@@ -392,7 +480,9 @@ class SubagentMember:
                 ),
                 callbacks=SubagentCallbacks(
                     on_response=_note_response,
-                    is_stopped=recording.is_stopped,
+                    is_stopped=is_stopped
+                    if is_stopped is not None
+                    else recording.is_stopped,
                     charge_tool_calls=_charge_tool_calls,
                     request_model=request_model
                     if request_model is not None
@@ -410,24 +500,35 @@ class SubagentMember:
             # hold's worst case — by the shared lifecycle before raising.
             # The leftover hold settles here only where it somehow stayed
             # open; the violation propagates, halting the Worker.
+            if on_pin_violation is not None:
+                on_pin_violation()
             if first_hold is not None:
+                was_open = not first_hold.closed
                 if exc.response is None:
                     first_hold.charge(origin="subagent")
+                    if was_open:
+                        _book(
+                            worst_case_cell(
+                                first_hold.bound_tokens,
+                                first_hold.bound_cost_usd,
+                                response_arrived=False,
+                            )
+                        )
                 else:
+                    booked_usage = response_usage(
+                        exc.response,
+                        _prices_for(limits),
+                        is_gateway=_is_gateway_for(limits),
+                    )
                     first_hold.settle(
-                        response_usage(
-                            exc.response,
-                            _prices_for(limits),
-                            is_gateway=_is_gateway_for(limits),
-                        ),
+                        booked_usage,
                         self.step_id,
                         origin="subagent",
                         responses=1,
                     )
+                    if was_open:
+                        _book(cell_from_totals(booked_usage, responses=1))
             first_hold = None
-            member_cell = (
-                limits.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
-            )
             record_event(
                 SUBAGENT_ENDED_KIND,
                 f"sub-agent ended {self.call_id!r}",
@@ -444,6 +545,15 @@ class SubagentMember:
                 ),
             )
             raise
+        except BaseException:
+            # An unexpected failure before the first request leaves the
+            # spawn-time hold open in this frame: settle it empty so the
+            # member settles exactly once, then propagate (§9.8).
+            if first_hold is not None:
+                leftover = first_hold
+                first_hold = None
+                leftover.close()
+            raise
         # The context guard can end the member before its first request: no
         # request ran, so the spawn-time hold is still open. Settle it empty
         # — the member spent nothing — so the ended cell reads all zero. The
@@ -451,7 +561,6 @@ class SubagentMember:
         # touches holds.
         if first_hold is not None:
             first_hold.close()
-        member_cell = limits.budgets.step_by_origin(self.step_id)["subagent"] - before_cell
         record_event(
             SUBAGENT_ENDED_KIND,
             f"sub-agent ended {self.call_id!r}",
@@ -552,6 +661,36 @@ def refused_subagent_ended_payload(
         "answering_model": None,
         "response_models": [],
         "ending": "refused",
+        "duration_seconds": 0.0,
+        "usage": OriginCell().as_readable(),
+        "max_rounds": max_rounds,
+    }
+
+
+def stopped_before_start_subagent_ended_payload(
+    *,
+    attempt_id: str,
+    step_id: str,
+    seq: int,
+    call_id: str,
+    max_rounds: int = DEFAULT_MAX_ROUNDS,
+) -> dict[str, object]:
+    """Derive the ``subagent_ended`` payload for a member discarded pre-start.
+
+    Pure: a discarded member never starts — zero duration, an all-zero
+    usage cell, no peak — and ``ended``/``stopped`` is its one ending
+    (§12). The payload still carries the bound that would have applied,
+    so every ``subagent_ended`` names the limit in force.
+    """
+    return {
+        "attempt_id": attempt_id,
+        "step_id": step_id,
+        "seq": seq,
+        "call_id": call_id,
+        "reported": False,
+        "answering_model": None,
+        "response_models": [],
+        "ending": "stopped",
         "duration_seconds": 0.0,
         "usage": OriginCell().as_readable(),
         "max_rounds": max_rounds,

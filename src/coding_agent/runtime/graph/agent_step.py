@@ -23,8 +23,12 @@ rolled back.
 
 from __future__ import annotations
 
+import contextvars
 import json
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +47,12 @@ from coding_agent.provider.observed_identity import (
     PinViolation,
 )
 from coding_agent.provider.pin_witness import PinWitness
-from coding_agent.provider.tracing import trace_span
+from coding_agent.provider.tracing import (
+    CapturedTraceParent,
+    capture_trace_parent,
+    trace_parent_scope,
+    trace_span,
+)
 from coding_agent.runtime.conversation_context import (
     ConversationContext,
     ConversationContextState,
@@ -112,7 +121,10 @@ from coding_agent.runtime.graph.step_tools import (
     bound_tool_names,
     build_agent_step_tools,
 )
-from coding_agent.runtime.graph.subagent_member import SubagentMember
+from coding_agent.runtime.graph.subagent_member import (
+    SubagentMember,
+    SubagentMemberOutcome,
+)
 from coding_agent.runtime.graph.tool_call_turn import tool_call_id_for
 from coding_agent.runtime.redaction import (
     SecretRegistry,
@@ -443,6 +455,12 @@ class _StepConversation:
         if name == SPAWN_TOOL_NAME:
             self._collect_spawns(turn)
             return None
+        # ADR 0020 barrier: an intervening non-spawn call ends the pending
+        # spawn run as its own group, before that call runs — otherwise
+        # both runs would merge into one late group at settle_turn.
+        flushed = self._flush_pending_spawns(turn)
+        if flushed is not None:
+            return flushed
         if name == ASK_ADVISOR_TOOL:
             return self._run_advisor(turn)
         if name == REPORT_TOOL_NAME:
@@ -461,7 +479,7 @@ class _StepConversation:
         scratch, self.scratch = self.scratch, _TurnScratch()
         group_fact: LimitFact | None = None
         if scratch.pending_spawns:
-            group_fact = self._run_spawns(turn, scratch)
+            group_fact = self._run_spawns(turn, scratch.pending_spawns)
         self.tally.tool_calls += scratch.advisor_billable + _count_non_spawn(turn.calls)
         self._close_turn(turn)
         if group_fact is not None:
@@ -525,9 +543,37 @@ class _StepConversation:
             turn.index += 1
         self.group_ordinal += 1
 
-    def _run_spawns(self, turn: ToolTurn, scratch: _TurnScratch) -> LimitFact | None:
-        """Run the queued spawns; a stop discards their results (§12)."""
-        ordered = scratch.pending_spawns
+    def _flush_pending_spawns(
+        self, turn: ToolTurn
+    ) -> Ended[AgentStepOutcome] | None:
+        """Run the pending spawn run before an intervening call (§9.8).
+
+        The run's results join the turn in emitted order, ahead of the
+        intervening call's result. A crossed limit ends the Step Execution
+        here exactly as ``settle_turn`` ends it for a trailing group: the
+        turn closes with the results gathered so far and the primary fact
+        decides. A stop raises ``ShutdownRequested`` out of the group run,
+        discarding these results (§12).
+        """
+        if not self.scratch.pending_spawns:
+            return None
+        ordered = self.scratch.pending_spawns
+        self.scratch.pending_spawns = []
+        fact = self._run_spawns(turn, ordered)
+        if fact is None:
+            return None
+        self._close_turn(turn)
+        self.tally.tool_calls += self.scratch.advisor_billable + _count_non_spawn(
+            turn.calls[: turn.index]
+        )
+        return self._tool_limit(fact)
+
+    def _run_spawns(
+        self,
+        turn: ToolTurn,
+        ordered: list[tuple[int, str, object, object]],
+    ) -> LimitFact | None:
+        """Run one queued spawn group; a stop discards their results (§12)."""
         group_results, group_fact, group_billable = _run_spawn_group(
             self.deps, self.step, self.seq, ordered, self.tally.record_event
         )
@@ -750,29 +796,31 @@ def _run_spawn_group(
     ordered: list[tuple[int, str, object, object]],
     record_event: Callable[[str, str, dict[str, object]], None],
 ) -> tuple[list[tuple[str, str | None, bool]], LimitFact | None, int]:
-    """Run one consecutive spawn group in call order (§9.8, ADR 0020).
+    """Run one consecutive spawn group concurrently, bounded (§9.8, ADR 0020).
 
-    The group admits in call order and members must tolerate concurrent
-    execution (ADR 0020): the loop runs admitted members in call order —
-    serially for now, ordered by slot index — while each member owns its
-    admission, run, stop/ceiling observation and ending through its single
-    entry point.
+    Admission stays serial on this thread in call order — validation, the
+    toolset build, the spawn-time hold and the ``queued`` event — so a
+    later member sees every earlier member's hold in force (LIM-7, §11.4).
+    Invalid and refused members keep their early outcomes from admission
+    and never enter the pool. The runnable members then run on a
+    ``ThreadPoolExecutor`` of at most ``deps.limits.max_parallel_subagents``
+    workers, submitted in call order, each under a fresh copy of this
+    thread's context and the captured trace parentage, with its
+    ``subagent`` span opened inside the worker.
 
-    Where budgets are bound every member is admitted up front, in call
-    order, so the second of two concurrent-fitting-alone requests sees the
-    first's hold in force (LIM-7, §11.4). A refused member never runs; its
-    tool result carries the ``limit-exceeded`` fact. Queued members never
-    start once the stop signal is observed (§12): the admitted members that
-    never ran settle their spawn-time holds empty — they spent nothing —
-    and record no queued/started/ended events. Every billable tool call a
-    member requests — each batch except its ``report_subagent`` exit — is
-    charged against the calling step before it runs (§11.5); a batch
-    crossing a tool-call limit is not executed, ends that member
-    ``no-report`` / ``ceiling``, and, once the group has settled, ends the
-    calling Step Execution ``limit-exceeded`` with the primary crossing
-    fact (moment ``tool-call``). Returns the per-call results in order, the
-    primary crossing fact (or ``None``), and the members' billable
-    tool-call total for the step tally.
+    Start order is call order, enforced by a FIFO gate rather than pool
+    queueing: a member emits ``started`` only when every earlier runnable
+    member has started (gate check and started-marking are atomic under
+    the gate lock, held across the emission), so results and facts are
+    assembled by slot index after the join, never by completion order.
+
+    A stop (or a peer's pin violation, which also sets the group's abort)
+    closes the gate: members still queued never start, settle their holds
+    empty and record exactly one ``ended``/``stopped``; running members
+    stop at their next stop point (ADR 0024). A pin violation anywhere
+    aborts the group — the lowest call-order violation is reraised after
+    every member settles, beating the shutdown outcome, and no results
+    return. An ordinary provider failure ends only its own member (§9.8).
     """
     members = [
         SubagentMember.admit(
@@ -789,25 +837,77 @@ def _run_spawn_group(
         )
         for _, call_id, description, instructions in ordered
     ]
-    outcomes: list[tuple[str, str | None, bool]] = []
-    tool_facts: list[LimitFact] = []
-    group_billable = 0
-    for index, member in enumerate(members):
-        early = member.early_outcome
-        if early is not None:
-            outcomes.append((early.text, early.report, early.ok))
-            continue
-        # Queued members never start once the signal is observed (§12): the
-        # members still queued settle their spawn-time holds empty — they
-        # spent nothing — and the group ends here. The running member already
-        # ended ``stopped`` at its own stop point; members that never started
-        # record no queued/started/ended events.
-        if deps.is_stopped():
-            for queued in members[index:]:
-                queued.discard_before_start()
-            raise ShutdownRequested(step_id=step.id, seq=seq)
+    outcomes_by_slot: list[SubagentMemberOutcome | None] = [None] * len(members)
+    runnable: list[tuple[int, SubagentMember]] = []
+    for slot, member in enumerate(members):
+        if member.early_outcome is not None:
+            outcomes_by_slot[slot] = member.early_outcome
+        else:
+            runnable.append((slot, member))
+    if not runnable:
+        return _group_results(outcomes_by_slot)
+    workers = max(1, min(deps.limits.max_parallel_subagents, len(runnable)))
+
+    pin_abort = threading.Event()
+    gate_condition = threading.Condition()
+    next_position = 0
+    gate_closed = False
+    stop_observed = False
+
+    def _group_stopped() -> bool:
+        return deps.recording.is_stopped() or pin_abort.is_set()
+
+    def _close_gate() -> None:
+        nonlocal gate_closed
+        with gate_condition:
+            gate_closed = True
+            gate_condition.notify_all()
+
+    def _pin_abort_now() -> None:
+        pin_abort.set()
+        _close_gate()
+
+    @contextmanager
+    def _start_gate(position: int) -> Iterator[bool]:
+        """Yield whether ``position`` may start, held across its emission.
+
+        A member whose turn has not come waits (polling so an external
+        stop closes the gate promptly); the member whose turn it is marks
+        the next slot and yields ``True`` with the gate lock still held,
+        so no later member can emit ``started`` first. A closed gate or a
+        stop signal yields ``False``: the member is discarded pre-start.
+        """
+        nonlocal next_position, gate_closed, stop_observed
+        with gate_condition:
+            while not gate_closed and position != next_position:
+                if _group_stopped():
+                    gate_closed = True
+                    gate_condition.notify_all()
+                    break
+                gate_condition.wait(timeout=0.02)
+            if gate_closed or _group_stopped():
+                # Remember a stop observed here: settling the discarded
+                # holds may itself clear the predicate a test or a signal
+                # handler reads (holds open == stopped), and the group
+                # must still end ``ShutdownRequested`` (§12).
+                if _group_stopped() and not pin_abort.is_set():
+                    stop_observed = True
+                gate_closed = True
+                gate_condition.notify_all()
+                yield False
+                return
+            next_position += 1
+            gate_condition.notify_all()
+            yield True
+
+    def _run_member(
+        position: int,
+        slot: int,
+        member: SubagentMember,
+        parent: CapturedTraceParent | None,
+    ) -> None:
         try:
-            with trace_span(
+            with trace_parent_scope(parent), trace_span(
                 "subagent",
                 "chain",
                 {"step_id": step.id, "seq": seq, "origin": "subagent"},
@@ -819,16 +919,72 @@ def _run_spawn_group(
                     deps.recording,
                     step,
                     record_event,
+                    is_stopped=_group_stopped,
+                    start_gate=lambda: _start_gate(position),
+                    on_pin_violation=_pin_abort_now,
                 )
         except PinViolation:
-            # A pin-violating member ends with no report and its own
-            # ``pin-violation`` ended event recorded by the member itself;
-            # the violation propagates — no further member runs.
-            for queued in members[index + 1 :]:
-                queued.discard_before_start()
+            _pin_abort_now()
             raise
-        outcomes.append((outcome.text, outcome.report, outcome.ok))
-        group_billable += outcome.billable_tool_calls
-        if outcome.limit_fact is not None:
-            tool_facts.append(outcome.limit_fact)
-    return outcomes, _primary_tool_fact(tool_facts), group_billable
+        outcomes_by_slot[slot] = outcome
+
+    pin_violations: list[tuple[int, PinViolation]] = []
+    unexpected: list[tuple[int, BaseException]] = []
+    submission_error: BaseException | None = None
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="spawn-group"
+    ) as executor:
+        futures: list[Future[None]] = []
+        for position, (slot, member) in enumerate(runnable):
+            try:
+                parent = capture_trace_parent()
+                context = contextvars.copy_context()
+                futures.append(
+                    executor.submit(context.run, _run_member, position, slot, member, parent)
+                )
+            except BaseException as exc:  # submission OS/thread failure
+                submission_error = exc
+                _pin_abort_now()
+                break
+        for position, future in enumerate(futures):
+            slot = runnable[position][0]
+            try:
+                future.result()
+            except PinViolation as exc:
+                pin_violations.append((slot, exc))
+                _pin_abort_now()
+            except BaseException as exc:
+                unexpected.append((slot, exc))
+        if submission_error is not None:
+            # Members never submitted settle exactly once, here.
+            for _, member in runnable[len(futures) :]:
+                member.discard_before_start(record_event)
+    if pin_violations:
+        pin_violations.sort(key=lambda item: item[0])
+        raise pin_violations[0][1]
+    if submission_error is not None:
+        raise submission_error
+    if unexpected:
+        unexpected.sort(key=lambda item: item[0])
+        raise unexpected[0][1]
+    if stop_observed or deps.recording.is_stopped():
+        raise ShutdownRequested(step_id=step.id, seq=seq)
+    return _group_results(outcomes_by_slot)
+
+
+def _group_results(
+    outcomes_by_slot: list[SubagentMemberOutcome | None],
+) -> tuple[list[tuple[str, str | None, bool]], LimitFact | None, int]:
+    """Assemble one settled group's return in call order (§9.8)."""
+    outcomes: list[SubagentMemberOutcome] = []
+    for outcome in outcomes_by_slot:
+        assert outcome is not None
+        outcomes.append(outcome)
+    tool_facts = [
+        outcome.limit_fact for outcome in outcomes if outcome.limit_fact is not None
+    ]
+    return (
+        [(outcome.text, outcome.report, outcome.ok) for outcome in outcomes],
+        _primary_tool_fact(tool_facts),
+        sum(outcome.billable_tool_calls for outcome in outcomes),
+    )
