@@ -2280,9 +2280,11 @@ def _trusted_document_refusal(
     limit = context.trusted_comment_max_chars
     if measured > limit:
         return (
-            f"error: trusted document {context.with_body!r} is {measured} "
-            f"characters, exceeding the {limit}-character limit by "
-            f"{measured - limit}; refusing to post an incomplete brief",
+            (
+                f"error: trusted document {context.with_body!r} is {measured} "
+                f"characters, exceeding the {limit}-character limit by "
+                f"{measured - limit}; refusing to post an incomplete brief"
+            ),
             measured,
             limit,
         )
@@ -2290,10 +2292,12 @@ def _trusted_document_refusal(
         f"[truncated: {len(document)} characters total," in rendered_body
     ):
         return (
-            f"error: trusted document {context.with_body!r} is {measured} "
-            f"characters (within the {limit}-character limit) but would "
-            "be truncated to fit the host body limit; refusing to post "
-            "an incomplete brief",
+            (
+                f"error: trusted document {context.with_body!r} is {measured} "
+                f"characters (within the {limit}-character limit) but would "
+                "be truncated to fit the host body limit; refusing to post "
+                "an incomplete brief"
+            ),
             measured,
             limit,
         )
@@ -2622,6 +2626,8 @@ class PublishingOperationRunner:
                 ledger=ledger,
                 step_id=step.id,
                 seq=seq,
+                workflow_steps=self.workflow_steps,
+                trusted_comment_max_chars=self.trusted_comment_max_chars,
             ),
             git=self.local.git,
             issue_title=self.issue_title,
@@ -2676,6 +2682,8 @@ class PublishingOperationRunner:
                 ledger=ledger,
                 step_id=step.id,
                 seq=seq,
+                workflow_steps=self.workflow_steps,
+                trusted_comment_max_chars=self.trusted_comment_max_chars,
             ),
             workspace=self.local.git.workspace,
             expected_head=self.local.expected_head,

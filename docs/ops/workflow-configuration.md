@@ -335,7 +335,8 @@ each release tag and after each LiteLLM upgrade.
   cap. A workflow that opts a field in with the `trusted-document`
   payload type gets the limit in its authoring guidance, a report
   check that asks the model to shorten an over-limit draft, and a
-  fail-closed `post-comment` recheck: an over-limit trusted document
+  fail-closed publication recheck (`post-comment`, `open-pull-request`,
+  `publish-review`): an over-limit trusted document
   ends the step `error` with no write, so the Attempt ends failed or
   unfinished on its ordinary routes and never proceeds as if posted.
   All of these worker settings are recorded in the Effective

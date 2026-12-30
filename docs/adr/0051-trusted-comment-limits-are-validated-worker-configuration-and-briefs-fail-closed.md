@@ -29,15 +29,16 @@ the Attempt's pinned per-comment limit. The rule is enforced twice,
 fail-closed: report validation refuses an over-limit field naming the
 measured count, limit and excess, so the bounded correction loop asks
 the authoring step to shorten the draft (exhaustion ends the step
-`error`); and `post-comment` rechecks the resolved body before any
-Effect Intent — an over-limit trusted document, or one host-fit
+`error`); and the publication operations (`post-comment`,
+`open-pull-request`, `publish-review`) recheck the resolved body
+before any Effect Intent — an over-limit trusted document, or one host-fit
 truncation would cut even within the limit, ends the operation `error`
 with a `not-performed` record and no write, so a brief handoff never
 silently proceeds with an incomplete brief. The authoring step's
 Result Contract states the effective limit on `trusted-document`
 fields only. A plain `document` is unchanged in every particular,
-host truncation included. This amends §2.1, §2.4, §7.4, §9.5 and §10.7
-of the step-workflow runtime contract (#962).
+host truncation included. This amends §2.1, §2.4, §7.4, §9.5 and
+§10.5–§10.7 of the step-workflow runtime contract (#962).
 
 ## Why
 
