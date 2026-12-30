@@ -300,7 +300,8 @@ def test_shutdown_during_subagent_stops_member_and_skips_queued(
 
     Two members spawn in one group; the signal fires during the first
     member's run. The running member ends ``no-report`` / ``stopped``, the
-    queued member starts nothing (no queued/started/ended events), and the
+    queued member starts nothing (queued at admission, then one
+    ``ended``/``stopped`` with a zero cell, never ``started``), and the
     Attempt ends ``interrupted`` / ``shutdown``.
     """
     step = _agent_step(
@@ -335,6 +336,9 @@ def test_shutdown_during_subagent_stops_member_and_skips_queued(
             workflow, prices=_prices(), output_cap=0, attempt_id=ATTEMPT
         ),
         prices=_prices(),
+        # Limit 1 keeps the signal-during-first-member shape deterministic:
+        # the second member is the queued tail the stop discards (section 12).
+        max_parallel_subagents=1,
         is_stopped=stopped,
     )
     result = run_workflow(
@@ -349,25 +353,36 @@ def test_shutdown_during_subagent_stops_member_and_skips_queued(
     # The spawning turn and the member's first round ran; nothing else did.
     assert len(model.invocations) == 2
     ended = _events(ledger, SUBAGENT_ENDED_KIND)
-    assert len(ended) == 1
-    assert ended[0]["call_id"] == "s1"
-    assert ended[0]["reported"] is False
-    assert ended[0]["ending"] == "stopped"
+    ended_by_id = {str(payload["call_id"]): payload for payload in ended}
+    assert set(ended_by_id) == {"s1", "s2"}
+    first_ended = ended_by_id["s1"]
+    assert first_ended["reported"] is False
+    assert first_ended["ending"] == "stopped"
     # The member's pre-stop response is metered exactly once: the ended
     # payload carries that single round's spend (one response, 550 tokens),
     # and the Attempt-wide meter holds the spawning turn plus that round,
     # nothing doubled.
-    usage = cast(dict[str, object], ended[0]["usage"])
+    usage = cast(dict[str, object], first_ended["usage"])
     assert usage["responses"] == 1
     assert usage["input_tokens"] == 500
     assert usage["output_tokens"] == 50
     assert deps.budgets is not None
     assert deps.budgets.step_totals("process").tokens == 15 + 550
-    for kind in (SUBAGENT_QUEUED_KIND, SUBAGENT_STARTED_KIND, SUBAGENT_ENDED_KIND):
-        assert all(
-            payload.get("call_id") != "s2"
-            for payload in _events(ledger, kind)
-        ), kind
+    # The queued member never started: it queued at admission, then ended
+    # ``stopped`` once with a zero cell and zero duration (§9.8, §12).
+    assert [p["call_id"] for p in _events(ledger, SUBAGENT_QUEUED_KIND)] == ["s1", "s2"]
+    assert all(
+        payload.get("call_id") != "s2"
+        for payload in _events(ledger, SUBAGENT_STARTED_KIND)
+    )
+    second_ended = ended_by_id["s2"]
+    assert second_ended["reported"] is False
+    assert second_ended["ending"] == "stopped"
+    assert second_ended["duration_seconds"] == 0.0
+    second_usage = cast(dict[str, object], second_ended["usage"])
+    assert second_usage["responses"] == 0
+    assert second_usage["input_tokens"] == 0
+    assert second_usage["output_tokens"] == 0
 
     tracker = FakeStepTracker()
     tracker.inputs[NUMBER] = _issue()

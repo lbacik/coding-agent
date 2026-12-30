@@ -185,6 +185,8 @@ class AttemptBudgets:
     """The main conversation's context ledger (charging and snapshots)."""
     _step_seconds: dict[str, float] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _flush_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    """Serialises Attempt usage flushes so no flush lands after a newer one."""
     _held: HoldRegistry = field(init=False, repr=False)
     """Every admission hold, open and closed (admission and holds)."""
 
@@ -194,6 +196,29 @@ class AttemptBudgets:
         )
 
     # -- Run Ledger sinks ---------------------------------------------------
+
+    @property
+    def flush_lock(self) -> threading.Lock:
+        """The lock serialising Attempt usage flushes (capture + write)."""
+        return self._flush_lock
+
+    def capture_usage_snapshot(
+        self,
+    ) -> tuple[float, UsageTotals, dict[str, Any], dict[str, OriginCell] | None]:
+        """One internally consistent flush snapshot, captured under the lock.
+
+        Elapsed seconds, Attempt totals, the main-context counters and the
+        per-origin cells read at one moment — never a mix of readings from
+        different moments, which concurrent settlements could otherwise
+        interleave into a snapshot that never existed.
+        """
+        with self._lock:
+            return (
+                self.elapsed_seconds(),
+                self._spend.attempt,
+                self._main_context.snapshot(),
+                self._spend.attempt_by_origin(),
+            )
 
     def bind_meter_sinks(
         self,
@@ -448,15 +473,18 @@ class AttemptBudgets:
             self.prices if prices is None else prices,
             is_gateway=self.is_gateway if is_gateway is None else is_gateway,
         )
-        fact = crossed_limit(
-            self._reading(step_id),
-            moment=BEFORE_REQUEST,
-            extra_tokens=bound_tokens,
-            extra_cost=bound_cost,
-        )
-        if fact is not None:
-            return fact, None
+        # The check and the hold opening are one atomic step under the lock:
+        # two concurrent admissions that each fit alone must not both read
+        # the same headroom and both open (§11.4, ADR 0020).
         with self._lock:
+            fact = crossed_limit(
+                self._reading(step_id),
+                moment=BEFORE_REQUEST,
+                extra_tokens=bound_tokens,
+                extra_cost=bound_cost,
+            )
+            if fact is not None:
+                return fact, None
             hold = self._held.open(
                 step_id,
                 bound_tokens=bound_tokens,
@@ -679,9 +707,11 @@ class AttemptBudgets:
         own tool calls carry origin ``subagent``; the caller's
         ``spawn_subagent`` call carries ``main``.
         """
+        # Booking and the crossing check are one atomic step: concurrent
+        # Sub-agent batches must not both read a pre-crossing meter (§11.5).
         with self._lock:
             self._spend.book_tool_calls(step_id, count, origin=origin)
-        return crossed_limit(self._reading(step_id), moment=TOOL_CALL_MOMENT)
+            return crossed_limit(self._reading(step_id), moment=TOOL_CALL_MOMENT)
 
     def add_spend(
         self,

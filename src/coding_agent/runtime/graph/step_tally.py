@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,6 +125,15 @@ class ExecutionTally:
     Appended only when an assistant turn's tool results are all present;
     a trailing response with pending calls is dropped as a whole.
     """
+    _event_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
+    """Serialises append + ledger write so tally order equals ledger order.
+
+    Concurrent Sub-agent members record through this one tally (ADR 0020):
+    without the lock, two threads could append in one order and write to
+    the Run Ledger in the reverse order.
+    """
     opening_tail: tuple[BaseMessage, ...] = ()
     """This execution's opening after the header and input (§8)."""
     context_state: ConversationContextState = field(
@@ -141,14 +151,15 @@ class ExecutionTally:
         self, kind: str, detail: str, payload: dict[str, object]
     ) -> None:
         """Record one Run Ledger event for this Step Execution (§13.2)."""
-        self.events.append({"kind": kind, "detail": detail, "payload": payload})
-        self.deps.ledger.record(
-            self.deps.attempt.attempt_id,
-            kind,
-            BudgetSnapshot(elapsed_seconds=0.0, usage=UsageTotals()),
-            detail=detail,
-            payload=payload,
-        )
+        with self._event_lock:
+            self.events.append({"kind": kind, "detail": detail, "payload": payload})
+            self.deps.ledger.record(
+                self.deps.attempt.attempt_id,
+                kind,
+                BudgetSnapshot(elapsed_seconds=0.0, usage=UsageTotals()),
+                detail=detail,
+                payload=payload,
+            )
 
     def _counters(self) -> dict[str, object]:
         """The three usage counters carried by every metered outcome."""

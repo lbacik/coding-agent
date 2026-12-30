@@ -43,6 +43,7 @@ from coding_agent.runtime.graph.agent_step import (
 )
 from coding_agent.runtime.graph.subagent import (
     SUBAGENT_ENDED_KIND,
+    SUBAGENT_QUEUED_KIND,
     SubagentResult,
 )
 from coding_agent.runtime.graph.subagent_member import (
@@ -887,7 +888,11 @@ def test_group_primary_fact_is_first_crossing(
 def test_group_queued_never_started_under_stop(
     workspace: Path, tmp_path: Path, ledger: RunLedger
 ) -> None:
-    """A stop with holds open settles every member unseen: no member events."""
+    """A stop with holds open settles every member unseen, never started.
+
+    The member queued at admission (its hold is what the stop observes),
+    then ends exactly once ``stopped`` with a zero cell and no ``started``.
+    """
     step = _agent_step()
     budgets = _budgets(step)
     model = ScriptedModel(
@@ -917,8 +922,20 @@ def test_group_queued_never_started_under_stop(
 
     # The member never ran: only the main spawn response was consumed.
     assert len(model.invocations) == 1
-    kinds = [record.kind for record in ledger.records(ATTEMPT_ID)]
-    assert not [kind for kind in kinds if kind.startswith("subagent_")]
+    records = ledger.records(ATTEMPT_ID)
+    assert [
+        record.kind for record in records if record.payload.get("call_id") == "s1"
+    ] == [SUBAGENT_QUEUED_KIND, SUBAGENT_ENDED_KIND]
+    ended = next(
+        record.payload
+        for record in records
+        if record.kind == SUBAGENT_ENDED_KIND
+        and record.payload.get("call_id") == "s1"
+    )
+    assert ended["ending"] == "stopped"
+    assert ended["reported"] is False
+    assert ended["duration_seconds"] == 0.0
+    assert ended["usage"] == OriginCell().as_readable()
     assert budgets.open_hold_ids() == ()
     assert ledger.list_open_admission_holds(ATTEMPT_ID) == ()
 

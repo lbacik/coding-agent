@@ -59,15 +59,18 @@ __all__ = [
     "EXPORT_TIMEOUT_SECONDS",
     "LANGSMITH_ENV_VARS",
     "AttemptTraceRecorder",
+    "CapturedTraceParent",
     "ResolvedTracing",
     "TraceSpan",
     "canonical_tracing_url",
+    "capture_trace_parent",
     "current_attempt_recorder",
     "disable_langsmith_tracing",
     "export_attempt_trace",
     "resolve_tracing",
     "tool_trace_schema",
     "trace_content",
+    "trace_parent_scope",
     "trace_span",
 ]
 
@@ -703,6 +706,60 @@ def current_attempt_recorder() -> AttemptTraceRecorder | None:
     record nothing.
     """
     return _CURRENT_RECORDER.get()
+
+
+CapturedTraceParent = tuple[AttemptTraceRecorder, tuple[str, ...]]
+"""One captured trace parentage: the ambient recorder and its span stack.
+
+The stack is the per-thread span stack's contents at capture time, root
+first; installing it on another thread makes that thread's next span a
+child of the capturing thread's innermost open span.
+"""
+
+
+def capture_trace_parent() -> CapturedTraceParent | None:
+    """Capture the ambient recorder and span stack for a worker thread.
+
+    Spawn-group members run on pool threads (ADR 0020), which inherit
+    neither the ``threading.local`` span stack nor — without an explicit
+    context copy — the recorder ``ContextVar``. Capturing here, on the
+    submitting thread, and installing in the worker (see
+    :func:`trace_parent_scope`) makes the member's ``subagent`` span a
+    child of the caller's span instead of the Attempt root.
+    """
+    recorder = current_attempt_recorder()
+    if recorder is None:
+        return None
+    return recorder, tuple(recorder._stack())
+
+
+@contextmanager
+def trace_parent_scope(parent: CapturedTraceParent | None) -> Iterator[None]:
+    """Install a captured trace parentage for the enclosed worker work.
+
+    Restores the worker thread's own stack and the ambient recorder on
+    exit, so pooled threads never leak one submission's parentage into
+    the next. A ``None`` parent (no recorder ambient at capture) installs
+    nothing.
+    """
+    if parent is None:
+        yield
+        return
+    recorder, stack_snapshot = parent
+    token = _CURRENT_RECORDER.set(recorder)
+    previous: list[str] | None = getattr(recorder._local, "stack", None)
+    recorder._local.stack = list(stack_snapshot)
+    try:
+        yield
+    finally:
+        if previous is None:
+            try:
+                del recorder._local.stack
+            except AttributeError:
+                pass
+        else:
+            recorder._local.stack = previous
+        _CURRENT_RECORDER.reset(token)
 
 
 # --- Export ---------------------------------------------------------------------
