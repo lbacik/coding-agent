@@ -33,7 +33,7 @@ from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_cla
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputComment, InputType, LabeledEvent, TrackedInput
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime import step_recovery
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.step_recovery import (
@@ -885,3 +885,459 @@ def test_startup_recovery_reports_settled_attempts(
 
     assert exit_code == 0
     assert f"run: recovery settled {claimed.attempt_id}" in capsys.readouterr().err
+
+
+# --- #987: the Attempt's own landed push is not Drift at restart -------------
+
+_PR_ATTEMPT = "implement#7/1"
+_PR_NUMBER = 7
+_PR_BASE = "e" * 40
+_PR_CLAIMED = "a" * 40
+_PR_OWN = "b" * 40
+_PR_FOREIGN = "c" * 40
+_PR_SECOND = "d" * 40
+_PR_BRANCH = "feature"
+
+
+def _pr_pin(*, head_branch: str | None = _PR_BRANCH) -> AttemptPin:
+    return AttemptPin(
+        attempt_id=_PR_ATTEMPT,
+        workflow_id="implement",
+        input_type="pull-request",
+        input_number=_PR_NUMBER,
+        title="PR title",
+        body="PR body",
+        fingerprint="fp",
+        base_revision=_PR_BASE,
+        base_tip=_PR_BASE,
+        input_head=_PR_CLAIMED,
+        head_branch=head_branch,
+        base_branch="main",
+        selection_actor="human",
+        selection_actor_id=7,
+        selection_actor_type="User",
+        selection_actor_at="2026-10-01T00:00:00Z",
+        identity_mode="org-member",
+    )
+
+
+def _open_pr_attempt(
+    ledger: RunLedger, *, head_branch: str | None = _PR_BRANCH
+) -> None:
+    ledger.open_attempt(
+        _PR_ATTEMPT,
+        effective_configuration=full_effective_configuration(_workflow()),
+    )
+    ledger.set_attempt_state(_PR_ATTEMPT, "claim-confirmed")
+    ledger.record_attempt_pin(_pr_pin(head_branch=head_branch))
+
+
+def _record_push(
+    ledger: RunLedger,
+    ordinal: int,
+    *,
+    revision: str,
+    expected_head: str | None,
+    branch: str = _PR_BRANCH,
+    status: str = "intent",
+    remote_id: str | None = None,
+    attempt: str = _PR_ATTEMPT,
+) -> None:
+    ledger.record_step_effect_intent(
+        attempt,
+        "push",
+        1,
+        ordinal,
+        rendered_payload=f"commit-and-push {attempt}: push {revision} to {branch}",
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": branch,
+            "revision": revision,
+            "expected_head": expected_head or "",
+            "remote_ref": f"refs/heads/{branch}",
+        },
+    )
+    if status == "receipt":
+        ledger.record_step_effect_receipt(
+            attempt,
+            "push",
+            1,
+            ordinal,
+            remote_id=remote_id if remote_id is not None else revision,
+        )
+    elif status == "not-performed":
+        ledger.record_step_effect_not_performed(
+            attempt, "push", 1, ordinal, reason="test: not performed"
+        )
+
+
+def _pr_tracker(
+    *,
+    live_head: str,
+    live_branch: str | None = _PR_BRANCH,
+    live_title: str = "PR title",
+    live_body: str = "PR body",
+    live_base_branch: str = "main",
+    labels: tuple[str, ...] = (LABEL,),
+) -> FakeStepTracker:
+    tracker = FakeStepTracker(agent_login="coding-agent", agent_id=1001)
+    tracker.base_tip = _PR_BASE
+    tracker.inputs[_PR_NUMBER] = TrackedInput(
+        number=_PR_NUMBER,
+        input_type="pull-request",
+        title=live_title,
+        body=live_body,
+        is_open=True,
+        labels=labels,
+        assignees=("coding-agent",),
+        created_at="2026-10-01T00:00:00Z",
+        author_login="human",
+        author_id=7,
+        head_sha=live_head,
+        head_branch=live_branch,
+        base_branch=live_base_branch,
+    )
+    return tracker
+
+
+def _recover_pr(
+    ledger: RunLedger,
+    tracker: FakeStepTracker,
+    *,
+    remote_heads: dict[str, str],
+) -> list[tuple[str, str]]:
+    pushes: list[tuple[str, str]] = []
+
+    def remote_sha(branch: str) -> str | None:
+        return remote_heads.get(branch)
+
+    def push_ref(revision: str, branch: str) -> None:
+        pushes.append((revision, branch))
+        remote_heads[branch] = revision
+
+    summary = recover_unfinished_step_attempts(
+        inputs=tracker,
+        code_host=tracker,
+        ledger=ledger,
+        workflow=_workflow(),
+        push_remote_sha=remote_sha,
+        push_ref=push_ref,
+    )
+    assert summary.settled == (_PR_ATTEMPT,)
+    return pushes
+
+
+def _pr_outcome(ledger: RunLedger) -> tuple[str | None, str | None]:
+    stored = ledger.get_outcome(_PR_ATTEMPT)
+    if stored is None:
+        return (None, None)
+    return (stored.outcome, stored.reason)
+
+
+def test_restart_landed_own_push_ends_interrupted_not_drift(
+    ledger: RunLedger,
+) -> None:
+    """§7.2/#987: a landed own push is not Drift; settlement records only."""
+    _open_pr_attempt(ledger)
+    _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_OWN),
+        remote_heads={_PR_BRANCH: _PR_OWN},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("interrupted", "process-loss")
+    settled = ledger.get_step_effect(_PR_ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "receipt"
+    assert settled.remote_id == _PR_OWN
+    assert pushes == []
+
+
+def test_restart_foreign_head_on_top_of_own_commit_ends_drift(
+    ledger: RunLedger,
+) -> None:
+    """#987: a foreign head on top of the own commit is still Drift."""
+    _open_pr_attempt(ledger)
+    _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_FOREIGN),
+        remote_heads={_PR_BRANCH: _PR_FOREIGN},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: head-changed")
+    settled = ledger.get_step_effect(_PR_ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "not-performed"
+    assert pushes == []
+
+
+def test_restart_absent_push_ends_interrupted_and_is_performed_once(
+    ledger: RunLedger,
+) -> None:
+    """#987: an absent push at the Claim head is performed exactly once."""
+    _open_pr_attempt(ledger)
+    _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+    remote_heads = {_PR_BRANCH: _PR_CLAIMED}
+    pushes = _recover_pr(
+        ledger, _pr_tracker(live_head=_PR_CLAIMED), remote_heads=remote_heads
+    )
+    outcome, _reason = _pr_outcome(ledger)
+    assert outcome == "interrupted"
+    assert pushes == [(_PR_OWN, _PR_BRANCH)]
+    assert remote_heads[_PR_BRANCH] == _PR_OWN
+    settled = ledger.get_step_effect(_PR_ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "receipt"
+
+
+def test_restart_absent_push_not_performed_when_remote_moved(
+    ledger: RunLedger,
+) -> None:
+    """#987: an absent push whose prior state moved is not performed."""
+    _open_pr_attempt(ledger)
+    _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_CLAIMED),
+        remote_heads={_PR_BRANCH: _PR_FOREIGN},
+    )
+    outcome, _reason = _pr_outcome(ledger)
+    assert outcome == "interrupted"
+    settled = ledger.get_step_effect(_PR_ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "not-performed"
+    assert pushes == []
+
+
+def test_restart_receipted_then_open_landed_chain_ends_interrupted(
+    ledger: RunLedger,
+) -> None:
+    """#987: receipted r1 plus open landed r2 reconstructs r2 as own head."""
+    _open_pr_attempt(ledger)
+    _record_push(
+        ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+    )
+    _record_push(ledger, 1, revision=_PR_SECOND, expected_head=_PR_OWN)
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_SECOND),
+        remote_heads={_PR_BRANCH: _PR_SECOND},
+    )
+    outcome, _reason = _pr_outcome(ledger)
+    assert outcome == "interrupted"
+    settled = ledger.get_step_effect(_PR_ATTEMPT, "push", 1, 1)
+    assert settled is not None
+    assert settled.status == "receipt"
+    assert pushes == []
+
+
+def test_restart_rollback_to_claim_head_after_receipt_ends_drift(
+    ledger: RunLedger,
+) -> None:
+    """#987: rollback to the Claim head after a receipted push is Drift."""
+    _open_pr_attempt(ledger)
+    _record_push(
+        ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+    )
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_CLAIMED),
+        remote_heads={_PR_BRANCH: _PR_CLAIMED},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: head-changed")
+    assert pushes == []
+
+
+def test_restart_duplicate_identical_receipt_links_end_interrupted(
+    ledger: RunLedger,
+) -> None:
+    """#987: duplicate identical receipt links are not an inconsistency."""
+    _open_pr_attempt(ledger)
+    _record_push(
+        ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+    )
+    _record_push(
+        ledger, 1, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+    )
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_OWN),
+        remote_heads={_PR_BRANCH: _PR_OWN},
+    )
+    outcome, _reason = _pr_outcome(ledger)
+    assert outcome == "interrupted"
+    assert pushes == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "other_branch_intent",
+        "live_branch_mismatch",
+        "other_attempt_intent",
+        "not_performed_intent",
+        "missing_pin_head_branch",
+    ],
+)
+def test_restart_no_exemption_case_ends_drift_head_changed(
+    ledger: RunLedger, case: str
+) -> None:
+    """#987: wrong-branch/attempt/status evidence grants no own-head exemption."""
+    _open_pr_attempt(
+        ledger, head_branch=None if case == "missing_pin_head_branch" else _PR_BRANCH
+    )
+    live_branch: str | None = _PR_BRANCH
+    remote_heads: dict[str, str] = {_PR_BRANCH: _PR_OWN}
+    if case == "other_branch_intent":
+        _record_push(
+            ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, branch="other"
+        )
+        remote_heads = {"other": _PR_OWN, _PR_BRANCH: _PR_CLAIMED}
+        # The remote serves the own revision on the other branch; the PR
+        # head read still reports the own SHA, which must not exempt.
+        tracker = _pr_tracker(live_head=_PR_OWN)
+    elif case == "live_branch_mismatch":
+        _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+        live_branch = "renamed"
+        tracker = _pr_tracker(live_head=_PR_OWN, live_branch=live_branch)
+    elif case == "other_attempt_intent":
+        other = "implement#7/2"
+        ledger.open_attempt(
+            other, effective_configuration=full_effective_configuration(_workflow())
+        )
+        _record_push(
+            ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, attempt=other
+        )
+        ledger.set_attempt_state(other, "released")
+        tracker = _pr_tracker(live_head=_PR_OWN)
+    elif case == "not_performed_intent":
+        _record_push(
+            ledger,
+            0,
+            revision=_PR_OWN,
+            expected_head=_PR_CLAIMED,
+            status="not-performed",
+        )
+        tracker = _pr_tracker(live_head=_PR_OWN)
+    else:
+        _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+        tracker = _pr_tracker(live_head=_PR_OWN)
+    pushes = _recover_pr(ledger, tracker, remote_heads=remote_heads)
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: head-changed")
+    assert pushes == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["fork", "loop", "disconnected", "conflicting_remote_id", "two_open_matches"],
+)
+def test_restart_inconsistent_chain_fails_closed_as_drift(
+    ledger: RunLedger, case: str
+) -> None:
+    """#987: an inconsistent own-head chain fails closed as Drift."""
+    _open_pr_attempt(ledger)
+    remote_heads: dict[str, str] = {_PR_BRANCH: _PR_CLAIMED}
+    if case == "fork":
+        _record_push(
+            ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+        )
+        _record_push(
+            ledger,
+            1,
+            revision=_PR_SECOND,
+            expected_head=_PR_CLAIMED,
+            status="receipt",
+        )
+        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+    elif case == "loop":
+        _record_push(
+            ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+        )
+        _record_push(
+            ledger, 1, revision=_PR_CLAIMED, expected_head=_PR_OWN, status="receipt"
+        )
+        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+    elif case == "disconnected":
+        _record_push(
+            ledger, 0, revision=_PR_OWN, expected_head="z" * 40, status="receipt"
+        )
+        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+    elif case == "conflicting_remote_id":
+        _record_push(
+            ledger,
+            0,
+            revision=_PR_OWN,
+            expected_head=_PR_CLAIMED,
+            status="receipt",
+            remote_id=_PR_FOREIGN,
+        )
+        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+    else:
+        _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+        _record_push(ledger, 1, revision=_PR_OWN, expected_head=_PR_CLAIMED)
+        remote_heads = {_PR_BRANCH: _PR_OWN}
+        tracker = _pr_tracker(live_head=_PR_OWN)
+    pushes = _recover_pr(ledger, tracker, remote_heads=remote_heads)
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: head-changed")
+    assert pushes == []
+
+
+def _fork_receipts(ledger: RunLedger) -> None:
+    _record_push(
+        ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
+    )
+    _record_push(
+        ledger, 1, revision=_PR_SECOND, expected_head=_PR_CLAIMED, status="receipt"
+    )
+
+
+def test_restart_inconsistent_chain_still_ends_withdrawn_when_withdrawn(
+    ledger: RunLedger,
+) -> None:
+    """#987: withdrawal precedence is preserved over the inconsistency."""
+    _open_pr_attempt(ledger)
+    _fork_receipts(ledger)
+    pushes = _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_CLAIMED, labels=()),
+        remote_heads={_PR_BRANCH: _PR_CLAIMED},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert outcome == "withdrawn"
+    assert reason is not None and reason.startswith("withdrawn:")
+    assert pushes == []
+
+
+def test_restart_inconsistent_chain_content_edit_keeps_its_reason(
+    ledger: RunLedger,
+) -> None:
+    """#987: a title/body edit still reports content-changed, not head."""
+    _open_pr_attempt(ledger)
+    _fork_receipts(ledger)
+    _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_CLAIMED, live_title="edited title"),
+        remote_heads={_PR_BRANCH: _PR_CLAIMED},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: content-changed")
+
+
+def test_restart_inconsistent_chain_base_branch_change_keeps_its_reason(
+    ledger: RunLedger,
+) -> None:
+    """#987: a base-branch change still reports base-branch-changed."""
+    _open_pr_attempt(ledger)
+    _fork_receipts(ledger)
+    _recover_pr(
+        ledger,
+        _pr_tracker(live_head=_PR_CLAIMED, live_base_branch="other-main"),
+        remote_heads={_PR_BRANCH: _PR_CLAIMED},
+    )
+    outcome, reason = _pr_outcome(ledger)
+    assert (outcome, reason) == ("drift", "drift: base-branch-changed")

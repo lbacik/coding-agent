@@ -15,14 +15,17 @@ outside the Workflow graph with no MR, Steps, model calls or new commits).
 from __future__ import annotations
 
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs.claim import ClaimConfig, sweep_and_claim
 from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import (
     AgentFacts,
     InputComment,
@@ -1132,5 +1135,235 @@ def test_recovery_settles_landed_push_through_recorded_effects(
         assert settled.status == "receipt"
         assert settled.remote_id == head
         assert host.mr_creates == 0
+    finally:
+        ledger.close()
+
+
+# --- #987: SIGTERM after a landed push settles through the workspace ---------
+
+_SIGTERM_ATTEMPT = "implement#42/1"
+_SIGTERM_NUMBER = 42
+_SIGTERM_BRANCH = "feature"
+_SIGTERM_LABEL = "agent:implement"
+
+
+def _sigterm_world(
+    tmp_path: Path, *, landed: bool
+) -> tuple[
+    RunLedger, AttemptWorkspaceGit, Path, str, str, str, FakeStepTracker, PinnedInput
+]:
+    """Real bare upstream + workspace clone, one open push intent, PR pin."""
+    from support.effective_config import full_effective_configuration
+
+    upstream = _init_bare(tmp_path / "upstream.git")
+    seed = tmp_path / "seed"
+    first = _init_repo(seed)
+    _git("push", "-q", str(upstream), f"{first}:refs/heads/main", cwd=seed)
+    _git("push", "-q", str(upstream), f"{first}:refs/heads/{_SIGTERM_BRANCH}", cwd=seed)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=upstream)
+    work = tmp_path / "work"
+    _git("clone", "-q", str(upstream), str(work), cwd=tmp_path)
+    _git("config", "user.email", "agent@example.com", cwd=work)
+    _git("config", "user.name", "agent", cwd=work)
+    _git("checkout", "-q", _SIGTERM_BRANCH, cwd=work)
+    (work / "greet.txt").write_text("hi\n", encoding="utf-8")
+    _git("add", "-A", cwd=work)
+    _git("commit", "-qm", "greet", cwd=work)
+    second = _git("rev-parse", "HEAD", cwd=work)
+    if landed:
+        _git(
+            "push",
+            "-q",
+            str(upstream),
+            f"{second}:refs/heads/{_SIGTERM_BRANCH}",
+            cwd=work,
+        )
+    workspace_git = _workspace_git(work, upstream)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    ledger.open_attempt(
+        _SIGTERM_ATTEMPT,
+        effective_configuration=full_effective_configuration(_workflow_for_recovery()),
+    )
+    ledger.record_step_effect_intent(
+        _SIGTERM_ATTEMPT,
+        "push",
+        1,
+        0,
+        rendered_payload=(
+            f"commit-and-push {_SIGTERM_ATTEMPT}: push {second} "
+            f"to {_SIGTERM_BRANCH}"
+        ),
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": _SIGTERM_BRANCH,
+            "revision": second,
+            "expected_head": first,
+            "remote_ref": f"refs/heads/{_SIGTERM_BRANCH}",
+        },
+    )
+    tracker = FakeStepTracker(agent_login="coding-agent", agent_id=1001)
+    tracker.base_tip = first
+    tracker.inputs[_SIGTERM_NUMBER] = TrackedInput(
+        number=_SIGTERM_NUMBER,
+        input_type="pull-request",
+        title="PR title",
+        body="PR body",
+        is_open=True,
+        labels=(_SIGTERM_LABEL,),
+        assignees=("coding-agent",),
+        created_at="2026-10-01T00:00:00+0000",
+        author_login="human",
+        author_id=7,
+        head_sha=second if landed else first,
+        head_branch=_SIGTERM_BRANCH,
+        base_branch="main",
+    )
+    pin = PinnedInput(
+        workflow_id="implement",
+        input_type="pull-request",
+        input_number=_SIGTERM_NUMBER,
+        title="PR title",
+        body="PR body",
+        fingerprint="fp",
+        base_revision=first,
+        base_tip=first,
+        input_head=first,
+        head_branch=_SIGTERM_BRANCH,
+        base_branch="main",
+    )
+    return (ledger, workspace_git, upstream, _SIGTERM_BRANCH, first, second, tracker, pin)
+
+
+def _sigterm_finalise(
+    *,
+    ledger: RunLedger,
+    workspace_git: AttemptWorkspaceGit,
+    tracker: FakeStepTracker,
+    pin: PinnedInput,
+    pushes: list[tuple[str, str]],
+    deadline: float | None = None,
+    slow_gate: bool = False,
+) -> Any:
+    from coding_agent.runtime.step_recovery import finalise_shutdown
+    from coding_agent.worker.attempt_run import _live_gate
+
+    live_gate = _live_gate(
+        tracker,
+        tracker,
+        pin,
+        selection_label=_SIGTERM_LABEL,
+        base_branch="main",
+        ledger=ledger,
+        attempt_id=_SIGTERM_ATTEMPT,
+    )
+
+    def gate() -> Any:
+        result = live_gate()
+        if slow_gate:
+            time.sleep(0.05)
+        return result
+
+    def counting_push_ref(revision: str, branch: str) -> None:
+        pushes.append((revision, branch))
+        workspace_git.push_ref(revision, branch)
+
+    return finalise_shutdown(
+        inputs=tracker,
+        code_host=tracker,
+        ledger=ledger,
+        attempt_id=_SIGTERM_ATTEMPT,
+        number=_SIGTERM_NUMBER,
+        input_type="pull-request",
+        selection_label=_SIGTERM_LABEL,
+        end_labels_for={"interrupted": ()},
+        gate=gate,
+        deadline=deadline,
+        push_remote_sha=workspace_git.remote_sha,
+        push_ref=counting_push_ref,
+    )
+
+
+def test_sigterm_landed_push_settles_receipt_without_pushing(tmp_path: Path) -> None:
+    """#987: SIGTERM after a landed push records a receipt, pushes nothing."""
+    ledger, workspace_git, _up, branch, _first, second, tracker, pin = (
+        _sigterm_world(tmp_path, landed=True)
+    )
+    try:
+        pushes: list[tuple[str, str]] = []
+        recovered = _sigterm_finalise(
+            ledger=ledger,
+            workspace_git=workspace_git,
+            tracker=tracker,
+            pin=pin,
+            pushes=pushes,
+        )
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert recovered.finished is True
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == second
+        assert pushes == []
+        assert workspace_git.remote_sha(branch) == second
+    finally:
+        ledger.close()
+
+
+def test_sigterm_absent_push_is_performed_once_from_workspace(
+    tmp_path: Path,
+) -> None:
+    """#987: SIGTERM with an absent push performs it once from the workspace."""
+    ledger, workspace_git, _up, branch, first, second, tracker, pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        pushes: list[tuple[str, str]] = []
+        recovered = _sigterm_finalise(
+            ledger=ledger,
+            workspace_git=workspace_git,
+            tracker=tracker,
+            pin=pin,
+            pushes=pushes,
+        )
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert pushes == [(second, branch)]
+        assert workspace_git.remote_sha(branch) == second
+        assert workspace_git.remote_sha(branch) != first
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+    finally:
+        ledger.close()
+
+
+def test_sigterm_deadline_before_settlement_leaves_intent_open(
+    tmp_path: Path,
+) -> None:
+    """#987: grace expiring before settlement leaves the intent open."""
+    ledger, workspace_git, _up, branch, first, second, tracker, pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        pushes: list[tuple[str, str]] = []
+        recovered = _sigterm_finalise(
+            ledger=ledger,
+            workspace_git=workspace_git,
+            tracker=tracker,
+            pin=pin,
+            pushes=pushes,
+            deadline=time.monotonic() + 0.02,
+            slow_gate=True,
+        )
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert recovered.finished is False
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "intent"
+        assert pushes == []
+        assert workspace_git.remote_sha(branch) == first
+        assert workspace_git.remote_sha(branch) != second
     finally:
         ledger.close()

@@ -95,6 +95,97 @@ def _normalise_expected(value: str | None) -> str | None:
     return value
 
 
+@dataclass(frozen=True)
+class OwnHeadForGate:
+    """The head the Attempt's own pushes advanced the input to (§7.2).
+
+    ``head`` is ``None`` where the own pushes still leave the head at the
+    Claim pin (so the Gate falls back to the pin) or where no derivation
+    is possible. ``inconsistent`` marks a receipt chain that cannot be
+    trusted as a single chain from the Claim head: the Gate fails closed
+    as Drift on it (preserving its other verdicts).
+    """
+
+    head: str | None = None
+    inconsistent: bool = False
+
+
+def own_head_for_gate(
+    ledger: RunLedger,
+    attempt_id: str,
+    *,
+    claimed_head: str | None,
+    head_branch: str | None,
+    live_head: str | None,
+    live_branch: str | None,
+) -> OwnHeadForGate:
+    """Reconstruct the Attempt's own head for a Gate re-read (§7.2, #987).
+
+    Walks this Attempt's receipted push targets on the pinned head branch
+    as a chain from ``claimed_head``; duplicate identical links are fine,
+    but a fork, a loop, a receipt whose ``remote_id`` conflicts with its
+    revision, or a receipt left disconnected from the chain is
+    inconsistent. An open intent whose expected prior is the reconstructed
+    head and whose revision is the live head exempts that live head (one
+    such intent only); ``not-performed`` effects are ignored entirely.
+    """
+    if claimed_head is None or head_branch is None or live_head is None:
+        return OwnHeadForGate()
+    receipts: list[tuple[StepEffectRecord, PushTarget]] = []
+    intents: list[PushTarget] = []
+    for record in ledger.list_step_effects(attempt_id):
+        if record.status == "not-performed":
+            continue
+        target = push_target_from_intent(record)
+        if target is None or target.branch != head_branch:
+            continue
+        if record.status == "receipt":
+            receipts.append((record, target))
+        elif record.status == "intent":
+            intents.append(target)
+    for record, target in receipts:
+        if record.remote_id is not None and record.remote_id != target.revision:
+            return OwnHeadForGate(inconsistent=True)
+    current = claimed_head
+    seen = {claimed_head}
+    remaining = list(receipts)
+    while True:
+        matches = [
+            item
+            for item in remaining
+            if _normalise_expected(item[1].expected_head) == current
+        ]
+        if not matches:
+            break
+        revisions = {target.revision for _record, target in matches}
+        if len(revisions) > 1:
+            return OwnHeadForGate(inconsistent=True)
+        next_head = next(iter(revisions))
+        if next_head in seen:
+            return OwnHeadForGate(inconsistent=True)
+        remaining = [
+            item
+            for item in remaining
+            if _normalise_expected(item[1].expected_head) != current
+        ]
+        seen.add(next_head)
+        current = next_head
+    if remaining:
+        return OwnHeadForGate(inconsistent=True)
+    if live_branch == head_branch:
+        open_matches = [
+            target
+            for target in intents
+            if _normalise_expected(target.expected_head) == current
+            and target.revision == live_head
+        ]
+        if len(open_matches) > 1:
+            return OwnHeadForGate(inconsistent=True)
+        if len(open_matches) == 1:
+            return OwnHeadForGate(head=live_head)
+    return OwnHeadForGate(head=None if current == claimed_head else current)
+
+
 def settle_push_intent(
     *,
     ledger: RunLedger,
@@ -225,7 +316,9 @@ def settle_open_push_effects(
 
 
 __all__ = [
+    "OwnHeadForGate",
     "PushTarget",
+    "own_head_for_gate",
     "push_target_from_intent",
     "settle_open_push_effects",
     "settle_push_intent",
