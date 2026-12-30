@@ -77,6 +77,7 @@ class FakeGitLabClient:
     label_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     merge_requests: dict[int, dict[str, Any]] = field(default_factory=dict)
+    mr_blocks: dict[int, list[Any]] = field(default_factory=dict)
     branches: dict[str, str] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
     forced: dict[tuple[str, str], tuple[int, dict[str, str]]] = field(
@@ -360,6 +361,8 @@ class FakeGitLabClient:
             return FakeGitLabResponse(404, {"message": "404 MR Not Found"})
         if len(rest) == 2 and method == "GET":
             return FakeGitLabResponse(200, dict(existing))
+        if rest[2] == "blocks" and method == "GET":
+            return _page(list(self.mr_blocks.get(iid, [])), query)
         if rest[2] == "notes" and method == "GET":
             return _page(list(self.notes.get(iid, [])), query)
         if rest[2] == "discussions":
