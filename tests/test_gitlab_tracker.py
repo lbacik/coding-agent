@@ -24,6 +24,7 @@ from support.fake_gitlab import (
     AGENT_ID,
     AGENT_LOGIN,
     BOT_ID,
+    GHOST_ID,
     HUMAN_ID,
     make_gitlab_code_host,
     make_gitlab_tracker,
@@ -172,6 +173,23 @@ def test_labeled_event_missing_bot_field_gives_no_event() -> None:
     assert tracker.read_labeled_event(30, "issue", LABEL) is None
 
 
+def test_labeled_event_of_a_deleted_account_gives_no_event() -> None:
+    """GitLab moves a deleted human's or bot's events to the Ghost User (#950)."""
+    client = seeded_gitlab_client()
+    client.label_events[30] = [_event(1, "add", GHOST_ID, "2026-09-01T00:00:00Z")]
+    tracker = make_gitlab_tracker(client)
+    assert tracker.read_labeled_event(30, "issue", LABEL) is None
+
+
+def test_labeled_event_failed_internal_account_check_raises() -> None:
+    client = seeded_gitlab_client()
+    client.label_events[30] = [_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")]
+    client.forced[("GET", "/users?")] = (500, {})
+    tracker = make_gitlab_tracker(client)
+    with pytest.raises(HostFailure):
+        tracker.read_labeled_event(30, "issue", LABEL)
+
+
 def test_labeled_event_failed_lookup_raises_a_provider_failure() -> None:
     client = seeded_gitlab_client()
     client.label_events[30] = [_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")]
@@ -294,8 +312,8 @@ def test_mr_labeled_event_agent_actor_is_resolved_for_the_caller_to_refuse() -> 
 
 @pytest.mark.parametrize(
     "user_id",
-    [9999, 555],
-    ids=["unknown-user", "missing-bot-field"],
+    [9999, 555, GHOST_ID],
+    ids=["unknown-user", "missing-bot-field", "deleted-account"],
 )
 def test_mr_labeled_event_unverifiable_actor_gives_no_event(user_id: int) -> None:
     client = _mr_client()

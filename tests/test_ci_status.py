@@ -11,6 +11,7 @@ Row ids: INP-22, OP-29, OP-30, CFG-47 (new rows for #767).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -93,11 +94,12 @@ def _status(
     state: str,
     *,
     head_sha: str = HEAD,
+    description: str | None = None,
 ) -> CiCommitStatus:
     return CiCommitStatus(
         context=context,
         state=state,
-        description=None,
+        description=description,
         target_url=f"https://example.test/{context}",
         head_sha=head_sha,
         status_id=None,
@@ -301,6 +303,56 @@ def test_run_read_ci_status_excluded_failure_stays_invisible() -> None:
     assert outcome.result == "none"
     assert outcome.facts["checks"] == []
     assert outcome.blobs == {}
+
+
+def test_run_read_ci_status_redacts_secrets_in_facts_and_archive(
+    tmp_path: Path,
+) -> None:
+    """§9.7/§18: a registered secret in a job log reaches neither facts nor disk (#950)."""
+    secret = "tok-0123456789abcdef"
+    host = _host(
+        jobs=[_job("e2e", conclusion="failure", job_id=9)],
+        statuses=[_status("deploy", "failure", description=f"used {secret}")],
+    )
+    # The second occurrence straddles the 8,000-character cut of the tail.
+    host.ci_logs[9] = f"{secret}\n{secret}" + "x" * 7990
+    archive_dir = tmp_path / "archive"
+    outcome = run_read_ci_status(
+        host=host,
+        head_sha=HEAD,
+        archive_dir=archive_dir,
+        redactions={"GITLAB_TOKEN": secret},
+    )
+    stored = [path.read_text() for path in (archive_dir / "content").iterdir()]
+    assert len(stored) == 1
+    assert stored[0].count("«redacted:GITLAB_TOKEN»") == 2
+    facts = json.dumps(outcome.facts, ensure_ascii=False)
+    assert "used «redacted:GITLAB_TOKEN»" in facts
+    for text in (stored[0], facts):
+        assert secret not in text
+        assert secret[-10:] not in text
+    digest = next(iter(outcome.blobs))
+    assert hashlib.sha256(stored[0].encode()).hexdigest() == digest
+
+
+def test_local_runner_read_ci_status_redacts_with_the_ledger_registry(
+    tmp_path: Path,
+) -> None:
+    """§18: the CI read redacts with the Run Ledger's own registry (#950)."""
+    host = _host(jobs=[_job("e2e", conclusion="failure", job_id=9)])
+    host.ci_logs[9] = "token tok-0123456789abcdef"
+    runner, ledger = _operation_runner(
+        tmp_path, input_type="pull-request", expected_head=HEAD, tracker=host
+    )
+    ledger.close()
+    ledger = RunLedger(
+        tmp_path / "ledger.sqlite3", registry={"GITLAB_TOKEN": "tok-0123456789abcdef"}
+    )
+    try:
+        execution = runner.run(_operation_step("read-ci-status"), 1, "review#9/1", ledger)
+    finally:
+        ledger.close()
+    assert "tok-0123456789abcdef" not in json.dumps(execution.facts)
 
 
 def test_run_read_ci_status_stores_full_logs_in_the_archive(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ which needs Docker and never runs in this suite).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -680,3 +681,40 @@ def test_archive_carries_native_events_artifacts_and_summaries(
     assert all(
         by_path[path].media_type == "application/json" for path in summaries
     )
+
+
+def test_execution_summary_is_redacted_before_it_reaches_the_archive(
+    tmp_path: Path,
+) -> None:
+    """§9.7/§18: an operation's error text cannot carry a secret to disk (#950)."""
+    secret = "tok-0123456789abcdef"
+
+    class LeakyExecutor(ScriptedStepExecutor):
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            outcome = super().execute(*args, **kwargs)
+            return dataclasses.replace(outcome, facts={"error": f"error: {secret}"})
+
+    ledger = RunLedger(
+        tmp_path / "state" / "run-ledger.sqlite3", registry={"GITLAB_TOKEN": secret}
+    )
+    store = OperatorStore(ledger.path)
+    try:
+        store.write_instance_metadata(target_repository="owner/repo")
+    finally:
+        store.close()
+    try:
+        ledger.open_attempt("w#1/1", effective_configuration=_effective_config())
+        run_workflow(
+            workflow=_workflow(),
+            attempt_id="w#1/1",
+            ledger=ledger,
+            step_executor=LeakyExecutor({"aaa": ["done"], "zzz": ["done"]}),
+        )
+        archive = ledger.archive_dir_for("w#1/1")
+    finally:
+        ledger.close()
+    assert archive is not None
+    written = [path.read_text() for path in sorted(archive.glob("*.facts.json"))]
+    assert len(written) == 2
+    assert all(secret not in text for text in written)
+    assert all("redacted:GITLAB_TOKEN" in text for text in written)

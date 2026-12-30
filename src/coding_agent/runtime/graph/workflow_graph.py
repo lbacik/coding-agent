@@ -331,7 +331,9 @@ def _persist_execution_summary(
 
     Best-effort like every archive write: the archive directory resolves
     through the ledger, and a failure to resolve or to serialise never
-    fails the Attempt it describes.
+    fails the Attempt it describes. Facts composed by an operation can hold
+    provider text or an exception message, so they pass the ledger's
+    redaction registry here, as the ledger row itself does (§18).
     """
     try:
         from coding_agent.operator.archive import write_execution_summary
@@ -339,7 +341,8 @@ def _persist_execution_summary(
         archive_dir = context.ledger.archive_dir_for(attempt_id)
         if archive_dir is None:
             return
-        write_execution_summary(archive_dir, step_id, seq, dict(summary))
+        redacted = context.ledger.registry.redact_json(dict(summary))
+        write_execution_summary(archive_dir, step_id, seq, redacted)
     except Exception:
         pass
 

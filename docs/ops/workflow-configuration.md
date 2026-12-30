@@ -731,6 +731,10 @@ input:
   GitLab-only arrangement) only the dedicated rule likewise applies, on
   numeric ids: the effective addition must be a verified `User` who is
   not the Agent Identity, and no identity mode is detected.
+  A label whose author's account has since been deleted authorises
+  nothing: GitLab reassigns it to the Ghost User, so a human has to
+  remove the label and apply it again. A label from a blocked or banned
+  user authorises nothing either, unless the token has admin rights.
   The label
   stays on the input for the whole Attempt; a human removing it withdraws
   the request. The Worker always removes it when the Attempt ends, so

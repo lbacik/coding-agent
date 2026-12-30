@@ -2000,6 +2000,7 @@ class LocalOperationRunner:
                     head_sha=head_sha,
                     exclude=tuple(self.ci_exclude),
                     archive_dir=archive_dir,
+                    redactions=getattr(ledger, "registry", None),
                 )
             except GateFailed:
                 raise
