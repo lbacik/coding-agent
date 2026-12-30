@@ -19,7 +19,10 @@ import pytest
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import GitHubClient
+from coding_agent.gitlab.client import GitLabClient
+from coding_agent.inputs.errors import StepTrackerError
 from coding_agent.inputs.github import GitHubStepTracker
+from coding_agent.inputs.gitlab_host import GitLabCodeHost
 from coding_agent.inputs.port import BaseConflictState
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.toolchain import load_toolchain_matrix
@@ -264,6 +267,277 @@ def test_github_adapter_unknown_mergeability_is_unknown(requests_mock: Any) -> N
     assert state.mergeable is None
     assert state.mergeable_state == "unknown"
     assert classify_base_conflict(state.mergeable, state.mergeable_state) == "unknown"
+
+
+# --- The GitLab adapter ------------------------------------------------------------
+
+
+_GITLAB_BASE_URL = "https://gitlab.example.com/api/v4"
+_GITLAB_PROJECT_ID = 42
+
+
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+def _gitlab_host(requests_mock: Any, payload: Any) -> GitLabCodeHost:
+    requests_mock.get(
+        f"{_GITLAB_BASE_URL}/projects/{_GITLAB_PROJECT_ID}/merge_requests/{NUMBER}",
+        json=payload,
+    )
+    return GitLabCodeHost(
+        project_path="group/project",
+        project_id=_GITLAB_PROJECT_ID,
+        instance_url="https://gitlab.example.com",
+        client=GitLabClient("gitlab_token", base_url=_GITLAB_BASE_URL),
+        agent_login="agent",
+        agent_id=1,
+        sleep=_no_sleep,
+    )
+
+
+def _gitlab_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"detailed_merge_status": "mergeable", "sha": HEAD}
+    payload.update(overrides)
+    return payload
+
+
+def test_gitlab_adapter_mergeable_is_clear_with_judged_head(requests_mock: Any) -> None:
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(
+            has_conflicts=False,
+            diff_refs={"base_sha": TIP, "head_sha": HEAD, "start_sha": "d" * 40},
+        ),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=True, mergeable_state="clean", head_sha=HEAD, base_sha=None
+    )
+    assert classify_base_conflict(state.mergeable, state.mergeable_state) == "clear"
+    outcome = run_read_base_conflict(
+        host=host, number=NUMBER, expected_head=HEAD, pinned_base_tip=TIP
+    )
+    assert outcome.result == "clear"
+    assert outcome.facts["head_sha"] == HEAD
+    assert outcome.facts["base_sha"] is None
+    assert outcome.facts["base_tip"] == TIP
+
+
+def test_gitlab_adapter_conflict_is_conflicting_even_when_has_conflicts_false(
+    requests_mock: Any,
+) -> None:
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(detailed_merge_status="conflict", has_conflicts=False),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=False, mergeable_state="dirty", head_sha=HEAD, base_sha=None
+    )
+    assert classify_base_conflict(state.mergeable, state.mergeable_state) == "conflicting"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "checking",
+        "unchecked",
+        "ci_must_pass",
+        "discussions_not_resolved",
+        "not_open",
+        "preparing",
+        "some_future_blocker",
+    ],
+)
+def test_gitlab_adapter_other_valid_statuses_are_unknown(
+    requests_mock: Any, status: str
+) -> None:
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(detailed_merge_status=status, has_conflicts=False),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=None, mergeable_state="unknown", head_sha=HEAD, base_sha=None
+    )
+    assert classify_base_conflict(state.mergeable, state.mergeable_state) == "unknown"
+    outcome = run_read_base_conflict(
+        host=host, number=NUMBER, expected_head=HEAD, pinned_base_tip=TIP
+    )
+    assert outcome.result == "unknown"
+    conflicting, unavailable, _, judged = read_base_conflict_result(
+        host=host, number=NUMBER, expected_head=HEAD
+    )
+    assert (conflicting, unavailable, judged) == (False, False, HEAD)
+
+
+def test_gitlab_adapter_ignores_has_conflicts_for_a_present_status(
+    requests_mock: Any,
+) -> None:
+    host = _gitlab_host(
+        requests_mock, _gitlab_payload(has_conflicts=True, merge_status="cannot_be_merged")
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=True, mergeable_state="clean", head_sha=HEAD, base_sha=None
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"sha": HEAD, "has_conflicts": True, "merge_status": "cannot_be_merged"},
+        {"detailed_merge_status": "", "sha": HEAD},
+        {"detailed_merge_status": None, "sha": HEAD},
+        {"detailed_merge_status": 123, "sha": HEAD},
+        {"detailed_merge_status": True, "sha": HEAD},
+        {"detailed_merge_status": "MERGEABLE", "sha": HEAD},
+        {"detailed_merge_status": " mergeable", "sha": HEAD},
+        {"detailed_merge_status": "mergeable ", "sha": HEAD},
+        {"detailed_merge_status": "mergeable!", "sha": HEAD},
+        {"detailed_merge_status": "mergeable"},
+        {"detailed_merge_status": "mergeable", "sha": None},
+        {"detailed_merge_status": "mergeable", "sha": 123},
+        {"detailed_merge_status": "mergeable", "sha": "a" * 39},
+        {"detailed_merge_status": "mergeable", "sha": "a" * 41},
+        {"detailed_merge_status": "mergeable", "sha": "g" * 40},
+        {"detailed_merge_status": "mergeable", "sha": HEAD, "diff_refs": []},
+        {"detailed_merge_status": "mergeable", "sha": HEAD, "diff_refs": "x"},
+        {
+            "detailed_merge_status": "mergeable",
+            "sha": HEAD,
+            "diff_refs": {"base_sha": "zz"},
+        },
+        {
+            "detailed_merge_status": "mergeable",
+            "sha": HEAD,
+            "diff_refs": {"head_sha": 123},
+        },
+        {
+            "detailed_merge_status": "mergeable",
+            "sha": HEAD,
+            "diff_refs": {"start_sha": "a" * 39},
+        },
+        {
+            "detailed_merge_status": "mergeable",
+            "sha": HEAD,
+            "diff_refs": {"head_sha": OTHER_HEAD},
+        },
+    ],
+)
+def test_gitlab_adapter_malformed_status_or_sha_fails_closed(
+    requests_mock: Any, payload: dict[str, Any]
+) -> None:
+    host = _gitlab_host(requests_mock, payload)
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.fetch_base_conflict(NUMBER)
+    assert excinfo.value.failure_class == "gitlab"
+
+
+@pytest.mark.parametrize("diff_refs", [None, {}, {"base_sha": None, "head_sha": "", "start_sha": None}])
+def test_gitlab_adapter_absent_diff_refs_values_are_allowed(
+    requests_mock: Any, diff_refs: Any
+) -> None:
+    host = _gitlab_host(requests_mock, _gitlab_payload(diff_refs=diff_refs))
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=True, mergeable_state="clean", head_sha=HEAD, base_sha=None
+    )
+
+
+def test_gitlab_adapter_preserves_sha_case_and_allows_64_char_sha(
+    requests_mock: Any,
+) -> None:
+    sha64 = "A" * 64
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(sha=sha64, diff_refs={"head_sha": "a" * 64}),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state.head_sha == sha64
+    assert state.base_sha is None
+
+
+def test_gitlab_adapter_non_dict_body_fails_closed(requests_mock: Any) -> None:
+    host = _gitlab_host(requests_mock, ["not-a-dict"])
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.fetch_base_conflict(NUMBER)
+    assert excinfo.value.failure_class == "gitlab"
+
+
+def test_gitlab_adapter_malformed_json_fails_closed_without_body(
+    requests_mock: Any,
+) -> None:
+    requests_mock.get(
+        f"{_GITLAB_BASE_URL}/projects/{_GITLAB_PROJECT_ID}/merge_requests/{NUMBER}",
+        text="not-json-body",
+        status_code=200,
+    )
+    host = GitLabCodeHost(
+        project_path="group/project",
+        project_id=_GITLAB_PROJECT_ID,
+        instance_url="https://gitlab.example.com",
+        client=GitLabClient("gitlab_token", base_url=_GITLAB_BASE_URL),
+        agent_login="agent",
+        agent_id=1,
+        sleep=_no_sleep,
+    )
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.fetch_base_conflict(NUMBER)
+    assert excinfo.value.failure_class == "gitlab"
+    assert excinfo.value.method == "GET"
+    assert excinfo.value.status_code == 200
+    assert "not-json-body" not in str(excinfo.value)
+
+
+def test_gitlab_adapter_non_200_fails_closed(requests_mock: Any) -> None:
+    requests_mock.get(
+        f"{_GITLAB_BASE_URL}/projects/{_GITLAB_PROJECT_ID}/merge_requests/{NUMBER}",
+        json={"message": "boom"},
+        status_code=404,
+    )
+    host = GitLabCodeHost(
+        project_path="group/project",
+        project_id=_GITLAB_PROJECT_ID,
+        instance_url="https://gitlab.example.com",
+        client=GitLabClient("gitlab_token", base_url=_GITLAB_BASE_URL),
+        agent_login="agent",
+        agent_id=1,
+        sleep=_no_sleep,
+    )
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.fetch_base_conflict(NUMBER)
+    assert excinfo.value.failure_class == "gitlab"
+
+
+def test_gitlab_adapter_judged_other_head_is_error_and_resume_unavailable(
+    requests_mock: Any,
+) -> None:
+    host = _gitlab_host(requests_mock, _gitlab_payload(sha=OTHER_HEAD))
+    outcome = run_read_base_conflict(
+        host=host, number=NUMBER, expected_head=HEAD, pinned_base_tip=TIP
+    )
+    assert outcome.result == "error"
+    assert outcome.facts["head_sha"] == OTHER_HEAD
+    assert outcome.facts["base_sha"] is None
+    assert outcome.facts["base_tip"] == TIP
+    conflicting, unavailable, _, judged = read_base_conflict_result(
+        host=host, number=NUMBER, expected_head=HEAD
+    )
+    assert conflicting is None
+    assert unavailable is True
+    assert judged == OTHER_HEAD
+
+
+def test_gitlab_adapter_malformed_read_is_resume_unavailable(requests_mock: Any) -> None:
+    host = _gitlab_host(requests_mock, _gitlab_payload(detailed_merge_status="MERGEABLE"))
+    conflicting, unavailable, state, head = read_base_conflict_result(
+        host=host, number=NUMBER, expected_head=HEAD
+    )
+    assert conflicting is None
+    assert unavailable is True
+    assert (state, head) == (None, None)
 
 
 # --- LocalOperationRunner wiring -----------------------------------------------------

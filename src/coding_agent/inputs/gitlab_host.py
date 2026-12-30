@@ -48,6 +48,9 @@ from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
 if TYPE_CHECKING:
     from coding_agent.inputs.gitlab_tracker import GitLabTracker
 
+_DETAILED_MERGE_STATUS_RE = re.compile(r"[a-z][a-z0-9_]*")
+_SHA_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+
 _MR_PAGE_SIZE = 100
 """One merge-request (or blocks) page; a full page may have a successor."""
 
@@ -1488,14 +1491,88 @@ class GitLabCodeHost:
         return statuses
 
     def fetch_base_conflict(self, number: int) -> BaseConflictState:
-        """Whether the merge request conflicts on its base."""
-        response = self._get(f"/projects/{self.project_id}/merge_requests/{number}")
+        """Whether the merge request conflicts on its base.
+
+        One non-waiting read of the single merge request. Only an exact
+        ``detailed_merge_status`` of ``mergeable`` is clean and only an
+        exact ``conflict`` is dirty; every other syntactically valid
+        status (unfinished ``checking``/``unchecked``, policy blockers,
+        future enums) is ``unknown``. ``has_conflicts`` and the legacy
+        ``merge_status`` (deprecated in favour of
+        ``detailed_merge_status`` in GitLab 15.6, with no fallback for
+        older instances) never supplement or override it, and the
+        endpoint cannot supply the current target tip, so ``base_sha``
+        is ``None`` (``diff_refs`` carries only a merge base / start
+        SHA). Malformed status or SHA data fails closed.
+        """
+        path = f"/projects/{self.project_id}/merge_requests/{number}"
+        response = self._get(path)
         if response.status_code != 200:
             raise StepTrackerError(f"GET merge_requests/{number} returned {response.status_code}", failure_class="gitlab")
-        body = response.json()
-        if isinstance(body, dict) and body.get("has_conflicts"):
-            return BaseConflictState(mergeable=False, mergeable_state="dirty")
-        return BaseConflictState(mergeable=True, mergeable_state="clean")
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise StepTrackerError(
+                f"GET {path} returned a malformed body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            ) from exc
+        if not isinstance(body, dict):
+            raise StepTrackerError(
+                f"GET merge_requests/{number} returned a non-mapping body",
+                failure_class="gitlab",
+            )
+        status = body.get("detailed_merge_status")
+        if not isinstance(status, str) or _DETAILED_MERGE_STATUS_RE.fullmatch(status) is None:
+            raise StepTrackerError(
+                f"GET merge_requests/{number} carried no valid detailed_merge_status",
+                failure_class="gitlab",
+            )
+        head_sha = body.get("sha")
+        if not isinstance(head_sha, str) or _SHA_RE.fullmatch(head_sha) is None:
+            raise StepTrackerError(
+                f"GET merge_requests/{number} carried no valid sha",
+                failure_class="gitlab",
+            )
+        diff_refs = body.get("diff_refs")
+        if diff_refs is not None:
+            if not isinstance(diff_refs, dict):
+                raise StepTrackerError(
+                    f"GET merge_requests/{number} carried a malformed diff_refs",
+                    failure_class="gitlab",
+                )
+            for field_name in ("base_sha", "head_sha", "start_sha"):
+                value = diff_refs.get(field_name)
+                if value is None or value == "":
+                    continue
+                if not isinstance(value, str) or _SHA_RE.fullmatch(value) is None:
+                    raise StepTrackerError(
+                        f"GET merge_requests/{number} carried a malformed diff_refs",
+                        failure_class="gitlab",
+                    )
+            diff_head = diff_refs.get("head_sha")
+            if (
+                isinstance(diff_head, str)
+                and diff_head
+                and diff_head.lower() != head_sha.lower()
+            ):
+                raise StepTrackerError(
+                    f"GET merge_requests/{number} carried a contradictory diff_refs head_sha",
+                    failure_class="gitlab",
+                )
+        if status == "mergeable":
+            return BaseConflictState(
+                mergeable=True, mergeable_state="clean", head_sha=head_sha, base_sha=None
+            )
+        if status == "conflict":
+            return BaseConflictState(
+                mergeable=False, mergeable_state="dirty", head_sha=head_sha, base_sha=None
+            )
+        return BaseConflictState(
+            mergeable=None, mergeable_state="unknown", head_sha=head_sha, base_sha=None
+        )
 
     def fetch_ci_job_log(self, job_id: int) -> str:
         """Fetch one pipeline job trace as text (ADR 0050).
