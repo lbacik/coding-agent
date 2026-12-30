@@ -49,7 +49,6 @@ from coding_agent.inputs.port import (
     InputPullRequest,
     InputReview,
     InputType,
-    IssueTrackerPort,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE
 from coding_agent.ledger.protocols import PublicationLedger, PublishingOperationLedger
@@ -2325,15 +2324,17 @@ class PublishingOperationRunner:
     fixed publication body around it, and writing through the ports with
     an Effect Intent and Receipt per write.
 
-    The Worker holds two bindings (ADR 0038): ``tracker`` is the Issue
-    Tracker binding for tracker lifecycle reads and ``code_host`` is the
-    Code Host binding for pull-request input, repository reads and
-    delivery. The v4 GitHub arrangement binds both to the same verified
-    repository, credential and Agent Identity.
+    The Worker holds two bindings (ADR 0038): ``tracker`` is the input
+    binding the Attempt publishes through — the Issue Tracker binding
+    for an issue Workflow, the Code Host's pull-request facet for a
+    pull-request Workflow (#948) — and ``code_host`` is the Code Host
+    binding for repository reads and delivery. The v4 GitHub
+    arrangement binds both to the same verified repository, credential
+    and Agent Identity.
     """
 
     local: LocalOperationRunner
-    tracker: IssueTrackerPort
+    tracker: InputPort
     code_host: CodeHostPort
     workflow_id: str
     config_digest: str

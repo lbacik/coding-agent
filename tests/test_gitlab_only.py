@@ -20,9 +20,11 @@ import json
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from support.effective_config import TEST_PIN, TEST_PRICES
@@ -32,6 +34,7 @@ from support.fake_gitlab import (
     HUMAN_ID,
     HUMAN_LOGIN,
     FakeGitLabClient,
+    make_gitlab_tracker,
     seeded_gitlab_client,
     user_payload,
 )
@@ -66,6 +69,7 @@ from coding_agent.worker.startup import (
     SkillDeploymentCheck,
     StartupRefused,
     _is_gitlab_only_arrangement,
+    _listener_queue_inputs_for,
     _listener_tracker_for,
     _startup_phase_archive_repair,
     _startup_phase_configuration,
@@ -280,14 +284,6 @@ def test_published_v5_schema_matches_the_generator() -> None:
 def _unsupported_cases() -> list[tuple[str, str, str]]:
     return [
         (
-            "pull-request input",
-            _one_workflow(
-                input_line="{type: pull-request, label: agent:review}",
-                steps=_PULL_REQUEST_AGENT_WORK,
-            ),
-            "workflows.implement.input.type",
-        ),
-        (
             "drafts input",
             _one_workflow(
                 input_line=(
@@ -308,29 +304,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
             "workflows.implement.input.ci-status",
         ),
         (
-            "ci-resume",
-            _one_workflow(
-                input_line="{type: pull-request, label: agent:review}",
-                extra=(
-                    "    ci-resume: {max-resumes: 2, label: 'ci:resume',"
-                    " entry: ci}\n"
-                ),
-                steps="""\
-      work:
-        agent:
-          tools: [workspace-read]
-          results:
-            reviewed: {body: document}
-        routes: {reviewed: ci}
-      ci:
-        operation: read-ci-status
-        routes: {red: {end: failed}, green: {end: completed},
-          pending: {end: unfinished}, none: {end: unfinished}}
-""",
-            ),
-            "workflows.implement.ci-resume",
-        ),
-        (
             "publish-review",
             _one_workflow(
                 input_line="{type: pull-request, label: agent:review}",
@@ -348,32 +321,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
 """,
             ),
             "workflows.implement.steps.publish.operation",
-        ),
-        (
-            "read-ci-status",
-            _one_workflow(
-                input_line="{type: pull-request, label: agent:review}",
-                steps="""\
-      work:
-        operation: read-ci-status
-        routes: {red: {end: failed}, green: {end: completed},
-          pending: {end: unfinished}, none: {end: completed}}
-""",
-            ),
-            "workflows.implement.steps.work.operation",
-        ),
-        (
-            "read-base-conflict",
-            _one_workflow(
-                input_line="{type: pull-request, label: agent:review}",
-                steps="""\
-      work:
-        operation: read-base-conflict
-        routes: {conflicting: {end: failed}, clear: {end: completed},
-          unknown: {end: unfinished}}
-""",
-            ),
-            "workflows.implement.steps.work.operation",
         ),
         (
             "enable-auto-merge",
@@ -496,6 +443,174 @@ def test_gitlab_only_refuses_each_excluded_option(
             name,
             [(fault.path, fault.detail) for fault in faults],
         )
+
+
+def _resume_workflow_yaml() -> str:
+    """The #948 GitLab-only shape: pull-request + ci-resume + both reads."""
+    return _one_workflow(
+        input_line="{type: pull-request, label: agent:review}",
+        extra=(
+            "    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: ci}\n"
+        ),
+        steps="""\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            reviewed: {body: document}
+        routes: {reviewed: ci}
+      ci:
+        operation: read-ci-status
+        routes: {red: conflict, green: conflict,
+          pending: {end: unfinished}, none: {end: unfinished}}
+      conflict:
+        operation: read-base-conflict
+        routes: {conflicting: {end: failed}, clear: {end: completed},
+          unknown: {end: unfinished}}
+""",
+    )
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_accepts_pull_request_ci_resume_and_ci_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """#948: pull-request, ci-resume and both read operations validate."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker=tracker),
+            workflows=_resume_workflow_yaml(),
+        )
+    )
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].ci_resume is not None
+
+
+def test_gitlab_only_pull_request_without_ci_resume_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain pull-request Workflow validates on GitLab-only, no ci-resume."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+        )
+    )
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+
+
+def test_jira_gitlab_still_refuses_pull_request_ci_resume_and_ci_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same #948 shape still faults on Jira/GitLab at each YAML path."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="jira"),
+            workflows=_resume_workflow_yaml(),
+        )
+    )
+    assert cfg is None
+    paths = {fault.path for fault in faults}
+    assert {
+        "workflows.implement.input.type",
+        "workflows.implement.ci-resume",
+        "workflows.implement.steps.ci.operation",
+        "workflows.implement.steps.conflict.operation",
+    } <= paths, [(fault.path, fault.detail) for fault in faults]
+
+
+def test_gitlab_only_refuses_relay_on_a_pull_request_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#948: relay-label and outcome relay refuse on a PR Workflow, named."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:review,"
+                    " relay-label: relay:review}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.input.relay-label" in [fault.path for fault in faults]
+
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                extra=(
+                    "    outcomes:\n"
+                    "      completed: {labels: [reviewed], relay: implement}\n"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.outcomes.completed.relay" in [
+        fault.path for fault in faults
+    ]
+
+
+def test_gitlab_only_issue_to_issue_relay_still_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#948 narrows only the pull-request Relay refusal; issue Relay stays."""
+    _without_jira_env(monkeypatch)
+    workflows = """\
+workflows:
+  triage:
+    model: sonnet
+    input: {type: issue, label: agent:triage}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    outcomes:
+      completed: {labels: [triage-done], relay: implement}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: failed}}
+    steps:
+      work:
+        operation: check-readiness
+        routes: {ready: {end: completed}, not-ready: {end: blocked}}
+  implement:
+    model: sonnet
+    input: {type: issue, label: ready-for-agent, relay-label: triaged}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: failed}}
+    steps:
+      work:
+        operation: check-readiness
+        routes: {ready: {end: completed}, not-ready: {end: blocked}}
+"""
+    cfg, faults = load_config(
+        _write(tmp_path, _gitlab_only_target(), workflows=workflows)
+    )
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    assert cfg.workflows["triage"].relays == {"completed": "implement"}
 
 
 def test_excluded_options_still_refused_with_jira_and_allowed_with_github(
@@ -1224,6 +1339,64 @@ def test_operator_diagnostics_read_gitlab_issues(
     finally:
         store.close()
         ledger.close()
+
+
+def test_attempt_inputs_route_pull_request_attempts_to_the_mr_port() -> None:
+    """#948: a PR Attempt publishes through code_host.pull_requests."""
+    from coding_agent.worker.attempt_run import _attempt_inputs
+
+    mr_port = object()
+    tracker_port = object()
+    code_host = SimpleNamespace(pull_requests=mr_port)
+
+    def ready_for(input_type: str) -> Any:
+        return SimpleNamespace(
+            workflow=SimpleNamespace(input=SimpleNamespace(type=input_type)),
+            code_host=code_host,
+            tracker=tracker_port,
+        )
+
+    assert _attempt_inputs(cast(Any, ready_for("pull-request"))) is mr_port
+    assert _attempt_inputs(cast(Any, ready_for("issue"))) is tracker_port
+
+
+def test_gitlab_only_pull_request_queue_builds_a_fresh_mr_port_per_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#948: the queue factory is a fresh GitLab MR port, never the Worker's."""
+    from coding_agent.inputs.gitlab_host import GitLabCodeHost
+
+    with _open_state(tmp_path / "state", monkeypatch) as (state, fakes, _c):
+        _startup_phase_configuration(
+            state, config=state.config, workflow="implement"
+        )
+        assert _is_gitlab_only_arrangement(state)
+        tracker = make_gitlab_tracker(seeded_gitlab_client())
+        state.tracker = tracker
+        state.code_host = tracker
+        state.gitlab_token = "gitlab-secret-value"
+        state.instance_url = INSTANCE
+        state.gitlab_project = SimpleNamespace(
+            path_with_namespace=GITLAB_PATH, project_id=PROJECT_ID
+        )
+        state.gitlab_identity = SimpleNamespace(
+            username=AGENT_LOGIN, account_id=AGENT_ID
+        )
+        state.canonical_remote = f"{INSTANCE}/{GITLAB_PATH}.git"
+        # The issue Workflow keeps the tracker for queue reads.
+        assert _listener_queue_inputs_for(state, fakes.ports) is tracker
+        # A pull-request Workflow queues through a fresh MR port per read.
+        state.selected = replace(
+            state.selected,
+            input=replace(state.selected.input, type="pull-request"),
+        )
+        first = _listener_queue_inputs_for(state, fakes.ports)
+        second = _listener_queue_inputs_for(state, fakes.ports)
+        assert isinstance(first, GitLabCodeHost)
+        assert isinstance(second, GitLabCodeHost)
+        assert first is not second
+        assert first is not state.code_host
+        assert first.pull_requests is first
 
 
 def test_gitlab_only_target_object_shape() -> None:

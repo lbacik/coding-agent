@@ -40,6 +40,7 @@ from coding_agent.runtime.target_mirror import TargetMirror
 from coding_agent.worker import run as _worker_run
 from coding_agent.worker.attempt_run import (
     WorkflowRunner,
+    _attempt_inputs,
     run_attempt,
 )
 from coding_agent.worker.ports import WorkerPorts, production_ports
@@ -134,10 +135,7 @@ def run_worker(
         # pull-request input, repository reads, Git and delivery use the
         # Code Host binding. The v4 GitHub arrangement binds both to the
         # same verified repository, credential and Agent Identity.
-        if ready.workflow.input.type == "pull-request":
-            loop_inputs = ready.code_host.pull_requests
-        else:
-            loop_inputs = ready.tracker
+        loop_inputs = _attempt_inputs(ready)
         return _worker_run.run_worker_loop(
             inputs=loop_inputs,
             code_host=ready.code_host,
