@@ -405,13 +405,18 @@ def _ambiguous_mr_event(kind: str) -> dict[str, Any]:
         "unreadable-label-non-string",
     ],
 )
-def test_mr_labeled_event_ambiguous_matching_event_gives_no_event(
+def test_mr_labeled_event_ambiguous_matching_event_raises(
     kind: str,
 ) -> None:
     client = _mr_client()
     client.mr_label_events[31] = [_ambiguous_mr_event(kind)]
     host = make_gitlab_code_host(client)
-    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.read_labeled_event(31, "pull-request", LABEL)
+    assert excinfo.value.failure_class == "gitlab"
+    assert excinfo.value.method == "GET"
+    assert "/merge_requests/31/resource_label_events" in excinfo.value.path
+    assert str(excinfo.value)
 
 
 def test_mr_labeled_event_malformed_other_label_event_is_ignored() -> None:
@@ -440,6 +445,290 @@ def test_mr_labeled_event_fallback_action_shapes_still_work() -> None:
     event = host.read_labeled_event(31, "pull-request", LABEL)
     assert event is not None
     assert event.actor_id == HUMAN_ID
+
+
+# -- deleted-label events (#970) ------------------------------------------
+
+
+def _deleted_label_event(event_id: int = 50) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "action": "remove",
+        "label": None,
+        "user": {"id": HUMAN_ID, "username": "human"},
+        "created_at": "2026-09-01T12:00:00Z",
+    }
+
+
+@pytest.mark.parametrize("deleted_first", [True, False], ids=["before", "after"])
+def test_deleted_label_event_does_not_block_mr_authorisation(
+    deleted_first: bool,
+) -> None:
+    client = _mr_client()
+    valid = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    deleted = _deleted_label_event()
+    client.mr_label_events[31] = [deleted, valid] if deleted_first else [valid, deleted]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+    assert event.actor_type == "User"
+    assert event.created_at == "2026-09-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("deleted_first", [True, False], ids=["before", "after"])
+def test_deleted_label_event_does_not_block_issue_authorisation(
+    deleted_first: bool,
+) -> None:
+    client = seeded_gitlab_client()
+    valid = _event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    deleted = _deleted_label_event()
+    client.label_events[30] = [deleted, valid] if deleted_first else [valid, deleted]
+    tracker = make_gitlab_tracker(client)
+    event = tracker.read_labeled_event(30, "issue", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
+def test_deleted_label_event_with_fallback_action_shape_is_skipped() -> None:
+    client = _mr_client()
+    deleted = _deleted_label_event()
+    del deleted["action"]
+    deleted["event"] = "unlabeled"
+    client.mr_label_events[31] = [
+        deleted,
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z"),
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
+def test_null_label_with_selection_label_name_fallback_is_matching() -> None:
+    client = _mr_client()
+    event_payload = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    event_payload["label"] = None
+    event_payload["label_name"] = LABEL
+    client.mr_label_events[31] = [event_payload]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
+def test_null_label_with_other_fallback_name_does_not_block() -> None:
+    client = _mr_client()
+    other = _deleted_label_event()
+    other["label_name"] = "other-label"
+    client.mr_label_events[31] = [
+        other,
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z"),
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
+def _malformed_deleted_event(kind: str) -> dict[str, Any]:
+    event_payload = _deleted_label_event(event_id=51)
+    if kind == "bad-id":
+        event_payload["id"] = "51"
+    elif kind == "bool-id":
+        event_payload["id"] = True
+    elif kind == "missing-id":
+        del event_payload["id"]
+    elif kind == "bad-created-at":
+        event_payload["created_at"] = "not-a-date"
+    elif kind == "missing-created-at":
+        del event_payload["created_at"]
+    elif kind == "bad-action":
+        event_payload["action"] = "frobnicate"
+    elif kind == "missing-action":
+        del event_payload["action"]
+    elif kind == "non-string-fallback":
+        event_payload["label_name"] = 123
+    return event_payload
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "bad-id",
+        "bool-id",
+        "missing-id",
+        "bad-created-at",
+        "missing-created-at",
+        "bad-action",
+        "missing-action",
+        "non-string-fallback",
+    ],
+)
+def test_malformed_deleted_or_null_label_event_raises(kind: str) -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _malformed_deleted_event(kind),
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z"),
+    ]
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.read_labeled_event(31, "pull-request", LABEL)
+    assert excinfo.value.failure_class == "gitlab"
+    assert excinfo.value.method == "GET"
+    assert "/merge_requests/31/resource_label_events" in excinfo.value.path
+    assert str(excinfo.value)
+
+
+def test_non_string_label_name_fallback_without_null_label_raises() -> None:
+    client = _mr_client()
+    event_payload = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    del event_payload["label"]
+    event_payload["label_name"] = 123
+    client.mr_label_events[31] = [event_payload]
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.read_labeled_event(31, "pull-request", LABEL)
+    assert excinfo.value.failure_class == "gitlab"
+
+
+# -- closing issue references (#970) --------------------------------------
+
+
+def test_closing_reference_same_project_reports_target_repo() -> None:
+    client = _mr_client()
+    client.closing_issues[31] = [{"iid": 42, "project_id": client.project_id}]
+    host = make_gitlab_code_host(client)
+    references = host.list_closing_issue_references(31)
+    assert [(r.number, r.repository) for r in references] == [
+        (42, "group/project")
+    ]
+
+
+def test_closing_reference_foreign_project_is_distinguished() -> None:
+    client = _mr_client()
+    client.closing_issues[31] = [{"iid": 42, "project_id": 999}]
+    host = make_gitlab_code_host(client)
+    references = host.list_closing_issue_references(31)
+    assert [(r.number, r.repository) for r in references] == [
+        (42, "group/project#gitlab-project:999")
+    ]
+
+
+def test_closing_references_same_and_foreign_together() -> None:
+    client = _mr_client()
+    client.closing_issues[31] = [
+        {"iid": 42, "project_id": client.project_id},
+        {"iid": 43, "project_id": 999},
+    ]
+    host = make_gitlab_code_host(client)
+    references = host.list_closing_issue_references(31)
+    assert [(r.number, r.repository) for r in references] == [
+        (42, "group/project"),
+        (43, "group/project#gitlab-project:999"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"iid": 42},
+        {"iid": 42, "project_id": None},
+        {"iid": 42, "project_id": "77"},
+        {"iid": 42, "project_id": True},
+        {"iid": 42, "project_id": 0},
+        {"iid": 42, "project_id": -1},
+        "not-an-object",
+        {"project_id": 77},
+        {"iid": "42", "project_id": 77},
+        {"iid": True, "project_id": 77},
+        {"iid": 0, "project_id": 77},
+        {"iid": -5, "project_id": 77},
+    ],
+    ids=[
+        "missing-project-id",
+        "null-project-id",
+        "string-project-id",
+        "bool-project-id",
+        "zero-project-id",
+        "negative-project-id",
+        "non-dict-entry",
+        "missing-iid",
+        "string-iid",
+        "bool-iid",
+        "zero-iid",
+        "negative-iid",
+    ],
+)
+def test_closing_reference_malformed_entry_raises(entry: Any) -> None:
+    client = _mr_client()
+    client.closing_issues[31] = [entry]
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.list_closing_issue_references(31)
+    assert excinfo.value.failure_class == "gitlab"
+
+
+def _add_local_issue_42(client: Any) -> Any:
+    local42 = dict(client.issues[30])
+    local42["iid"] = 42
+    client.issues[42] = local42
+    return client
+
+
+def _resolve_with_gitlab(client: Any) -> Any:
+    from coding_agent.inputs.linked_issue import resolve_linked_issue
+
+    host = make_gitlab_code_host(client)
+    tracker = make_gitlab_tracker(client)
+    return resolve_linked_issue(
+        tracker=tracker,
+        code_host=host,
+        pull_request_number=31,
+        pull_request_body="",
+        pull_request_author_id=HUMAN_ID,
+        agent_id=AGENT_ID,
+        issue_workflow_ids=frozenset({"implement"}),
+        relay_issue_number=None,
+    )
+
+
+def test_resolver_pins_same_project_closing_issue() -> None:
+    client = _add_local_issue_42(_mr_client())
+    client.closing_issues[31] = [{"iid": 42, "project_id": client.project_id}]
+    pin = _resolve_with_gitlab(client)
+    assert pin.present
+    assert pin.issue_number == 42
+    assert pin.source == "closing-reference"
+
+
+def test_resolver_foreign_closing_issue_is_another_repository() -> None:
+    client = _add_local_issue_42(_mr_client())
+    client.closing_issues[31] = [{"iid": 42, "project_id": 999}]
+    pin = _resolve_with_gitlab(client)
+    assert not pin.present
+    assert pin.absent_reason == "another-repository"
+    assert not any("/issues/42" in call for call in client.calls)
+
+
+def test_resolver_same_and_foreign_closing_issues_are_several() -> None:
+    client = _add_local_issue_42(_mr_client())
+    client.closing_issues[31] = [
+        {"iid": 42, "project_id": client.project_id},
+        {"iid": 42, "project_id": 999},
+    ]
+    pin = _resolve_with_gitlab(client)
+    assert not pin.present
+    assert pin.absent_reason == "several"
+    assert not any("/issues/42" in call for call in client.calls)
+
+
+def test_resolver_malformed_closing_entry_is_unreadable() -> None:
+    client = _mr_client()
+    client.closing_issues[31] = [{"iid": 42}]
+    pin = _resolve_with_gitlab(client)
+    assert not pin.present
+    assert pin.absent_reason == "unreadable"
 
 
 # -- blockers (§5.2) ----------------------------------------------------

@@ -85,8 +85,10 @@ class FakeGitLabClient:
     notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     mr_notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     """Merge-request notes, kept apart from issue notes (#945)."""
-    label_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    label_events: dict[int, list[Any]] = field(default_factory=dict)
     mr_label_events: dict[int, list[Any]] = field(default_factory=dict)
+    closing_issues: dict[int, list[Any]] = field(default_factory=dict)
+    """Per-MR ``closes_issues`` entries, mirroring ``mr_label_events``."""
     links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     merge_requests: dict[int, dict[str, Any]] = field(default_factory=dict)
     mr_blocks: dict[int, list[Any]] = field(default_factory=dict)
@@ -499,6 +501,8 @@ class FakeGitLabClient:
             return self._mr_notes_request(method, iid, rest, query, body)
         if rest[2] == "resource_label_events" and method == "GET":
             return _page(list(self.mr_label_events.get(iid, [])), query)
+        if rest[2] == "closes_issues" and method == "GET":
+            return FakeGitLabResponse(200, list(self.closing_issues.get(iid, [])))
         if rest[2] == "discussions":
             if method == "GET":
                 return _page(list(self.notes.get(iid, [])), query)
