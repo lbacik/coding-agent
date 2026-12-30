@@ -38,7 +38,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, ClassVar
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -553,10 +553,6 @@ class GitLabTracker:
     sleep: Callable[[float], None] = time.sleep
     now: Callable[[], float] = time.time
     _profile: CodeHostProfile = GITHUB_PROFILE
-    _comment_issues: dict[int, int] = field(
-        default_factory=dict, repr=False, compare=False
-    )
-
     @property
     def target_repo(self) -> str:
         """The pinned project path (§2.1)."""
@@ -1214,18 +1210,14 @@ class GitLabTracker:
 
     # --- Comments (§6, §14) ---
 
-    def _comment_from_payload(
-        self, number: int, payload: dict[str, Any]
-    ) -> InputComment:
-        """Read one note as a comment, remembering its parent issue."""
+    def _comment_from_payload(self, payload: dict[str, Any]) -> InputComment:
+        """Read one note as a comment."""
         raw_id = payload.get("id")
         comment_id = (
             raw_id
             if isinstance(raw_id, int) and not isinstance(raw_id, bool)
             else 0
         )
-        if comment_id:
-            self._comment_issues[comment_id] = number
         author = _user_map(payload, "author")
         body = payload.get("body")
         text = body if isinstance(body, str) else ""
@@ -1259,7 +1251,7 @@ class GitLabTracker:
         if response.status_code not in (200, 201):
             raise _write_error("POST", path, response)
         payload = self._dict_body(response, "POST", path)
-        return self._comment_from_payload(number, payload)
+        return self._comment_from_payload(payload)
 
     def post_claim_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
@@ -1287,7 +1279,7 @@ class GitLabTracker:
         def _convert(entry: dict[str, Any]) -> InputComment | None:
             if entry.get("system") is True:
                 return None
-            return self._comment_from_payload(number, entry)
+            return self._comment_from_payload(entry)
 
         found = self._list_all(
             self._notes_path(number),
@@ -1315,22 +1307,17 @@ class GitLabTracker:
             ),
         )
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
         """Delete one of the Worker's own notes (§6.2, §16.2).
 
         GitLab deletes a note under its parent issue, so the parent is
-        remembered from the list or post that reported the note. A note
-        already absent is the successful no-op, not a failure.
+        the named input number — no process-local parent map is relied
+        on, which keeps the delete addressed correctly after a restart.
+        A note already absent is the successful no-op, not a failure.
         """
-        number = self._comment_issues.get(comment_id)
-        if number is None:
-            raise StepTrackerError(
-                f"cannot delete comment {comment_id}: "
-                "its issue was never listed or posted here",
-                method="DELETE",
-                path=f"{self._project_path()}/issues/?/notes/{comment_id}",
-                failure_class="gitlab",
-            )
+        _ = input_type
         path = f"{self._notes_path(number)}/{comment_id}"
         response = self._request("DELETE", path)
         if is_idempotent_missing(response.status_code):

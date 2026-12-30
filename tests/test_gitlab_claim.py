@@ -53,11 +53,13 @@ from coding_agent.inputs.claim import (
     attempt_claim,
     claim_marker_for,
     recover_unconfirmed_claim,
+    release_claim,
     sweep_and_claim,
     terminal_marker_for,
 )
 from coding_agent.inputs.errors import (
     CredentialFailure,
+    InputNotFound,
     PermissionRefusal,
     StepTrackerError,
 )
@@ -1006,28 +1008,26 @@ def test_interrupt_after_each_finalisation_write_repeats_nothing(
 
 # --- §5.1/§6.2 merge-request Selection Label authorisation (#944) -----------
 #
-# The fake/code host has no full merge-request Claim surface (its
-# post_claim_comment returns a bare note id and its notes carry no author
-# id), so the double below supplies only the in-memory Claim-port pieces
-# (assignment, Claim comments) around the *real* GitLabCodeHost label-event
-# reads. These cases prove the selection guard and the read-back release;
-# they are not a claim that a full MR ConfirmedClaim works through the host.
+# The double below delegates every Claim-port piece (assignment, Claim
+# comments, deletion) to the *real* GitLabCodeHost over the fake GitLab
+# client (#945), adding only test hooks (a post-claim side effect and a
+# forced label-read error). These cases therefore exercise the real MR
+# Claim surface end to end.
 
 MR_NUMBER = 31
 
 
 @dataclass
 class _GitLabMRClaimDouble:
-    """Claim-port double delegating label reads to the real GitLab host."""
+    """Claim-port wrapper delegating to the real GitLabCodeHost (#945)."""
 
     client: FakeGitLabClient
     host: Any
-    comments: list[InputComment] = field(default_factory=list)
+    posted_ids: list[int] = field(default_factory=list)
     deleted: list[int] = field(default_factory=list)
     writes: list[str] = field(default_factory=list)
     label_error: Exception | None = None
     after_post: Callable[[], None] | None = None
-    _next_comment_id: int = 900
 
     is_gitlab_tracker: bool = True
     agent_id: int = AGENT_ID
@@ -1073,20 +1073,12 @@ class _GitLabMRClaimDouble:
         return False
 
     def assign_input(self, number: int, input_type: InputType) -> None:
-        _ = input_type
         self.writes.append("assign")
-        self.client.merge_requests[number]["assignees"] = [
-            {"id": AGENT_ID, "username": AGENT_LOGIN}
-        ]
+        self.host.assign_input(number, input_type)
 
     def unassign_input(self, number: int, input_type: InputType) -> None:
-        _ = input_type
         self.writes.append("unassign")
-        self.client.merge_requests[number]["assignees"] = [
-            entry
-            for entry in self.client.merge_requests[number].get("assignees", [])
-            if entry.get("id") != AGENT_ID
-        ]
+        self.host.unassign_input(number, input_type)
 
     def post_claim_comment(
         self,
@@ -1095,40 +1087,33 @@ class _GitLabMRClaimDouble:
         body: str,
         marker: AttemptMarker | None = None,
     ) -> InputComment:
-        _ = number, input_type, marker
         self.writes.append("post_claim_comment")
-        comment = InputComment(
-            comment_id=self._next_comment_id,
-            body=body,
-            author_login=AGENT_LOGIN,
-            author_id=AGENT_ID,
-            created_at="2026-10-06T00:00:00Z",
+        posted: InputComment = self.host.post_claim_comment(
+            number, input_type, body, marker
         )
-        self._next_comment_id += 1
-        self.comments.append(comment)
+        self.posted_ids.append(posted.comment_id)
         if self.after_post is not None:
             self.after_post()
-        return comment
+        return posted
 
     def list_comments(
         self, number: int, input_type: InputType
     ) -> list[InputComment]:
-        _ = number, input_type
-        return list(self.comments)
+        return list(self.host.list_comments(number, input_type))
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
         self.deleted.append(comment_id)
-        self.comments = [c for c in self.comments if c.comment_id != comment_id]
+        self.host.delete_comment(number, input_type, comment_id)
 
     def find_comment_by_marker(
         self, number: int, input_type: InputType, marker: AttemptMarker
     ) -> InputComment | None:
-        _ = number, input_type
-        rendered = self.format_marker(marker)
-        for comment in self.comments:
-            if rendered in comment.body:
-                return comment
-        return None
+        found: InputComment | None = self.host.find_comment_by_marker(
+            number, input_type, marker
+        )
+        return found
 
 
 def _as_tracked(value: Any) -> TrackedInput:
@@ -1235,8 +1220,8 @@ def test_gitlab_mr_readback_removal_releases_the_claim(ledger: RunLedger) -> Non
     )
     assert isinstance(claimed, ReleasedClaim)
     assert claimed.reason == "label-authorisation"
-    assert double.deleted == [900]
-    assert double.comments == []
+    assert double.deleted == double.posted_ids and len(double.deleted) == 1
+    assert client.mr_notes.get(MR_NUMBER, []) == []
     assert _mr_assignee_ids(client) == []
     assert ledger.get_attempt("implement#31/1").state == "released"
 
@@ -1262,8 +1247,8 @@ def test_gitlab_mr_readback_failed_lookup_releases_the_claim(
     )
     assert isinstance(claimed, ReleasedClaim)
     assert claimed.reason == "label-authorisation"
-    assert double.deleted == [900]
-    assert double.comments == []
+    assert double.deleted == double.posted_ids and len(double.deleted) == 1
+    assert client.mr_notes.get(MR_NUMBER, []) == []
     assert _mr_assignee_ids(client) == []
     assert ledger.get_attempt("implement#31/1").state == "released"
 
@@ -1280,14 +1265,15 @@ def test_gitlab_mr_readback_release_keeps_assignment_when_other_claim_in_force(
         client.mr_label_events[MR_NUMBER].append(
             _event(2, "remove", HUMAN_ID, HUMAN_LOGIN, T_READD)
         )
-        double.comments.append(
-            InputComment(
-                comment_id=800,
-                body=other_body,
-                author_login=AGENT_LOGIN,
-                author_id=AGENT_ID,
-                created_at="2026-10-05T00:00:00Z",
-            )
+        client.mr_notes.setdefault(MR_NUMBER, []).append(
+            {
+                "id": 800,
+                "body": other_body,
+                "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+                "system": False,
+                "created_at": "2026-10-05T00:00:00Z",
+                "updated_at": "2026-10-05T00:00:00Z",
+            }
         )
 
     double.after_post = remove_and_add_other_claim
@@ -1301,8 +1287,8 @@ def test_gitlab_mr_readback_release_keeps_assignment_when_other_claim_in_force(
     )
     assert isinstance(claimed, ReleasedClaim)
     assert claimed.reason == "label-authorisation"
-    assert double.deleted == [900]
-    assert [c.comment_id for c in double.comments] == [800]
+    assert double.deleted == double.posted_ids and len(double.deleted) == 1
+    assert [n["id"] for n in client.mr_notes.get(MR_NUMBER, [])] == [800]
     assert _mr_assignee_ids(client) == [AGENT_ID]
 
 
@@ -1348,3 +1334,338 @@ def test_gitlab_mr_readback_unrelated_error_is_not_swallowed(
             double.fetch_input(MR_NUMBER, "pull-request"),
             identity_mode="dedicated",
         )
+
+
+# --- §6/§14/§15.3 GitLab MR Claim surface recoverable (#945) ------------------
+
+
+def _mr_note(
+    note_id: int,
+    body: str,
+    *,
+    author_id: int = AGENT_ID,
+    username: str = AGENT_LOGIN,
+    created_at: str = "2026-10-02T00:00:00Z",
+    system: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": note_id,
+        "body": body,
+        "author": {"id": author_id, "username": username},
+        "system": system,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+
+
+def test_gitlab_mr_assign_refuses_an_already_assigned_mr() -> None:
+    """§6, #945: a human assignee refuses the write; no note follows."""
+    client = _mr_claimable_client()
+    client.merge_requests[MR_NUMBER]["assignees"] = [
+        {"id": HUMAN_ID, "username": HUMAN_LOGIN}
+    ]
+    client.calls.clear()
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError):
+        host.assign_input(MR_NUMBER, "pull-request")
+    assert _mr_assignee_ids(client) == [HUMAN_ID]
+    assert [c for c in client.calls if c.startswith("PUT ")] == []
+    assert client.mr_notes.get(MR_NUMBER, []) == []
+
+
+def test_gitlab_mr_assign_is_idempotent_and_resolves_login_only_assignees() -> None:
+    """§6, §14: agent already assigned (login-only) is a no-write success."""
+    client = _mr_claimable_client()
+    client.merge_requests[MR_NUMBER]["assignees"] = [{"username": AGENT_LOGIN}]
+    client.calls.clear()
+    host = make_gitlab_code_host(client)
+    host.assign_input(MR_NUMBER, "pull-request")
+    host.assign_input(MR_NUMBER, "pull-request")
+    assert [c for c in client.calls if c.startswith("PUT ")] == []
+
+
+def test_gitlab_mr_assign_unresolvable_assignee_refuses_without_write() -> None:
+    """§6: an assignee with no resolvable numeric id refuses the write."""
+    client = _mr_claimable_client()
+    client.merge_requests[MR_NUMBER]["assignees"] = [{"username": "no-such-user"}]
+    client.calls.clear()
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError):
+        host.assign_input(MR_NUMBER, "pull-request")
+    assert [c for c in client.calls if c.startswith("PUT ")] == []
+
+
+def test_gitlab_mr_assign_unknown_mr_is_not_found() -> None:
+    """§6: the fresh read's 404 is InputNotFound, never a blind write."""
+    host = make_gitlab_code_host(_mr_claimable_client())
+    with pytest.raises(InputNotFound):
+        host.assign_input(999, "pull-request")
+
+
+def test_gitlab_mr_unassign_preserves_unrelated_assignees() -> None:
+    """§6: unassign removes only the agent, resolved by numeric id."""
+    client = _mr_claimable_client()
+    client.merge_requests[MR_NUMBER]["assignees"] = [
+        {"id": HUMAN_ID, "username": HUMAN_LOGIN},
+        {"username": AGENT_LOGIN},
+    ]
+    host = make_gitlab_code_host(client)
+    host.unassign_input(MR_NUMBER, "pull-request")
+    assert _mr_assignee_ids(client) == [HUMAN_ID]
+    # Absent agent is the successful no-op.
+    host.unassign_input(MR_NUMBER, "pull-request")
+    assert _mr_assignee_ids(client) == [HUMAN_ID]
+
+
+def test_gitlab_mr_labels_are_deltas_and_absent_is_noop() -> None:
+    """§15.3: label deltas keep unrelated labels; absent/empty write nothing."""
+    client = _mr_claimable_client()
+    client.merge_requests[MR_NUMBER]["labels"] = [LABEL, "keep-me"]
+    host = make_gitlab_code_host(client)
+    host.add_labels(MR_NUMBER, "pull-request", ("agent:done", "agent:review"))
+    host.remove_label(MR_NUMBER, "pull-request", LABEL)
+    assert client.merge_requests[MR_NUMBER]["labels"] == [
+        "keep-me",
+        "agent:done",
+        "agent:review",
+    ]
+    client.calls.clear()
+    host.remove_label(MR_NUMBER, "pull-request", LABEL)
+    host.add_labels(MR_NUMBER, "pull-request", ())
+    assert [c for c in client.calls if c.startswith("PUT ")] == []
+
+
+def test_gitlab_mr_notes_pagination_author_and_marker_scope() -> None:
+    """§14: full pagination, numeric author, exact marker + agent scope."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    marker = claim_marker_for("implement#31/7")
+    rendered = format_attempt_marker(marker)
+    similar = format_attempt_marker(claim_marker_for("implement#31/70"))
+    notes: list[dict[str, Any]] = [
+        # A copied marker from another author never matches.
+        _mr_note(700, rendered, author_id=HUMAN_ID, username=HUMAN_LOGIN),
+        # A similar (different Attempt) agent marker never matches.
+        _mr_note(701, similar),
+        _mr_note(702, "system note", system=True),
+    ]
+    notes += [
+        _mr_note(710 + index, "filler")
+        for index in range(105)
+    ]
+    notes.append(_mr_note(900, f"claim\n{rendered}\n"))
+    client.mr_notes[MR_NUMBER] = notes
+    # The same marker on a different MR (and an overlapping-IID issue)
+    # must not satisfy this MR's recovery lookup.
+    client.merge_requests[32] = dict(client.merge_requests[MR_NUMBER])
+    client.mr_notes[32] = [_mr_note(901, rendered)]
+    client.issues[32] = {
+        "iid": 32,
+        "id": 3032,
+        "title": "other",
+        "description": "",
+        "state": "opened",
+        "labels": [],
+        "assignees": [],
+        "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+        "created_at": "2026-10-01T00:00:00Z",
+    }
+    client.notes[32] = [_mr_note(902, rendered)]
+
+    listed = host.list_comments(MR_NUMBER, "pull-request")
+    assert len(listed) == 108  # system note dropped, every page read
+    assert listed[0].author_id == HUMAN_ID
+    found = host.find_comment_by_marker(MR_NUMBER, "pull-request", marker)
+    assert found is not None
+    assert found.comment_id == 900
+    assert found.author_id == AGENT_ID
+    other = host.find_comment_by_marker(32, "pull-request", marker)
+    assert other is not None and other.comment_id == 901
+    on_issue = host.find_comment_by_marker(32, "issue", marker)
+    assert on_issue is not None and on_issue.comment_id == 902
+
+
+def test_gitlab_mr_post_escapes_quick_actions_and_preserves_marker() -> None:
+    """§10.5/§6.1: Worker MR notes escape active actions; fences stay data."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    marker = claim_marker_for("implement#31/1")
+    body = f"```md\n/close\n```\n/close now\n{format_attempt_marker(marker)}\n"
+    posted = host.post_claim_comment(MR_NUMBER, "pull-request", body, marker)
+    assert isinstance(posted, InputComment)
+    assert posted.author_id == AGENT_ID
+    stored = client.mr_notes[MR_NUMBER][0]["body"]
+    assert "```md\n/close\n```" in stored
+    assert "\\/close now" in stored
+    assert format_attempt_marker(marker) in stored
+    found = host.find_comment_by_marker(MR_NUMBER, "pull-request", marker)
+    assert found is not None and found.comment_id == posted.comment_id
+
+
+def test_gitlab_mr_post_malformed_and_transient_responses_are_not_success() -> None:
+    """§14: a malformed 2xx raises; a 5xx stays transient for marker settle."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    marker = claim_marker_for("implement#31/1")
+    client.forced[("POST", "/projects/77/merge_requests/31/notes")] = (201, {})
+    with pytest.raises(StepTrackerError):
+        host.post_claim_comment(MR_NUMBER, "pull-request", "x", marker)
+    # Lost-response settle: the note landed but the 5xx raised transient;
+    # the marker lookup finds exactly that one note, never a duplicate.
+    client.forced[("POST", "/projects/77/merge_requests/31/notes")] = (500, {})
+    rendered = format_attempt_marker(marker)
+    client.mr_notes.setdefault(MR_NUMBER, []).append(_mr_note(950, rendered))
+    with pytest.raises(StepTrackerError) as excinfo:
+        host.post_claim_comment(MR_NUMBER, "pull-request", rendered, marker)
+    assert excinfo.value.transient is True
+    found = host.find_comment_by_marker(MR_NUMBER, "pull-request", marker)
+    assert found is not None and found.comment_id == 950
+    assert len(client.mr_notes[MR_NUMBER]) == 1
+
+
+def test_gitlab_mr_delete_is_scoped_to_the_mr_and_absent_is_noop() -> None:
+    """§6.2: DELETE addresses the MR iid; deleting another MR's note id is safe."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    client.merge_requests[32] = dict(client.merge_requests[MR_NUMBER])
+    client.mr_notes[MR_NUMBER] = [_mr_note(700, "mine")]
+    client.mr_notes[32] = [_mr_note(700, "other mr same id")]
+    host.delete_comment(MR_NUMBER, "pull-request", 700)
+    assert client.mr_notes.get(MR_NUMBER, []) == []
+    assert [n["body"] for n in client.mr_notes[32]] == ["other mr same id"]
+    host.delete_comment(MR_NUMBER, "pull-request", 700)  # already absent
+
+
+def test_gitlab_mr_competing_claim_lowest_note_wins_and_loser_releases(
+    ledger: RunLedger,
+) -> None:
+    """§6.1: two Workers sharing the identity — at most one Attempt opens."""
+    client = _mr_claimable_client()
+    double = _mr_double(client)
+    marker_text = format_attempt_marker(claim_marker_for("implement#31/1"))
+
+    def insert_competing() -> None:
+        client.mr_notes[MR_NUMBER].append(
+            _mr_note(
+                double.posted_ids[0] - 1,
+                f"competing claim\n{marker_text}",
+                created_at="2026-10-02T00:00:00Z",
+            )
+        )
+
+    double.after_post = insert_competing
+    claimed = attempt_claim(
+        double,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _mr_config(double),
+        double.fetch_input(MR_NUMBER, "pull-request"),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "claim-lost"
+    assert [n["body"].startswith("competing claim") for n in client.mr_notes[MR_NUMBER]] == [True]
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+    assert ledger.get_attempt("implement#31/1").state == "released"
+    assert ledger.get_outcome("implement#31/1") is None
+
+
+def test_gitlab_mr_release_verifies_receipt_before_deleting(
+    ledger: RunLedger,
+) -> None:
+    """§6.2: a receipted note that is not ours fails closed — no delete/release."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    attempt = "implement#31/3"
+    ledger.open_attempt(attempt, effective_configuration={"workflow": "implement"})
+    rendered = format_attempt_marker(claim_marker_for(attempt))
+    client.mr_notes[MR_NUMBER] = [
+        _mr_note(700, rendered, author_id=HUMAN_ID, username=HUMAN_LOGIN)
+    ]
+    client.merge_requests[MR_NUMBER]["assignees"] = [
+        {"id": AGENT_ID, "username": AGENT_LOGIN}
+    ]
+    with pytest.raises(StepTrackerError):
+        release_claim(host, ledger, attempt, MR_NUMBER, "pull-request", 700)
+    assert [n["id"] for n in client.mr_notes[MR_NUMBER]] == [700]
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+    assert ledger.get_attempt(attempt).state != "released"
+
+
+def test_gitlab_mr_release_absent_receipt_is_already_deleted(
+    ledger: RunLedger,
+) -> None:
+    """§6.2: a reliably absent receipted note releases and unassigns."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    attempt = "implement#31/3"
+    ledger.open_attempt(attempt, effective_configuration={"workflow": "implement"})
+    client.merge_requests[MR_NUMBER]["assignees"] = [
+        {"id": AGENT_ID, "username": AGENT_LOGIN}
+    ]
+    release_claim(host, ledger, attempt, MR_NUMBER, "pull-request", 424242)
+    assert ledger.get_attempt(attempt).state == "released"
+    assert _mr_assignee_ids(client) == []
+
+
+@pytest.mark.parametrize(
+    "document",
+    ["Blocked.\n/close", "```\n/close"],
+    ids=["active-action", "unterminated-fence"],
+)
+def test_gitlab_mr_post_comment_document_quick_action_refused_before_intent(
+    tmp_path: Path, ledger: RunLedger, document: str
+) -> None:
+    """§10.7: a model-written MR document action fails before any intent."""
+    client = _mr_claimable_client()
+    host = make_gitlab_code_host(client)
+    attempt_id = "implement#31/1"
+    _seed_document(ledger, attempt_id, document)
+    outcome = run_post_comment(
+        context=PublicationContext(
+            attempt_id=attempt_id,
+            workflow_id="implement",
+            input_number=MR_NUMBER,
+            config_digest="cfg-digest-1",
+            inputs=host,
+            code_host=host,
+            with_body="process.done.document",
+            ledger=ledger,
+            step_id="explain",
+            seq=1,
+            input_type="pull-request",
+        ),
+        workspace=tmp_path,
+    )
+    assert outcome.result == "error"
+    assert "Quick Action" in outcome.detail
+    assert ledger.get_step_effect(attempt_id, "explain", 1, 0) is None
+    assert client.mr_notes.get(MR_NUMBER, []) == []
+
+
+def test_gitlab_mr_human_assignment_between_selection_and_readback_is_kept(
+    ledger: RunLedger,
+) -> None:
+    """§6.2: a human assigned after selection prevents the Attempt; kept on release."""
+    client = _mr_claimable_client()
+    double = _mr_double(client)
+
+    def assign_human() -> None:
+        client.merge_requests[MR_NUMBER]["assignees"].append(
+            {"id": HUMAN_ID, "username": HUMAN_LOGIN}
+        )
+
+    double.after_post = assign_human
+    claimed = attempt_claim(
+        double,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _mr_config(double),
+        double.fetch_input(MR_NUMBER, "pull-request"),
+        identity_mode="dedicated",
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "assigned"
+    assert client.mr_notes.get(MR_NUMBER, []) == []
+    assert _mr_assignee_ids(client) == [HUMAN_ID]
+    assert ledger.get_attempt("implement#31/1").state == "released"

@@ -565,7 +565,10 @@ class _FakeJiraInputs:
                 return comment
         return None
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
+        _ = number, input_type
         self.calls.append("delete_comment")
         self.comments = [
             comment for comment in self.comments if comment.comment_id != comment_id

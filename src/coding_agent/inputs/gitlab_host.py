@@ -26,7 +26,7 @@ import requests
 
 from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
 from coding_agent.gitlab.errors import request_with_retry
-from coding_agent.inputs.errors import HostFailure, StepTrackerError
+from coding_agent.inputs.errors import HostFailure, InputNotFound, StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,
@@ -44,6 +44,11 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.inputs.profile import GITHUB_PROFILE, CodeHostProfile
+from coding_agent.inputs.tracker_common import (
+    authored_by_agent,
+    first_match,
+    is_idempotent_missing,
+)
 
 if TYPE_CHECKING:
     from coding_agent.inputs.gitlab_tracker import GitLabTracker
@@ -637,19 +642,154 @@ class GitLabCodeHost:
         return [self._mr_to_tracked(entry) for entry in entries]
 
     # --- Claim and lifecycle writes (minimal GitLab mappings) ---
+    def _mr_path(self, number: int) -> str:
+        """The merge-request resource path for one MR iid."""
+        return f"/projects/{self.project_id}/merge_requests/{number}"
+
+    def _read_mr_payload(self, number: int) -> dict[str, Any]:
+        """Fresh-read one merge request; a 404 is ``InputNotFound``."""
+        path = self._mr_path(number)
+        response = self._get(path)
+        if response.status_code == 404:
+            raise InputNotFound("GET", path)
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET {path} returned {response.status_code}",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise StepTrackerError(
+                f"GET {path} returned a malformed body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            ) from exc
+        if not isinstance(body, dict):
+            raise StepTrackerError(
+                f"GET {path} returned a non-mapping body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return body
+
+    def _put_mr(self, number: int, payload: Mapping[str, Any]) -> None:
+        """Replace fields on one merge request; a 5xx is transient (§14.4)."""
+        from coding_agent.inputs.gitlab_tracker import _write_error
+
+        path = self._mr_path(number)
+        response = self._request("PUT", path, json=dict(payload))
+        if response.status_code not in (200, 201):
+            raise _write_error("PUT", path, response)
+
+    def _put_mr_labels(self, number: int, payload: Mapping[str, Any]) -> None:
+        """Write MR label deltas; a 404 here is the idempotent absent case."""
+        from coding_agent.inputs.gitlab_tracker import _write_error
+
+        path = self._mr_path(number)
+        response = self._request("PUT", path, json=dict(payload))
+        if is_idempotent_missing(response.status_code):
+            return
+        if response.status_code not in (200, 201):
+            raise _write_error("PUT", path, response)
+
     def assign_input(self, number: int, input_type: InputType) -> None:
-        """Assign the Agent Identity to the merge request."""
+        """Assign the Agent Identity to the merge request (§6, #945).
+
+        GitLab replaces the whole assignee list, so the merge request is
+        read fresh before any write and every existing assignee is
+        resolved to a numeric id (login-only entries through the user
+        lookup; an unresolvable entry refuses the write). An already
+        assigned Agent Identity is the lost-response no-op success. Any
+        other assignee while the agent is absent refuses the Claim: an
+        already-assigned merge request stays ineligible under the Any
+        Assignee guard, and no note follows this refusal.
+        """
         if input_type == "issue":
             self._issues().assign_input(number, input_type)
             return
-        _ = number, input_type
+        from coding_agent.inputs.gitlab_tracker import _assignee_entries
+
+        payload = self._read_mr_payload(number)
+        entries = _assignee_entries(payload)
+        tracker = self._issues()
+        agent_id = tracker._resolve_agent_id()
+        if not agent_id:
+            raise StepTrackerError(
+                "the Agent Identity carries no numeric id",
+                method="GET",
+                path="/user",
+                failure_class="gitlab",
+            )
+        current = [tracker._assignee_id_for(entry) for entry in entries]
+        if agent_id in current:
+            return
+        if current:
+            raise StepTrackerError(
+                f"merge request {number} is already assigned to another user",
+                method="PUT",
+                path=self._mr_path(number),
+                failure_class="gitlab",
+            )
+        self._put_mr(number, {"assignee_ids": [agent_id]})
 
     def unassign_input(self, number: int, input_type: InputType) -> None:
-        """Unassign the Agent Identity."""
+        """Remove only the Agent Identity's assignment from the MR (§6)."""
         if input_type == "issue":
             self._issues().unassign_input(number, input_type)
             return
-        _ = number, input_type
+        from coding_agent.inputs.gitlab_tracker import (
+            _assignee_entries,
+            _assignee_login,
+        )
+
+        payload = self._read_mr_payload(number)
+        entries = _assignee_entries(payload)
+        tracker = self._issues()
+        if self.agent_id is not None:
+            current = [tracker._assignee_id_for(entry) for entry in entries]
+            if self.agent_id not in current:
+                return
+            remaining = [entry_id for entry_id in current if entry_id != self.agent_id]
+        elif self.agent_login in [_assignee_login(entry) for entry in entries]:
+            remaining = [
+                tracker._assignee_id_for(entry)
+                for entry in entries
+                if _assignee_login(entry) != self.agent_login
+            ]
+        else:
+            return
+        self._put_mr(number, {"assignee_ids": remaining})
+
+    def _mr_comment_from_payload(self, payload: dict[str, Any]) -> InputComment:
+        """Read one MR note as a comment, with its numeric author id."""
+        from coding_agent.inputs.gitlab_tracker import _user_id, _user_login, _user_map
+
+        raw_id = payload.get("id")
+        comment_id = (
+            raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+        )
+        author = _user_map(payload, "author")
+        body = payload.get("body")
+        text = body if isinstance(body, str) else ""
+        created = payload.get("created_at")
+        updated = payload.get("updated_at")
+        return InputComment(
+            comment_id=comment_id,
+            body=text,
+            author_login=_user_login(author),
+            author_id=_user_id(author),
+            marker_present="attempt=" in text and "kind=" in text,
+            created_at=created if isinstance(created, str) else "",
+            updated_at=updated if isinstance(updated, str) else None,
+        )
 
     def post_claim_comment(
         self,
@@ -657,12 +797,15 @@ class GitLabCodeHost:
         input_type: InputType,
         body: str,
         marker: AttemptMarker | None = None,
-    ) -> Any:
-        """Post the Claim comment on the merge request.
+    ) -> InputComment:
+        """Post the Claim comment on the merge request (§6.1, #945).
 
-        For an issue this delegates to the issue tracker and returns the
-        posted :class:`InputComment`; the merge-request path keeps its
-        historical note-id return.
+        The note is escaped here — the single posting site for
+        Worker-composed MR notes — so no composed Quick Action executes
+        and the Attempt Marker stays byte-identical. A malformed 2xx
+        (a non-mapping body or a missing/non-integer note id) raises and
+        never counts as success; a 5xx/timeout stays transient through
+        ``_request`` so the effect driver settles by marker lookup.
         """
         if input_type == "issue":
             return self._issues().post_claim_comment(
@@ -674,61 +817,102 @@ class GitLabCodeHost:
                     attempt="", kind="claim", step="", execution_number=0, ordinal=0
                 ),
             )
+        from coding_agent.inputs.gitlab_tracker import (
+            _write_error,
+            escape_gitlab_quick_actions,
+        )
+
+        _ = marker
+        path = f"{self._mr_path(number)}/notes"
         response = self._request(
-            "POST",
-            f"/projects/{self.project_id}/merge_requests/{number}/notes",
-            json={"body": body},
+            "POST", path, json={"body": escape_gitlab_quick_actions(body)}
         )
         if response.status_code not in (200, 201):
-            raise StepTrackerError(f"POST merge_requests/{number}/notes returned {response.status_code}", failure_class="gitlab")
-        payload = response.json()
-        comment_id = payload.get("id") if isinstance(payload, dict) else None
-        if not isinstance(comment_id, int):
-            raise StepTrackerError(f"POST merge_requests/{number}/notes carried no id", failure_class="gitlab")
-        return comment_id
+            raise _write_error("POST", path, response)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise StepTrackerError(
+                f"POST {path} returned a malformed body",
+                method="POST",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise StepTrackerError(
+                f"POST {path} returned a non-mapping body",
+                method="POST",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            raise StepTrackerError(
+                f"POST {path} carried no integer note id",
+                method="POST",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return self._mr_comment_from_payload(payload)
 
     def list_comments(self, number: int, input_type: InputType) -> list[InputComment]:
-        """List merge-request notes."""
+        """List merge-request notes, oldest first, across every page (§14)."""
         if input_type == "issue":
             return self._issues().list_comments(number, input_type)
-        response = self._get(
-            f"/projects/{self.project_id}/merge_requests/{number}/notes?per_page=100"
+        entries = self._paged_list_entries(
+            f"{self._mr_path(number)}/notes",
+            {"sort": "asc", "order_by": "created_at"},
         )
-        if response.status_code != 200:
-            raise StepTrackerError(f"GET merge_requests/{number}/notes returned {response.status_code}", failure_class="gitlab")
-        body = response.json()
-        if not isinstance(body, list):
-            raise StepTrackerError(f"GET merge_requests/{number}/notes returned a non-list body", failure_class="gitlab")
-        out: list[InputComment] = []
-        for entry in body:
-            if not isinstance(entry, dict):
-                continue
-            author = entry.get("author") or {}
-            out.append(
-                InputComment(
-                    comment_id=int(entry.get("id", 0)),
-                    author_login=str(author.get("username", "")),
-                    author_id=None,
-                    body=str(entry.get("body", "")),
-                    created_at=str(entry.get("created_at", "")),
-                )
-            )
-        return out
+        return [
+            self._mr_comment_from_payload(entry)
+            for entry in entries
+            if entry.get("system") is not True
+        ]
 
-    def find_comment_by_marker(self, number: int, input_type: InputType, marker: AttemptMarker) -> InputComment | None:
-        """Find a note carrying the Attempt Marker."""
+    def find_comment_by_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> InputComment | None:
+        """Find our MR note by the complete Attempt Marker (§14, #945).
+
+        The first note in the full list whose body carries the exact
+        rendered marker *and* whose author is the Agent Identity
+        (numeric id where bound, otherwise login). A similar marker, a
+        marker copied by another author, or a note on another input
+        never matches — the lookup is scoped to this MR's notes.
+        """
         if input_type == "issue":
             return self._issues().find_comment_by_marker(number, input_type, marker)
-        _ = marker
-        comments = self.list_comments(number, input_type)
-        return comments[0] if comments else None
+        rendered = self.format_marker(marker)
+        return first_match(
+            self.list_comments(number, input_type),
+            lambda comment: rendered in comment.body,
+            lambda comment: authored_by_agent(
+                comment, agent_id=self.agent_id, agent_login=self.agent_login
+            ),
+        )
 
-    def delete_comment(self, comment_id: int) -> None:
-        """Best-effort note deletion (Claim cleanup)."""
-        if self._issue_tracker is not None and comment_id in self._issue_tracker._comment_issues:
-            self._issues().delete_comment(comment_id)
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
+        """Delete one of the Worker's own MR notes (§6.2, #945).
+
+        Addressed under the named MR iid, so it stays correct after a
+        restart; an already-absent note is the successful no-op.
+        """
+        if input_type == "issue":
+            self._issues().delete_comment(number, input_type, comment_id)
             return
-        self.client.request("DELETE", f"/projects/{self.project_id}/merge_requests/notes/{comment_id}")
+        from coding_agent.inputs.gitlab_tracker import _write_error
+
+        path = f"{self._mr_path(number)}/notes/{comment_id}"
+        response = self._request("DELETE", path)
+        if is_idempotent_missing(response.status_code):
+            return
+        if response.status_code not in (200, 202, 204):
+            raise _write_error("DELETE", path, response)
 
     def post_comment(
         self,
@@ -736,23 +920,35 @@ class GitLabCodeHost:
         input_type: InputType,
         body: str,
         marker: AttemptMarker | None = None,
-    ) -> Any:
+    ) -> InputComment:
         """Post a follow-up note."""
         return self.post_claim_comment(number, input_type, body, marker)
 
     def remove_label(self, number: int, input_type: InputType, label: str) -> None:
-        """Remove a label from the merge request."""
+        """Remove one label from the merge request (§15.3, #945).
+
+        Fresh-read first; an already-absent label is the successful
+        no-op, and every unrelated label survives the delta write.
+        """
         if input_type == "issue":
             self._issues().remove_label(number, input_type, label)
             return
-        _ = number, input_type, label
+        from coding_agent.inputs.gitlab_tracker import _label_names
 
-    def add_labels(self, number: int, input_type: InputType, labels: tuple[str, ...]) -> None:
-        """Add labels to the merge request."""
+        if label not in _label_names(self._read_mr_payload(number)):
+            return
+        self._put_mr_labels(number, {"remove_labels": label})
+
+    def add_labels(
+        self, number: int, input_type: InputType, labels: tuple[str, ...]
+    ) -> None:
+        """Add labels to the merge request (§15.3, #945). Empty is a no-op."""
         if input_type == "issue":
             self._issues().add_labels(number, input_type, labels)
             return
-        _ = number, input_type, labels
+        if not labels:
+            return
+        self._put_mr_labels(number, {"add_labels": ",".join(labels)})
 
     def read_labeled_event(self, number: int, input_type: InputType, label: str) -> LabeledEvent | None:
         """The effective label addition on an issue or merge request (§5.1)."""

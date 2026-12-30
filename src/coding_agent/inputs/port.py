@@ -414,11 +414,15 @@ class InputPort(AgentIdentityPort, Protocol):
         """
         ...
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
         """Delete one of the Worker's own comments (§6.2, §16.2).
 
-        Naturally idempotent: a comment already absent is the successful
-        no-op, not a failure.
+        The parent input is named explicitly so the delete is addressed
+        to that input's own collection after a restart, with no
+        process-local parent map. Naturally idempotent: a comment
+        already absent is the successful no-op, not a failure.
         """
         ...
 

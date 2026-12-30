@@ -2211,11 +2211,12 @@ def run_post_comment(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
-    if input_type == "issue":
-        # A GitLab issue note executes Quick Actions (#881): a document
-        # carrying one is refused through the operation's error path
-        # before its Effect Intent is recorded. Worker-composed notes
-        # (Claim, terminal) are escaped by the tracker instead.
+    if input_type in ("issue", "pull-request"):
+        # A GitLab issue or merge-request note executes Quick Actions
+        # (#881, #945): a document carrying one is refused through the
+        # operation's error path before its Effect Intent is recorded.
+        # Worker-composed notes (Claim, terminal) are escaped by the
+        # tracker/host instead, with their Attempt Marker preserved.
         from coding_agent.inputs.gitlab_tracker import is_gitlab_tracker
 
         if is_gitlab_tracker(inputs):

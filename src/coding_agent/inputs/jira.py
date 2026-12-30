@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import requests
@@ -371,10 +371,6 @@ class JiraTracker:
     account_id: str
     sleep: Callable[[float], None] = time.sleep
     now: Callable[[], float] = time.time
-    _comment_issues: dict[int, str] = field(
-        default_factory=dict, repr=False, compare=False
-    )
-
     @property
     def target_repo(self) -> str:
         """The pinned project key: a tracker holds no repository (§2.1)."""
@@ -430,10 +426,6 @@ class JiraTracker:
 
     def _issue_path(self, number: int) -> str:
         return f"/rest/api/3/issue/{self.project}-{number}"
-
-    def _remember_comment_issue(self, comment_id: int, key: str) -> None:
-        """Record which issue a comment lives on for ``delete_comment``."""
-        self._comment_issues[comment_id] = key
 
     def fetch_agent_identity(self) -> AgentFacts:
         """Resolve the Agent Identity: display name; no numeric id (§18).
@@ -936,7 +928,6 @@ class JiraTracker:
             created_at=created if isinstance(created, str) else "",
             updated_at=updated if isinstance(updated, str) else None,
         )
-        self._remember_comment_issue(comment_id, key)
         return comment, _account_id(author_map)
 
     def _list_raw_comments(
@@ -1018,21 +1009,18 @@ class JiraTracker:
         )
         return match[0] if match is not None else None
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
         """Delete one of the Worker's own comments (§6.2, §16.2).
 
-        Naturally idempotent: a comment already absent is the successful
-        no-op, not a failure.
+        The issue key is derived from the named input number, so a
+        restart needs no process-local parent map. Naturally
+        idempotent: a comment already absent is the successful no-op,
+        not a failure.
         """
-        key = self._comment_issues.get(comment_id)
-        if key is None:
-            raise StepTrackerError(
-                f"cannot delete comment {comment_id}: "
-                "its issue was never listed or posted here",
-                method="DELETE",
-                path=f"/rest/api/3/issue/{self.project}-?/comment/{comment_id}",
-                failure_class="jira",
-            )
+        _ = input_type
+        key = f"{self.project}-{number}"
         path = f"/rest/api/3/issue/{key}/comment/{comment_id}"
         response = self._request("DELETE", path)
         if is_idempotent_missing(response.status_code):

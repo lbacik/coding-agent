@@ -74,6 +74,8 @@ class FakeGitLabClient:
     users: dict[int, dict[str, Any]] = field(default_factory=dict)
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    mr_notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    """Merge-request notes, kept apart from issue notes (#945)."""
     label_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     mr_label_events: dict[int, list[Any]] = field(default_factory=dict)
     links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
@@ -311,6 +313,54 @@ class FakeGitLabClient:
             return FakeGitLabResponse(404, {"message": "404 Note Not Found"})
         return FakeGitLabResponse(405, {})
 
+    def _mr_notes_request(
+        self,
+        method: str,
+        iid: int,
+        rest: list[str],
+        query: dict[str, str],
+        body: dict[str, Any],
+    ) -> FakeGitLabResponse:
+        """MR notes (#945): list/create/delete scoped by the MR iid."""
+        notes = self.mr_notes.setdefault(iid, [])
+        if len(rest) == 3:
+            if method == "GET":
+                order_by = query.get("order_by", "created_at")
+                if order_by not in ("created_at", "updated_at"):
+                    order_by = "created_at"
+                ordered = sorted(
+                    (dict(note) for note in notes),
+                    key=lambda note: str(note.get(order_by) or ""),
+                    reverse=query.get("sort", "desc") != "asc",
+                )
+                return _page(ordered, query)
+            if method == "POST":
+                note = {
+                    "id": self._next_note_id,
+                    "body": body.get("body", ""),
+                    "author": {
+                        "id": AGENT_ID,
+                        "username": self.users.get(AGENT_ID, {}).get(
+                            "username", AGENT_LOGIN
+                        ),
+                    },
+                    "system": False,
+                    "created_at": "2026-10-02T00:00:00Z",
+                    "updated_at": "2026-10-02T00:00:00Z",
+                }
+                self._next_note_id += 1
+                notes.append(note)
+                return FakeGitLabResponse(201, dict(note))
+            return FakeGitLabResponse(405, {})
+        note_id = int(rest[3])
+        if method == "DELETE":
+            for index, note in enumerate(notes):
+                if note.get("id") == note_id:
+                    del notes[index]
+                    return FakeGitLabResponse(204, {})
+            return FakeGitLabResponse(404, {"message": "404 Note Not Found"})
+        return FakeGitLabResponse(405, {})
+
     def _merge_requests_request(
         self,
         method: str,
@@ -362,10 +412,12 @@ class FakeGitLabClient:
             return FakeGitLabResponse(404, {"message": "404 MR Not Found"})
         if len(rest) == 2 and method == "GET":
             return FakeGitLabResponse(200, dict(existing))
+        if len(rest) == 2 and method == "PUT":
+            return FakeGitLabResponse(200, self._apply_issue_update(existing, body))
         if rest[2] == "blocks" and method == "GET":
             return _page(list(self.mr_blocks.get(iid, [])), query)
-        if rest[2] == "notes" and method == "GET":
-            return _page(list(self.notes.get(iid, [])), query)
+        if rest[2] == "notes":
+            return self._mr_notes_request(method, iid, rest, query, body)
         if rest[2] == "resource_label_events" and method == "GET":
             return _page(list(self.mr_label_events.get(iid, [])), query)
         if rest[2] == "discussions":
