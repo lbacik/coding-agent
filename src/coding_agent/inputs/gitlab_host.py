@@ -454,11 +454,8 @@ class GitLabCodeHost:
         _ = number, input_type, labels
 
     def read_labeled_event(self, number: int, input_type: InputType, label: str) -> LabeledEvent | None:
-        """The effective label addition on an issue (merge requests: none)."""
-        if input_type == "issue":
-            return self._issues().read_labeled_event(number, input_type, label)
-        _ = number, label
-        return None
+        """The effective label addition on an issue or merge request (§5.1)."""
+        return self._issues().read_labeled_event(number, input_type, label)
 
     def has_open_blocker(
         self,

@@ -39,6 +39,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, ClassVar
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
@@ -591,6 +592,9 @@ class GitLabTracker:
     def _issue_path(self, number: int) -> str:
         return f"{self._project_path()}/issues/{number}"
 
+    def _merge_request_path(self, number: int) -> str:
+        return f"{self._project_path()}/merge_requests/{number}"
+
     def _notes_path(self, number: int) -> str:
         return f"{self._issue_path(number)}/notes"
 
@@ -824,7 +828,7 @@ class GitLabTracker:
     def read_labeled_event(
         self, number: int, input_type: InputType, label: str
     ) -> LabeledEvent | None:
-        """Read the effective Selection Label addition for one issue (§5.1).
+        """Read the effective Selection Label addition for one issue or merge request (§5.1).
 
         The complete ordered resource-label-event history decides: a
         later removal revokes an addition, and a re-addition after
@@ -837,9 +841,29 @@ class GitLabTracker:
         lookup reports ``bot: true`` and ``User`` only when it reports
         ``bot: false``; a failed lookup raises a provider failure.
         """
-        _ = input_type
-        path = f"{self._issue_path(number)}/resource_label_events"
-        events = self._list_all(path, lambda entry: entry)
+        base_path = (
+            self._merge_request_path(number)
+            if input_type == "pull-request"
+            else self._issue_path(number)
+        )
+        path = f"{base_path}/resource_label_events"
+        events: list[dict[str, Any]] = []
+        page_number = 1
+        while True:
+            page = self._list_page(path, {}, page_number)
+            for entry in page.entries:
+                if not isinstance(entry, dict):
+                    raise StepTrackerError(
+                        f"GET {path} returned a non-object entry",
+                        method="GET",
+                        path=path,
+                        status_code=200,
+                        failure_class="gitlab",
+                    )
+                events.append(entry)
+            if len(page.entries) < _PAGE_SIZE:
+                break
+            page_number += 1
 
         def _chronology(event: dict[str, Any]) -> tuple[str, int]:
             created = event.get("created_at")
@@ -851,8 +875,7 @@ class GitLabTracker:
                 else 0,
             )
 
-        effective: dict[str, Any] | None = None
-        for event in sorted(events, key=_chronology):
+        def _label_name(event: dict[str, Any]) -> str | None:
             raw_label = event.get("label")
             if isinstance(raw_label, dict):
                 name = raw_label.get("name")
@@ -860,8 +883,31 @@ class GitLabTracker:
                 name = raw_label
             else:
                 name = event.get("label_name")
+            return name if isinstance(name, str) else None
+
+        def _valid_created_at(value: Any) -> bool:
+            if not isinstance(value, str) or not value.strip():
+                return False
+            text = value.strip()
+            candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            try:
+                datetime.fromisoformat(candidate)
+            except ValueError:
+                return False
+            return True
+
+        matching: list[tuple[dict[str, Any], str]] = []
+        for event in events:
+            name = _label_name(event)
+            if name is None:
+                return None
             if name != label:
                 continue
+            event_id = event.get("id")
+            if not isinstance(event_id, int) or isinstance(event_id, bool):
+                return None
+            if not _valid_created_at(event.get("created_at")):
+                return None
             action = event.get("action")
             if action is None:
                 milestone = event.get("event")
@@ -872,9 +918,15 @@ class GitLabTracker:
                     if milestone == "unlabeled"
                     else None
                 )
+            if action not in ("add", "remove"):
+                return None
+            matching.append((event, str(action)))
+
+        effective: dict[str, Any] | None = None
+        for event, action in sorted(matching, key=lambda pair: _chronology(pair[0])):
             if action == "add":
                 effective = event
-            elif action == "remove":
+            else:
                 effective = None
         if effective is None:
             return None
@@ -884,6 +936,13 @@ class GitLabTracker:
             return None
         looked_up = self._label_event_lookup(actor_id)
         if looked_up is None:
+            return None
+        looked_up_id = looked_up.get("id")
+        if (
+            not isinstance(looked_up_id, int)
+            or isinstance(looked_up_id, bool)
+            or looked_up_id != actor_id
+        ):
             return None
         bot = looked_up.get("bot")
         if bot is True:

@@ -195,6 +195,253 @@ def test_labeled_event_other_labels_do_not_revoke() -> None:
     assert event.actor_type == "User"
 
 
+# -- labeled events on merge requests (§5.1, #944) -----------------------
+
+
+def _mr_client() -> Any:
+    client = seeded_gitlab_client()
+    client.merge_requests[31]["labels"] = [LABEL]
+    client.mr_label_events[31] = []
+    return client
+
+
+def _mr_event(
+    event_id: int, action: str, user_id: int, created_at: str
+) -> dict[str, Any]:
+    return _event(event_id, action, user_id, created_at)
+
+
+def test_mr_labeled_event_human_add_via_code_host() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_type == "User"
+    assert event.actor_id == HUMAN_ID
+    assert event.created_at == "2026-09-01T00:00:00Z"
+    assert any(
+        "/merge_requests/31/resource_label_events" in call for call in client.calls
+    )
+
+
+def test_mr_labeled_event_tracker_generalises_by_input_type() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    ]
+    tracker = make_gitlab_tracker(client)
+    event = tracker.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
+def test_mr_labeled_event_readd_after_removal_spanning_pages() -> None:
+    client = _mr_client()
+    filler: list[dict[str, Any]] = []
+    for index in range(100):
+        other = _mr_event(index + 1, "remove", HUMAN_ID, "2026-08-01T00:00:00Z")
+        other["label"] = {"name": "other-label"}
+        filler.append(other)
+    client.mr_label_events[31] = [
+        *filler,
+        _mr_event(101, "add", BOT_ID, "2026-09-01T00:00:00Z"),
+        _mr_event(102, "remove", HUMAN_ID, "2026-09-02T00:00:00Z"),
+        _mr_event(103, "add", HUMAN_ID, "2026-09-03T00:00:00Z"),
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_type == "User"
+    assert event.actor_id == HUMAN_ID
+    assert event.created_at == "2026-09-03T00:00:00Z"
+
+
+def test_mr_labeled_event_trailing_removal_revokes() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z"),
+        _mr_event(2, "remove", HUMAN_ID, "2026-09-02T00:00:00Z"),
+    ]
+    host = make_gitlab_code_host(client)
+    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+
+
+def test_mr_labeled_event_bot_actor_type_from_lookup() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", BOT_ID, "2026-09-01T00:00:00Z")
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_type == "Bot"
+    assert event.actor_id == BOT_ID
+
+
+def test_mr_labeled_event_agent_actor_is_resolved_for_the_caller_to_refuse() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", AGENT_ID, "2026-09-01T00:00:00Z")
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == AGENT_ID
+
+
+@pytest.mark.parametrize(
+    "user_id",
+    [9999, 555],
+    ids=["unknown-user", "missing-bot-field"],
+)
+def test_mr_labeled_event_unverifiable_actor_gives_no_event(user_id: int) -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", user_id, "2026-09-01T00:00:00Z")
+    ]
+    host = make_gitlab_code_host(client)
+    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+
+
+def test_mr_labeled_event_actor_without_numeric_id_gives_no_event() -> None:
+    client = _mr_client()
+    event_payload = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    event_payload["user"] = {"username": "human"}
+    client.mr_label_events[31] = [event_payload]
+    host = make_gitlab_code_host(client)
+    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        {"id": 999, "username": "human", "bot": False},
+        {"username": "human", "bot": False},
+        {"id": "7", "username": "human", "bot": False},
+    ],
+    ids=["mismatched-id", "missing-id", "non-numeric-id"],
+)
+def test_mr_labeled_event_lookup_id_mismatch_gives_no_event(
+    lookup: dict[str, Any],
+) -> None:
+    client = _mr_client()
+    client.users[HUMAN_ID] = lookup
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    ]
+    host = make_gitlab_code_host(client)
+    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+
+
+def test_mr_labeled_event_failed_lookup_raises_a_provider_failure() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    ]
+    client.forced[("GET", "/users/7")] = (500, {})
+    host = make_gitlab_code_host(client)
+    with pytest.raises(HostFailure):
+        host.read_labeled_event(31, "pull-request", LABEL)
+
+
+def test_mr_labeled_event_malformed_page_raises() -> None:
+    client = _mr_client()
+    client.malformed_prefixes = {
+        "/projects/77/merge_requests/31/resource_label_events"
+    }
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError):
+        host.read_labeled_event(31, "pull-request", LABEL)
+
+
+def test_mr_labeled_event_non_object_entry_raises() -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = ["not-an-object"]
+    host = make_gitlab_code_host(client)
+    with pytest.raises(StepTrackerError):
+        host.read_labeled_event(31, "pull-request", LABEL)
+
+
+def _ambiguous_mr_event(kind: str) -> dict[str, Any]:
+    event = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    if kind == "bad-action":
+        event["action"] = "frobnicate"
+    elif kind == "missing-action":
+        del event["action"]
+    elif kind == "missing-created-at":
+        del event["created_at"]
+    elif kind == "invalid-created-at":
+        event["created_at"] = "not-a-date"
+    elif kind == "non-string-created-at":
+        event["created_at"] = 12345
+    elif kind == "missing-id":
+        del event["id"]
+    elif kind == "non-integer-id":
+        event["id"] = "1"
+    elif kind == "unreadable-label-empty":
+        event["label"] = {}
+    elif kind == "unreadable-label-missing":
+        del event["label"]
+    elif kind == "unreadable-label-non-string":
+        event["label"] = {"name": 123}
+    return event
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "bad-action",
+        "missing-action",
+        "missing-created-at",
+        "invalid-created-at",
+        "non-string-created-at",
+        "missing-id",
+        "non-integer-id",
+        "unreadable-label-empty",
+        "unreadable-label-missing",
+        "unreadable-label-non-string",
+    ],
+)
+def test_mr_labeled_event_ambiguous_matching_event_gives_no_event(
+    kind: str,
+) -> None:
+    client = _mr_client()
+    client.mr_label_events[31] = [_ambiguous_mr_event(kind)]
+    host = make_gitlab_code_host(client)
+    assert host.read_labeled_event(31, "pull-request", LABEL) is None
+
+
+def test_mr_labeled_event_malformed_other_label_event_is_ignored() -> None:
+    client = _mr_client()
+    other = _mr_event(2, "remove", HUMAN_ID, "2026-09-02T00:00:00Z")
+    other["label"] = {"name": "other-label"}
+    other["id"] = "bogus"
+    other["created_at"] = "not-a-date"
+    client.mr_label_events[31] = [
+        _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z"),
+        other,
+    ]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_type == "User"
+
+
+def test_mr_labeled_event_fallback_action_shapes_still_work() -> None:
+    client = _mr_client()
+    event_payload = _mr_event(1, "add", HUMAN_ID, "2026-09-01T00:00:00Z")
+    del event_payload["action"]
+    event_payload["event"] = "labeled"
+    client.mr_label_events[31] = [event_payload]
+    host = make_gitlab_code_host(client)
+    event = host.read_labeled_event(31, "pull-request", LABEL)
+    assert event is not None
+    assert event.actor_id == HUMAN_ID
+
+
 # -- blockers (§5.2) ----------------------------------------------------
 
 
