@@ -381,6 +381,23 @@ matched case-insensitively and outside fenced code blocks (declared
      references — `Blocked by: #12, #15` (references on following lines do not belong to this form);
   2. a heading `Blocked by` of any level (ATX or setext, an optional colon or closing hashes allowed), with every
      reference up to the next heading counting.
+  A heading's own text is read under the rules in force before it and only then toggles the section (#981): inside a
+  `Blocked by` section, the text of the heading that ends it still declares (so `#12` or `Needs #12` directly above
+  `---`, and `## Notes #12`, declare, and the section is still ended for what follows), while outside a section a
+  heading text line can declare only by the `Blocked by:` line form — so `Blocked by: #12` above `---`/`===`
+  declares, but `## Blocked by: #12` declares nothing (the ATX prefix fails the line form and the text is not an
+  exact `Blocked by` heading). Headings inside block quotes never toggle a section; their text still declares while
+  a section is open, and the line form stays off in block quotes. Raw HTML blocks are scanned like inline text
+  under the current context (in a section every reference counts; outside, only a `Blocked by:` line), including
+  blocks inside list items; HTML never opens or ends a section, and heading-like text inside it is not a heading.
+  A valid link reference definition inside a `Blocked by` section declares the reference in its destination only,
+  classified like any other reference — its label and title declare nothing, duplicate definitions of one label
+  each count, and a definition outside a section declares nothing (a shortcut such as `Blocked by: [x]` is not
+  resolved through a separate definition); a `[x]:` appearing after other text in a paragraph is not a definition
+  and stays ordinary text. HTML comment content (`<!-- ... -->`, single- or multi-line, unclosed to the end of its
+  parsed segment) never declares, in inline text and HTML blocks alike; an opener inside an inline code span, a
+  fence or after a backslash escape starts no comment, and masking a comment never manufactures a `Blocked by:`
+  line prefix.
   A reference is `#N` (an issue of the same project), a `group/project#N` path, or a full issue URL; a path or URL
   naming the pinned project (for a URL, on the pinned instance) reads as that local `#N`, one naming another
   project, a single-segment `other#N` path, or any issue URL the Worker cannot place on its instance counts as

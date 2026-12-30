@@ -519,6 +519,219 @@ def test_commonmark_declared_forms(
     assert tracker.has_open_blocker(NUMBER, "issue") is expected
 
 
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Blocked by: #12\n---\n",
+        "Blocked by: #12\n===\n",
+        "Intro\nBlocked by: #12\n---\n",
+        "## Blocked by\n\n<div>\n- #12\n</div>\n",
+        "## Blocked by\n\n<details>\n<summary>List</summary>\n- #12\n</details>\n",
+        "<div>\nBlocked by: #12\n</div>\n",
+    ],
+    ids=[
+        "setext-dash",
+        "setext-equals",
+        "setext-second-line",
+        "html-div-in-section",
+        "html-details-in-section",
+        "html-div-line-form",
+    ],
+)
+def test_restored_forms_declare_open_blocker(description: str) -> None:
+    """#981: setext heading text and HTML blocks declare again."""
+    client = _client_with(description, blocker_state="opened")
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is True
+
+
+def test_restored_form_with_closed_blocker_is_free() -> None:
+    """#981: a restored HTML-block declaration reads the blocker state."""
+    client = _client_with("## Blocked by\n\n<div>\n- #12\n</div>\n", blocker_state="closed")
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is False
+
+
+@pytest.mark.parametrize(
+    ("description", "blocker_state", "expected"),
+    [
+        (
+            "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            "opened",
+            True,
+        ),
+        (
+            "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            "closed",
+            False,
+        ),
+    ],
+    ids=["refdef-open", "refdef-closed"],
+)
+def test_refdef_destination_declares_through_has_open_blocker(
+    description: str, blocker_state: str, expected: bool
+) -> None:
+    """#981: an in-section link reference definition destination declares."""
+    client = _client_with(description, blocker_state=blocker_state)
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is expected
+
+
+@pytest.mark.parametrize(
+    ("description", "local", "foreign"),
+    [
+        ("Blocked by: #12\n---\n", (12,), ()),
+        ("Blocked by: #12\n===\n", (12,), ()),
+        ("Intro\nBlocked by: #12\n---\n", (12,), ()),
+        ("## Blocked by\n\nNeeds #12\nand #13\n---\n", (12, 13), ()),
+        ("## Blocked by\n\n#12\n---\n\n#13\n", (12,), ()),
+        ("## Blocked by\n\n## Notes #12\n\n#13\n", (12,), ()),
+        ("## Blocked by: #12\n", (), ()),
+        ("Blocked by:\n#12\n---\n", (), ()),
+        ("<div>\n## Blocked by\n#12\n</div>\n", (), ()),
+        ("## Blocked by\n\n> ## Notes #12\n> #13\n", (12, 13), ()),
+        ("## Blocked by\n\n- <div>\n  #12\n  </div>\n", (12,), ()),
+        (
+            "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (12,),
+            (),
+        ),
+        (
+            "## Blocked by\n\n[x]: https://elsewhere.example/group/project/-/issues/12\n",
+            (),
+            ("issue-url",),
+        ),
+        (
+            "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12 \"title #99\"\n",
+            (12,),
+            (),
+        ),
+        (
+            "## Blocked by\n\n[#99]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (12,),
+            (),
+        ),
+        (
+            (
+                "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12\n"
+                "[x]: https://gitlab.example.test/group/project/-/issues/13\n"
+            ),
+            (12, 13),
+            (),
+        ),
+        (
+            "## Blocked by\n\n[x]:\n https://gitlab.example.test/group/project/-/issues/12\n \"title #99\"\n",
+            (12,),
+            (),
+        ),
+        (
+            "[x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (),
+            (),
+        ),
+        (
+            "Blocked by: [x]\n\n[x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (),
+            (),
+        ),
+        (
+            "## Blocked by\n\n[x]: https://gitlab.example.test/group/project/-/issues/12 \"#99\"\npara #14\n",
+            (12, 14),
+            (),
+        ),
+        (
+            "## Blocked by\n\npara [x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (12,),
+            (),
+        ),
+        (
+            "## Blocked by\n\n- [x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (12,),
+            (),
+        ),
+        (
+            "## Blocked by\n\n> [x]: https://gitlab.example.test/group/project/-/issues/12\n",
+            (12,),
+            (),
+        ),
+        ("<!-- Blocked by: #12 -->", (), ()),
+        ("## Blocked by\n\n<!--\n#12\n-->\n", (), ()),
+        ("## Blocked by\n\n<!-- #12\n#13\n", (), ()),
+        ("## Blocked by\n\n<div>\n<!-- #12 -->\n</div>\n", (), ()),
+        ("<div>\n<!-- Blocked by: #12 -->\n</div>\n", (), ()),
+        ("Blocked by: #12 <!-- #99 -->", (12,), ()),
+        ("Blocked by: #12 <!-- #13 --> #14", (12, 14), ()),
+        ("Blocked by: `<!--` #12", (12,), ()),
+        ("Blocked by: \\<!-- #99 --> #12", (99, 12), ()),
+        ("<!-- -->Blocked by: #12", (), ()),
+        ("## Blocked by\n\n<!-- #99 --> #12\n", (12,), ()),
+        ("Blocked by: #12 <!-- unclosed #99\n#13\n", (12,), ()),
+    ],
+    ids=[
+        "setext-dash",
+        "setext-equals",
+        "setext-second-line",
+        "in-section-setext-needs",
+        "in-section-setext-ends-section",
+        "closing-atx-heading-declares-then-ends",
+        "atx-blocked-by-colon-outside-section",
+        "blocked-by-colon-then-setext-ref",
+        "heading-like-text-in-html-not-heading",
+        "blockquote-heading-in-section",
+        "html-block-in-list-item",
+        "refdef-local",
+        "refdef-other-instance",
+        "refdef-title-declares-nothing",
+        "refdef-label-declares-nothing",
+        "refdef-duplicate-labels-both-count",
+        "refdef-multiline-destination-title",
+        "refdef-out-of-section",
+        "shortcut-ref-not-resolved",
+        "paragraph-leading-refdef-destination-only",
+        "mid-paragraph-refdef-text-is-ordinary",
+        "refdef-in-list-item",
+        "refdef-in-blockquote-in-section",
+        "comment-line-form",
+        "comment-multiline-in-section",
+        "comment-unclosed-in-section",
+        "comment-inside-div",
+        "comment-line-form-inside-div",
+        "comment-after-ref",
+        "refs-around-closed-comment",
+        "comment-marker-in-code-span",
+        "escaped-comment-marker-is-text",
+        "closed-comment-before-line-form",
+        "ref-after-closed-comment-in-section",
+        "unclosed-comment-to-segment-end",
+    ],
+)
+def test_981_parser_rows(
+    description: str, local: tuple[int, ...], foreign: tuple[str, ...]
+) -> None:
+    """#981: heading text, HTML blocks, refdefs and comments follow §5.3."""
+    parsed = declared_blockers_in_description(
+        description, PROJECT_PATH, instance_url=INSTANCE_URL
+    )
+    assert parsed.local == local
+    assert parsed.foreign == foreign
+
+
+def test_foreign_refdef_warning_leaks_neither_url_nor_description(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#981: a foreign refdef destination holds, but leaks nothing to the log."""
+    secret_url = "https://user:s3cr3tpass@elsewhere.example/group/project/-/issues/12"
+    client = _client_with(
+        f"## Blocked by\n\n[x]: {secret_url}\nSENTINELTEXT\n", blocker_state="closed"
+    )
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_tracker"):
+        assert tracker.has_open_blocker(NUMBER, "issue") is True
+    for leaked in (secret_url, "s3cr3tpass", "elsewhere.example", "SENTINELTEXT"):
+        assert leaked not in caplog.text
+    assert not any("/issues/12" in call for call in client.calls)
+
+
 def test_unsupported_url_with_credentials_is_held_and_never_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
