@@ -44,6 +44,7 @@ from coding_agent.identity.commit_identity import attempt_branch_name
 from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
+    ReleasedClaim,
     attempt_claim,
     claim_marker_for,
     recover_unconfirmed_claim,
@@ -131,12 +132,18 @@ def _workspace_git(repo: Path, bare: Path) -> AttemptWorkspaceGit:
 
 
 def _event(
-    event_id: int, action: str, user_id: int, username: str, created_at: str
+    event_id: int,
+    action: str,
+    user_id: int,
+    username: str,
+    created_at: str,
+    *,
+    label: str = LABEL,
 ) -> dict[str, Any]:
     return {
         "id": event_id,
         "action": action,
-        "label": {"name": LABEL},
+        "label": {"name": label},
         "user": {"id": user_id, "username": username},
         "created_at": created_at,
     }
@@ -863,5 +870,234 @@ def test_gitlab_only_mr_quick_actions_refused_and_worker_notes_escaped(
         assert claim_note["id"] == posted.comment_id
         assert "\\/merge" in claim_note["body"]
         assert claim_marker in claim_note["body"]
+    finally:
+        ledger.close()
+
+
+# --- GitLab-only merge Selection lane: drafts + ci-status filter (#949) -------
+
+
+MERGE_LABEL = "agent:merge"
+MERGE_ATTEMPT = "merge#31/1"
+
+
+def _merge_claim_config(
+    *, drafts: str = "exclude", ci_status: tuple[str, ...] = ("red", "none")
+) -> ClaimConfig:
+    return ClaimConfig(
+        workflow_id="merge",
+        input_type="pull-request",
+        selection_label=MERGE_LABEL,
+        base_branch="main",
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        effective_configuration={"workflow": "merge"},
+        drafts=drafts,
+        ci_status=ci_status,
+    )
+
+
+def _merge_ci(client: FakeGitLabClient, job_status: str | None) -> None:
+    """One pipeline on the exact head; ``None`` means no pipeline at all."""
+    if job_status is None:
+        client.pipelines = []
+        client.pipeline_jobs = {}
+    else:
+        client.pipelines = [
+            {"id": 11, "sha": MR_HEAD, "source": "push", "status": "running"}
+        ]
+        client.pipeline_jobs = {
+            11: [
+                {
+                    "id": 1,
+                    "name": "test",
+                    "status": job_status,
+                    "allow_failure": False,
+                    "web_url": "https://gitlab.example.test/jobs/1",
+                    "pipeline": {"id": 11},
+                }
+            ]
+        }
+    client.commit_statuses = {}
+
+
+def _merge_world(
+    tmp_path: Path, *, job_status: str | None = "failed"
+) -> tuple[FakeGitLabClient, Any, RunLedger]:
+    """MR 31 human-labelled ``agent:merge``, unassigned, on ``MR_HEAD``."""
+    client = seeded_gitlab_client()
+    mr = client.merge_requests[MR_NUMBER]
+    mr["sha"] = MR_HEAD
+    mr["labels"] = [MERGE_LABEL]
+    mr["assignees"] = []
+    mr["draft"] = False
+    mr["work_in_progress"] = False
+    mr["detailed_merge_status"] = "mergeable"
+    client.branches = {"main": MR_TIP}
+    client.mr_notes[MR_NUMBER] = []
+    client.mr_label_events[MR_NUMBER] = [
+        _event(
+            1, "add", HUMAN_ID, HUMAN_LOGIN, T_ADD_HUMAN, label=MERGE_LABEL
+        )
+    ]
+    _merge_ci(client, job_status)
+    host = make_gitlab_code_host(client)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    client.calls.clear()
+    return client, host, ledger
+
+
+def _merge_sweep(host: Any, ledger: RunLedger, config: ClaimConfig) -> Any:
+    return sweep_and_claim(
+        host.pull_requests,
+        host,
+        ledger,
+        config,
+        merge_base_resolver=lambda _head, _tip: MR_TIP,
+    )
+
+
+def _mr_writes(client: FakeGitLabClient) -> list[str]:
+    return [
+        call
+        for call in client.calls
+        if call.startswith(("POST ", "PUT ", "DELETE "))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("job_status", "expected"),
+    [("failed", "red"), (None, "none")],
+)
+def test_gitlab_only_merge_selection_claims_red_and_none_and_pins_ci(
+    tmp_path: Path,
+    job_status: str | None,
+    expected: str,
+) -> None:
+    """#949: ``[red, none]`` claims red and no-pipeline heads, CI pinned."""
+    client, host, ledger = _merge_world(tmp_path, job_status=job_status)
+    try:
+        claimed = _merge_sweep(host, ledger, _merge_claim_config())
+        assert isinstance(claimed, ConfirmedClaim)
+        assert claimed.workflow_id == "merge"
+        assert claimed.input_number == MR_NUMBER
+        assert claimed.pin.input_type == "pull-request"
+        assert claimed.pin.selection_actor == HUMAN_LOGIN
+        assert claimed.pin.ci_status_result == expected
+        assert claimed.pin.ci_status_sha == MR_HEAD
+        assert client.merge_requests[MR_NUMBER]["assignees"]
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("job_status", ["success", "running"])
+def test_gitlab_only_merge_selection_leaves_green_and_pending_untouched(
+    tmp_path: Path, job_status: str
+) -> None:
+    """#949: green/pending heads keep their label and are never claimed."""
+    client, host, ledger = _merge_world(tmp_path, job_status=job_status)
+    try:
+        claimed = _merge_sweep(host, ledger, _merge_claim_config())
+        assert claimed is None
+        assert _mr_writes(client) == []
+        assert client.merge_requests[MR_NUMBER]["labels"] == [MERGE_LABEL]
+        assert client.merge_requests[MR_NUMBER]["assignees"] == []
+        assert client.mr_notes[MR_NUMBER] == []
+        assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("draft_field", ["draft", "work_in_progress"])
+@pytest.mark.parametrize(
+    ("drafts", "expected_claim"), [("exclude", False), ("include", True)]
+)
+def test_gitlab_only_merge_selection_draft_eligibility(
+    tmp_path: Path, draft_field: str, drafts: str, expected_claim: bool
+) -> None:
+    """#949: a draft MR is ineligible under exclude, eligible under include."""
+    client, host, ledger = _merge_world(tmp_path, job_status="failed")
+    try:
+        client.merge_requests[MR_NUMBER][draft_field] = True
+        claimed = _merge_sweep(
+            host, ledger, _merge_claim_config(drafts=drafts)
+        )
+        if expected_claim:
+            assert isinstance(claimed, ConfirmedClaim)
+            assert claimed.pin.ci_status_result == "red"
+        else:
+            assert claimed is None
+            assert _mr_writes(client) == []
+            assert client.merge_requests[MR_NUMBER]["labels"] == [MERGE_LABEL]
+            assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
+    finally:
+        ledger.close()
+
+
+def _merge_attempt_after_assign_change(
+    tmp_path: Path, change: Any
+) -> tuple[Any, FakeGitLabClient, RunLedger]:
+    """Start a Claim on the red head; ``change`` runs right after assign."""
+    client, host, ledger = _merge_world(tmp_path, job_status="failed")
+    candidates = host.pull_requests.list_pull_request_candidates(MERGE_LABEL)
+    assert len(candidates) == 1
+    original_assign = host.assign_input
+
+    def assigning(*args: Any, **kwargs: Any) -> Any:
+        result = original_assign(*args, **kwargs)
+        change(client)
+        return result
+
+    host.assign_input = assigning
+    claimed = attempt_claim(
+        host.pull_requests,
+        host,
+        ledger,
+        _merge_claim_config(),
+        candidates[0],
+        identity_mode="dedicated",
+        merge_base_resolver=lambda _head, _tip: MR_TIP,
+    )
+    return claimed, client, ledger
+
+
+def test_gitlab_only_merge_readback_ci_change_releases_claim(
+    tmp_path: Path,
+) -> None:
+    """#949: CI turning green by read-back releases with ``ci-status``."""
+    def turn_green(client: FakeGitLabClient) -> None:
+        client.pipeline_jobs[11][0]["status"] = "success"
+
+    claimed, client, ledger = _merge_attempt_after_assign_change(
+        tmp_path, turn_green
+    )
+    try:
+        assert isinstance(claimed, ReleasedClaim)
+        assert claimed.reason == "ci-status"
+        assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
+        assignees = client.merge_requests[MR_NUMBER]["assignees"]
+        assert all(a.get("username") != AGENT_LOGIN for a in assignees)
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("mode", ["denied", "malformed"])
+def test_gitlab_only_merge_readback_ci_failure_releases_claim(
+    tmp_path: Path, mode: str
+) -> None:
+    """#949: a failed CI read at read-back releases ``ci-status-unavailable``."""
+    def break_reads(client: FakeGitLabClient) -> None:
+        if mode == "denied":
+            client.forced[("GET", "/projects/77/pipelines")] = (403, {})
+        else:
+            client.malformed_prefixes.add("/projects/77/pipelines")
+
+    claimed, _client, ledger = _merge_attempt_after_assign_change(
+        tmp_path, break_reads
+    )
+    try:
+        assert isinstance(claimed, ReleasedClaim)
+        assert claimed.reason == "ci-status-unavailable"
+        assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
     finally:
         ledger.close()
