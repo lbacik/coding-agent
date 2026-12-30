@@ -204,7 +204,7 @@ INPUT_LINKED_ISSUE_COMMENTS_REF = "input.linked-issue.comments"
 
 Accepted only as `{optional: input.linked-issue.comments}` on an agent
 step of a pull-request Workflow: the Trusted Comments on the linked
-issue, read once at Claim and pinned (ADR 0050, as ADR 0035 for
+issue, read once at Claim and pinned (ADR 0052, as ADR 0035 for
 ``input.comments``). Absent — with its reason — where no linked issue
 was pinned or the comment list could not be read or trusted. Rejected
 required, in issue Workflows and as an operation body reference."""

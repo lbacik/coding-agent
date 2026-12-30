@@ -300,7 +300,7 @@ def render_comments_block(
     the aggregate. Counts are Python ``len()``: capped text including
     the truncation marker counts toward the aggregate, the block
     heading does not. ``header`` replaces the block's first line only
-    (the linked-issue comments of ADR 0050); the data framing that
+    (the linked-issue comments of ADR 0052); the data framing that
     follows it is unchanged. The defaults are the §2.1 defaults
     (ADR 0051); production callers pass the Attempt's pinned limits.
     """

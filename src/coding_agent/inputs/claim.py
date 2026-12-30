@@ -256,7 +256,7 @@ class ClaimConfig:
     Where true, a pull-request Claim resolves the linked issue once
     (as ``linked_issue_declared`` does) and, where a present issue was
     pinned, reads its Trusted Comments once through the Issue Tracker,
-    pins them (ADR 0050) and carries them on the confirmed Claim.
+    pins them (ADR 0052) and carries them on the confirmed Claim.
     Declaring it alone triggers the resolution; declaring only
     ``input.linked-issue`` reads no comments.
     """
@@ -300,7 +300,7 @@ class ConfirmedClaim:
     Claim still confirms.
     """
     linked_issue_comments: LinkedIssueCommentsPin | None = None
-    """The linked issue's Trusted Comments pinned at Claim (ADR 0050).
+    """The linked issue's Trusted Comments pinned at Claim (ADR 0052).
 
     ``None`` where the Workflow declares no
     ``input.linked-issue.comments`` step. Present (possibly empty) or
@@ -1163,7 +1163,7 @@ def execute_claim(
         # ADR 0046: a failed linked-issue read makes the input absent
         # with its reason; it neither fails the Claim nor ends the
         # Attempt, so every failure is folded into the pin itself.
-        # ADR 0050: the comments ride the same one resolution, read
+        # ADR 0052: the comments ride the same one resolution, read
         # only where the Workflow declares them, and fail the same way.
         try:
             if content.linked_issue_comments_declared:
@@ -1413,7 +1413,7 @@ def pin_claim_linked_issue_comments(
     """Resolve the linked issue once and pin its Trusted Comments (§7.4).
 
     Runs only for a pull-request Claim whose Workflow declares
-    ``input.linked-issue.comments`` (ADR 0050). The linked issue is
+    ``input.linked-issue.comments`` (ADR 0052). The linked issue is
     resolved exactly as :func:`pin_claim_linked_issue` resolves it —
     once, from the first applying source — and only where a present
     issue was pinned are its comments read once through the Issue

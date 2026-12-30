@@ -227,7 +227,7 @@ def resolve_step_inputs(
     and provenance, or the absent reason — never the title/body text,
     which the entry frame's data block renders. The special
     ``input.linked-issue.comments`` input reads the linked issue's
-    pinned Trusted Comments (ADR 0050): identity summaries per
+    pinned Trusted Comments (ADR 0052): identity summaries per
     comment, or the unavailable reason — never full text, which the
     entry frame's data block renders.
     """
@@ -383,7 +383,7 @@ def linked_issue_comments_block_for(
     ``input.linked-issue.comments``: only declaring steps see the
     pinned set. The block frames each comment as data — like the
     linked issue's title and body — or tells the step why the
-    comments are unavailable (ADR 0050).
+    comments are unavailable (ADR 0052).
     """
     assert step.agent is not None
     if not any(

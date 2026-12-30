@@ -1,4 +1,4 @@
-"""Trusted Comments on a pull request's linked issue (ADR 0050).
+"""Trusted Comments on a pull request's linked issue (ADR 0052).
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §2.5
 (declared inputs), §3 (static validation), §7.2 (pinned at the Claim
