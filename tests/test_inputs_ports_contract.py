@@ -24,10 +24,21 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
+from support.fake_gitlab import (
+    PROJECT_ID,
+    PROJECT_PATH,
+    FakeGitLabClient,
+    FakeGitLabResponse,
+    make_gitlab_code_host,
+    seeded_gitlab_client,
+)
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.github.client import DEFAULT_BASE_URL, GitHubClient
@@ -54,6 +65,7 @@ from coding_agent.inputs.port import (
     CodeHostPort,
     InputPort,
     IssueTrackerPort,
+    TrackedInput,
 )
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
@@ -61,6 +73,7 @@ from coding_agent.inputs.profile import (
     WORKFLOWS_PATH_ROOT,
     CodeHostProfile,
 )
+from coding_agent.inputs.selection import exclusion_reason
 from coding_agent.jira.client import JiraClient
 
 TEST_BASE_URL = "https://api.github.test"
@@ -1044,3 +1057,441 @@ def test_gitlab_code_host_trace_text_and_404_raises(requests_mock: Any) -> None:
     assert host.fetch_ci_job_log(7) == "line\n"
     with pytest.raises(StepTrackerError):
         host.fetch_ci_job_log(8)
+
+
+# --- GitLab merge-request intake (#943) ---
+
+_GITLAB_FOREIGN_MARKER = f"{PROJECT_PATH}#gitlab-foreign-or-unverifiable"
+
+
+def _gitlab_mr_payload(
+    iid: int,
+    *,
+    labels: tuple[str, ...] = ("agent:review",),
+    created_at: str = "2026-10-02T00:00:00Z",
+    draft: bool = False,
+) -> dict[str, Any]:
+    """One opened GitLab merge-request payload (same-project by default)."""
+    return {
+        "iid": iid,
+        "id": 3000 + iid,
+        "project_id": PROJECT_ID,
+        "source_project_id": PROJECT_ID,
+        "target_project_id": PROJECT_ID,
+        "source_branch": "feature",
+        "target_branch": "main",
+        "title": f"mr {iid}",
+        "description": "body",
+        "state": "opened",
+        "author": {"id": 7, "username": "human"},
+        "sha": "h" * 40,
+        "created_at": created_at,
+        "labels": list(labels),
+        "assignees": [],
+        "draft": draft,
+        "work_in_progress": False,
+    }
+
+
+class _MalformedJsonResponse(FakeGitLabResponse):
+    """A response whose JSON body cannot be parsed."""
+
+    def json(self) -> Any:
+        raise ValueError("not json")
+
+
+@dataclass
+class _OnePerPageGitLabClient(FakeGitLabClient):
+    """Fake serving the MR list one entry per page, with scripted headers."""
+
+    page_headers: dict[int, dict[str, str]] = field(default_factory=dict)
+    page_overrides: dict[int, FakeGitLabResponse | BaseException] = field(
+        default_factory=dict
+    )
+
+    def request(self, method: str, path: str, **kwargs: Any) -> FakeGitLabResponse:
+        _ = kwargs
+        if method == "GET" and "/merge_requests?" in path:
+            self.calls.append(f"{method} {path}")
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+            page = int(query.get("page", "1"))
+            override = self.page_overrides.get(page)
+            if isinstance(override, BaseException):
+                raise override
+            if override is not None:
+                return override
+            entries = [
+                dict(mr)
+                for mr in self.merge_requests.values()
+                if mr.get("state") == "opened"
+            ]
+            return FakeGitLabResponse(
+                200,
+                entries[page - 1 : page],
+                headers=dict(self.page_headers.get(page, {})),
+            )
+        return super().request(method, path, **kwargs)
+
+
+def _gitlab_mr_exclusion(
+    candidate: TrackedInput, *, drafts: str = "exclude", blocker_open: bool = False
+) -> str | None:
+    """The shared selection guard over a GitLab candidate (#943)."""
+    return exclusion_reason(
+        candidate,
+        selection_label="agent:review",
+        label_authorised=True,
+        blocker_open=blocker_open,
+        claim_in_force=False,
+        target_repo=PROJECT_PATH,
+        drafts=drafts,
+    )
+
+
+def test_gitlab_mr_candidates_read_second_page_of_a_full_headerless_page() -> None:
+    """#943: labelled MR on page 2 appears; open list reads all pages in order."""
+    client = seeded_gitlab_client()
+    client.merge_requests = {
+        iid: _gitlab_mr_payload(iid, labels=())
+        for iid in range(1, 101)
+    }
+    client.merge_requests[101] = _gitlab_mr_payload(
+        101, created_at="2026-10-03T00:00:00Z"
+    )
+    host = make_gitlab_code_host(client)
+
+    candidates = host.list_pull_request_candidates("agent:review")
+
+    assert [candidate.number for candidate in candidates] == [101]
+    assert any("page=2" in call for call in client.calls)
+    open_mrs = host.list_open_pull_requests()
+    assert [mr.number for mr in open_mrs] == list(range(1, 102))
+
+
+@pytest.mark.parametrize(
+    "page_one_headers",
+    [
+        {"x-next-page": "2"},
+        {
+            "Link": (
+                '<https://gitlab.example.test/api/v4/projects/77/merge_requests'
+                '?page=2&per_page=100>; rel="next"'
+            )
+        },
+        {
+            "x-next-page": "2",
+            "Link": (
+                '<https://gitlab.example.test/api/v4/projects/77/merge_requests'
+                '?page=2&per_page=100>; rel="next", '
+                '<https://gitlab.example.test/api/v4/projects/77/merge_requests'
+                '?page=2&per_page=100>; rel="last"'
+            ),
+        },
+    ],
+)
+def test_gitlab_mr_list_follows_next_indicator_on_short_page_without_total(
+    page_one_headers: dict[str, str],
+) -> None:
+    """#943: a short page with a next indicator (and no x-total) is followed."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {
+        41: _gitlab_mr_payload(41, created_at="2026-10-02T00:00:00Z"),
+        42: _gitlab_mr_payload(42, created_at="2026-10-03T00:00:00Z"),
+    }
+    client.page_headers = {1: page_one_headers}
+    host = make_gitlab_code_host(client)
+
+    candidates = host.list_pull_request_candidates("agent:review")
+
+    assert [candidate.number for candidate in candidates] == [41, 42]
+    assert [mr.number for mr in host.list_open_pull_requests()] == [41, 42]
+
+
+def test_gitlab_mr_list_empty_next_page_header_ends_a_short_page() -> None:
+    """#943: an empty x-next-page is no indicator, so a short page ends the list."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {
+        41: _gitlab_mr_payload(41),
+        42: _gitlab_mr_payload(42, created_at="2026-10-03T00:00:00Z"),
+    }
+    client.page_headers = {1: {"x-next-page": ""}}
+    host = make_gitlab_code_host(client)
+
+    candidates = host.list_pull_request_candidates("agent:review")
+
+    assert [candidate.number for candidate in candidates] == [41]
+
+
+@pytest.mark.parametrize(
+    "page_one_headers",
+    [
+        {"x-next-page": "3"},
+        {"x-next-page": "1"},
+        {
+            "x-next-page": "2",
+            "Link": (
+                '<https://gitlab.example.test/api/v4/projects/77/merge_requests'
+                '?page=3&per_page=100>; rel="next"'
+            ),
+        },
+        {"x-next-page": "soon"},
+    ],
+)
+def test_gitlab_mr_list_conflicting_next_page_indicators_raise(
+    page_one_headers: dict[str, str],
+) -> None:
+    """#943: next-page indicators must agree and advance by exactly one page."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {41: _gitlab_mr_payload(41)}
+    client.page_headers = {1: page_one_headers}
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError) as exc_info:
+        host.list_pull_request_candidates("agent:review")
+    assert exc_info.value.failure_class == "gitlab"
+
+
+@pytest.mark.parametrize(
+    "page_two",
+    [
+        FakeGitLabResponse(404, {"message": "gone"}),
+        _MalformedJsonResponse(200, None),
+        FakeGitLabResponse(200, {"not": "a list"}),
+        FakeGitLabResponse(200, ["not-a-mapping"]),
+    ],
+)
+def test_gitlab_mr_list_failed_later_page_raises_without_partial_result(
+    page_two: FakeGitLabResponse,
+) -> None:
+    """#943: a failed/malformed later page fails the whole read."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {
+        41: _gitlab_mr_payload(41),
+        42: _gitlab_mr_payload(42, created_at="2026-10-03T00:00:00Z"),
+    }
+    client.page_headers = {1: {"x-next-page": "2"}}
+    client.page_overrides = {2: page_two}
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError):
+        host.list_pull_request_candidates("agent:review")
+    with pytest.raises(StepTrackerError):
+        host.list_open_pull_requests()
+
+
+@pytest.mark.parametrize(
+    "page_two",
+    [
+        FakeGitLabResponse(500, {"message": "boom"}),
+        requests.Timeout("slow page"),
+        requests.ConnectionError("connection dropped"),
+    ],
+)
+def test_gitlab_mr_list_transient_later_page_failure_raises_without_partial(
+    page_two: FakeGitLabResponse | BaseException,
+) -> None:
+    """#943: a slow/failed later page raises via the transport retry bound."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {
+        41: _gitlab_mr_payload(41),
+        42: _gitlab_mr_payload(42, created_at="2026-10-03T00:00:00Z"),
+    }
+    client.page_headers = {1: {"x-next-page": "2"}}
+    client.page_overrides = {2: page_two}
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(InputError):
+        host.list_pull_request_candidates("agent:review")
+
+
+def test_gitlab_same_project_mr_is_selectable() -> None:
+    """#943: a same-project MR reports the project as head_repo and passes."""
+    client = seeded_gitlab_client()
+    host = make_gitlab_code_host(client)
+
+    (candidate,) = host.list_pull_request_candidates("agent:review")
+
+    assert candidate.number == 31
+    assert candidate.head_repo == PROJECT_PATH
+    assert _gitlab_mr_exclusion(candidate) is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "fork-source",
+        "missing-source",
+        "missing-target",
+        "missing-both",
+        "bool-source",
+        "bool-target",
+        "string-source",
+        "target-mismatch",
+    ],
+)
+def test_gitlab_fork_or_unverifiable_mr_is_excluded_as_fork(mutate: str) -> None:
+    """#943: fork/unverifiable project IDs report the marker and exclude as fork."""
+    client = seeded_gitlab_client()
+    payload = _gitlab_mr_payload(31)
+    if mutate == "fork-source":
+        payload["source_project_id"] = 9
+    elif mutate == "missing-source":
+        del payload["source_project_id"]
+    elif mutate == "missing-target":
+        del payload["target_project_id"]
+    elif mutate == "missing-both":
+        del payload["source_project_id"]
+        del payload["target_project_id"]
+    elif mutate == "bool-source":
+        payload["source_project_id"] = True
+    elif mutate == "bool-target":
+        payload["target_project_id"] = False
+    elif mutate == "string-source":
+        payload["source_project_id"] = str(PROJECT_ID)
+    elif mutate == "target-mismatch":
+        payload["target_project_id"] = 9
+    client.merge_requests = {31: payload}
+    host = make_gitlab_code_host(client)
+
+    (candidate,) = host.list_pull_request_candidates("agent:review")
+
+    assert candidate.head_repo == _GITLAB_FOREIGN_MARKER
+    assert _gitlab_mr_exclusion(candidate) == "fork"
+
+
+def test_gitlab_fresh_fetch_of_fork_mr_cannot_start_a_claim() -> None:
+    """#943: a fresh fetch_input differing from the list still excludes as fork."""
+    client = seeded_gitlab_client()
+    host = make_gitlab_code_host(client)
+    (listed,) = host.list_pull_request_candidates("agent:review")
+    assert _gitlab_mr_exclusion(listed) is None
+
+    forked = dict(client.merge_requests[31])
+    forked["source_project_id"] = 9
+    client.merge_requests[31] = forked
+
+    fetched = host.fetch_input(31, "pull-request")
+    assert fetched.head_repo == _GITLAB_FOREIGN_MARKER
+    assert _gitlab_mr_exclusion(fetched) == "fork"
+
+
+def test_gitlab_draft_mr_excluded_only_when_drafts_exclude_declared() -> None:
+    """#943: draft MRs are excluded under drafts=exclude, selectable under include."""
+    client = seeded_gitlab_client()
+    payload = _gitlab_mr_payload(31, draft=True)
+    client.merge_requests = {31: payload}
+    host = make_gitlab_code_host(client)
+
+    (candidate,) = host.list_pull_request_candidates("agent:review")
+
+    assert candidate.draft is True
+    assert _gitlab_mr_exclusion(candidate, drafts="exclude") == "draft"
+    assert _gitlab_mr_exclusion(candidate, drafts="include") is None
+
+
+def _gitlab_host_with_blocks(blocks: list[Any]) -> Any:
+    """A GitLab host over the seeded client with the given MR blocks."""
+    client = seeded_gitlab_client()
+    client.mr_blocks = {31: blocks}
+    return make_gitlab_code_host(client)
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        ([{"id": 1, "blocking_merge_request": {"iid": 12, "state": "opened"}}], True),
+        ([{"id": 1, "blocking_merge_request": {"iid": 12, "state": "closed"}}], False),
+        ([{"id": 1, "blocking_merge_request": {"iid": 12, "state": "merged"}}], False),
+        ([{"id": 1}], True),
+        ([], False),
+    ],
+)
+def test_gitlab_mr_open_blocker_states(blocks: list[Any], expected: bool) -> None:
+    """#943: an opened (or inaccessible) blocking MR is open; closed/merged are not."""
+    host = _gitlab_host_with_blocks(blocks)
+
+    assert host.has_open_blocker(31, "pull-request") is expected
+
+
+def test_gitlab_mr_open_blocker_excludes_at_selection() -> None:
+    """#943: an opened blocking dependency excludes the MR as a blocker."""
+    client = seeded_gitlab_client()
+    client.mr_blocks = {
+        31: [{"id": 1, "blocking_merge_request": {"iid": 12, "state": "opened"}}]
+    }
+    host = make_gitlab_code_host(client)
+    (candidate,) = host.list_pull_request_candidates("agent:review")
+
+    blocker_open = host.has_open_blocker(31, "pull-request")
+
+    assert _gitlab_mr_exclusion(candidate, blocker_open=blocker_open) == "blocker"
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        ["not-a-mapping"],
+        [{"blocking_merge_request": "not-a-mapping"}],
+        [{"blocking_merge_request": {"iid": 12}}],
+        [{"blocking_merge_request": {"iid": 12, "state": 42}}],
+        [
+            {"blocking_merge_request": {"iid": 12, "state": "opened"}},
+            {"blocking_merge_request": {"iid": 13}},
+        ],
+    ],
+)
+def test_gitlab_mr_malformed_blocker_entries_raise_even_after_open_blocker(
+    blocks: list[Any],
+) -> None:
+    """#943: every blocks entry is validated, even after an open blocker is seen."""
+    host = _gitlab_host_with_blocks(blocks)
+
+    with pytest.raises(StepTrackerError) as exc_info:
+        host.has_open_blocker(31, "pull-request")
+    assert exc_info.value.failure_class == "gitlab"
+
+
+def test_gitlab_mr_blocker_validation_covers_later_pages() -> None:
+    """#943: a malformed blocker on page 2 raises despite an open blocker on page 1."""
+    blocks: list[Any] = [
+        {"blocking_merge_request": {"iid": 12, "state": "opened"}}
+    ] * 100
+    blocks.append({"blocking_merge_request": {"iid": 13}})
+    host = _gitlab_host_with_blocks(blocks)
+
+    with pytest.raises(StepTrackerError):
+        host.has_open_blocker(31, "pull-request")
+
+
+@pytest.mark.parametrize("status", [404, 422])
+def test_gitlab_mr_blocker_unavailable_read_raises(status: int) -> None:
+    """#943: a failed dependency read (e.g. endpoint unavailable) cannot pass."""
+    client = seeded_gitlab_client()
+    client.forced[("GET", f"/projects/{PROJECT_ID}/merge_requests/31/blocks")] = (
+        status,
+        {},
+    )
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_blocker_permission_refusal_raises() -> None:
+    """#943: a 403 dependency read raises via the transport classification."""
+    client = seeded_gitlab_client()
+    client.forced[("GET", f"/projects/{PROJECT_ID}/merge_requests/31/blocks")] = (
+        403,
+        {},
+    )
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(InputError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_issue_open_blocker_behaviour_unchanged() -> None:
+    """#943: the issue path of has_open_blocker is untouched."""
+    host = make_gitlab_code_host(seeded_gitlab_client())
+
+    assert host.has_open_blocker(30, "issue") is False
