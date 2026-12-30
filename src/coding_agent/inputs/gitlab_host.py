@@ -17,9 +17,10 @@ an exception: only status codes, paths and header values travel outward.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlencode
 
 import requests
 
@@ -49,6 +50,86 @@ if TYPE_CHECKING:
 
 _DETAILED_MERGE_STATUS_RE = re.compile(r"[a-z][a-z0-9_]*")
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+
+_MR_PAGE_SIZE = 100
+"""One merge-request (or blocks) page; a full page may have a successor."""
+
+_FOREIGN_HEAD_MARKER_SUFFIX = "#gitlab-foreign-or-unverifiable"
+"""Suffix marking a merge-request head that is not verifiably same-project.
+
+Reported as ``head_repo`` for a fork or unverifiable MR so the shared
+``selection.exclusion_reason`` fork guard (a known foreign ``head_repo``)
+excludes it; it is guaranteed to differ from ``target_repo``.
+"""
+
+_LINK_NEXT_RE = re.compile(r"""rel\s*=\s*(?:"next"|'next'|next)(?=[\s;,]|$)""")
+_LINK_PAGE_RE = re.compile(r"[?&]page=(\d+)")
+
+
+def _header_value(headers: Mapping[str, Any] | None, name: str) -> str | None:
+    """One response header by name, case-insensitively where needed."""
+    if not headers:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return str(value)
+    for key, candidate in headers.items():
+        if str(key).lower() == name.lower():
+            return str(candidate)
+    return None
+
+
+def _next_page_after(
+    headers: Mapping[str, Any] | None, *, page: int, count: int, path: str
+) -> int | None:
+    """The next page number after ``page``, or ``None`` at the end of a list.
+
+    The indicators are a non-empty ``x-next-page`` header and a ``Link``
+    part with ``rel="next"`` (its ``page=`` value; the URL is never
+    followed). Any indicator present must agree with the others and equal
+    ``page + 1``. With no indicator the list continues only after a full
+    page of exactly ``_MR_PAGE_SIZE`` entries, so missing count headers
+    never truncate a list carrying a next indicator, and a short page
+    with a next indicator is followed.
+    """
+    indicators: list[int] = []
+    raw_next = _header_value(headers, "x-next-page")
+    if raw_next is not None and raw_next.strip() != "":
+        try:
+            indicators.append(int(raw_next.strip()))
+        except ValueError as exc:
+            raise StepTrackerError(
+                f"GET {path} returned a malformed x-next-page header",
+                method="GET",
+                path=path,
+                failure_class="gitlab",
+            ) from exc
+    link = _header_value(headers, "Link")
+    if link:
+        for part in link.split(","):
+            if _LINK_NEXT_RE.search(part):
+                match = _LINK_PAGE_RE.search(part) or re.search(r"page=(\d+)", part)
+                if match is None:
+                    raise StepTrackerError(
+                        f"GET {path} returned a next link without a page",
+                        method="GET",
+                        path=path,
+                        failure_class="gitlab",
+                    )
+                indicators.append(int(match.group(1)))
+    expected = page + 1
+    if indicators:
+        if len(set(indicators)) != 1 or indicators[0] != expected:
+            raise StepTrackerError(
+                f"GET {path} returned a conflicting next-page header",
+                method="GET",
+                path=path,
+                failure_class="gitlab",
+            )
+        return expected
+    if count == _MR_PAGE_SIZE:
+        return expected
+    return None
 
 
 @dataclass
@@ -261,6 +342,29 @@ class GitLabCodeHost:
         return sha
 
     # --- Selection reads (merge requests as pull requests) ---
+    def _mr_head_repo(self, mr: dict[str, Any]) -> str:
+        """The head repository reported for a merge request (#943).
+
+        Only an MR whose ``source_project_id`` and ``target_project_id``
+        are both genuine ``int`` values equal to the pinned project is
+        verifiably same-project, and reports the project path. Every
+        other case (fork, target mismatch, missing, non-int, bool)
+        reports the documented foreign-or-unverifiable marker, which
+        differs from ``target_repo`` so the shared fork guard in
+        ``exclusion_reason`` excludes it (``"fork"``) rather than the
+        read raising and poisoning the whole list.
+        """
+        source = mr.get("source_project_id")
+        target = mr.get("target_project_id")
+        if (
+            type(source) is int
+            and type(target) is int
+            and source == self.project_id
+            and target == self.project_id
+        ):
+            return self.project_path
+        return f"{self.project_path}{_FOREIGN_HEAD_MARKER_SUFFIX}"
+
     def _mr_to_tracked(self, mr: dict[str, Any]) -> TrackedInput:
         iid = mr.get("iid")
         if not isinstance(iid, int):
@@ -286,7 +390,7 @@ class GitLabCodeHost:
             merged=str(mr.get("state", "")) == "merged",
             head_sha=str(mr.get("sha", "") or "") or None,
             head_branch=str(mr.get("source_branch", "") or "") or None,
-            head_repo=None,
+            head_repo=self._mr_head_repo(mr),
             base_branch=str(mr.get("target_branch", "") or "") or None,
         )
 
@@ -310,34 +414,88 @@ class GitLabCodeHost:
         """Open issues of the pinned project carrying the Selection Label."""
         return self._issues().list_issue_candidates(selection_label)
 
+    def _paged_list_entries(
+        self, path: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Every entry of a paginated GitLab list, in list order (#943).
+
+        Pages are requested from page 1 with ``per_page=100``; the next
+        page follows :func:`_next_page_after` (``x-next-page`` / ``Link``
+        ``rel="next"`` indicators, else a full page). Any non-200 page,
+        malformed JSON body, non-list body or non-mapping entry raises
+        ``StepTrackerError(failure_class="gitlab")`` (the transport's
+        ``request_with_retry`` classification and timeouts apply first),
+        so no partial list is ever returned. This deliberately does not
+        reuse the tracker ``collect_pages`` sweep, which stops at a
+        short page even when a next-page indicator is present.
+        """
+        collected: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            query = urlencode(
+                {**(params or {}), "per_page": _MR_PAGE_SIZE, "page": page}
+            )
+            response = self._get(f"{path}?{query}")
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET {path} returned {response.status_code}",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise StepTrackerError(
+                    f"GET {path} returned a malformed body",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                ) from exc
+            if not isinstance(body, list):
+                raise StepTrackerError(
+                    f"GET {path} returned a non-list body",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            for entry in body:
+                if not isinstance(entry, dict):
+                    raise StepTrackerError(
+                        f"GET {path} returned a non-mapping entry",
+                        method="GET",
+                        path=path,
+                        status_code=response.status_code,
+                        failure_class="gitlab",
+                    )
+                collected.append(entry)
+            next_page = _next_page_after(
+                response.headers, page=page, count=len(body), path=path
+            )
+            if next_page is None:
+                return collected
+            page = next_page
+
     def list_pull_request_candidates(self, selection_label: str) -> list[TrackedInput]:
-        """Open merge requests carrying the Selection Label."""
-        _ = selection_label
-        response = self._get(
-            f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
+        """Open merge requests carrying the Selection Label, across all pages."""
+        entries = self._paged_list_entries(
+            f"/projects/{self.project_id}/merge_requests", {"state": "opened"}
         )
-        if response.status_code != 200:
-            raise StepTrackerError(f"GET merge_requests returned {response.status_code}", failure_class="gitlab")
-        body = response.json()
-        if not isinstance(body, list):
-            raise StepTrackerError("GET merge_requests returned a non-list body", failure_class="gitlab")
         out: list[TrackedInput] = []
-        for entry in body:
-            if isinstance(entry, dict) and selection_label in tuple(entry.get("labels", []) or []):
+        for entry in entries:
+            if selection_label in tuple(entry.get("labels", []) or []):
                 out.append(self._mr_to_tracked(entry))
         return sorted(out, key=lambda item: (item.created_at, item.number))
 
     def list_open_pull_requests(self) -> list[TrackedInput]:
-        """All open merge requests."""
-        response = self._get(
-            f"/projects/{self.project_id}/merge_requests?state=opened&per_page=100"
+        """All open merge requests, across all pages, in list order."""
+        entries = self._paged_list_entries(
+            f"/projects/{self.project_id}/merge_requests", {"state": "opened"}
         )
-        if response.status_code != 200:
-            raise StepTrackerError(f"GET merge_requests returned {response.status_code}", failure_class="gitlab")
-        body = response.json()
-        if not isinstance(body, list):
-            raise StepTrackerError("GET merge_requests returned a non-list body", failure_class="gitlab")
-        return [self._mr_to_tracked(entry) for entry in body if isinstance(entry, dict)]
+        return [self._mr_to_tracked(entry) for entry in entries]
 
     # --- Claim and lifecycle writes (minimal GitLab mappings) ---
     def assign_input(self, number: int, input_type: InputType) -> None:
@@ -458,11 +616,8 @@ class GitLabCodeHost:
         _ = number, input_type, labels
 
     def read_labeled_event(self, number: int, input_type: InputType, label: str) -> LabeledEvent | None:
-        """The effective label addition on an issue (merge requests: none)."""
-        if input_type == "issue":
-            return self._issues().read_labeled_event(number, input_type, label)
-        _ = number, label
-        return None
+        """The effective label addition on an issue or merge request (§5.1)."""
+        return self._issues().read_labeled_event(number, input_type, label)
 
     def has_open_blocker(
         self,
@@ -471,18 +626,61 @@ class GitLabCodeHost:
         *,
         description_blockers: bool | None = None,
     ) -> bool:
-        """Whether an issue has an open blocker (merge requests: no surface).
+        """Whether an issue or merge request has an open blocker (#943).
 
-        An explicit per-Workflow setting wins; where the caller omits
-        it, the issue tracker's own ``description_blockers`` default
-        (this host's field, passed at construction) applies.
+        For issues an explicit per-Workflow setting wins; where the
+        caller omits it, the issue tracker's own ``description_blockers``
+        default (this host's field, passed at construction) applies, and
+        ``description_blockers`` is otherwise ignored for merge
+        requests (native blockers only, as on GitHub).
+
+        For merge requests this reads the blocking-dependencies
+        endpoint (``GET .../merge_requests/{number}/blocks``, across
+        all pages) and validates every entry on every page before
+        answering: a non-mapping entry, a non-mapping
+        ``blocking_merge_request``, or a missing/non-string ``state``
+        raises. An entry counts as open when its blocker's ``state`` is
+        not ``closed`` or ``merged``, and an entry without a
+        ``blocking_merge_request`` (a blocker the user cannot access)
+        counts as open. Any failed read raises and fails closed, so
+        tiers/instances without the endpoint cannot select MR inputs
+        until it is available there — there is no silent pass.
         """
         if input_type == "issue":
             return self._issues().has_open_blocker(
                 number, input_type, description_blockers=description_blockers
             )
-        _ = number, input_type, description_blockers
-        return False
+        _ = description_blockers
+        path = f"/projects/{self.project_id}/merge_requests/{number}/blocks"
+        entries = self._paged_list_entries(path)
+        blocker_open = False
+        for entry in entries:
+            blocking = entry.get("blocking_merge_request")
+            if blocking is None:
+                # No blocking_merge_request attribute: the blocker is
+                # inaccessible to this user and counts as open.
+                blocker_open = True
+                continue
+            if not isinstance(blocking, dict):
+                raise StepTrackerError(
+                    f"GET {path} returned a non-mapping blocking_merge_request",
+                    method="GET",
+                    path=path,
+                    status_code=200,
+                    failure_class="gitlab",
+                )
+            state = blocking.get("state")
+            if not isinstance(state, str):
+                raise StepTrackerError(
+                    f"GET {path} returned a blocker without a state",
+                    method="GET",
+                    path=path,
+                    status_code=200,
+                    failure_class="gitlab",
+                )
+            if state not in ("closed", "merged"):
+                blocker_open = True
+        return blocker_open
 
     # --- Gate and delivery reads ---
     def fetch_pull_request(self, number: int) -> InputPullRequest | None:
