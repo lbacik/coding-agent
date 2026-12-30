@@ -226,6 +226,11 @@ class CiActionsJob:
     conclusion: str | None
     head_sha: str
     details_url: str
+    raw_status: str | None = None
+    """The provider's verbatim status (GitLab pipeline job states, ADR 0050)."""
+
+    allow_failure: bool | None = None
+    """Whether the provider marks the check optional (GitLab jobs, ADR 0050)."""
 
 
 @dataclass(frozen=True)
@@ -238,6 +243,11 @@ class CiCommitStatus:
     target_url: str
     head_sha: str
     status_id: int | None = None
+    raw_status: str | None = None
+    """The provider's verbatim status (GitLab commit statuses, ADR 0050)."""
+
+    allow_failure: bool | None = None
+    """Whether the provider marks the check optional (GitLab statuses, ADR 0050)."""
 
 
 @dataclass(frozen=True)

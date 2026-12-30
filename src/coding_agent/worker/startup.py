@@ -1567,6 +1567,7 @@ def _run_gitlab_code_host_checks(
                     instance_url=state.instance_url,
                     token=gitlab_token,
                     project_id=_host_project.project_id,
+                    base_branch=state.cfg.target.base_branch,
                 )
             except Exception as exc:
                 raise StartupRefused(
