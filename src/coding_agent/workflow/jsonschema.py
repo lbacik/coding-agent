@@ -431,7 +431,7 @@ def _agent_schema() -> dict[str, Any]:
                     "references: `input.comments` (issue Workflows) and "
                     "`{optional: input.linked-issue}` and "
                     "`{optional: input.linked-issue.comments}` "
-                    "(pull-request Workflows only, ADR 0046, ADR 0050). "
+                    "(pull-request Workflows only, ADR 0046, ADR 0052). "
                     "The schema checks the "
                     f"shape only. See {GUIDE}."
                 ),

@@ -92,7 +92,7 @@ class StepAttemptFacts:
     steps; the title and body are framed as data, never instructions.
     """
     linked_issue_comments: LinkedIssueCommentsPin | None = None
-    """The linked issue's Trusted Comments pinned at Claim (ADR 0050).
+    """The linked issue's Trusted Comments pinned at Claim (ADR 0052).
 
     ``None`` where the Workflow declares no
     ``input.linked-issue.comments`` step. Present or

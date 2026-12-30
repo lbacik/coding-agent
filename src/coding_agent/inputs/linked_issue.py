@@ -67,7 +67,7 @@ class LinkedIssuePin:
     source: LinkedIssueSource | None = None
     digest: str | None = None
     author_id: int | None = None
-    """The linked issue author's numeric id, from the same fetch (ADR 0050).
+    """The linked issue author's numeric id, from the same fetch (ADR 0052).
 
     The trust anchor for ``input.linked-issue.comments``: Trusted
     Comments are matched against this id, never a login.
@@ -150,14 +150,14 @@ LinkedIssueCommentsAbsentReason = Literal[
 
 @dataclass(frozen=True)
 class LinkedIssueCommentsPin:
-    """The Trusted Comments on the linked issue, pinned at Claim (ADR 0050).
+    """The Trusted Comments on the linked issue, pinned at Claim (ADR 0052).
 
     Present pins carry the linked issue's number and its Trusted
     Comments, oldest first, selected exactly as ``input.comments``
     selects them (ADR 0035) but against the linked issue. Unavailable
     pins carry only the reason — and the issue number where an issue
     was resolved — never a false empty list. A failed read never
-    fails the Claim (ADR 0046, ADR 0050).
+    fails the Claim (ADR 0046, ADR 0052).
     """
 
     present: bool
@@ -215,7 +215,7 @@ def unavailable_linked_issue_comments(
 def linked_issue_comments_archive_blob(
     pin: LinkedIssueCommentsPin,
 ) -> dict[str, bytes]:
-    """The Attempt Archive blob for a present comments pin (§7.1, ADR 0050).
+    """The Attempt Archive blob for a present comments pin (§7.1, ADR 0052).
 
     The same digest-addressed blob ``input.comments`` archives; an
     unavailable pin archives nothing.
@@ -443,7 +443,7 @@ def render_linked_issue_comments_block(
     """Render the pinned linked-issue comments as a step's data block (§7.4).
 
     The same framing, caps and redaction downstream as
-    ``input.comments`` (ADR 0035, ADR 0050), under the linked-issue
+    ``input.comments`` (ADR 0035, ADR 0052), under the linked-issue
     header. An unavailable pin names its reason; a present pin with no
     Trusted Comments reads as an empty pinned set. ``None`` (no pin
     recorded) reads as unavailable with reason ``none``.
@@ -471,7 +471,7 @@ def render_linked_issue_comments_block(
 def linked_issue_comments_summary(
     pin: LinkedIssueCommentsPin | None,
 ) -> dict[str, object]:
-    """The JSON-able value for ``input.linked-issue.comments`` (§9.7, ADR 0050).
+    """The JSON-able value for ``input.linked-issue.comments`` (§9.7, ADR 0052).
 
     Identity summaries per comment, never full text — the entry
     frame's data block renders that. An available pin with no Trusted

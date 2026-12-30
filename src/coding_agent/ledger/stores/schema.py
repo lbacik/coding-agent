@@ -300,7 +300,7 @@ class SchemaStore:
             )
             """
         )
-        # ADR 0050: the linked issue author's numeric id, retained from
+        # ADR 0052: the linked issue author's numeric id, retained from
         # the Claim fetch as the trust anchor for its comments, on
         # ledger files written before it was recorded.
         linked_columns = {
@@ -314,7 +314,7 @@ class SchemaStore:
                 "ALTER TABLE pinned_linked_issues ADD COLUMN author_id INTEGER"
             )
         # Additive: the Trusted Comments on the linked issue pinned at
-        # a pull-request Claim (ADR 0050). Kept apart from
+        # a pull-request Claim (ADR 0052). Kept apart from
         # ``pinned_comment_sets``/``pinned_input_comments`` so
         # finalisation never misreads them as late comments on the
         # pull request itself. One set row per declaring Attempt,

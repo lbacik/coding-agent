@@ -166,3 +166,19 @@ the same files, this race is routine.
   Drift are amended.
 - **Not addressed:** a selection filter on Base Conflict (`input.*`), Base
   Conflict reads in `issue` Workflows, and merging on green.
+
+## Amendment: the GitLab mapping
+
+The decision above was written for GitHub: any other known state is
+`clear`. For GitLab that rule is overridden. The GitLab Code Host
+(`fetch_base_conflict`) maps only an exact `detailed_merge_status` of
+`mergeable` to `clear` and an exact `conflict` to `conflicting`; every
+other valid `detailed_merge_status` (`checking`, `unchecked`,
+`blocked`, `behind`, `unstable`, and so on) is `unknown`. Neither
+`has_conflicts` nor the legacy `merge_status` supplements or overrides
+`detailed_merge_status`, malformed data is an error rather than
+`unknown`, and GitLab supplies no `base_sha` (always `None`). A merge
+request with a conflict and another failing check can therefore read
+`unknown`, so a Base Conflict resume does not start from that read
+(CI may still independently resume it). The GitHub rule above stands
+for GitHub.

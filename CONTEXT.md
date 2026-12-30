@@ -39,7 +39,7 @@ The issue or pull request an Attempt works, of the single input type its Workflo
 _Avoid_: work item, task, job, ticket
 
 **Trusted Comment**:
-A comment on a Target Issue whose author is, by numeric account id, the issue's own author, the Target Repository owner or the Agent Identity, and which is not one of the Worker's own Claim or terminal comments. It is the only comment content that may reach a Workflow Step, and it reaches it only as data, like the title and body.
+A comment on a Target Issue, or on the Linked Issue of a Target Pull Request, whose author is, by numeric account id, that issue's own author, the Target Repository owner (none on a GitLab tracker) or the Agent Identity, and which is not one of the Worker's own Claim or terminal comments. It is the only comment content that may reach a Workflow Step, and it reaches it only as data, like the title and body. Comments on the Target Pull Request itself — its conversation and review comments — are not Trusted Comments and are not supplied.
 _Avoid_: allowed comment, approved comment, Qualifying Answer
 
 **Linked Issue**:

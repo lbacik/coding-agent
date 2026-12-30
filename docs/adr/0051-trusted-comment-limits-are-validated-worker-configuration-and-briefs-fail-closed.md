@@ -5,7 +5,7 @@ status: accepted
 # Trusted Comment limits are validated worker configuration, and briefs fail closed
 
 The Trusted Comment size caps of [ADR 0035](0035-a-comment-reaches-a-step-only-by-its-authors-identity-pinned-at-claim-never-as-drift.md),
-extended to linked-issue comments by [ADR 0050](0050-trusted-comments-on-the-linked-issue-reach-a-declaring-pull-request-step.md),
+extended to linked-issue comments by [ADR 0052](0052-trusted-comments-on-the-linked-issue-reach-a-declaring-pull-request-step.md),
 move from code-owned constants to validated `worker:` configuration:
 `worker.trusted-comment-max-chars` (per comment, default 8,000) and
 `worker.trusted-comments-max-chars` (whole pinned set, default 64,000),

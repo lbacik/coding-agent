@@ -57,7 +57,7 @@ class FakeStepTracker:
     agent_id: int | None = 1001
     account_id: str | None = None
     """An opaque Jira-style account id; when set, the fake reads as a
-    Jira tracker (ADR 0050's ``identity-unavailable`` tests)."""
+    Jira tracker (ADR 0052's ``identity-unavailable`` tests)."""
     owner_id: int = 999
     profile: CodeHostProfile = GITHUB_PROFILE
     calls: list[tuple[str, tuple[object, ...]]] = field(default_factory=list)
@@ -78,7 +78,7 @@ class FakeStepTracker:
     comments_by_input: dict[tuple[int, str], list[InputComment]] = field(
         default_factory=dict
     )
-    """Per-input comment buckets (ADR 0050).
+    """Per-input comment buckets (ADR 0052).
 
     Writes routed by ``(number, input_type)`` are recorded in the
     bucket for that input as well as in the legacy global
@@ -391,7 +391,7 @@ class FakeStepTracker:
         input_type: InputType,
         comments: list[InputComment],
     ) -> None:
-        """Plant comments on one input only (ADR 0050 tests).
+        """Plant comments on one input only (ADR 0052 tests).
 
         The comments are recorded in that input's bucket and never in
         the legacy global list, so a read for another input cannot

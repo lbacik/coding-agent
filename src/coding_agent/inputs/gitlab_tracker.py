@@ -27,9 +27,10 @@ transient failure (a 5xx, a connection error or a timeout) on a safe
 request is retried in place, and every other status comes back here to be
 read by the operation itself. A write that fails with a 5xx raises
 ``StepTrackerError`` marked transient, so the effect driver retries it by
-Attempt-Marker lookup. This adapter serves issues only: merge-request
-operations stay with the GitLab Code Host, exactly as a Jira tracker is
-paired with a separate code host.
+Attempt-Marker lookup. This adapter serves issues and, for
+``read_labeled_event``, merge-request label events; all other
+merge-request operations stay with the GitLab Code Host, exactly as a
+Jira tracker is paired with a separate code host.
 """
 
 from __future__ import annotations

@@ -1224,7 +1224,7 @@
                       "type": "object"
                     },
                     "inputs": {
-                      "description": "Step data references (`<step>.<result>.<field>`, `<step>.facts`, or `{optional: <ref>}`). Special references: `input.comments` (issue Workflows) and `{optional: input.linked-issue}` and `{optional: input.linked-issue.comments}` (pull-request Workflows only, ADR 0046, ADR 0050). The schema checks the shape only. See docs/ops/workflow-configuration.md.",
+                      "description": "Step data references (`<step>.<result>.<field>`, `<step>.facts`, or `{optional: <ref>}`). Special references: `input.comments` (issue Workflows) and `{optional: input.linked-issue}` and `{optional: input.linked-issue.comments}` (pull-request Workflows only, ADR 0046, ADR 0052). The schema checks the shape only. See docs/ops/workflow-configuration.md.",
                       "items": {
                         "anyOf": [
                           {

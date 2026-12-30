@@ -41,8 +41,11 @@ def classify_base_conflict(
 ) -> str:
     """Classify raw mergeability into a business result (ADR 0043).
 
-    ``dirty`` is ``conflicting``; ``None``/``unknown`` is ``unknown``;
-    any other known state is ``clear``.
+    This classifies the shared/GitHub states handed to it by a Code
+    Host: ``dirty`` is ``conflicting``; ``None``/``unknown`` is
+    ``unknown``; any other known state is ``clear``. A GitLab host
+    hands it the already-mapped shared state, so its exact-status
+    mapping (§10.11) is not re-decided here.
     """
     state = (mergeable_state or "").strip().lower()
     if state == "dirty":
