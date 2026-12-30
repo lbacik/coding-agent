@@ -13,7 +13,10 @@ from langchain_core.messages import (
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
-    from coding_agent.inputs.linked_issue import LinkedIssuePin
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsPin,
+        LinkedIssuePin,
+    )
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.profile.schema import ProjectProfile
@@ -83,6 +86,14 @@ class StepAttemptFacts:
     ``None`` where the Workflow declares no ``input.linked-issue``
     step. Present or absent-with-reason, it rides here for declaring
     steps; the title and body are framed as data, never instructions.
+    """
+    linked_issue_comments: LinkedIssueCommentsPin | None = None
+    """The linked issue's Trusted Comments pinned at Claim (ADR 0050).
+
+    ``None`` where the Workflow declares no
+    ``input.linked-issue.comments`` step. Present or
+    unavailable-with-reason, it rides here for declaring steps; the
+    comments are framed as data, never instructions.
     """
 
 

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from coding_agent.inputs.comments import CommentRole, PinnedComment
     from coding_agent.inputs.linked_issue import (
         LinkedIssueAbsentReason,
+        LinkedIssueCommentsAbsentReason,
+        LinkedIssueCommentsPin,
         LinkedIssuePin,
         LinkedIssueSource,
     )
@@ -317,8 +319,8 @@ class PinStore:
                 """
                 INSERT OR IGNORE INTO pinned_linked_issues
                     (attempt_id, present, absent_reason, issue_number,
-                     title, body, source, digest, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     title, body, source, digest, author_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     attempt_id,
@@ -329,6 +331,7 @@ class PinStore:
                     pin.body,
                     pin.source,
                     pin.digest,
+                    pin.author_id,
                     datetime.now(UTC).isoformat(),
                 ),
             )
@@ -350,14 +353,25 @@ class PinStore:
                 row = self._ctx.connection.execute(
                     """
                     SELECT present, absent_reason, issue_number, title,
-                           body, source, digest
+                           body, source, digest, author_id
                     FROM pinned_linked_issues
                     WHERE attempt_id = ?
                     """,
                     (attempt_id,),
                 ).fetchone()
             except sqlite3.Error:
-                return None
+                try:
+                    row = self._ctx.connection.execute(
+                        """
+                        SELECT present, absent_reason, issue_number, title,
+                               body, source, digest
+                        FROM pinned_linked_issues
+                        WHERE attempt_id = ?
+                        """,
+                        (attempt_id,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    return None
         if row is None:
             return None
         assert isinstance(row, tuple)
@@ -375,4 +389,145 @@ class PinStore:
             if row[5] is not None
             else None,
             digest=str(row[6]) if row[6] is not None else None,
+            author_id=int(row[7])
+            if len(row) > 7 and row[7] is not None
+            else None,
+        )
+
+    def record_pinned_linked_issue_comments(
+        self, attempt_id: str, pin: LinkedIssueCommentsPin
+    ) -> LinkedIssueCommentsPin:
+        """Record the linked issue's Trusted Comments, once as a whole (§7.2).
+
+        One ``pinned_linked_issue_comment_sets`` row (availability or
+        reason, the linked issue number where resolved, the whole-set
+        digest, the count and the three numeric identity ids the
+        selector ran under) plus one comment row per pinned comment.
+        The set is recorded atomically and first-wins as a whole: the
+        existing set row is checked inside the lock before any row is
+        inserted, so a later set can never merge into the stored one,
+        and re-recording returns the stored snapshot.
+        """
+        with self._ctx.lock:
+            existing = self._get_pinned_linked_issue_comments_locked(attempt_id)
+            if existing is not None:
+                return existing
+            self._ctx.connection.execute(
+                """
+                INSERT INTO pinned_linked_issue_comment_sets
+                    (attempt_id, present, absent_reason, issue_number,
+                     set_digest, comment_count, issue_author_id, owner_id,
+                     agent_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    1 if pin.present else 0,
+                    pin.absent_reason,
+                    pin.issue_number,
+                    pin.digest,
+                    len(pin.comments),
+                    pin.issue_author_id,
+                    pin.owner_id,
+                    pin.agent_id,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            for comment in pin.comments:
+                self._ctx.connection.execute(
+                    """
+                    INSERT INTO pinned_linked_issue_comments
+                        (attempt_id, comment_id, role, author_id,
+                         created_at, updated_at, edited, body, digest,
+                         workflow_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        attempt_id,
+                        comment.comment_id,
+                        comment.role,
+                        comment.author_id,
+                        comment.created_at,
+                        comment.updated_at,
+                        1 if comment.edited else 0,
+                        comment.body,
+                        comment.digest,
+                        comment.workflow_id,
+                    ),
+                )
+            self._ctx.connection.commit()
+        return pin
+
+    def get_pinned_linked_issue_comments(
+        self, attempt_id: str
+    ) -> LinkedIssueCommentsPin | None:
+        """Return the pinned linked-issue comments for one Attempt, if any.
+
+        ``None`` where no set row exists (an older Attempt, or a
+        Workflow with no ``input.linked-issue.comments`` step);
+        otherwise the snapshot, unavailable-with-reason included.
+        """
+        with self._ctx.lock:
+            return self._get_pinned_linked_issue_comments_locked(attempt_id)
+
+    def _get_pinned_linked_issue_comments_locked(
+        self, attempt_id: str
+    ) -> LinkedIssueCommentsPin | None:
+        """Read the stored comments snapshot; caller holds the ledger lock."""
+        from coding_agent.inputs.comments import PinnedComment
+        from coding_agent.inputs.linked_issue import LinkedIssueCommentsPin
+
+        try:
+            row = self._ctx.connection.execute(
+                """
+                SELECT present, absent_reason, issue_number, set_digest,
+                       issue_author_id, owner_id, agent_id
+                FROM pinned_linked_issue_comment_sets
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        assert isinstance(row, tuple)
+        comments: tuple[PinnedComment, ...] = ()
+        if bool(row[0]):
+            rows = self._ctx.connection.execute(
+                """
+                SELECT comment_id, role, author_id, created_at,
+                       updated_at, edited, body, digest, workflow_id
+                FROM pinned_linked_issue_comments
+                WHERE attempt_id = ? ORDER BY comment_id ASC
+                """,
+                (attempt_id,),
+            ).fetchall()
+            comments = tuple(
+                PinnedComment(
+                    comment_id=int(item[0]),
+                    role=cast("CommentRole", str(item[1])),
+                    author_id=int(item[2]) if item[2] is not None else None,
+                    created_at=str(item[3]),
+                    updated_at=str(item[4]) if item[4] is not None else None,
+                    edited=bool(item[5]),
+                    body=str(item[6]),
+                    digest=str(item[7]),
+                    workflow_id=str(item[8]) if item[8] is not None else None,
+                )
+                for item in rows
+            )
+        return LinkedIssueCommentsPin(
+            present=bool(row[0]),
+            absent_reason=cast(
+                "LinkedIssueCommentsAbsentReason", str(row[1])
+            )
+            if row[1] is not None
+            else None,
+            issue_number=int(row[2]) if row[2] is not None else None,
+            comments=comments,
+            digest=str(row[3]) if row[3] is not None else None,
+            issue_author_id=int(row[4]) if row[4] is not None else None,
+            owner_id=int(row[5]) if row[5] is not None else None,
+            agent_id=int(row[6]) if row[6] is not None else None,
         )

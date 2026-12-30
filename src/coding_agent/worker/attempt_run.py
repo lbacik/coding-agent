@@ -454,6 +454,7 @@ def run_attempt(
             else None,
             comments=tuple(claimed.pinned_comments),
             linked_issue=claimed.linked_issue,
+            linked_issue_comments=claimed.linked_issue_comments,
         )
         attempt_budgets = build_budgets(
             ready.workflow,

@@ -393,6 +393,7 @@ def _build_probe_lane_configs(
     from coding_agent.inputs.linked_issue import (
         issue_workflow_ids,
         workflow_declares_linked_issue,
+        workflow_declares_linked_issue_comments,
     )
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.port import InputType
@@ -426,6 +427,7 @@ def _build_probe_lane_configs(
         profile_text=None,
         comments_declared=workflow_declares_input_comments(selected),
         linked_issue_declared=workflow_declares_linked_issue(selected),
+        linked_issue_comments_declared=workflow_declares_linked_issue_comments(selected),
         issue_workflow_ids=issue_workflow_ids(config.workflows),
     )
     pickup: PickupConfig | None = None

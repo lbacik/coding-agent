@@ -33,7 +33,10 @@ from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
-    from coding_agent.inputs.linked_issue import LinkedIssuePin
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsPin,
+        LinkedIssuePin,
+    )
     from coding_agent.inputs.pickup import PickupConfig
     from coding_agent.inputs.relay import RelayConfig, RelayDiagnostic
     from coding_agent.inputs.resume import ResumeConfig, ResumeDiagnostic
@@ -246,6 +249,16 @@ class ClaimConfig:
     Claim; where false no linked-issue read happens and nothing is
     archived or recorded.
     """
+    linked_issue_comments_declared: bool = False
+    """Whether an agent step declares ``input.linked-issue.comments`` (§7.4).
+
+    Where true, a pull-request Claim resolves the linked issue once
+    (as ``linked_issue_declared`` does) and, where a present issue was
+    pinned, reads its Trusted Comments once through the Issue Tracker,
+    pins them (ADR 0050) and carries them on the confirmed Claim.
+    Declaring it alone triggers the resolution; declaring only
+    ``input.linked-issue`` reads no comments.
+    """
     issue_workflow_ids: frozenset[str] = frozenset()
     """The ``issue`` Workflows of the configuration (§7.4).
 
@@ -284,6 +297,13 @@ class ConfirmedClaim:
     ``None`` where the Workflow declares no ``input.linked-issue``
     step. A failed read pins an absent resolution with its reason; the
     Claim still confirms.
+    """
+    linked_issue_comments: LinkedIssueCommentsPin | None = None
+    """The linked issue's Trusted Comments pinned at Claim (ADR 0050).
+
+    ``None`` where the Workflow declares no
+    ``input.linked-issue.comments`` step. Present (possibly empty) or
+    unavailable with its reason; the Claim still confirms either way.
     """
 
 
@@ -1080,28 +1100,58 @@ def execute_claim(
                 priority_request_id=priority_request_id,
             )
     linked_issue: LinkedIssuePin | None = None
-    if content.linked_issue_declared and readback.input_type == "pull-request":
+    linked_issue_comments: LinkedIssueCommentsPin | None = None
+    if (
+        content.linked_issue_declared or content.linked_issue_comments_declared
+    ) and readback.input_type == "pull-request":
         # ADR 0046: a failed linked-issue read makes the input absent
         # with its reason; it neither fails the Claim nor ends the
         # Attempt, so every failure is folded into the pin itself.
+        # ADR 0050: the comments ride the same one resolution, read
+        # only where the Workflow declares them, and fail the same way.
         try:
-            linked_issue = pin_claim_linked_issue(
-                inputs,
-                code_host,
-                ledger,
-                attempt=attempt,
-                readback=readback,
-                agent_id=claim_agent_id,
-                issue_workflow_ids=content.issue_workflow_ids,
-                relay_issue_number=relay_issue_number,
-                issue_tracker=issue_tracker,
-            )
+            if content.linked_issue_comments_declared:
+                linked_issue, linked_issue_comments = (
+                    pin_claim_linked_issue_comments(
+                        inputs,
+                        code_host,
+                        ledger,
+                        attempt=attempt,
+                        readback=readback,
+                        agent_id=claim_agent_id,
+                        agent_login=agent_login,
+                        issue_workflow_ids=content.issue_workflow_ids,
+                        relay_issue_number=relay_issue_number,
+                        issue_tracker=issue_tracker,
+                    )
+                )
+            else:
+                linked_issue = pin_claim_linked_issue(
+                    inputs,
+                    code_host,
+                    ledger,
+                    attempt=attempt,
+                    readback=readback,
+                    agent_id=claim_agent_id,
+                    issue_workflow_ids=content.issue_workflow_ids,
+                    relay_issue_number=relay_issue_number,
+                    issue_tracker=issue_tracker,
+                )
         except Exception:
-            from coding_agent.inputs.linked_issue import LinkedIssuePin
-
-            linked_issue = LinkedIssuePin(
-                present=False, absent_reason="unreadable"
+            from coding_agent.inputs.linked_issue import (
+                LinkedIssuePin,
+                unavailable_linked_issue_comments,
             )
+
+            if linked_issue is None:
+                linked_issue = LinkedIssuePin(
+                    present=False, absent_reason="unreadable"
+                )
+            if linked_issue_comments is None:
+                linked_issue_comments = unavailable_linked_issue_comments(
+                    "unreadable",
+                    issue_number=linked_issue.issue_number,
+                )
     ledger.record_attempt_pin(attempt_pin_from_pin(pin, attempt))
     ledger.set_attempt_claim_pins(
         attempt, fingerprint=pin.fingerprint, base_revision=pin.base_revision
@@ -1121,6 +1171,7 @@ def execute_claim(
         pickup_offer=pickup_offer,
         pinned_comments=pinned_comments,
         linked_issue=linked_issue,
+        linked_issue_comments=linked_issue_comments,
     )
 
 
@@ -1288,6 +1339,142 @@ def pin_claim_linked_issue(
         )
     ledger.record_pinned_linked_issue(attempt, pin)
     return pin
+
+
+def pin_claim_linked_issue_comments(
+    inputs: InputPort,
+    code_host: CodeHostPort,
+    ledger: ClaimLedger,
+    *,
+    attempt: str,
+    readback: TrackedInput,
+    agent_id: int | None,
+    agent_login: str = "",
+    issue_workflow_ids: Collection[str],
+    relay_issue_number: int | None,
+    issue_tracker: IssueTrackerPort | None = None,
+) -> tuple[LinkedIssuePin, LinkedIssueCommentsPin]:
+    """Resolve the linked issue once and pin its Trusted Comments (§7.4).
+
+    Runs only for a pull-request Claim whose Workflow declares
+    ``input.linked-issue.comments`` (ADR 0050). The linked issue is
+    resolved exactly as :func:`pin_claim_linked_issue` resolves it —
+    once, from the first applying source — and only where a present
+    issue was pinned are its comments read once through the Issue
+    Tracker port (``issue_tracker`` where threaded, else ``inputs``)
+    and selected exactly as ``input.comments`` selects them (ADR
+    0035): by numeric id against the linked issue's author (retained
+    from the same fetch), the repository owner through the tracker
+    (``None`` on a GitLab tracker) and the tracker's Agent Identity.
+    The available set is archived and recorded atomically as a whole;
+    re-pinning the same Attempt returns the stored snapshot with no
+    re-read. Every read failure folds into an unavailable pin with
+    its reason — the Claim never fails for these reads.
+    """
+    from coding_agent.inputs.comments import (
+        pin_trusted_comments,
+        select_trusted_comments,
+    )
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsAbsentReason,
+        linked_issue_comments_archive_blob,
+        pin_linked_issue_comments,
+        unavailable_linked_issue_comments,
+    )
+    from coding_agent.operator import archive as attempt_archives
+
+    stored_comments = ledger.get_pinned_linked_issue_comments(attempt)
+    if stored_comments is not None:
+        stored_issue = ledger.get_pinned_linked_issue(attempt)
+        if stored_issue is not None:
+            return stored_issue, stored_comments
+
+    tracker: IssueTrackerPort = cast(
+        IssueTrackerPort, issue_tracker if issue_tracker is not None else inputs
+    )
+    issue_author_id: int | None = None
+    owner_id: int | None = None
+    tracker_agent_id: int | None = agent_id
+    tracker_agent_login = agent_login
+    try:
+        tracker_agent_id = tracker.agent_id
+    except Exception:
+        pass
+    try:
+        tracker_agent_login = tracker.agent_login
+    except Exception:
+        pass
+
+    pin = pin_claim_linked_issue(
+        inputs,
+        code_host,
+        ledger,
+        attempt=attempt,
+        readback=readback,
+        agent_id=agent_id,
+        issue_workflow_ids=issue_workflow_ids,
+        relay_issue_number=relay_issue_number,
+        issue_tracker=issue_tracker,
+    )
+    issue_author_id = pin.author_id
+    if not pin.present or pin.issue_number is None:
+        reason: LinkedIssueCommentsAbsentReason = pin.absent_reason or "none"
+        comments_pin = unavailable_linked_issue_comments(
+            reason,
+            issue_author_id=issue_author_id,
+            agent_id=tracker_agent_id,
+        )
+    elif _is_jira_tracker(tracker):
+        # ADR 0035 forbids login trust and a Jira tracker has no
+        # numeric identity (opaque ``accountId``): the comments cannot
+        # be trusted, and must not read as a false empty list.
+        comments_pin = unavailable_linked_issue_comments(
+            "identity-unavailable",
+            issue_number=pin.issue_number,
+            issue_author_id=issue_author_id,
+            agent_id=tracker_agent_id,
+        )
+    else:
+        try:
+            live_comments = tracker.list_comments(pin.issue_number, "issue")
+            owner_id = (
+                None
+                if _is_gitlab_tracker(tracker)
+                else tracker.fetch_repository_owner_id()
+            )
+            selected = select_trusted_comments(
+                live_comments,
+                issue_author_id=issue_author_id,
+                owner_id=owner_id,
+                agent_id=tracker_agent_id,
+                agent_login=tracker_agent_login,
+            )
+            comments_pin = pin_linked_issue_comments(
+                pin_trusted_comments(selected),
+                issue_number=pin.issue_number,
+                issue_author_id=issue_author_id,
+                owner_id=owner_id,
+                agent_id=tracker_agent_id,
+            )
+        except Exception:
+            comments_pin = unavailable_linked_issue_comments(
+                "comments-unreadable",
+                issue_number=pin.issue_number,
+                issue_author_id=issue_author_id,
+                owner_id=owner_id,
+                agent_id=tracker_agent_id,
+            )
+    if comments_pin.present:
+        try:
+            archive_dir = ledger.archive_dir_for(attempt)
+        except Exception:
+            archive_dir = None
+        if archive_dir is not None:
+            attempt_archives.store_content_blobs(
+                archive_dir, linked_issue_comments_archive_blob(comments_pin)
+            )
+    comments_pin = ledger.record_pinned_linked_issue_comments(attempt, comments_pin)
+    return pin, comments_pin
 
 
 def attempt_claim(

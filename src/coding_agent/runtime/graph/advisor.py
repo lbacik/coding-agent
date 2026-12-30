@@ -146,6 +146,7 @@ def compose_advisor_opening(
     workflow_input: str,
     comments: str | None,
     declared_inputs: str | None,
+    linked_issue_comments: str | None = None,
     prompt_text: str,
     question: str,
 ) -> str:
@@ -153,6 +154,8 @@ def compose_advisor_opening(
     parts = [ADVISOR_FRAMING, attempt_header, workflow_input]
     if comments is not None:
         parts.append(comments)
+    if linked_issue_comments is not None:
+        parts.append(linked_issue_comments)
     if declared_inputs is not None:
         parts.append(declared_inputs)
     parts.append(prompt_text)
