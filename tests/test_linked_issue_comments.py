@@ -309,6 +309,28 @@ def _declaring_step() -> WorkflowStep:
     )
 
 
+def test_linked_issue_comments_render_honours_overridden_limit() -> None:
+    from coding_agent.inputs.comments import PinnedComment
+
+    body = "q" * 12000
+    pinned = PinnedComment(
+        comment_id=1,
+        role="issue-author",
+        author_id=HUMAN_ID,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at=None,
+        edited=False,
+        body=body,
+        digest="d" * 64,
+    )
+    pin = pin_linked_issue_comments([pinned], issue_number=ISSUE)
+    block = render_linked_issue_comments_block(
+        pin, max_comment_chars=12000, max_comments_chars=96000
+    )
+    assert body in block
+    assert "truncated" not in block
+
+
 # --- Regression: triage publication through a PR Claim -------------------------
 
 

@@ -25,6 +25,10 @@ from typing import TYPE_CHECKING, Literal
 
 from coding_agent.inputs.numbering import attempt_markers
 from coding_agent.inputs.port import CodeHostPort, IssueTrackerPort
+from coding_agent.workflow.schema import (
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -432,6 +436,9 @@ LINKED_ISSUE_COMMENTS_HEADER = (
 
 def render_linked_issue_comments_block(
     pin: LinkedIssueCommentsPin | None,
+    *,
+    max_comment_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    max_comments_chars: int = DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
 ) -> str:
     """Render the pinned linked-issue comments as a step's data block (§7.4).
 
@@ -453,7 +460,12 @@ def render_linked_issue_comments_block(
         )
     from coding_agent.inputs.comments import render_comments_block
 
-    return render_comments_block(pin.comments, header=LINKED_ISSUE_COMMENTS_HEADER)
+    return render_comments_block(
+        pin.comments,
+        header=LINKED_ISSUE_COMMENTS_HEADER,
+        max_comment_chars=max_comment_chars,
+        max_comments_chars=max_comments_chars,
+    )
 
 
 def linked_issue_comments_summary(

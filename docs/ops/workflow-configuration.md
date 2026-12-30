@@ -323,8 +323,23 @@ each release tag and after each LiteLLM upgrade.
   expiry the whole process group is killed. Raise it on a slow or shared
   host where the fixed 600 s bound times out a correct tree (for example a
   full suite that needs 460–600 s on an idle host and more while another
-  Worker is busy); lower it to fail fast on a hung command. All three are
-  recorded in the Effective Configuration.
+  Worker is busy); lower it to fail fast on a hung command.
+  `worker.trusted-comment-max-chars` (default 8000) and
+  `worker.trusted-comments-max-chars` (default 64000) cap a Trusted
+  Comment's framed text and the whole pinned set as a declaring step
+  receives them (§7.4 of the contract, ADR 0051); the per-comment cap
+  must not exceed the aggregate. Raise both together when briefs (for
+  example a `triage` → `implement` handoff) legitimately run long:
+  every Worker that publishes or receives such a brief must pin the
+  same limits, or the receiving Worker still cuts the brief at its own
+  cap. A workflow that opts a field in with the `trusted-document`
+  payload type gets the limit in its authoring guidance, a report
+  check that asks the model to shorten an over-limit draft, and a
+  fail-closed `post-comment` recheck: an over-limit trusted document
+  ends the step `error` with no write, so the Attempt ends failed or
+  unfinished on its ordinary routes and never proceeds as if posted.
+  All of these worker settings are recorded in the Effective
+  Configuration and read from the pinned record thereafter.
 
 ### Instance-supplied Project Profile (`target.profile`)
 

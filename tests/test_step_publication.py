@@ -76,6 +76,7 @@ from coding_agent.runtime.step_publication import (
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.workflow.schema import (
+    Agent,
     AttemptCeiling,
     InputDecl,
     RouteTarget,
@@ -612,8 +613,11 @@ def _comment_kwargs(
     step_id: str = "explain",
     seq: int = 1,
     with_body: str | None = "process.done.document",
+    field_name: str = "document",
+    workflow_steps: dict[str, WorkflowStep] | None = None,
+    trusted_comment_max_chars: int = 8000,
 ) -> dict[str, object]:
-    _seed_document(ledger, ATTEMPT, text)
+    _seed_document(ledger, ATTEMPT, text, field=field_name)
     return {
         "context": PublicationContext(
             attempt_id=ATTEMPT,
@@ -631,6 +635,8 @@ def _comment_kwargs(
             step_id=step_id,
             seq=seq,
             input_type=input_type,
+            workflow_steps=workflow_steps or {},
+            trusted_comment_max_chars=trusted_comment_max_chars,
         ),
         "workspace": Path("/tmp"),
     }
@@ -655,6 +661,96 @@ def test_post_comment_posts_one_comment(
     assert record is not None
     assert record.status == "receipt"
     assert record.remote_id == str(outcome.comment_id)
+
+
+def _trusted_step(field_type: str = "trusted-document") -> dict[str, WorkflowStep]:
+    return {
+        "process": WorkflowStep(
+            id="process",
+            agent=Agent(results={"done": {"brief": field_type}}),
+        )
+    }
+
+
+def test_trusted_over_limit_post_comment_refused_before_intent(
+    ledger: RunLedger,
+) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12001,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert "12001" in outcome.detail
+    assert "12000" in outcome.detail
+    assert tracker.comments == []
+    record = ledger.get_step_effect(ATTEMPT, "explain", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_at_limit_post_comment_posts(ledger: RunLedger) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "posted"
+    assert len(tracker.comments) == 1
+
+
+def test_plain_document_over_comment_limit_still_posts(ledger: RunLedger) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12001,
+            workflow_steps=_trusted_step("document"),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "posted"
+    assert len(tracker.comments) == 1
+
+
+def test_trusted_host_fit_truncated_post_comment_refused(
+    ledger: RunLedger,
+) -> None:
+    from dataclasses import replace
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    tracker = FakeStepTracker(agent_id=1001)
+    tracker.profile = replace(GITHUB_PROFILE, max_body_chars=1000)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 5000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert tracker.comments == []
+    record = ledger.get_step_effect(ATTEMPT, "explain", 1, 0)
+    assert record is None or record.status == "not-performed"
 
 
 def test_post_comment_idempotent_by_marker(ledger: RunLedger) -> None:

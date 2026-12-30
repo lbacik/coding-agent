@@ -105,6 +105,76 @@ def test_worker_faults_stop_at_first_bad_leaf(
     ]
 
 
+@pytest.mark.parametrize(
+    ("worker_text", "path"),
+    [
+        (
+            (
+                "worker:\n  trusted-comment-max-chars: 70000\n"
+                "  trusted-comments-max-chars: 64000\n"
+            ),
+            "worker.trusted-comment-max-chars",
+        ),
+        ("worker:\n  trusted-comment-max-chars: 0\n", "worker.trusted-comment-max-chars"),
+        (
+            "worker:\n  trusted-comment-max-chars: -5\n",
+            "worker.trusted-comment-max-chars",
+        ),
+        (
+            "worker:\n  trusted-comment-max-chars: 1.5\n",
+            "worker.trusted-comment-max-chars",
+        ),
+        (
+            "worker:\n  trusted-comment-max-chars: true\n",
+            "worker.trusted-comment-max-chars",
+        ),
+        (
+            "worker:\n  trusted-comments-max-chars: soon\n",
+            "worker.trusted-comments-max-chars",
+        ),
+    ],
+)
+def test_trusted_comment_limit_faults_name_worker_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_text: str,
+    path: str,
+) -> None:
+    faults = _faults(tmp_path, monkeypatch, _minimal_config(worker_text))
+    assert path in [fault_path for fault_path, _ in faults]
+
+
+def test_trusted_comment_limit_defaults_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _without_env(monkeypatch)
+    config, faults = load_config(_write_config(tmp_path, _minimal_config()))
+    assert faults == []
+    assert config is not None
+    assert config.worker.trusted_comment_max_chars == 8000
+    assert config.worker.trusted_comments_max_chars == 64000
+
+    text = _minimal_config(
+        "worker:\n  trusted-comment-max-chars: 12000\n"
+        "  trusted-comments-max-chars: 96000\n"
+    )
+    config, faults = load_config(_write_config(tmp_path, text))
+    assert faults == []
+    assert config is not None
+    assert config.worker.trusted_comment_max_chars == 12000
+    assert config.worker.trusted_comments_max_chars == 96000
+
+
+def test_trusted_document_field_is_a_publication_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _without_env(monkeypatch)
+    text = _minimal_config().replace("{body: document}", "{body: trusted-document}")
+    config, faults = load_config(_write_config(tmp_path, text))
+    assert faults == []
+    assert config is not None
+
+
 def test_target_faults_collect_kind_then_token_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

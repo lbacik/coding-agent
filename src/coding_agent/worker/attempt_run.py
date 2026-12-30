@@ -110,6 +110,7 @@ from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, GitHubRemote
 from coding_agent.skillbundle.activation import ActivationRegistry
 from coding_agent.validate.runner import CommandRunner
 from coding_agent.worker.startup import Ready
+from coding_agent.workflow.effective_reads import pinned_trusted_comment_limits
 from coding_agent.workflow.schema import Workflow
 
 WorkflowRunner = Callable[..., WorkflowResult]
@@ -444,6 +445,16 @@ def run_attempt(
             else (evidence_dir / TRANSCRIPT_FILE_NAME),
             registry,
         )
+        # Trusted Comment caps come from the Attempt's pinned Effective
+        # Configuration (ADR 0051) — never the live file: a Claim (or a
+        # recovery re-run) keeps the limits it was claimed under, with
+        # the §2.1 defaults for a legacy record predating the keys.
+        (
+            trusted_comment_max_chars,
+            trusted_comments_max_chars,
+        ) = pinned_trusted_comment_limits(
+            ready.ledger.get_attempt(claimed.attempt_id).effective_configuration
+        )
         facts = StepAttemptFacts(
             attempt_id=claimed.attempt_id,
             workflow_id=ready.workflow.id,
@@ -472,6 +483,8 @@ def run_attempt(
             comments=tuple(claimed.pinned_comments),
             linked_issue=claimed.linked_issue,
             linked_issue_comments=claimed.linked_issue_comments,
+            trusted_comment_max_chars=trusted_comment_max_chars,
+            trusted_comments_max_chars=trusted_comments_max_chars,
         )
         attempt_budgets = build_budgets(
             ready.workflow,
@@ -610,6 +623,8 @@ def run_attempt(
             claimed_work_commit=claimed_handoff_commit,
             claimed_ref=claimed_handoff_ref,
             claimed_base_revision=pin_facts.base_revision,
+            workflow_steps=ready.workflow.steps,
+            trusted_comment_max_chars=trusted_comment_max_chars,
         )
         step_executor = ProductionStepExecutor(
             agent_deps=deps,

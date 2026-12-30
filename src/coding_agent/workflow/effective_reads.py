@@ -199,6 +199,42 @@ def record_context_margins(
     return safety, overhead
 
 
+def pinned_trusted_comment_limits(
+    record: Mapping[str, object] | None,
+) -> tuple[int, int]:
+    """The pinned Trusted Comment caps ``(per-comment, aggregate)`` (§7.4).
+
+    Reads ``file.worker.trusted_comment_max_chars`` and
+    ``file.worker.trusted_comments_max_chars`` from the pinned record
+    (ADR 0051). A legacy record predating the keys — or one whose value
+    is missing, malformed, a boolean or not positive — reads the
+    §2.1 defaults (8000/64000) for that key, never the live file.
+    """
+    from coding_agent.workflow.schema import (
+        DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+        DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
+    )
+
+    worker: Mapping[str, Any] = {}
+    if isinstance(record, Mapping):
+        file_section = record.get("file")
+        if isinstance(file_section, Mapping):
+            raw_worker = file_section.get("worker")
+            if isinstance(raw_worker, Mapping):
+                worker = raw_worker
+
+    def _limit(key: str, default: int) -> int:
+        value = worker.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return default
+        return value
+
+    return (
+        _limit("trusted_comment_max_chars", DEFAULT_TRUSTED_COMMENT_MAX_CHARS),
+        _limit("trusted_comments_max_chars", DEFAULT_TRUSTED_COMMENTS_MAX_CHARS),
+    )
+
+
 def pin_default_usable_threshold(
     record: Mapping[str, object] | None,
 ) -> int | float | None:

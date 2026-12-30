@@ -1463,3 +1463,101 @@ def test_list_evidence_ref_items_checked_against_store() -> None:
     )
     assert (accepted, errors) == ("done", [])
     assert payload == {"criteria": ["tests/test_ok.py"]}
+
+
+def test_trusted_document_report_limit_boundary_and_excess() -> None:
+    step = _agent_step("s", {"done": {"brief": "trusted-document"}})
+    accepted, _, errors = validate_step_report(
+        step,
+        "done",
+        {"brief": "x" * 8001},
+        evidence=EvidenceStore(),
+        tree_id="tree-1",
+    )
+    assert accepted is None
+    assert len(errors) == 1
+    assert "'brief'" in errors[0]
+    assert "8001" in errors[0]
+    assert "8000" in errors[0]
+    assert "by 1" in errors[0] or "excess" in errors[0]
+
+    accepted, payload, errors = validate_step_report(
+        step,
+        "done",
+        {"brief": "  " + "x" * 8000 + "\n"},
+        evidence=EvidenceStore(),
+        tree_id="tree-1",
+    )
+    assert (accepted, errors) == ("done", [])
+    assert payload is not None
+
+
+def test_trusted_document_report_counts_unicode_and_disclaimer() -> None:
+    step = _agent_step("s", {"done": {"brief": "trusted-document"}})
+    text = "*Drafted by AI.*\n" + "é" * 7988
+    # 17 disclaimer chars (incl. newline) + 7988 = 8005 stripped characters.
+    accepted, _, errors = validate_step_report(
+        step,
+        "done",
+        {"brief": text},
+        evidence=EvidenceStore(),
+        tree_id="tree-1",
+        trusted_comment_max_chars=8000,
+    )
+    assert accepted is None
+    assert "8005" in errors[0]
+
+
+def test_trusted_document_contract_shows_limit_only_on_trusted_fields() -> None:
+    step = _agent_step(
+        "s",
+        {
+            "done": {
+                "brief": "trusted-document",
+                "summary": "document",
+                "notes": ListType(item="trusted-document"),
+            }
+        },
+    )
+    contract = compose_result_contract(step, trusted_comment_max_chars=12000)
+    assert "12000" in contract
+    assert "including any disclaimer text" in contract
+    assert "runtime footer excluded" in contract
+    # The plain document field keeps its unchanged wording.
+    assert "summary: non-blank string (document text)" in contract
+
+
+def test_trusted_document_over_limit_asks_to_shorten_then_exhausts(
+    workspace: Path, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    step = _agent_step("s", {"done": {"brief": "trusted-document"}})
+    attempt = replace(_facts(), trusted_comment_max_chars=10)
+    model = ScriptedModel(
+        [_ai([_report_call("done", {"brief": "x" * 20})]) for _ in range(10)]
+    )
+    deps = _deps(attempt, model, workspace, tmp_path)
+    outcome = run_agent_step(step, 1, deps, {})
+    assert outcome.status == "error"
+    assert outcome.payload is None
+
+
+def test_trusted_document_shortened_retry_is_accepted(
+    workspace: Path, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    step = _agent_step("s", {"done": {"brief": "trusted-document"}})
+    attempt = replace(_facts(), trusted_comment_max_chars=10)
+    model = ScriptedModel(
+        [
+            _ai([_report_call("done", {"brief": "x" * 20})]),
+            _ai([_report_call("done", {"brief": "short"})]),
+        ]
+    )
+    deps = _deps(attempt, model, workspace, tmp_path)
+    outcome = run_agent_step(step, 1, deps, {})
+    assert outcome.status == "reported"
+    assert outcome.payload == {"brief": "short"}
+    assert outcome.corrections == 1

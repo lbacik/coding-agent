@@ -35,6 +35,8 @@ from coding_agent.workflow.schema import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
     EFFORTS,
     ModelDecl,
     ModelPrices,
@@ -317,7 +319,7 @@ def validate_worker(problems: Problems, data: Mapping[str, Any]) -> WorkerSettin
     )
     if checked is None:
         return None
-    return WorkerSettings(
+    settings = WorkerSettings(
         poll_interval_seconds=checked.get(
             "poll-interval-seconds", DEFAULT_POLL_INTERVAL_SECONDS
         ),
@@ -327,7 +329,22 @@ def validate_worker(problems: Problems, data: Mapping[str, Any]) -> WorkerSettin
         command_timeout_seconds=checked.get(
             "command-timeout-seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
         ),
+        trusted_comment_max_chars=checked.get(
+            "trusted-comment-max-chars", DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+        ),
+        trusted_comments_max_chars=checked.get(
+            "trusted-comments-max-chars", DEFAULT_TRUSTED_COMMENTS_MAX_CHARS
+        ),
     )
+    if settings.trusted_comment_max_chars > settings.trusted_comments_max_chars:
+        problems.add(
+            "worker.trusted-comment-max-chars",
+            "'trusted-comment-max-chars' must not exceed "
+            f"'trusted-comments-max-chars' ({settings.trusted_comments_max_chars}), "
+            f"got {settings.trusted_comment_max_chars}",
+        )
+        return None
+    return settings
 
 def check_model_table(
     problems: Problems,

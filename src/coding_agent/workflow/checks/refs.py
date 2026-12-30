@@ -137,7 +137,7 @@ def check_ref(
             f"{ref!r} is not a payload field of a model-declared result of {step_id!r}",
         )
         return None
-    if document_only and field_type != "document":
+    if document_only and field_type not in ("document", "trusted-document"):
         type_name = (
             field_type
             if isinstance(field_type, str)

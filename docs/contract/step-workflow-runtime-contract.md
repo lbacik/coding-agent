@@ -61,6 +61,8 @@ All keys are kebab-case.
 | `workflows.<id>` | at least one | A Workflow (§2.2). |
 | `worker.poll-interval-seconds` | no | Idle sleep between selection sweeps (§4.2); default 60. |
 | `worker.shutdown-grace-seconds` | no | Time the live Attempt has to finalise after SIGTERM (§12); default 30. |
+| `worker.trusted-comment-max-chars` | no | Per-comment cap, in characters, on one Trusted Comment's framed text as a declaring step receives it (§7.4; [ADR 0051](../adr/0051-trusted-comment-limits-are-validated-worker-configuration-and-briefs-fail-closed.md)); default 8,000. A positive integer, no greater than `worker.trusted-comments-max-chars`. |
+| `worker.trusted-comments-max-chars` | no | Aggregate cap, in characters, on a whole pinned Trusted Comment set as a declaring step receives it (§7.4; [ADR 0051](../adr/0051-trusted-comment-limits-are-validated-worker-configuration-and-briefs-fail-closed.md)); default 64,000. A positive integer. |
 | `tracing` | no | The Attempt Trace export (§2.12): `kind`, `content`, `api-key-env` and exactly one of `url` / `url-env`. Absent, no trace is exported and the switch-off of #887 stands alone. |
 
 - **Secrets appear only as environment-variable names.** An inline secret value is a validation error.
@@ -68,7 +70,7 @@ All keys are kebab-case.
 - **Every pin declares its own Model Context Window.** `context-window-tokens` is the window a request and its response share ([ADR 0032](../adr/0032-token-limits-are-declared-per-pin-in-the-workflow-configuration.md)). No code-owned window, output-cap or price table remains: the provider-to-endpoint table in [`provider/pinned_model.py`](../../src/coding_agent/provider/pinned_model.py) (`PROVIDER_ENDPOINTS`) admits one endpoint per provider and carries no token budget. The per-request output cap (`max_tokens`) comes from the pin and is sent with every request (§11.4). Only the safety margin (1,000) and request overhead (1,000) stay code-owned defaults — they describe the runtime's own framing, not any model's budget — and the threshold must exceed the safety margin plus request overhead on every pin. The window, threshold and output cap are part of the pinned identity (§2.10).
 - **The Project Profile has two sources** ([ADR 0030](../adr/0030-the-workflow-configuration-may-supply-the-project-profile.md)). Where `target.profile` is absent the profile is `docs/agents/project-profile.yml` in the Target Repository; where it is present the named file beside the Workflow Configuration is the Validation Contract's source and the repository's own profile is never read for readiness, validation or final checks (§10.2). The locator resolves like a `prompt:` locator and stays inside the configuration directory.
 - **The state volume is not part of the configuration.** It is passed on the command line.
-- **The `worker` block is optional** (#288 point 3). Its two settings are file-level, as in the MVP, and are recorded in the Effective Configuration (§2.10). They stay configurable because the poll interval consumes the owner's shared rate limit ([ADR 0005](../adr/0005-agent-identity-is-the-repository-owner.md)) and the grace must fit the deployment's stop timeout, which code cannot know.
+- **The `worker` block is optional** (#288 point 3). Its settings are file-level, as in the MVP, and are recorded in the Effective Configuration (§2.10). They stay configurable because the poll interval consumes the owner's shared rate limit ([ADR 0005](../adr/0005-agent-identity-is-the-repository-owner.md)) and the grace must fit the deployment's stop timeout, which code cannot know.
 
 ### 2.2 Workflow keys
 
@@ -114,9 +116,10 @@ Every step has **exactly one executor** and the same control keys.
 
 ### 2.4 Step Results and payload types
 
-A payload field has one of these types: `document`, `string`, `integer`, `boolean`, `evidence-ref`, `{list: T}` or `{enum: [...]}`. There is no literal JSON Schema and no executable expression (#284).
+A payload field has one of these types: `document`, `trusted-document`, `string`, `integer`, `boolean`, `evidence-ref`, `{list: T}` or `{enum: [...]}`. There is no literal JSON Schema and no executable expression (#284).
 
-- **`document`** fields are the only source of Step Artifacts and of publication bodies (§9.6, §10).
+- **`document`** fields are the primary source of Step Artifacts and of publication bodies (§9.6, §10).
+- **`trusted-document`** is a `document` with one added rule (ADR 0051): it is likewise a source of Step Artifacts and publication bodies (scalar form), and its stripped text — the text a receiving step recovers from the published comment, so a disclaimer or `Supersedes` line counts and the runtime footer and Attempt Marker do not — must fit the Attempt's effective per-comment Trusted Comment limit (`worker.trusted-comment-max-chars`, §2.1, §7.4). The report check (§9.5) and the publication recheck (§10.7) refuse an over-limit trusted document instead of letting it post cut; a plain `document` is unchanged. A `{list: trusted-document}` field applies the same rule to each item.
 - **`evidence-ref`** names a test identifier that the runtime checks when the report is validated (§9.5).
 - **`error` and `limit-exceeded` are runtime-reserved** and cannot be declared. Nor can the catalog's conditional results `requirement-unmet` and `stale-head`.
 - **Result names and field names** match `[a-z0-9]+(-[a-z0-9]+)*`. An empty payload is `{}`.
@@ -138,7 +141,7 @@ An input reads the **latest** Step Execution of the named step, even one from an
 
 | Parameter | Operations | Meaning |
 | --- | --- | --- |
-| `with.body` | `open-pull-request`, `publish-review`, `post-comment` (required) | A reference to a `document` field. |
+| `with.body` | `open-pull-request`, `publish-review`, `post-comment` (required) | A reference to a `document` or `trusted-document` field. |
 | `with.draft` | `open-pull-request` | `true` opens a draft pull request. |
 | `with.requires` | `commit-and-push`, `open-pull-request`, `publish-review`, `post-comment` | A list of evidence that must hold for the revision being published. The only requirable entry in the first release is `run-validation: passed` (§10.1). |
 
@@ -476,6 +479,8 @@ The **linked issue** reaches a step of a `pull-request` Workflow only as declare
 
 **Input content has no instruction or authority channel.** The graph, the instructions, the Skill Bundle and every authority come only from the Effective Configuration pinned at Claim. Files in the working tree, such as `AGENTS.md` or repository-local skills, are data the model may read. Trusted Comments and a pinned linked issue reach declaring steps as data only: they carry no instruction or authority channel, and the redaction applied to the title and body applies to them too.
 
+The **Trusted Comment caps** are validated `worker:` configuration (§2.1), pinned in the Effective Configuration at Claim and read from the pinned record thereafter — never the live file — for both `input.comments` and the linked issue's comments ([ADR 0051](../adr/0051-trusted-comment-limits-are-validated-worker-configuration-and-briefs-fail-closed.md), amending ADR 0035 and ADR 0050). `worker.trusted-comment-max-chars` caps one comment's framed text (default 8,000) and `worker.trusted-comments-max-chars` caps the whole pinned set (default 64,000); the per-comment cap must not exceed the aggregate. Counts are Python `len()` characters: a capped comment's text, truncation marker included, counts toward the aggregate, and the block heading does not. Over the aggregate the oldest comments are dropped whole with one omission line; the newest comment is kept even where it alone exceeds the aggregate. Trust and the oldest-first omission rules are unchanged.
+
 **Rows:** INP-1, INP-3, INP-6, INP-7, INP-14 … INP-18, INP-21, INP-22, INP-25, INP-26, INP-28.
 
 ## 8. The Workflow graph
@@ -576,13 +581,14 @@ Tools are declared per step, **deny by default**, from six groups:
 
 - **One tool call reports the Step Result** and is the agent's only exit: a declared result name with its payload.
 - **A malformed report** (an undeclared name, a payload violating its schema, an `evidence-ref` that does not hold) returns to the model as a tool error with a description, a bounded number of times; then the Step Execution ends `error`.
+- **A `trusted-document` over the limit is a malformed report** (ADR 0051): report validation checks the stripped text against the Attempt's pinned per-comment Trusted Comment limit (§2.4, §7.4) and the violation names the field, the measured character count, the limit and the excess, so the bounded correction loop asks the model to shorten the draft; a shortened retry that fits is accepted, and exhaustion ends the Step Execution `error` like any other malformed report. The owning step's Result Contract (§9.2) states the effective limit on `trusted-document` fields only, including any disclaimer text and excluding the runtime footer.
 - **A response with no report,** including a response truncated at the output cap, takes the same bounded-correction path and then ends `error` (#280, #282 point 9). A response cut short by the context window is not an output-cap truncation and never takes bounded correction: it is a provider Context Overflow (§9.6).
 - **`evidence-ref` validation:** each referenced test must have run through the `tests` group's evidence-recording tool and passed **on the current tree** (§13.4). The runtime does not judge whether tests establish a criterion; criteria and coverage are scenario policy.
 - **A Step Result is never evidence** of what executed.
 
 ### 9.6 Step Artifacts and endings without a result
 
-- **Step Artifacts** are created only from payload fields typed `document`: named, immutable, redacted, stored outside the Target Repository tree, in the Attempt Archive. There is no artifact-writing tool.
+- **Step Artifacts** are created only from payload fields typed `document` or `trusted-document`: named, immutable, redacted, stored outside the Target Repository tree, in the Attempt Archive. There is no artifact-writing tool.
 - **A Step Execution ending `error` or `limit-exceeded` has no Step Result and no Step Artifact.** Its execution facts (Transcript, evidence, Execution Footprint, usage) are kept, and the workspace is never rolled back.
 - **A provider failure after its retries ends the Step Execution `error`** (#570): a `ModelError` that is non-retryable, or a retryable one whose three tries are exhausted, ends the Step Execution `error`, routed by the Workflow like any other `error`. The detail and the Execution Summary name the provider error class and the HTTP status where there is one, redacted with the Attempt's redaction registry; the Summary carries the durable `provider_failure` marker (error class, status, context-overflow flag) the poll loop reads for §4.4. The failed request's hold settles charged at its worst case (§11.4). Auth (401), permission (403) and not-found (404) errors take this same path, with no immediate halt and no new Terminal Outcome reason. A pin violation is classified before all of this and never becomes `error` (§12).
 - **A provider Context Overflow is a classified, expected path, not a retryable failure** (#563): two signals, one classification — (a) a refused request (`ContextOverflowError` through LangChain on every route, OpenAI's separate input ceiling included); (b) a successful response cut short because the request and its response did not fit (Anthropic `model_context_window_exceeded`). (b) is not an output-cap truncation and skips bounded correction (§9.5). The Step Execution ends `error`, routed by the Workflow; there is no provider retry, and the end is never `limit-exceeded`. The detail and the Execution Summary name the Context Overflow, the signal (`refused` or `cut-short`), the Conversation Context sent (value and basis) and the declared Model Context Window. The Summary's `provider_failure` marker carries the error class, the status, `context_overflow: true`, the signal, the sent Conversation Context and the Model Context Window; it never counts toward the halt (§4.4). A refused request settles at its hold's worst case, recorded as `charged` with basis `upper-bound`; a cut-short response settles with its usage (§11.4). The end is never `internal-failure`, never a Worker halt, and carries no `attention_required`.
@@ -721,6 +727,8 @@ It runs the pinned Validation Contract (`test_all` and every check) on the curre
 ### 10.7 `post-comment`
 
 It posts one comment on the input issue or pull request, with the named `document` field as its body, rendered as a publication body (§14.4) whose provenance footer carries no revision. There is no facts-mode comment: the terminal comment reports the Attempt facts (§15.3). On a GitLab issue, a `document` carrying an active Quick Action — detected by line shape, the one detector of §6.2 — is refused `error` before its Effect Intent is recorded; Worker-composed notes are escaped instead, so no post-comment can execute a Quick Action on the issue.
+
+Where the named field is a **`trusted-document`** (ADR 0051), trust is derived from the field's declared type in the Workflow graph and rechecked before any Effect Intent: a stripped text over the Attempt's pinned per-comment limit (§7.4), or one host-fit truncation (§14.4) would cut even within that limit, ends the step **`error`** with the measured count and limit in the detail and a `not-performed` record — no intent, no write — so a brief-handoff `error` ends the Attempt failed or unfinished on its ordinary routes and is never treated onward as posted. A plain `document` posts unchanged, host truncation included. This guarantees receipt only where both Workers run matching limits and identity and the brief is still trusted and retained at the receiving Claim; later comments, aggregate eviction, edits or mismatched configuration can still defeat it, and receiver-side expected-publication enforcement is a follow-up.
 
 ### 10.8 `update-from-base`
 
