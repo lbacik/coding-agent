@@ -427,41 +427,55 @@ def test_gitlab_only_refuses_each_excluded_option(
 
 
 def _resume_workflow_yaml() -> str:
-    """The #948/#949 GitLab-only merge shape.
+    """The GitLab-only merge shape (#948/#949, repaired for #969).
 
     Pull-request input on the human Selection Label ``agent:merge`` with
     ``drafts: exclude`` and the ``[red, none]`` CI filter, ``ci-resume``
-    entering at the ``read-ci-status`` step, a ``read-base-conflict``
-    step, and a reachable ``commit-and-push`` pushing fixes to the
-    source branch. No Relay Label, no auto-merge, no review: the merge
-    request stays open under its own merge policy.
+    entering at the ``read-base-conflict`` step, ``red`` routing to the
+    ``resolve`` agent (which can edit files and receives the CI facts),
+    and a ``confirm`` CI read on the pushed head. No Relay Label, no
+    auto-merge, no review: the merge request stays open under its own
+    merge policy.
     """
     return _one_workflow(
         input_line=(
             "{type: pull-request, label: agent:merge, drafts: exclude,"
             " ci-status: [red, none]}"
         ),
+        start="conflict",
         extra=(
-            "    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: ci}\n"
+            "    ci-resume: {max-resumes: 2, label: 'ci:resume',"
+            " entry: conflict}\n"
         ),
         steps="""\
-      work:
+      conflict:
+        operation: read-base-conflict
+        routes: {conflicting: sync, clear: ci, unknown: ci}
+      sync:
+        operation: update-from-base
+        routes: {merged: resolve, conflicted: resolve, up-to-date: ci}
+      ci:
+        operation: read-ci-status
+        routes: {red: resolve, green: {end: completed},
+          pending: {end: unfinished}, none: {end: unfinished}}
+      resolve:
         agent:
-          tools: [workspace-read]
+          tools: [workspace-read, workspace-write]
+          inputs:
+            - optional: ci.facts
+            - optional: sync.facts
+            - optional: conflict.facts
           results:
             fixed: {summary: document}
         routes: {fixed: push}
       push:
         operation: commit-and-push
-        routes: {pushed: ci, no-changes: ci, stale-head: {end: failed}}
-      ci:
+        routes: {pushed: confirm, no-changes: confirm,
+          stale-head: {end: failed}}
+      confirm:
         operation: read-ci-status
-        routes: {red: conflict, green: conflict,
+        routes: {red: {end: failed}, green: {end: completed},
           pending: {end: unfinished}, none: {end: unfinished}}
-      conflict:
-        operation: read-base-conflict
-        routes: {conflicting: {end: failed}, clear: {end: completed},
-          unknown: {end: unfinished}}
 """,
     )
 
@@ -488,7 +502,8 @@ def test_gitlab_only_accepts_pull_request_ci_resume_and_ci_reads(
     assert workflow.input.ci_status == ("red", "none")
     assert workflow.input.relay_label is None
     assert workflow.ci_resume is not None
-    assert workflow.ci_resume.entry == "ci"
+    assert workflow.ci_resume.entry == "conflict"
+    assert workflow.steps["confirm"].operation == "read-ci-status"
     assert workflow.steps["ci"].operation == "read-ci-status"
     assert workflow.steps["conflict"].operation == "read-base-conflict"
     assert workflow.steps["push"].operation == "commit-and-push"
@@ -536,6 +551,7 @@ def test_jira_gitlab_still_refuses_pull_request_ci_resume_and_ci_reads(
         "workflows.implement.input.ci-status",
         "workflows.implement.ci-resume",
         "workflows.implement.steps.ci.operation",
+        "workflows.implement.steps.confirm.operation",
         "workflows.implement.steps.conflict.operation",
     } <= paths, [(fault.path, fault.detail) for fault in faults]
 
@@ -642,8 +658,46 @@ def test_ops_guide_gitlab_only_merge_example_validates(
     assert workflow.input.ci_status == ("red", "none")
     assert workflow.input.relay_label is None
     assert workflow.ci_resume is not None
-    assert workflow.ci_resume.entry == "ci"
+    assert workflow.ci_resume.entry == "conflict"
+    assert workflow.ci_resume.label == "ci:resume"
+    assert workflow.ci_resume.max_resumes == 2
+    assert workflow.start == "conflict"
     assert workflow.steps["push"].operation == "commit-and-push"
+    assert workflow.steps["conflict"].operation == "read-base-conflict"
+    assert workflow.steps["conflict"].routes["conflicting"].step == "sync"
+    assert workflow.steps["conflict"].routes["clear"].step == "ci"
+    assert workflow.steps["conflict"].routes["unknown"].step == "ci"
+    assert workflow.steps["sync"].operation == "update-from-base"
+    assert workflow.steps["sync"].routes["merged"].step == "resolve"
+    assert workflow.steps["sync"].routes["conflicted"].step == "resolve"
+    assert workflow.steps["sync"].routes["up-to-date"].step == "ci"
+    resolve = workflow.steps["resolve"]
+    assert resolve.agent is not None
+    assert resolve.agent.instructions == ()
+    assert resolve.agent.tools == ("workspace-read", "workspace-write")
+    assert [(ref.reference, ref.optional) for ref in resolve.agent.inputs] == [
+        ("ci.facts", True),
+        ("sync.facts", True),
+        ("conflict.facts", True),
+    ]
+    assert resolve.agent.results == {"fixed": {"summary": "document"}}
+    assert resolve.routes["fixed"].step == "push"
+    assert workflow.steps["push"].routes["pushed"].step == "confirm"
+    assert workflow.steps["push"].routes["no-changes"].step == "confirm"
+    assert workflow.steps["push"].routes["stale-head"].end == "failed"
+    ci = workflow.steps["ci"]
+    assert ci.operation == "read-ci-status"
+    assert ci.routes["red"].step == "resolve"
+    assert ci.routes["red"].end is None
+    assert ci.routes["green"].end == "completed"
+    assert ci.routes["pending"].end == "unfinished"
+    assert ci.routes["none"].end == "unfinished"
+    confirm = workflow.steps["confirm"]
+    assert confirm.operation == "read-ci-status"
+    assert confirm.routes["red"].end == "failed"
+    assert confirm.routes["green"].end == "completed"
+    assert confirm.routes["pending"].end == "unfinished"
+    assert confirm.routes["none"].end == "unfinished"
 
 
 def test_gitlab_only_refuses_relay_on_a_pull_request_workflow(
