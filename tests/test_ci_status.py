@@ -335,14 +335,19 @@ def test_run_read_ci_status_redacts_secrets_in_facts_and_archive(
     assert hashlib.sha256(stored[0].encode()).hexdigest() == digest
 
 
-def test_local_runner_read_ci_status_redacts_with_its_registry(tmp_path: Path) -> None:
-    """§18: the operation runner hands its registry to the CI read (#950)."""
+def test_local_runner_read_ci_status_redacts_with_the_ledger_registry(
+    tmp_path: Path,
+) -> None:
+    """§18: the CI read redacts with the Run Ledger's own registry (#950)."""
     host = _host(jobs=[_job("e2e", conclusion="failure", job_id=9)])
     host.ci_logs[9] = "token tok-0123456789abcdef"
     runner, ledger = _operation_runner(
         tmp_path, input_type="pull-request", expected_head=HEAD, tracker=host
     )
-    runner.redactions = {"GITLAB_TOKEN": "tok-0123456789abcdef"}
+    ledger.close()
+    ledger = RunLedger(
+        tmp_path / "ledger.sqlite3", registry={"GITLAB_TOKEN": "tok-0123456789abcdef"}
+    )
     try:
         execution = runner.run(_operation_step("read-ci-status"), 1, "review#9/1", ledger)
     finally:

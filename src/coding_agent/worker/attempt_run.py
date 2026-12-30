@@ -537,7 +537,6 @@ def run_attempt(
             budgets=attempt_budgets,
             code_host=ready.code_host,
             ci_exclude=tuple(ready.workflow.ci_exclude),
-            redactions=registry,
         )
         profile, profile_detail = local_runner.pin_validation_contract()
         if profile is not None:

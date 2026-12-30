@@ -14,12 +14,16 @@
   Ghost User, which `GET /users/:id` reports as `bot: false`, so a label
   applied by a since-deleted bot counted as a human's. A `bot: false`
   actor must now also be returned with `exclude_internal=true`; otherwise
-  the candidate is refused with zero writes (#950).
+  the candidate is refused with zero writes. For a token without admin
+  rights this also refuses labels from blocked and banned users (#950).
 - Fixed `read-ci-status` storing failed job logs unredacted in the Attempt
   Archive (`content/<digest>` and `<step>.<n>.facts.json`), on GitHub and
-  GitLab alike. The model, the Transcript and the Run Ledger already got
-  redacted text. Archives written before this fix can hold a secret that a
-  CI job printed; rotate it or delete the archive (#950).
+  GitLab alike. The model, the Transcript and the Run Ledger got redacted
+  text, except that a secret crossing the 8,000-character cut of a log tail
+  could leave a fragment there. If a CI job may have printed one of the
+  Worker's own secrets, rotate it and delete the affected archives. The
+  Execution Summary of every operation is now redacted before it is
+  written, including the error text of a failed one (#950).
 - Fixed GitLab merge-request selection (and the CI Resume lane) always
   failing on GitLab CE: the native-blocker guard reads the Enterprise-only
   `/blocks` endpoint, which CE answers 404. Where the merge request reads

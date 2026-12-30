@@ -79,7 +79,7 @@ from coding_agent.ledger.stores.types import (
 )
 from coding_agent.operator.runlog import reset_pending_events
 from coding_agent.runtime.ceilings import LoopCeilings
-from coding_agent.runtime.redaction import Redactable, registry_from
+from coding_agent.runtime.redaction import Redactable, SecretRegistry, registry_from
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
@@ -163,8 +163,6 @@ class RunLedger:
         one re-entrant writer lock, so ledger writes from concurrent
         Sub-agents serialise instead of interleaving.
         """
-        from coding_agent.runtime.redaction import SecretRegistry
-
         self.path = path
         self.ceilings = ceilings or LoopCeilings()
         self._registry = (
@@ -213,7 +211,7 @@ class RunLedger:
         )
 
     @property
-    def registry(self) -> object:
+    def registry(self) -> SecretRegistry:
         """The redaction registry every stored row passes through (§18)."""
         return self._registry
 
