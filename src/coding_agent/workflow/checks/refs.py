@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from coding_agent.gitlab.client import canonical_gitlab_instance_url
+from coding_agent.http_url import canonical_http_root
 from coding_agent.workflow._fields import (
     described_map,
     section_required,
@@ -430,58 +432,6 @@ def validate_target(
     )
 
 
-def _canonical_https_provider_url(
-    raw: str,
-    subject: str,
-    *,
-    allow_insecure_http: bool = False,
-    allow_http_hint: bool = False,
-) -> str:
-    """Canonicalise a literal provider root URL (Jira site, GitLab instance).
-
-    ``https`` only (plus ``http`` where ``allow_insecure_http`` opts in,
-    GitLab instances only) with a host, an optional port and an optional
-    path prefix (GitLab sub-directory deployments). Userinfo, a query or
-    a fragment is refused, as is any other scheme or a missing host. The
-    canonical form lowercases the scheme and host and drops a trailing
-    ``/``, so two spellings of one URL produce the same record.
-    """
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(raw)
-    except ValueError as exc:
-        raise ValueError(f"{subject} does not parse: {exc}") from exc
-    scheme = parts.scheme.lower()
-    if scheme == "http" and allow_insecure_http:
-        pass
-    elif scheme != "https":
-        if scheme == "http" and allow_http_hint:
-            raise ValueError(
-                f"{subject} must use 'https' (set "
-                "'target.code-host.allow-insecure-http: true' to allow 'http')"
-            )
-        raise ValueError(f"{subject} must use 'https'")
-    if parts.username or parts.password:
-        raise ValueError(f"{subject} must not include userinfo")
-    host = (parts.hostname or "").lower()
-    if not host:
-        raise ValueError(f"{subject} must include a host")
-    try:
-        port = parts.port
-    except ValueError as exc:
-        raise ValueError(f"{subject} has a bad port: {exc}") from None
-    if parts.query:
-        raise ValueError(f"{subject} must not include a query")
-    if parts.fragment:
-        raise ValueError(f"{subject} must not include a fragment")
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = host if port is None else f"{host}:{port}"
-    path = parts.path.rstrip("/")
-    return f"{scheme}://{netloc}{path}"
-
-
 _GITLAB_PATH_SEGMENT = __import__("re").compile(r"[A-Za-z0-9_.\-]+")
 _JIRA_PROJECT_KEY = __import__("re").compile(r"[A-Z][A-Z0-9_]*")
 _JIRA_CLOUD_ID = __import__("re").compile(r"[A-Za-z0-9\-_]+")
@@ -661,11 +611,9 @@ def validate_target_v5(
                 api_ok = False
             else:
                 try:
-                    code_instance_url = _canonical_https_provider_url(
+                    code_instance_url = canonical_gitlab_instance_url(
                         raw_url,
-                        f"target.code-host.instance-url {raw_url!r}",
                         allow_insecure_http=code_allow_insecure_http is True,
-                        allow_http_hint=True,
                     )
                 except ValueError as exc:
                     problems.add("target.code-host.instance-url", str(exc))
@@ -770,7 +718,7 @@ def validate_target_v5(
                 tracker_ok = False
             else:
                 try:
-                    tracker_site_url = _canonical_https_provider_url(
+                    tracker_site_url = canonical_http_root(
                         raw_site, f"target.tracker.site-url {raw_site!r}"
                     )
                 except ValueError as exc:

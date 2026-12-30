@@ -476,12 +476,14 @@ It is a separate key, not a relaxed scheme, so a typo in the URL cannot
 send the token in clear text: without it, `http` is refused naming the
 option, and with `instance-url-env` the scheme is checked when the
 variable is resolved at startup (the refusal names the variable, never
-its value). With it, the Git remote's scheme must equal the instance's,
-startup prints one notice that the token travels in clear text, and a
-redirect from the instance is refused rather than followed with the
-token. This is acceptable only where the instance is never exposed — a
-private network — and the bot token is limited to one project; prefer
-`https` everywhere else. The Jira `site-url` stays `https` only.
+its value). The Git remote's scheme must equal the instance's. For a
+plain HTTP instance, startup prints one notice that the token travels in
+clear text. The Worker refuses redirects in both the API and Git transports,
+including same-origin redirects. This applies to startup checks and later
+operations, including Git clone, fetch and push. The error shows only the
+destination scheme and host, when available. Use plain HTTP only on a
+private network with a bot token limited to one project. The Jira `site-url`
+stays `https` only.
 
 The Jira tracker pins one
 Cloud project (`site-url`, `cloud-id`, `project-key`) with distinct

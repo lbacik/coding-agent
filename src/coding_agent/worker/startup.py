@@ -1468,7 +1468,7 @@ def _run_gitlab_code_host_checks(
     """The non-mutating GitLab Code Host checks both arrangements run.
 
     Verifies the numeric Agent Identity, the project, base-branch and
-    merge-request access, and the verified HTTPS remote. With
+    merge-request access, and the verified Git remote. With
     ``require_issues`` (GitLab-only) it additionally verifies issues
     enabled, a role of at least Developer and readable issues. A
     refusal names the role, provider, target or field and the failure
@@ -1541,7 +1541,7 @@ def _run_gitlab_code_host_checks(
     state.gitlab_identity = _host_identity
     state.gitlab_project = _host_project
     # Role-specific authentication is verified above (each probe ran under
-    # its own credential); the verified HTTPS remote is pinned before any
+    # its own credential); the verified Git remote is pinned before any
     # credential is attached to git.
     state.canonical_remote = _host_project.http_url_to_repo
     state.api_base_url = _host_api_base
@@ -1915,9 +1915,6 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
     # the write addresses, the base branch and the credential reference
     # names (ADR 0038). ``version: 4`` records pin neither.
     bindings: dict[str, dict[str, object]] | None = None
-    _gitlab_allow_insecure_http = getattr(
-        getattr(state.cfg.target, "code_host", None), "allow_insecure_http", None
-    )
     if state.cfg.version == 5 and _is_jira_gitlab_arrangement(state):
         assert isinstance(state.cfg.target, TargetV5)
         assert state.jira_identity is not None
@@ -1947,7 +1944,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
             code_host_token_env=state.gitlab_token_env,
             code_host_write_address=state.canonical_remote,
             base_branch=state.cfg.target.base_branch,
-            code_host_allow_insecure_http=_gitlab_allow_insecure_http,
+            code_host_allow_insecure_http=state.cfg.target.code_host.allow_insecure_http,
         )
     elif state.cfg.version == 5 and _is_gitlab_only_arrangement(state):
         # GitLab-only (#883): both roles pin provider gitlab, the instance
@@ -1957,6 +1954,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
         # or account — or a switch from the Jira arrangement — refuses in
         # recovery before any read or write (find_binding_mismatch runs
         # first in worker/run.py).
+        assert isinstance(state.cfg.target, TargetV5)
         assert state.gitlab_identity is not None
         assert state.gitlab_project is not None
         assert state.instance_url is not None
@@ -1976,7 +1974,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
                 f"{state.gitlab_project.project_id}/issues"
             ),
             code_host_write_address=state.canonical_remote,
-            allow_insecure_http=_gitlab_allow_insecure_http,
+            allow_insecure_http=state.cfg.target.code_host.allow_insecure_http,
         )
     elif state.cfg.version == 5:
         endpoint = state.api_base_url

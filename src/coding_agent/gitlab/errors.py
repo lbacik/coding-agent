@@ -43,7 +43,7 @@ from typing import Any, Literal
 
 import requests
 
-from coding_agent.gitlab.client import GitLabClient
+from coding_agent.gitlab.client import GitLabClient, GitLabRedirectRefused
 from coding_agent.inputs.errors import (
     INITIAL_BACKOFF_SECONDS,
     MAX_IN_PLACE_ATTEMPTS,
@@ -207,6 +207,8 @@ def _identity_probe_confirms(client: GitLabClient) -> bool:
     """
     try:
         probe = _do_request(client, "GET", "/user")
+    except GitLabRedirectRefused:
+        raise
     except Exception:
         return False
     return probe.status_code == 401

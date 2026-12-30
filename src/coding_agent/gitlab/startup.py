@@ -4,7 +4,7 @@ Resolves the numeric Agent Identity and the repository path through the
 ``/api/v4`` surface, uses the resulting numeric project id for every
 project API call, and verifies repository, merge-request and base-branch
 access. Covers instance URL prefixes and subgroup paths. The API-returned
-HTTPS Git remote is verified against the configured instance and the
+Git remote is verified against the configured instance and the
 resolved project before any credential is attached.
 """
 
@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import requests
 
 from coding_agent.gitlab.client import (
-    _redirect_target_shown,
+    GitLabRedirectRefused,
     api_base_for_instance,
     canonical_gitlab_instance_url,
     encode_project_path,
@@ -61,7 +61,7 @@ class GitLabIdentity:
 
 @dataclass(frozen=True)
 class GitLabProject:
-    """The resolved GitLab repository and its verified HTTPS remote."""
+    """The resolved GitLab repository and its verified Git remote."""
 
     project_id: int
     path_with_namespace: str
@@ -157,7 +157,7 @@ def resolve_project(
         raise StartupCheckFailed(f"GET /projects/{project_path} carried no path")
     remote = body.get("http_url_to_repo")
     if not isinstance(remote, str) or not remote:
-        raise StartupCheckFailed(f"GET /projects/{project_path} carried no HTTPS remote")
+        raise StartupCheckFailed(f"GET /projects/{project_path} carried no Git remote")
     default_branch = body.get("default_branch")
     if default_branch is not None and (
         not isinstance(default_branch, str) or not default_branch
@@ -361,11 +361,7 @@ def verify_git_remote_against_instance(
             "must equal the instance scheme"
         )
     if instance_scheme not in ("http", "https"):
-        raise StartupCheckFailed(
-            f"the Git remote scheme {remote_scheme!r} differs from the "
-            f"instance scheme {instance_scheme!r}: the Git remote scheme "
-            "must equal the instance scheme"
-        )
+        raise StartupCheckFailed(f"unsupported GitLab instance scheme {instance_scheme!r}")
     if (remote_parts.hostname or "").lower() != (instance_parts.hostname or "").lower():
         raise StartupCheckFailed("the Git remote host differs from the instance host")
     remote_port = remote_parts.port if _port_ok(remote_parts) else None
@@ -411,42 +407,6 @@ def clear_text_token_notice(instance_url: str) -> str | None:
     )
 
 
-class _HttpRedirectRefusingClient:
-    """Refuse redirects from a plain-http instance at startup (#941).
-
-    The real transport already refuses them; this wrapper gives the same
-    refusal (naming only the target scheme and host, never the token)
-    when startup runs against any other ``GitLabHttp`` surface.
-    """
-
-    def __init__(self, inner: GitLabHttp, instance_url: str) -> None:
-        self._inner = inner
-        self._instance_url = instance_url
-
-    def get(self, path: str, **kwargs: Any) -> Any:
-        try:
-            response = self._inner.get(path, **kwargs)
-        except ValueError as exc:
-            if "redirect" in str(exc):
-                raise StartupCheckFailed(str(exc)) from exc
-            raise
-        status = getattr(response, "status_code", None)
-        if status in (301, 302, 303, 307, 308):
-            headers = getattr(response, "headers", {}) or {}
-            location = ""
-            if isinstance(headers, dict):
-                location = str(headers.get("Location") or headers.get("location") or "")
-            raise StartupCheckFailed(
-                "the GitLab instance redirected the request to "
-                f"{_redirect_target_shown(location, self._instance_url)}: "
-                "refusing to follow a "
-                "redirect with the token; configure "
-                "'target.code-host.instance-url' to address the instance "
-                "directly"
-            )
-        return response
-
-
 def run_gitlab_startup_checks(
     client: GitLabHttp,
     *,
@@ -467,21 +427,23 @@ def run_gitlab_startup_checks(
     notice = clear_text_token_notice(instance_url)
     if notice is not None:
         print(f"run: startup: gitlab-checks notice: {notice}", file=sys.stderr)
-        client = _HttpRedirectRefusingClient(client, instance_url)
-    identity = resolve_identity(client)
-    project, _body = resolve_project(client, project_path)
-    if project.path_with_namespace != project_path:
-        raise StartupCheckFailed(
-            f"the resolved project path {project.path_with_namespace!r} "
-            f"differs from the configured {project_path!r}"
-        )
-    if require_issues:
-        check_project_role_and_issues(project)
-    check_project_access(client, project.project_id)
-    check_merge_request_access(client, project.project_id)
-    check_base_branch(client, project.project_id, base_branch)
-    if require_issues:
-        check_issue_access(client, project.project_id)
+    try:
+        identity = resolve_identity(client)
+        project, _body = resolve_project(client, project_path)
+        if project.path_with_namespace != project_path:
+            raise StartupCheckFailed(
+                f"the resolved project path {project.path_with_namespace!r} "
+                f"differs from the configured {project_path!r}"
+            )
+        if require_issues:
+            check_project_role_and_issues(project)
+        check_project_access(client, project.project_id)
+        check_merge_request_access(client, project.project_id)
+        check_base_branch(client, project.project_id, base_branch)
+        if require_issues:
+            check_issue_access(client, project.project_id)
+    except GitLabRedirectRefused as exc:
+        raise StartupCheckFailed(str(exc)) from exc
     canonical_remote = verify_git_remote_against_instance(
         http_url_to_repo=project.http_url_to_repo,
         instance_url=instance_url,
@@ -518,21 +480,9 @@ def resolve_instance_url(target: Any, env: Any) -> str:
             instance_url, allow_insecure_http=allow_insecure_http
         )
     if instance_url_env is not None:
-        get = env.get if hasattr(env, "get") else dict(env).get
-        raw = get(instance_url_env)
-        if not isinstance(raw, str) or not raw:
-            raise ValueError(f"{instance_url_env} is not set")
-        try:
-            from coding_agent.gitlab.client import _canonical_instance_url as _canon
-
-            return _canon(
-                raw,
-                str(instance_url_env),
-                include_detail=False,
-                allow_insecure_http=allow_insecure_http,
-            )
-        except ValueError as exc:
-            raise ValueError(f"{instance_url_env}: {exc}") from exc
+        return resolve_gitlab_instance_url(
+            instance_url_env, env, allow_insecure_http=allow_insecure_http
+        )
     raise ValueError("a 'gitlab' code-host requires 'instance-url' or 'instance-url-env'")
 
 

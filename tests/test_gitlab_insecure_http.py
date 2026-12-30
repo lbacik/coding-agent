@@ -13,12 +13,15 @@ import base64
 import os
 import subprocess
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+from support.effective_config import make_test_record
 from support.workflow_config import load_config
 
 from coding_agent.gitlab.client import (
@@ -26,22 +29,27 @@ from coding_agent.gitlab.client import (
     canonical_gitlab_instance_url,
     resolve_gitlab_instance_url,
 )
+from coding_agent.gitlab.errors import request_with_retry
 from coding_agent.gitlab.startup import (
     StartupCheckFailed,
     resolve_instance_url,
     run_gitlab_startup_checks,
     verify_git_remote_against_instance,
 )
+from coding_agent.inputs.errors import HostFailure
+from coding_agent.runtime.git import GitFailure
 from coding_agent.runtime.redaction import (
     SecretRegistry,
     temporary_git_credential_helper,
 )
 from coding_agent.runtime.target_mirror import TargetMirror
+from coding_agent.runtime.workspace_git import GitHubRemote
 from coding_agent.workflow.effective import (
     BINDING_FIELDS,
     build_verified_gitlab_bindings,
     build_verified_jira_gitlab_bindings,
     find_binding_mismatch,
+    is_full_effective_configuration,
 )
 from coding_agent.workflow.schema import TargetCodeHost, TargetV5
 
@@ -303,27 +311,28 @@ def _gitlab_bindings(
     *, allow_insecure_http: bool | None = None
 ) -> dict[str, dict[str, object]]:
     return build_verified_gitlab_bindings(
-        endpoint="http://gitlab.example.com",
+        endpoint="https://gitlab.example.com",
         repository="group/project",
         repository_id=42,
         account_id=7,
         account_login="agent",
         base_branch="main",
         token_env="GITLAB_TOKEN",
-        tracker_write_address="http://gitlab.example.com/api/v4/projects/42/issues",
-        code_host_write_address="http://gitlab.example.com/group/project.git",
+        tracker_write_address="https://gitlab.example.com/api/v4/projects/42/issues",
+        code_host_write_address="https://gitlab.example.com/group/project.git",
         allow_insecure_http=allow_insecure_http,
     )
 
 
-def test_effective_bindings_carry_the_opt_in_only_when_set() -> None:
+@pytest.mark.parametrize("configured", [True, False])
+def test_effective_bindings_pin_an_explicit_boolean(configured: bool) -> None:
     """Absent: no key (existing digests unchanged). Set: the code-host key."""
     plain = _gitlab_bindings()
     assert set(plain["code_host"].keys()) == set(BINDING_FIELDS)
     assert set(plain["tracker"].keys()) == set(BINDING_FIELDS)
 
-    opted = _gitlab_bindings(allow_insecure_http=True)
-    assert opted["code_host"]["allow_insecure_http"] is True
+    opted = _gitlab_bindings(allow_insecure_http=configured)
+    assert opted["code_host"]["allow_insecure_http"] is configured
 
     jira = build_verified_jira_gitlab_bindings(
         tracker_endpoint="https://example.atlassian.net",
@@ -334,22 +343,38 @@ def test_effective_bindings_carry_the_opt_in_only_when_set() -> None:
         tracker_account_login="Agent",
         tracker_token_env="JIRA_TOKEN",
         tracker_write_address="https://example.atlassian.net/rest/api/3/issue",
-        code_host_endpoint="http://gitlab.example.com",
+        code_host_endpoint="https://gitlab.example.com",
         code_host_repository="group/project",
         code_host_repository_id=42,
         code_host_account_id=7,
         code_host_account_login="agent",
         code_host_token_env="GITLAB_TOKEN",
-        code_host_write_address="http://gitlab.example.com/group/project.git",
+        code_host_write_address="https://gitlab.example.com/group/project.git",
         base_branch="main",
-        code_host_allow_insecure_http=True,
+        code_host_allow_insecure_http=configured,
     )
-    assert jira["code_host"]["allow_insecure_http"] is True
+    assert jira["code_host"]["allow_insecure_http"] is configured
     assert "allow_insecure_http" not in jira["tracker"]
 
     mismatch = find_binding_mismatch(plain, opted)
     assert mismatch is not None
     assert mismatch[1] == "allow_insecure_http"
+
+
+def test_archived_http_option_requires_a_gitlab_binding() -> None:
+    record = make_test_record()
+    record["config_version"] = 5
+    bindings = _gitlab_bindings()
+    record["bindings"] = bindings
+    assert is_full_effective_configuration(record)
+
+    bindings["code_host"]["allow_insecure_http"] = False
+    assert is_full_effective_configuration(record)
+
+    bindings["code_host"]["allow_insecure_http"] = True
+    for provider in ("github", "jira"):
+        bindings["code_host"]["provider"] = provider
+        assert not is_full_effective_configuration(record)
 
 
 def _mock_gitlab_api(requests_mock: Any, instance: str, remote: str) -> GitLabClient:
@@ -427,7 +452,123 @@ def test_startup_refuses_an_http_redirect_naming_target_scheme_and_host(
     assert capsys.readouterr().err.count("clear text") == 1
 
 
+def test_http_api_reports_a_redirect_during_the_credential_probe(requests_mock: Any) -> None:
+    api_base = "http://gitlab.example.com/api/v4"
+    requests_mock.get(f"{api_base}/projects/42", status_code=401)
+    requests_mock.get(
+        f"{api_base}/user", status_code=302,
+        headers={"Location": "https://gitlab.example.com/account?private=example"},
+    )
+    with pytest.raises(HostFailure, match="redirected.*https://gitlab.example.com") as excinfo:
+        request_with_retry(GitLabClient(_TOKEN, base_url=api_base), "GET", "/projects/42")
+    assert "/account" not in str(excinfo.value)
+    assert [request.url for request in requests_mock.request_history] == [
+        f"{api_base}/projects/42", f"{api_base}/user",
+    ]
+
+
+@contextmanager
+def _serve_http(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_http_api_refuses_a_same_origin_redirect_on_a_write() -> None:
+    requests_seen: list[tuple[str, str | None]] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_DELETE(self) -> None:
+            requests_seen.append((self.path, self.headers.get("PRIVATE-TOKEN")))
+            self.send_response(300)
+            self.send_header("Location", "/elsewhere?private=example")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            requests_seen.append((self.path, self.headers.get("PRIVATE-TOKEN")))
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with _serve_http(RedirectHandler) as instance:
+        client = GitLabClient(_TOKEN, base_url=f"{instance}/api/v4")
+        with pytest.raises(HostFailure, match="redirected.*http://127.0.0.1") as excinfo:
+            client.request("DELETE", "/projects/42/merge_requests/notes/5")
+
+    assert requests_seen == [("/api/v4/projects/42/merge_requests/notes/5", _TOKEN)]
+    assert "/elsewhere" not in str(excinfo.value)
+    assert _TOKEN not in str(excinfo.value)
+
+
 # --- git over plain http with authentication --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("operation", "location", "destination"),
+    [
+        ("clone", "/elsewhere?private=example", "http://127.0.0.1"),
+        ("fetch", "https://127.0.0.1:{port}/elsewhere?private=example", "https://127.0.0.1"),
+        ("push", "http://localhost:{port}/elsewhere?private=example", "http://localhost"),
+    ],
+)
+def test_http_git_refuses_redirects(
+    tmp_path: Path, operation: str, location: str, destination: str,
+) -> None:
+    requests_seen: list[tuple[str, str | None]] = []
+    authorization = "Basic " + base64.b64encode(f"x-access-token:{_TOKEN}".encode()).decode()
+    repository_path = "/git=lab/group/project.git"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization")
+            requests_seen.append((self.path, auth))
+            if not self.path.startswith(f"{repository_path}/"):
+                self.send_response(404)
+            elif auth != authorization:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="GitLab"')
+            else:
+                self.send_response(302)
+                self.send_header("Location", redirect_location)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with _serve_http(RedirectHandler) as instance:
+        redirect_location = location.format(port=urlsplit(instance).port)
+        remote = f"{instance}{repository_path}"
+        registry = SecretRegistry({"gitlab-token": _TOKEN})
+        with pytest.raises(GitFailure) as excinfo:
+            if operation == "clone":
+                mirror = TargetMirror(tmp_path / "mirror", remote, _TOKEN, registry)
+                mirror.open_workspace(tmp_path / "work", branch="main", at_revision="HEAD")
+            else:
+                _git("init", cwd=tmp_path)
+                _git("config", f"http.{remote}.followRedirects", "true", cwd=tmp_path)
+                _git("-c", "user.name=Agent", "-c", "user.email=agent@example.com", "commit",
+                     "--allow-empty", "-qm", "Initial commit", cwd=tmp_path)
+                revision = _git("rev-parse", "HEAD", cwd=tmp_path)
+                with temporary_git_credential_helper(_TOKEN, remote_url=remote) as helper:
+                    attempt_remote = GitHubRemote(tmp_path, remote, helper=helper, redact=registry)
+                    if operation == "fetch":
+                        attempt_remote.fetch_revision(revision)
+                    else:
+                        attempt_remote.push_ref(revision, "agent/work")
+
+    service = "receive" if operation == "push" else "upload"
+    request_path = f"{repository_path}/info/refs?service=git-{service}-pack"
+    assert requests_seen == [(request_path, None), (request_path, authorization)]
+    assert f"redirected to {destination};" in str(excinfo.value)
+    assert "/elsewhere" not in str(excinfo.value)
+    assert _TOKEN not in str(excinfo.value)
 
 
 def _git(*args: str, cwd: Path) -> str:

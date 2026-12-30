@@ -988,7 +988,7 @@ def verify_code_host_at_startup(
     Adapter-owned transport: resolves the numeric Agent Identity and the
     repository path, uses the numeric project id for project calls, and
     verifies repository, merge-request and base-branch access plus the
-    API-returned HTTPS remote against the configured instance. With
+    API-returned Git remote against the configured instance. With
     ``require_issues`` (the GitLab-only arrangement) it also verifies
     issues enabled, a role of at least Developer and readable issues
     with their label events, links and notes. Returns the bound Code
