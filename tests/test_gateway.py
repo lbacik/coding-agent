@@ -52,11 +52,13 @@ from support.fake_gateway import (
 )
 from support.gateway_assertions import (
     assert_probe_request,
+    assert_provoked_retry_shows_none,
     assert_reasoning_carried_verbatim,
     assert_self_contained_request,
     assert_suppression_on_wire,
 )
 from support.scripted_model import ScriptedModel
+from test_gateway_live import _live_config, _live_pin
 
 import coding_agent.operator.listener as operator_listener
 from coding_agent.ledger.store import RunLedger
@@ -388,6 +390,100 @@ def test_two_turn_tool_loop_carries_encrypted_reasoning_byte_equal() -> None:
     assert reasoning_blocks[0]["id"] == "rs_turn_1"
     assert transport.requests[1].body["max_output_tokens"] == 32000
     transport.assert_only_responses_api()
+
+
+_PROBE_OK = "litellm_probe_ok_200.json"
+_EFFORT_REFUSED = "litellm_effort_refused_400.json"
+_EFFORT_ACCEPTED = "litellm_effort_accepted_200.json"
+_FORCED_REFUSED = "litellm_meta_forced_tool_400.json"
+
+
+def test_live_rows_build_a_valid_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The L1 rows never run by default, so a new required pin field would
+    otherwise break all of them unnoticed."""
+    monkeypatch.setenv("TEST_GATEWAY_URL", GATEWAY_URL)
+    monkeypatch.setenv("TEST_GATEWAY_API_KEY", GATEWAY_KEY)
+    monkeypatch.setenv("TEST_GATEWAY_MODEL", "gateway-test-model")
+
+    assert _live_pin(_live_config()).is_gateway
+
+
+def _identified(name: str) -> httpx.Response:
+    """A recording with the pin's identity headers, which every real answer
+    carries and the accepted-effort recording lacks."""
+    return recording_response(
+        name,
+        extra_headers={
+            "x-litellm-model-group": "muse-spark-1.3-contributor",
+            "x-litellm-attempted-fallbacks": "0",
+        },
+    )
+
+
+def _provoke(responses: list[httpx.Response]) -> tuple[Any, FakeGatewayTransport]:
+    """The shared GW-4 check over the fake gateway: a thunk and its transport."""
+    pin = _gateway_pin()
+    transport = FakeGatewayTransport(queue_responder(responses))
+    model = _gateway_model(pin, transport)
+    return (
+        lambda: assert_provoked_retry_shows_none(
+            pin, model, lambda: [recorded.body for recorded in transport.requests]
+        ),
+        transport,
+    )
+
+
+@pytest.mark.parametrize(
+    ("recordings", "cause"),
+    [
+        ([_PROBE_OK, _EFFORT_REFUSED], "invalid-effort"),
+        ([_PROBE_OK, _EFFORT_ACCEPTED, _FORCED_REFUSED], "forced-tool-choice"),
+    ],
+    ids=["effort-refused", "effort-ignored-forced-refused"],
+)
+def test_provoked_retry_shows_none(recordings: list[str], cause: str) -> None:
+    """The check the L1 row runs against a real gateway
+    (tests/test_gateway_live.py, GW-4) passes for both kinds of upstream."""
+    run, transport = _provoke([_identified(name) for name in recordings])
+
+    assert run().cause == cause
+
+    bodies = [recorded.body for recorded in transport.requests]
+    assert len(bodies) == len(recordings)
+    assert bodies[0]["reasoning"] == {"effort": "medium"}
+    assert bodies[1]["reasoning"] == {"effort": UNHONOURED_EFFORT}
+    if cause == "forced-tool-choice":
+        assert bodies[2]["reasoning"] == {"effort": "medium"}
+        assert bodies[2]["tool_choice"] == {
+            "type": "function",
+            "name": "capability_probe",
+        }
+    transport.assert_only_responses_api()
+
+
+def test_provoked_retry_check_catches_retry_evidence_on_the_refusal() -> None:
+    """A gateway that retried despite the suppression fails the check."""
+    run, _ = _provoke(
+        [
+            recording_response(_PROBE_OK),
+            recording_response(
+                _EFFORT_REFUSED, extra_headers={"x-litellm-attempted-retries": "2"}
+            ),
+        ]
+    )
+
+    with pytest.raises(AssertionError, match="carries retry or fallback evidence"):
+        run()
+
+
+def test_provoked_retry_check_fails_when_nothing_was_refused() -> None:
+    """An upstream that accepts both provocations proves nothing."""
+    run, _ = _provoke(
+        [_identified(name) for name in (_PROBE_OK, _EFFORT_ACCEPTED, _PROBE_OK)]
+    )
+
+    with pytest.raises(AssertionError, match="nothing was provoked"):
+        run()
 
 
 def test_no_gateway_metadata_endpoint_is_ever_called() -> None:

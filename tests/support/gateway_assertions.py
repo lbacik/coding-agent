@@ -15,10 +15,20 @@ diverge, the recordings are re-recorded.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
+from langchain_core.exceptions import ModelInvalidRequestError
 from langchain_core.messages import AIMessage
+
+from coding_agent.provider.capability import UNHONOURED_EFFORT, capability_probe
+from coding_agent.provider.observed_identity import (
+    check_gateway_error_exc,
+    check_gateway_response,
+    gateway_error_headers,
+)
+from coding_agent.provider.pinned_model import PinnedModel
 
 EXPECTED_INCLUDE = ["reasoning.encrypted_content"]
 """The encrypted-reasoning include, sent with every gateway request."""
@@ -185,3 +195,75 @@ def assert_reasoning_carried_verbatim(
         isinstance(block, dict) and block.get("call_id") == call_id
         for block in turn_input
     ), f"the second request must carry the tool call {call_id!r} back"
+
+
+@dataclass(frozen=True)
+class ProvokedRefusal:
+    """What :func:`assert_provoked_retry_shows_none` observed."""
+
+    cause: str
+    """Which provocation the gateway refused."""
+    answer: AIMessage
+    """The unprovoked request's answer, whose identity was asserted."""
+    gateway_headers: dict[str, str]
+    """The refusal's ``x-litellm-*`` headers; empty where it carried none."""
+
+
+def assert_provoked_retry_shows_none(
+    pin: PinnedModel, model: Any, sent_bodies: Callable[[], list[dict[str, Any]]]
+) -> ProvokedRefusal:
+    """A provoked gateway failure is not retried by the gateway (§9.1).
+
+    The requests are sent directly, not through the Provider Capability
+    Assertion: which of its probes fail, and whether it sends the
+    invalid-effort one at all, depends on the upstream. One plain request
+    first proves the pin answers. Then one request is broken on purpose: an
+    invalid effort or, where the upstream accepts and ignores that, a forced
+    tool choice. An upstream that refuses neither provoked nothing, so the
+    check fails instead of passing without evidence.
+
+    ``sent_bodies`` returns every request body seen on the wire so far. Each
+    must carry the suppression, and each invocation must send exactly one.
+    """
+    ask = "Call the capability_probe tool with the city 'Paris'."
+
+    def invoke(bound: Any, **kwargs: Any) -> AIMessage:
+        before = len(sent_bodies())
+        try:
+            answer = bound.invoke(ask, **kwargs)
+        finally:
+            new = sent_bodies()[before:]
+            assert len(new) == 1, f"expected one request on the wire, got {len(new)}"
+            assert_suppression_on_wire(new[0])
+        assert isinstance(answer, AIMessage)
+        check = check_gateway_response(pin, answer)
+        assert check.violated is False, f"the answer violates the pin: {check!r}"
+        return answer
+
+    unforced = model.bind_tools([capability_probe])
+    forced = model.bind_tools([capability_probe], tool_choice=capability_probe.name)
+    answer = invoke(unforced)
+
+    provocations: list[tuple[str, Any, dict[str, Any]]] = [
+        ("invalid-effort", unforced, {"reasoning_effort": UNHONOURED_EFFORT}),
+        ("forced-tool-choice", forced, {}),
+    ]
+    for cause, bound, kwargs in provocations:
+        try:
+            invoke(bound, **kwargs)
+        except ModelInvalidRequestError as exc:
+            check = check_gateway_error_exc(pin, exc)
+            assert check.violated is False, (
+                f"the refused {cause} request carries retry or fallback "
+                f"evidence: {check!r}"
+            )
+            gateway_headers = {
+                name: value
+                for name, value in gateway_error_headers(exc).items()
+                if name.startswith("x-litellm-")
+            }
+            return ProvokedRefusal(cause, answer, gateway_headers)
+    raise AssertionError(
+        "nothing was provoked: the gateway accepted both an invalid effort and "
+        "a forced tool choice, so this run says nothing about retries"
+    )
