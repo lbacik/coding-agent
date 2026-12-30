@@ -1009,6 +1009,24 @@ class JiraTracker:
         )
         return match[0] if match is not None else None
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        """Find every Agent-authored comment whose body carries ``marker``.
+
+        Body-text matching here (#966): for Claim recovery the proof is
+        body marker + Agent ``accountId`` + the intent's per-Claim token,
+        which also covers a comment whose marker-property PUT never
+        landed. The singular property-authoritative
+        :meth:`find_comment_by_marker` is unchanged.
+        """
+        rendered = self.format_marker(marker)
+        return [
+            comment
+            for comment, account_id in self._list_raw_comments(number, input_type)
+            if account_id == self.account_id and rendered in comment.body
+        ]
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:

@@ -108,6 +108,7 @@ INPUT_PORT_OPS = frozenset(
         "post_claim_comment",
         "list_comments",
         "find_comment_by_marker",
+        "find_comments_by_body_marker",
         "delete_comment",
         "post_comment",
         "remove_label",
@@ -183,7 +184,7 @@ def test_agent_identity_port_exposes_only_the_agent_identity() -> None:
 
 
 def test_input_port_exposes_exactly_the_claimable_input_operations() -> None:
-    """INP-1 … INP-13, INP-19, INP-20: ``InputPort`` is exactly its 20 operations."""
+    """INP-1 … INP-13, INP-19, INP-20: ``InputPort`` is exactly its 21 operations."""
     assert _port_ops(InputPort) == INPUT_PORT_OPS
     assert AgentIdentityPort in InputPort.__mro__
 

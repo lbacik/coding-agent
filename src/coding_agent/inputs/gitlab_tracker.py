@@ -1307,6 +1307,20 @@ class GitLabTracker:
             ),
         )
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        """Find every Agent-authored note carrying ``marker`` in its body."""
+        rendered = self.format_marker(marker)
+        return [
+            comment
+            for comment in self.list_comments(number, input_type)
+            if rendered in comment.body
+            and authored_by_agent(
+                comment, agent_id=self.agent_id, agent_login=self.agent_login
+            )
+        ]
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:

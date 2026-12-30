@@ -403,7 +403,7 @@ matched case-insensitively and outside fenced code blocks (the fence recognition
 
 - **Exclusivity is global per input:** at most one open Attempt per issue or pull request in the Target Repository, whatever its Workflow. Scenarios on the same pull request run one after another.
 - **The visible ownership record** is the Agent Identity's assignment **plus a Claim Comment** bearing an Attempt Marker with `kind=claim`, the Workflow id and the Attempt id. Workers may share one Agent Identity, so assignment alone cannot arbitrate. For now all Workers of one Target Repository use one Agent Identity; Workers with different Agent Identities on the same repository are not supported yet. A comment is a Claim Comment in force only when its `author_id` equals the numeric Agent Identity id, an Attempt Id parses from it, and it carries the exact rendered Claim marker for that Attempt Id and its Attempt is not over. Where no numeric Agent Identity id is configured — always so on Jira, where `agent_id` is `None` — the author condition is skipped and the other conditions apply; logins and display names are never compared. **Among Claim Comments in force, the lowest comment id wins.** On a GitLab tracker the Claim Comment is a note on the issue: the lowest note id in force wins, assignment writes replace the whole assignee list (so each is preceded by a fresh read and touches only the Agent Identity), and a losing Claim deletes only its own note and releases only its own assignment.
-- A Claim Comment stops being in force when its Attempt's terminal comment is published (§15.3), or when recovery deletes it (§16.2).
+- A Claim Comment stops being in force when its Attempt's terminal comment is published (§15.3), or when recovery deletes it (§16.2). A Claim Comment written after the per-Claim token rollout also carries a fresh token recorded in its Effect Intent; that token — never the shared marker alone — proves which Worker's note a receipt-less recovery may delete (§16.2). Pre-token Claim Comments remain readable and in force by the conditions above.
 
 ### 6.2 The Claim sequence
 
@@ -413,12 +413,12 @@ On a GitLab tracker the Claim note is escaped against GitLab Quick Actions by th
 
 1. **Record the Claim intent** in the Run Ledger, in the transaction of the Intake check (§4.3).
 2. **Assign the Agent Identity** (an Effect Intent, §14).
-3. **Post the Claim Comment** (an Effect Intent).
+3. **Post the Claim Comment** (an Effect Intent). The body carries a fresh per-Claim token recorded in that intent (#966); the returned intent record must match the rendered body, target and no-receipt state exactly before the POST, or the Claim fails closed before posting.
 4. **Read the input back:** open; Selection Label present and authorised (§5.1); no other assignee; own Claim Comment winning; every guard and filter of §5.
 5. **Pin** from the read-back (§7): write every needed prompt and every available activation's components and delivery bytes to the Attempt Archive, flushed and digest-addressed, and record the Effective Configuration core, its digest and the content-reference index — before the dependent ledger transaction. A crash before the archive is durable leaves no confirmed Claim depending on missing content; orphaned unreferenced archive files are permitted.
 6. Record **`claim-confirmed`**. Only now does an Attempt exist.
 
-A Worker whose read-back fails or loses deletes its own Claim Comment, removes the assignment **only if no other Claim Comment is in force**, and records the Claim `released`. It writes no terminal comment and changes no label. A `released` Claim is not a Terminal Outcome.
+A Worker whose read-back fails or loses deletes its own Claim Comment, removes the assignment **only if no other Claim Comment is in force in a comment list read after the delete** (or after verified absence), and records the Claim `released` (§16.2). It writes no terminal comment and changes no label. A `released` Claim is not a Terminal Outcome.
 
 **Whose assignment it is.** The Run Ledger decides whether an assignment of the Agent Identity is the Worker's. Every assignment the Worker makes has a Claim intent in the ledger, so recovery can always release or finish it.
 
@@ -1049,7 +1049,7 @@ The dirty tree is never committed or pushed. Recovery never resumes or re-runs a
 
 ### 16.2 Unconfirmed Claim
 
-A Claim intent or assignment whose read-back never happened, or happened and lost, is not an Attempt. Recovery deletes its own Claim Comment by key, removes the assignment if no other Claim is in force, and marks the record **`released`**. There is no Terminal Outcome and no terminal comment.
+A Claim intent or assignment whose read-back never happened, or happened and lost, is not an Attempt. Recovery deletes its own Claim Comment by key — the Claim receipt's comment id where one exists, otherwise the unique note carrying the intent's per-Claim token among the Agent Identity's comments bearing the marker (#966) — removes the assignment if no other Claim is in force, and marks the record **`released`**. Two Workers sharing one Agent Identity can number the same Attempt id, so the marker alone never proves a receipt-less note is the recovering Worker's: zero token matches delete nothing, and duplicate, malformed or unreadable token evidence, or a pre-token intent with no receipt, fails closed for operator cleanup with the note, assignment and ledger unchanged. A cleanly absent intent (interrupted after assignment, before the intent) attempted no comment and deletes nothing. The assignment decision always uses a comment list read after the delete. There is no Terminal Outcome and no terminal comment.
 
 ### 16.3 Credential and recovery-write failures
 

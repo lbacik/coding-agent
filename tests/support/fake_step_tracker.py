@@ -111,6 +111,8 @@ class FakeStepTracker:
     _next_comment_id: int = field(default=1, repr=False)
     _next_review_id: int = field(default=101, repr=False)
     on_assign: Callable[[int], None] | None = None
+    on_delete: Callable[[int, InputType, int], None] | None = None
+    """Hook run at the start of ``delete_comment`` (#966 race tests)."""
 
     @property
     def target_repo(self) -> str:
@@ -319,11 +321,26 @@ class FakeStepTracker:
             return comment
         return None
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        """Find every Agent-authored comment carrying ``marker`` in its body."""
+        rendered = self.format_marker(marker)
+        self._record("find_comments_by_body_marker", number, input_type, rendered)
+        return [
+            comment
+            for comment in self._comments_for(number, input_type)
+            if rendered in comment.body
+            and self._author_matches(comment.author_login, comment.author_id)
+        ]
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:
         """Delete one of the Worker's own comments; absent is success."""
         self._record("delete_comment", number, input_type, comment_id)
+        if self.on_delete is not None:
+            self.on_delete(number, input_type, comment_id)
         self.comments = [
             comment for comment in self.comments if comment.comment_id != comment_id
         ]

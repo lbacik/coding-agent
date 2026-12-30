@@ -238,6 +238,17 @@ class _FakeJiraInputs:
                 return comment
         return None
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        _ = (number, input_type)
+        rendered = self.format_marker(marker)
+        return [
+            comment
+            for comment in self.comments
+            if rendered in comment.body and comment.author_login == self.agent_login
+        ]
+
     def post_claim_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
     ) -> InputComment:

@@ -660,6 +660,17 @@ class GitHubStepTracker:
             self._authored_by_agent,
         )
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        """Find every Agent-authored comment carrying ``marker`` in its body."""
+        rendered = self.format_marker(marker)
+        return [
+            comment
+            for comment in self.list_comments(number, input_type)
+            if rendered in comment.body and self._authored_by_agent(comment)
+        ]
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:

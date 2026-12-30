@@ -414,6 +414,22 @@ class InputPort(AgentIdentityPort, Protocol):
         """
         ...
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        """Find every Agent-authored comment whose body carries ``marker``.
+
+        The plural, body-text form of :meth:`find_comment_by_marker`
+        (#966): scans the complete paginated list and returns *all*
+        comments whose body contains the rendered marker and whose
+        author is the Agent Identity by this provider's own rule
+        (numeric id or login; Jira's opaque ``accountId``). Claim
+        recovery filters this authoritative set by the per-Claim token
+        recorded in its intent, so two Workers sharing one identity
+        and Attempt id never settle on the first marker match.
+        """
+        ...
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:
