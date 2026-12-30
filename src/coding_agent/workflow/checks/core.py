@@ -269,13 +269,13 @@ def int_ge_1_at(value: Any, where: str, problems: Problems, what: str) -> int | 
         return None
     return value
 
-def int_1_32_at(value: Any, where: str, problems: Problems, what: str) -> int | None:
+def int_1_to_cap_at(value: Any, where: str, problems: Problems, what: str) -> int | None:
     """A pin round bound: a plain integer between 1 and the code-owned cap.
 
-    Bools, floats and strings are refused as type errors; ``0`` and
-    negatives name the ``>= 1`` floor; values above the cap name the full
-    ``1–32`` range, so ``40`` reads as a range violation rather than a type
-    error.
+    Bools, floats and strings are refused as type errors; every
+    out-of-range value, on either side of the range, names the full
+    ``1``-to-cap range, so ``0`` and a value above the cap both read as
+    range violations rather than type errors.
     """
     from coding_agent.provider.pinned_model import MAX_ROUNDS_CAP
 
@@ -287,7 +287,11 @@ def int_1_32_at(value: Any, where: str, problems: Problems, what: str) -> int | 
         )
         return None
     if value < 1:
-        problems.add(where, f"{what} must be an integer >= 1, got {value!r}")
+        problems.add(
+            where,
+            f"{what} must be an integer between 1 and {MAX_ROUNDS_CAP}, "
+            f"got {value!r}",
+        )
         return None
     if value > MAX_ROUNDS_CAP:
         problems.add(
@@ -326,8 +330,8 @@ def check_value(
         return positive_int_at(value, where, problems, desc.label)
     if desc.kind == "int_ge_1":
         return int_ge_1_at(value, where, problems, desc.label)
-    if desc.kind == "int_1_32":
-        return int_1_32_at(value, where, problems, desc.label)
+    if desc.kind == "int_1_to_cap":
+        return int_1_to_cap_at(value, where, problems, desc.label)
     if desc.kind == "command_timeout":
         return command_timeout_at(value, where, problems, desc.label)
     if desc.kind == "str_list":

@@ -226,7 +226,7 @@ def test_custom_total_is_reported() -> None:
     adds the 44th and 45th leaves — ``max-automatic-pickups``
     (``positive_int``) and ``pickup-label`` (``nonempty_str``) — both
     generic, so the custom count still stays 14. The 46th leaf is the
-    ``max-rounds`` pin round bound (``int_1_32``) — generic, so the custom
+    ``max-rounds`` pin round bound (``int_1_to_cap``) — generic, so the custom
     count still stays 14. The 47th leaf is the ``relay-label``
     (``nonempty_str``) Relay opt-in (#716) — generic, so the custom count
     still stays 14. The 48th leaf is the ``command-timeout-seconds``
@@ -563,7 +563,7 @@ def _valid_value(kind: str) -> object:
         return True
     if kind == "positive_number":
         return 1.5
-    if kind in ("positive_int", "int_ge_1", "int_1_32"):
+    if kind in ("positive_int", "int_ge_1", "int_1_to_cap"):
         return 2
     if kind == "command_timeout":
         return 600.0

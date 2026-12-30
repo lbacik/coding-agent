@@ -59,7 +59,7 @@ LEAF_KINDS = frozenset(
         "positive_number",
         "positive_int",
         "int_ge_1",
-        "int_1_32",
+        "int_1_to_cap",
         "str_list",
         "command_timeout",
     }
@@ -221,7 +221,7 @@ def fragment_for(desc: FieldDescriptor) -> dict[str, Any]:
         return {"type": "number", "exclusiveMinimum": 0}
     if desc.kind == "positive_int" or desc.kind == "int_ge_1":
         return {"type": "integer", "minimum": 1}
-    if desc.kind == "int_1_32":
+    if desc.kind == "int_1_to_cap":
         from coding_agent.provider.pinned_model import MAX_ROUNDS_CAP
 
         return {"type": "integer", "minimum": 1, "maximum": MAX_ROUNDS_CAP}

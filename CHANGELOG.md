@@ -2,6 +2,13 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Raised the maximum Pinned Model `max-rounds` from 32 to 128 (the
+  default stays 8, so a configuration that omits `max-rounds` keeps the
+  same Effective Configuration digest): a Sub-agent or Advisor reviewing
+  a large change can now be given more than 32 rounds to read before it
+  must report. Rollback caveat: an older Worker refuses recovery of an
+  Effective Configuration recorded with `max_rounds` between 33 and 128,
+  so roll back only before such a run is recorded (#982).
 - Fixed GitLab merge-request selection (and the CI Resume lane) always
   failing on GitLab CE: the native-blocker guard reads the Enterprise-only
   `/blocks` endpoint, which CE answers 404. Where the merge request reads

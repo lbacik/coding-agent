@@ -486,7 +486,7 @@ class ModelDecl:
     )
     max_rounds: int | None = described(
         "max-rounds",
-        "int_1_32",
+        "int_1_to_cap",
         required=False,
         description=(
             "The round bound for Advisor calls and Sub-agent runs this pin "
