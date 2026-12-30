@@ -995,3 +995,67 @@ def test_advisor_gets_the_same_steering_messages_with_report_advice(
     assert _request_texts(4).count(reminder) == 1
     assert _request_texts(4).count(last_round) == 1
     assert advisor_model.bind_history[-1] == (None, [REPORT_ADVICE_TOOL])
+
+
+def test_advisor_pin_max_rounds_64_reaches_advisor_run(
+    workspace: Path, tmp_path: Path, ledger: RunLedger
+) -> None:
+    """An Advisor pin with `max_rounds=64` lets the Advisor read past round
+    32 and answer via `report_advice` in round 64, with only that tool
+    bound that round."""
+    step = _advisor_step()
+    budgets = _budgets(step)
+    advisor_script = [
+        _ai(
+            [_call("read_file", {"path": "README.md"}, f"a{index}")],
+            usage=_usage(100, 10),
+        )
+        for index in range(1, 64)
+    ]
+    advisor_script.append(
+        _ai(
+            [_report_advice_call("advice at sixty-four")],
+            usage=_usage(100, 10),
+        )
+    )
+    outcome, main_model, advisor_model = _run_with_advisor(
+        step,
+        [
+            _ai([_ask_call("a question", "c1")], usage=_usage(10, 5)),
+            _report_ai("done", {}, _usage(10, 5)),
+        ],
+        advisor_script,
+        workspace,
+        tmp_path,
+        ledger,
+        budgets,
+        advisor_pin=replace(_advisor_pin(), max_rounds=64),
+    )
+
+    assert outcome.status == "reported"
+    assert len(advisor_model.invocations) == 64
+    bound = advisor_model.bound_per_invocation
+    assert len(bound) == 64
+    assert all(set(names) == set(ADVISOR_TOOL_NAMES) for names in bound[:-1])
+    assert bound[-1] == [REPORT_ADVICE_TOOL]
+    last_round = (
+        f"This is your last round. Only {REPORT_ADVICE_TOOL} is available. "
+        "Call it now with what you have found so far and name what you did "
+        "not check."
+    )
+
+    def _request_texts(index: int) -> list[str]:
+        return [
+            message.content
+            if isinstance(message.content, str)
+            else str(message.content)
+            for message in advisor_model.invocations[index]
+        ]
+
+    assert last_round not in _request_texts(62)
+    assert last_round in _request_texts(63)
+    final_texts = [
+        message.content if isinstance(message.content, str) else str(message.content)
+        for message in main_model.invocations[-1]
+    ]
+    assert any("advice at sixty-four" in text for text in final_texts)

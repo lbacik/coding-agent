@@ -11,7 +11,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from conftest import FakeChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.language_models import LanguageModelInput
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import BaseTool
 
 
@@ -22,7 +23,9 @@ class ScriptedModel(FakeChatModel):
     list it was called with (inherited). ``bind_tools`` additionally records
     the bound tool names, so tests can assert structurally — on the bytes
     actually handed to the model — that no label, comment, assignment,
-    issue-edit or pull-request tool was ever bound.
+    issue-edit or pull-request tool was ever bound. Each ``invoke`` also
+    snapshots the bound tool names into ``bound_per_invocation``, so a test
+    can assert which tools were bound at every single request.
 
     ``response_models`` scripts what the "provider" reports: the observed
     identity of each queued response, in order (``None`` where that
@@ -89,8 +92,13 @@ class ScriptedModel(FakeChatModel):
             outcomes = stamped
         super().__init__(outcomes)
         self.bound_tool_names: list[str] = []
+        self.bound_per_invocation: list[list[str]] = []
         self.tool_choices: list[str | None] = []
         self.bind_history: list[tuple[str | None, list[str]]] = []
+
+    def invoke(self, input: LanguageModelInput, **kwargs: object) -> BaseMessage:
+        self.bound_per_invocation.append(list(self.bound_tool_names))
+        return super().invoke(input, **kwargs)
 
     def bind_tools(
         self, tools: Sequence[BaseTool], tool_choice: str | None = None

@@ -384,7 +384,16 @@ def test_subagent_last_round_at_bound_64_binds_only_report(
     tmp_path: Path,
 ) -> None:
     """At the configured bound's last round only the report tool is bound."""
+    from typing import Any, cast
+
+    from langchain_core.messages import BaseMessage
+    from langchain_core.tools import BaseTool
     from support.scripted_model import ScriptedModel
+
+    from coding_agent.runtime.graph.subagent import (
+        SUBAGENT_TOOL_NAMES,
+        SubagentCallbacks,
+    )
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -392,6 +401,16 @@ def test_subagent_last_round_at_bound_64_binds_only_report(
     script = _read_script(63)
     _do_report(script)
     model = ScriptedModel(script)
+    bound_per_round: list[list[str]] = []
+
+    def _request(
+        bound_model: object, messages: list[BaseMessage], tools: list[BaseTool]
+    ) -> BaseMessage:
+        bound_per_round.append([tool.name for tool in tools])
+        invoke = cast(Any, getattr(bound_model, "invoke"))  # noqa: B009 -- bound_model is typed object; the model provides invoke dynamically
+        response = cast(BaseMessage, invoke(list(messages)))
+        messages.append(response)
+        return response
 
     result = run_subagent(
         model,
@@ -406,12 +425,16 @@ def test_subagent_last_round_at_bound_64_binds_only_report(
         limits=SubagentLimits(
             max_rounds=64,
         ),
+        callbacks=SubagentCallbacks(request_model=_request),
     )
 
     assert result.status == "reported"
     assert len(model.invocations) == 64
-    assert model.bind_history[-1] == (None, ["report_subagent"])
-    assert "read_file" in model.bind_history[-2][1]
+    assert len(bound_per_round) == 64
+    assert all(
+        set(names) == set(SUBAGENT_TOOL_NAMES) for names in bound_per_round[:-1]
+    )
+    assert bound_per_round[-1] == ["report_subagent"]
 
 
 def test_advisor_bound_above_32_continues_past_round_32(tmp_path: Path) -> None:

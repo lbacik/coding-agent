@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from support.scripted_model import ScriptedModel
 
 from coding_agent.ledger.store import RunLedger
 from coding_agent.provider.observed_identity import PinViolation
+from coding_agent.provider.pinned_model import PinnedModel
 from coding_agent.provider.price_table import TokenPrices
 from coding_agent.runtime.ceilings import OriginCell, origin_cell_from_readable
 from coding_agent.runtime.conversation_context import ConversationContext
@@ -44,6 +46,7 @@ from coding_agent.runtime.graph.agent_step import (
 from coding_agent.runtime.graph.subagent import (
     SUBAGENT_ENDED_KIND,
     SUBAGENT_QUEUED_KIND,
+    SUBAGENT_TOOL_NAMES,
     SubagentResult,
 )
 from coding_agent.runtime.graph.subagent_member import (
@@ -307,6 +310,7 @@ def _run_step(
     budgets: AttemptBudgets,
     *,
     is_stopped: Callable[[], bool] | None = None,
+    pin: PinnedModel | None = None,
 ) -> Any:
     _open_attempt(ledger)
     deps = make_agent_step_deps(
@@ -317,7 +321,7 @@ def _run_step(
         ledger=ledger,
         budgets=budgets,
         prices=_prices(),
-        pin=make_pin(),
+        pin=pin if pin is not None else make_pin(),
         is_stopped=is_stopped,
     )
     return run_agent_step(_workflow(step).steps[step.id], 1, deps, {})
@@ -1027,6 +1031,63 @@ def test_member_run_without_request_model_uses_shared_lifecycle(
     cell = origin_cell_from_readable(payload["usage"])
     assert cell.responses == 1
     assert cell.input_tokens == 100
+    assert budgets.open_hold_ids() == ()
+
+
+def test_step_pin_max_rounds_64_reaches_subagent_run(
+    workspace: Path, tmp_path: Path, ledger: RunLedger
+) -> None:
+    """A step pin with `max_rounds=64` lets its Sub-agent read past round 32
+    and report in round 64, with only the report tool bound that round."""
+    step = _agent_step()
+    budgets = _budgets(step)
+    script = [
+        _ai(
+            [_spawn_call("look", "read the workspace files", "spawn-1")],
+            usage=_usage(10, 5),
+        ),
+        *[
+            _ai(
+                [_call("read_file", {"path": "README.md"}, f"r{index}")],
+                usage=_usage(10, 5),
+            )
+            for index in range(1, 64)
+        ],
+        _ai([_report_subagent_call("findings")], usage=_usage(10, 5)),
+        _report_ai("done", {}, _usage(10, 5)),
+    ]
+    model = ScriptedModel(script, response_models=["test-model"] * len(script))
+
+    outcome = _run_step(
+        step,
+        model,
+        workspace,
+        tmp_path,
+        ledger,
+        budgets,
+        pin=replace(make_pin(), max_rounds=64),
+    )
+
+    assert outcome.status == "reported"
+    assert len(model.invocations) == 66
+    subagent_bound = model.bound_per_invocation[1:65]
+    assert len(subagent_bound) == 64
+    assert all(
+        set(names) == set(SUBAGENT_TOOL_NAMES) for names in subagent_bound[:-1]
+    )
+    assert subagent_bound[-1] == ["report_subagent"]
+    ended = {
+        event["payload"]["call_id"]: event["payload"]
+        for event in outcome.events
+        if event["kind"] == SUBAGENT_ENDED_KIND
+    }
+    assert ended["spawn-1"]["ending"] == "reported"
+    assert ended["spawn-1"]["max_rounds"] == 64
+    final_texts = [
+        message.content if isinstance(message.content, str) else str(message.content)
+        for message in model.invocations[-1]
+    ]
+    assert any("findings" in text for text in final_texts)
     assert budgets.open_hold_ids() == ()
 
 
