@@ -44,6 +44,7 @@ from typing import Any, ClassVar
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import requests
+from markdown_it import MarkdownIt
 
 from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
 from coding_agent.gitlab.errors import request_with_retry
@@ -280,7 +281,9 @@ The inputs layer carries no event channel of its own, so the one
 diagnostic this adapter owes the operator — a declared blocker that is
 missing, invisible or in another project, which looks exactly like a
 blocker that is merely still open — goes to this logger with the
-candidate and the reference named. The queue listing shows the same
+candidate named. A local 404 names its local blocker number; an
+unsupported reference is logged generically only, never with the
+description or a full URL (#967). The queue listing shows the same
 ``blocker`` reason a native link shows, so no new reason exists.
 """
 
@@ -291,23 +294,129 @@ _BLOCKED_BY_LINE_RE = re.compile(
 """One declared-blocker line form (§5.3, #939): ``Blocked by:`` at the start
 of a line (optional indent or list marker), references after the colon."""
 
-_ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*)$")
-_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:=+|-+)[ \t]*$")
 _BLOCKED_BY_HEADING_RE = re.compile(r"^blocked by[ \t]*:?$", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]{}|]+", re.IGNORECASE)
 _URL_ISSUE_RE = re.compile(r"/(?:-/)?issues/(\d+)/?$")
 _PATH_REFERENCE_RE = re.compile(
-    r"(?<![\w./-])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)#(\d+)"
+    r"(?<![A-Za-z0-9_.\-/])/?([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*)#(\d+)"
 )
 _LOCAL_REFERENCE_RE = re.compile(r"(?<![\w/#-])#(\d+)")
+_ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 
 @dataclass(frozen=True)
 class _DeclaredBlockers:
-    """The blockers one description declares (§5.3): local iids and foreign refs."""
+    """The blockers one description declares (§5.3): local iids and foreign refs.
+
+    ``foreign`` holds only a safe kind per unsupported reference
+    (``"issue-url"`` or ``"project-path"``) — never a URL, a project
+    path or description text (#967).
+    """
 
     local: tuple[int, ...]
     foreign: tuple[str, ...]
+
+
+def _parsed_instance(
+    instance_url: str,
+) -> tuple[str, str, int, str] | None:
+    """``(scheme, host, effective port, path prefix)`` of an instance URL.
+
+    ``None`` when the URL is empty, unparseable, not http(s), has no host
+    or carries an invalid port: no issue URL can then be same-instance.
+    The comparison follows ``verify_git_remote_against_instance``: scheme,
+    host, port and path prefix must all equal the instance's.
+    """
+    if not instance_url:
+        return None
+    try:
+        parts = urlsplit(instance_url)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None
+    return scheme, host, _effective_port(scheme, port), parts.path.rstrip("/")
+
+
+def _effective_port(scheme: str, port: int | None) -> int:
+    """The port a URL uses when it carries none: 443 https, 80 http."""
+    return port if port is not None else (443 if scheme == "https" else 80)
+
+
+def _same_instance(
+    token: str, instance: tuple[str, str, int, str]
+) -> tuple[bool, str]:
+    """Whether ``token`` sits on ``instance``, and its path past the prefix.
+
+    Returns ``(same, remainder)``; ``remainder`` is the URL path with the
+    instance path prefix removed (the full path when there is no prefix
+    or when the token is not on the instance).
+    """
+    scheme, host, port, prefix = instance
+    try:
+        parts = urlsplit(token)
+        token_scheme = parts.scheme.lower()
+        token_host = (parts.hostname or "").lower()
+        token_port = parts.port
+    except ValueError:
+        return False, ""
+    if token_scheme not in ("http", "https"):
+        return False, ""
+    if (token_scheme, token_host, _effective_port(token_scheme, token_port)) != (
+        scheme,
+        host,
+        port,
+    ):
+        return False, ""
+    path = unquote(parts.path)
+    if prefix:
+        if not path.startswith(prefix + "/"):
+            # Same host, wrong instance path: not this instance (#967).
+            return False, path
+        return True, path[len(prefix):]
+    return True, path
+
+
+def _classify_issue_url(
+    token: str,
+    project_path: str,
+    instance: tuple[str, str, int, str] | None,
+) -> tuple[str, int] | None:
+    """Classify one URL token: ``("local", iid)``, ``("issue-url", iid)``.
+
+    ``None`` for a non-issue URL. A same-instance URL naming the pinned
+    project (with or without ``/-/``) reads as that local iid; every
+    other issue URL — other host, other project, empty or unparseable
+    instance — is an unsupported reference the caller counts as open.
+    The returned values carry only the safe kind and number, never the
+    URL itself.
+    """
+    try:
+        path = unquote(urlsplit(token).path)
+    except ValueError:
+        bare = token.split("?", 1)[0].split("#", 1)[0]
+        match = _URL_ISSUE_RE.search(bare)
+        if match is None:
+            return None
+        return "issue-url", int(match.group(1))
+    same = False
+    target = path
+    if instance is not None:
+        same, remainder = _same_instance(token, instance)
+        if same and remainder:
+            target = remainder
+    match = _URL_ISSUE_RE.search(target)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    if same:
+        project = target[: match.start()].strip("/")
+        if project_path and project.lower() == project_path.lower():
+            return "local", number
+    return "issue-url", number
 
 
 def _references_in(
@@ -316,57 +425,127 @@ def _references_in(
     local: list[int],
     seen_local: set[int],
     foreign: list[str],
-    seen_foreign: set[str],
+    seen_foreign: set[tuple[str, int]],
+    *,
+    instance_url: str = "",
 ) -> None:
     """Collect the issue references of one declared fragment.
 
     A full URL, or a ``group/project#N`` path, names its own project: the
-    pinned project reads as a local ``#N``, any other project is a
-    foreign reference the caller counts as open. A bare ``#N`` is a
-    same-project reference. URLs are masked first so a ``#N`` fragment
-    or path segment inside one is never read as a local reference.
+    pinned project reads as a local ``#N``, any other project is an
+    unsupported reference the caller counts as open. A single-segment
+    path (``other#12``, or the last segment only ``project#12``) never
+    names the pinned project unambiguously and is unsupported. A bare
+    ``#N`` is a same-project reference. URLs are masked first so a
+    ``#N`` fragment or path segment inside one is never read as a local
+    reference; non-issue URLs declare nothing. References are collected
+    in first-seen (textual) order across all three shapes.
+
+    ``foreign`` carries only a safe kind per unsupported reference —
+    ``"issue-url"`` or ``"project-path"`` — never a URL, a project path
+    or description text, so no caller can log one by accident.
     """
+    instance = _parsed_instance(instance_url)
     masked = list(fragment)
 
     def mask(start: int, end: int) -> None:
         for position in range(start, end):
             masked[position] = " "
 
+    # (start, kind, number): kind is "local" or a safe foreign kind.
+    events: list[tuple[int, str, int]] = []
     for match in _URL_RE.finditer(fragment):
         token = match.group(0).rstrip(".,;:!?")
-        url_match = _URL_ISSUE_RE.search(unquote(urlsplit(token).path))
-        if url_match is not None:
-            path = unquote(urlsplit(token).path)
-            project = path[: url_match.start()].strip("/")
-            number = int(url_match.group(1))
-            reference = token
-            if project_path and project.lower() == project_path.lower():
-                if number not in seen_local:
-                    seen_local.add(number)
-                    local.append(number)
-            elif reference not in seen_foreign:
-                seen_foreign.add(reference)
-                foreign.append(reference)
+        classified = _classify_issue_url(token, project_path, instance)
+        if classified is not None:
+            events.append((match.start(), classified[0], classified[1]))
         mask(match.start(), match.end())
-    text = "".join(masked)
-    for match in _PATH_REFERENCE_RE.finditer(text):
+    for match in _PATH_REFERENCE_RE.finditer("".join(masked)):
         project, digits = match.group(1), match.group(2)
         number = int(digits)
-        if project_path and project.lower() == project_path.lower():
+        if (
+            "/" in project
+            and project_path
+            and project.lower() == project_path.lower()
+        ):
+            events.append((match.start(), "local", number))
+        else:
+            events.append((match.start(), "project-path", number))
+        mask(match.start(), match.end())
+    for match in _LOCAL_REFERENCE_RE.finditer("".join(masked)):
+        events.append((match.start(), "local", int(match.group(1))))
+    for _start, kind, number in sorted(events, key=lambda event: event[0]):
+        if kind == "local":
             if number not in seen_local:
                 seen_local.add(number)
                 local.append(number)
         else:
-            reference = f"{project}#{digits}"
-            if reference not in seen_foreign:
-                seen_foreign.add(reference)
-                foreign.append(reference)
-        mask(match.start(), match.end())
-    for match in _LOCAL_REFERENCE_RE.finditer("".join(masked)):
-        number = int(match.group(1))
-        if number not in seen_local:
-            seen_local.add(number)
-            local.append(number)
+            key = (kind, number)
+            if key not in seen_foreign:
+                seen_foreign.add(key)
+                foreign.append(kind)
+
+
+def _mask_inline_source(source: str) -> tuple[str, str]:
+    """Mask code spans, and additionally backslash escapes, in ``source``.
+
+    Returns ``(code_masked, reference_masked)`` of the same length and
+    line layout as ``source`` (masked characters become spaces, except
+    newlines). Code spans (CommonMark: a run of backticks closed by a
+    run of the same length, possibly across lines of the one inline
+    token) are masked in both. In ``reference_masked`` a backslash
+    escaping ASCII punctuation masks both characters, so ``\\#12``
+    declares nothing while ``\\\\#12`` (an escaped backslash, then a
+    bare ``#12``) still declares — escape parity falls out of consuming
+    each escape pair as one unit. An escaped backtick starts no code
+    span. ``code_masked`` keeps escapes intact for spotting the
+    ``Blocked by:`` line form itself.
+    """
+    code_masked = list(source)
+    reference_masked = list(source)
+
+    def mask(target: list[str], start: int, end: int) -> None:
+        for position in range(start, end):
+            if target[position] != "\n":
+                target[position] = " "
+
+    index = 0
+    while index < len(source):
+        character = source[index]
+        if (
+            character == "\\"
+            and index + 1 < len(source)
+            and source[index + 1] in _ASCII_PUNCTUATION
+        ):
+            mask(reference_masked, index, index + 2)
+            index += 2
+            continue
+        if character == "`":
+            run_end = index
+            while run_end < len(source) and source[run_end] == "`":
+                run_end += 1
+            run_length = run_end - index
+            closing_end: int | None = None
+            cursor = run_end
+            while cursor < len(source) and closing_end is None:
+                if source[cursor] == "`":
+                    candidate_end = cursor
+                    while candidate_end < len(source) and source[candidate_end] == "`":
+                        candidate_end += 1
+                    if candidate_end - cursor == run_length:
+                        closing_end = candidate_end
+                    cursor = candidate_end
+                else:
+                    cursor += 1
+            if closing_end is not None:
+                mask(code_masked, index, closing_end)
+                mask(reference_masked, index, closing_end)
+                index = closing_end
+            else:
+                index = run_end
+            continue
+        index += 1
+    return "".join(code_masked), "".join(reference_masked)
 
 
 def _is_blocked_by_heading(heading_text: str) -> bool:
@@ -376,63 +555,93 @@ def _is_blocked_by_heading(heading_text: str) -> bool:
 
 
 def declared_blockers_in_description(
-    description: str, project_path: str
+    description: str, project_path: str, *, instance_url: str = ""
 ) -> _DeclaredBlockers:
-    """The blockers a description declares, in the two §5.3 forms (#939).
+    """The blockers a description declares, in the two §5.3 forms (#939, #967).
 
-    Only a ``Blocked by:`` line (references on that line alone) and a
+    Block parsing follows CommonMark (``markdown-it-py``): only a
+    ``Blocked by:`` line (references on that line alone) and a
     ``Blocked by`` heading section (every reference up to the next
-    heading, of any level) declare; matching is case-insensitive and
-    lines inside a fenced code block — the same fence recognition the
-    Quick Action scan uses — never declare and never end a section. A
-    ``#N`` anywhere else means nothing, and a section without references
-    declares no blocker.
+    heading, of any level) declare; matching is case-insensitive.
+    Headings toggle the section, while thematic breaks, blank lines
+    and list items never end it, and fenced or indented code — closed,
+    unclosed to end of input, or inside a list item — never declares
+    and never ends a section. This fence recognition is the declared-
+    blocker parse only: the Quick Action scan keeps its own, stricter
+    ``fenced_line_indices`` recognition, untouched (#967).
+
+    References are scanned from the original source lines of each
+    in-scope inline token (rendered inline children lose backslash
+    escapes), with inline code spans and escaped punctuation masked;
+    a ``Blocked by:`` line inside a block quote declares nothing (the
+    contract allows only indent or list-marker prefixes). A ``#N``
+    anywhere else means nothing, and a section without references
+    declares no blocker. ``instance_url`` is the pinned GitLab
+    instance a full issue URL must sit on to read as a local ``#N``;
+    an empty or unparseable instance makes every issue URL
+    unsupported. Unsupported references are carried as safe kinds
+    only (see :func:`_references_in`).
     """
     lines = split_markdown_lines(description)
-    fenced = fenced_line_indices(lines)
+    tokens = MarkdownIt("commonmark").parse(description)
     local: list[int] = []
     seen_local: set[int] = set()
     foreign: list[str] = []
-    seen_foreign: set[str] = set()
+    seen_foreign: set[tuple[str, int]] = set()
     in_section = False
-    index = 0
-    while index < len(lines):
-        if index in fenced:
-            index += 1
+    blockquote_depth = 0
+    for position, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            blockquote_depth += 1
             continue
-        line = lines[index]
-        heading = _ATX_HEADING_RE.match(line)
-        if heading is not None:
-            in_section = _is_blocked_by_heading(heading.group(1))
-            index += 1
+        if token.type == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
             continue
-        blocked_by_line = _BLOCKED_BY_LINE_RE.match(line)
-        if blocked_by_line is not None:
-            _references_in(
-                blocked_by_line.group(1),
-                project_path,
-                local,
-                seen_local,
-                foreign,
-                seen_foreign,
-            )
-            index += 1
+        if token.type == "heading_open":
+            if blockquote_depth == 0:
+                heading_text = ""
+                if position + 1 < len(tokens) and tokens[position + 1].type == "inline":
+                    heading_text = tokens[position + 1].content
+                in_section = _is_blocked_by_heading(heading_text)
             continue
-        if (
-            index + 1 < len(lines)
-            and index + 1 not in fenced
-            and _SETEXT_UNDERLINE_RE.match(lines[index + 1])
-            and not line.lstrip().startswith(("-", "*", "+"))
+        if token.type != "inline" or token.map is None:
+            continue
+        if position > 0 and tokens[position - 1].type == "heading_open":
+            # A heading's own line never declares by itself: it only
+            # opens or ends a section (here, or above in a block quote).
+            continue
+        start, end = token.map
+        segment = "\n".join(lines[start:end])
+        code_masked, reference_masked = _mask_inline_source(segment)
+        code_lines = code_masked.split("\n")
+        reference_lines = reference_masked.split("\n")
+        for code_line, reference_line in zip(
+            code_lines, reference_lines, strict=True
         ):
-            # A setext heading ends (or opens) a section; a list item is
-            # never heading text, so ``- #12`` followed by ``---`` keeps
-            # its reference and ``---`` is a thematic break.
-            in_section = _is_blocked_by_heading(line)
-            index += 2
-            continue
-        if in_section:
-            _references_in(line, project_path, local, seen_local, foreign, seen_foreign)
-        index += 1
+            if in_section:
+                _references_in(
+                    reference_line,
+                    project_path,
+                    local,
+                    seen_local,
+                    foreign,
+                    seen_foreign,
+                    instance_url=instance_url,
+                )
+            elif blockquote_depth == 0:
+                blocked_by_line = _BLOCKED_BY_LINE_RE.match(code_line)
+                if blocked_by_line is not None:
+                    _references_in(
+                        reference_line[
+                            blocked_by_line.start(1) : blocked_by_line.end(1)
+                        ],
+                        project_path,
+                        local,
+                        seen_local,
+                        foreign,
+                        seen_foreign,
+                        instance_url=instance_url,
+                    )
     return _DeclaredBlockers(local=tuple(local), foreign=tuple(foreign))
 
 
@@ -996,14 +1205,19 @@ class GitLabTracker:
         if not enabled:
             return blocked
         declared = declared_blockers_in_description(
-            self._read_description(number), self.project_path
+            self._read_description(number),
+            self.project_path,
+            instance_url=self.instance_url,
         )
-        for reference in declared.foreign:
+        if declared.foreign:
+            # Never log the description or a full URL here: an unsupported
+            # reference may carry credentials or a query string (#967).
+            # Only the candidate number and generic wording are logged;
+            # a local 404 below still names its local blocker number.
             _logger.warning(
-                "issue %s declares blocker %s in its description, which is "
+                "issue %s declares a blocker in its description that is "
                 "not an issue of this project; treating it as an open blocker",
                 number,
-                reference,
             )
             blocked = True
         for blocker_number in declared.local:
@@ -1079,6 +1293,14 @@ class GitLabTracker:
         if response.status_code != 200:
             raise _read_error("GET", path, response)
         payload = self._dict_body(response, "GET", path)
+        if "description" not in payload:
+            raise StepTrackerError(
+                f"GET {path} returned an issue without a description field",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
         description = payload.get("description")
         if description is None:
             return ""

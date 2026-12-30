@@ -700,13 +700,21 @@ input:
   native blocking link: the issue waits while any declared blocker is
   open. This is for GitLab Free, where native blocking links need a
   paid tier and teams write the dependency in the description instead.
-  Two forms declare, case-insensitively and outside fenced code blocks:
-  a `Blocked by: #12, #15` line (references on that line only), and a
+  Two forms declare, case-insensitively and outside fenced code blocks.
+  Declared blockers are parsed as CommonMark (`markdown-it-py`): fences
+  (indented, unclosed, or inside a list item), section boundaries, inline
+  code spans and backslash escapes follow CommonMark, so a thematic
+  break (`---`) never ends a `Blocked by` section. This is only the
+  declared-blocker parse — the Quick Action scan keeps its own, separate
+  fence recognition, unchanged. The two forms are a
+  `Blocked by: #12, #15` line (references on that line only), and a
   `Blocked by` heading of any level with every reference up to the next
   heading. A `#N` anywhere else means nothing, and a `None` section
-  declares nothing. A reference to another project
-  (`group/project#12` or a full issue URL) counts as open and is
-  logged, as is a declared blocker that does not exist or is not
+  declares nothing. A reference the Worker cannot resolve to this
+  project on this instance (`other#12`, another project's
+  `group/project#12` path, or a full issue URL on another instance)
+  counts as open and is logged without the URL or the description, as
+  is a declared blocker that does not exist or is not
   visible to the token; any other failed read refuses the poll rather
   than counting as "no blocker". The setting only narrows: it never
   authorises, native blocking links keep counting whatever it says,

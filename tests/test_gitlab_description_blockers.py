@@ -24,6 +24,8 @@ import pytest
 from support.fake_gitlab import (
     HUMAN_ID,
     HUMAN_LOGIN,
+    INSTANCE_URL,
+    PROJECT_PATH,
     FakeGitLabClient,
     make_gitlab_tracker,
     seeded_gitlab_client,
@@ -31,7 +33,18 @@ from support.fake_gitlab import (
 
 from coding_agent.inputs.claim import ClaimConfig, sweep_and_claim
 from coding_agent.inputs.errors import StepTrackerError
+from coding_agent.inputs.gitlab_tracker import declared_blockers_in_description
+from coding_agent.inputs.queue import list_eligible_inputs
 from coding_agent.ledger.store import RunLedger
+from coding_agent.workflow.effective import _workflow_record, sha256_effective_core
+from coding_agent.workflow.schema import (
+    AttemptCeiling,
+    InputDecl,
+    TargetRepository,
+    WorkerSettings,
+    Workflow,
+    WorkflowConfiguration,
+)
 
 NUMBER = 30
 BLOCKER = 12
@@ -218,7 +231,10 @@ def test_cross_project_reference_excludes_and_is_logged(
     tracker = make_gitlab_tracker(client, description_blockers=True)
     with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_tracker"):
         assert tracker.has_open_blocker(NUMBER, "issue") is True
-    assert "group/other#12" in caplog.text
+    # #967: an unsupported reference is logged generically (candidate
+    # only), never with its project path, URL or the description.
+    assert "group/other#12" not in caplog.text
+    assert "not an issue of this project" in caplog.text
     assert not any("/issues/12" in call for call in client.calls)
 
 
@@ -345,3 +361,325 @@ def test_sweep_with_open_declared_blocker_claims_nothing_and_writes_nothing(
     assert [call for call in client.calls if not call.startswith("GET ")] == []
     assert client.notes[NUMBER] == []
     assert client.issues[NUMBER]["assignees"] == []
+
+
+# -- CommonMark parsing and reference classification (#967) --------------------
+
+
+@pytest.mark.parametrize(
+    ("description", "instance_url", "local", "foreign"),
+    [
+        ("Blocked by: other#12", INSTANCE_URL, (), ("project-path",)),
+        ("Blocked by: project#12", INSTANCE_URL, (), ("project-path",)),
+        ("Blocked by: group/project#12", INSTANCE_URL, (12,), ()),
+        ("## Blocked by\n\n1. #12\n---\n", INSTANCE_URL, (12,), ()),
+        ("## Blocked by\n\n---\n\n- #12\n", INSTANCE_URL, (12,), ()),
+        ("## Blocked by\n\n- #12\n\n---\n\n- #15\n", INSTANCE_URL, (12, 15), ()),
+        (
+            "Blocked by: https://elsewhere.example/group/project/-/issues/12",
+            INSTANCE_URL,
+            (),
+            ("issue-url",),
+        ),
+        (
+            "Blocked by: https://gitlab.example.test/group/project/-/issues/12",
+            INSTANCE_URL,
+            (12,),
+            (),
+        ),
+        (
+            "Blocked by: https://gitlab.example.test/group/project/issues/12",
+            INSTANCE_URL,
+            (12,),
+            (),
+        ),
+        (
+            "Blocked by: https://gitlab.example.test/group/project/-/issues/12",
+            "",
+            (),
+            ("issue-url",),
+        ),
+        (
+            "Blocked by: https://gitlab.example.test/gitlab/group/project/-/issues/12",
+            "https://gitlab.example.test/gitlab",
+            (12,),
+            (),
+        ),
+        (
+            "Blocked by: https://gitlab.example.test/group/project/-/issues/12",
+            "https://gitlab.example.test/gitlab",
+            (),
+            ("issue-url",),
+        ),
+        ("```\nBlocked by: #12\n", INSTANCE_URL, (), ()),
+    ],
+    ids=[
+        "single-segment-other",
+        "single-segment-last-only",
+        "bound-project-path",
+        "ordered-item-then-thematic-break",
+        "thematic-break-then-list-item",
+        "thematic-break-between-items",
+        "foreign-instance-url",
+        "same-instance-url",
+        "same-instance-url-without-dash",
+        "url-with-empty-instance",
+        "same-instance-with-prefix",
+        "url-missing-instance-prefix",
+        "unclosed-fence",
+    ],
+)
+def test_parser_table_rows(
+    description: str,
+    instance_url: str,
+    local: tuple[int, ...],
+    foreign: tuple[str, ...],
+) -> None:
+    """#967: every table row parses to local iids plus safe foreign kinds."""
+    parsed = declared_blockers_in_description(
+        description, PROJECT_PATH, instance_url=instance_url
+    )
+    assert parsed.local == local
+    assert parsed.foreign == foreign
+
+
+@pytest.mark.parametrize(
+    ("description", "blocker_state", "expected"),
+    [
+        ("Blocked by: other#12", "closed", True),
+        ("Blocked by: other#12", "opened", True),
+        ("Blocked by: project#12", "closed", True),
+        ("Blocked by: group/project#12", "opened", True),
+        ("Blocked by: group/project#12", "closed", False),
+        (
+            "Blocked by: https://gitlab.example.test/group/project/issues/12",
+            "closed",
+            False,
+        ),
+        (
+            "Blocked by: https://gitlab.example.test:443/group/project/-/issues/12",
+            "closed",
+            False,
+        ),
+        (
+            "Blocked by: https://gitlab.example.com/group/project/-/issues/12",
+            "closed",
+            True,
+        ),
+        ("## Blocked by\n\n1. #12\n---\n", "opened", True),
+        ("## Blocked by\n\n1. #12\n---\n", "closed", False),
+        ("## Blocked by\n\n---\n\n- #12\n", "opened", True),
+        ("## Blocked by\n\n---\n\n- #12\n", "closed", False),
+        ("```\nBlocked by: #12\n", "opened", False),
+        ("   ```\nBlocked by: #12\n   ```\n", "opened", False),
+        ("   ```\nBlocked by: #12\n", "opened", False),
+        ("- item\n\n  ```\n  Blocked by: #12\n  ```\n", "opened", False),
+        ("## Blocked by\n\n- item\n\n  ```\n  #12\n  ```\n", "opened", False),
+        ("Blocked by: \\#12", "opened", False),
+        ("Blocked by: \\\\#12", "opened", True),
+        ("Blocked by: \\\\#12", "closed", False),
+        ("Blocked by: `#12`", "opened", False),
+        ("## Blocked by\n\n\\#12\n", "opened", False),
+        ("## Blocked by\n\n`start\n#12\nend`\n", "opened", False),
+        ("> Blocked by: #12\n", "opened", False),
+    ],
+    ids=[
+        "other-closed",
+        "other-open",
+        "last-segment-closed",
+        "bound-path-open",
+        "bound-path-closed",
+        "same-instance-no-dash-closed",
+        "same-instance-default-port-closed",
+        "other-instance-closed",
+        "ordered-then-break-open",
+        "ordered-then-break-closed",
+        "break-then-item-open",
+        "break-then-item-closed",
+        "unclosed-fence",
+        "indented-fence",
+        "indented-unclosed-fence",
+        "fence-in-list-item",
+        "fence-in-list-in-section",
+        "escaped-hash",
+        "even-backslashes-open",
+        "even-backslashes-closed",
+        "inline-code-span",
+        "escaped-hash-in-section",
+        "multi-line-code-span-in-section",
+        "blockquote-line-form",
+    ],
+)
+def test_commonmark_declared_forms(
+    description: str, blocker_state: str, expected: bool
+) -> None:
+    """#967: CommonMark block structure decides what declares a blocker."""
+    client = _client_with(description, blocker_state=blocker_state)
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is expected
+
+
+def test_unsupported_url_with_credentials_is_held_and_never_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#967: a secret-bearing unsupported URL holds the issue, leaks nothing."""
+    secret_url = (
+        "https://user:s3cr3tpass@elsewhere.example/group/project/-/issues/12"
+        "?token=QUERYSECRET"
+    )
+    client = _client_with(
+        f"Blocked by: {secret_url} SENTINELTEXT", blocker_state="closed"
+    )
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_tracker"):
+        assert tracker.has_open_blocker(NUMBER, "issue") is True
+    for leaked in (
+        secret_url,
+        "s3cr3tpass",
+        "QUERYSECRET",
+        "elsewhere.example",
+        "SENTINELTEXT",
+        "group/project/-/issues/12",
+    ):
+        assert leaked not in caplog.text
+    assert not any("/issues/12" in call for call in client.calls)
+
+
+# -- malformed description reads (#967) ----------------------------------------
+
+
+def test_missing_description_key_raises_gitlab_error() -> None:
+    """§5.3: a response without a ``description`` key is malformed, never empty."""
+    client = _client_with("Blocked by: #12")
+    del client.issues[NUMBER]["description"]
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    with pytest.raises(StepTrackerError) as excinfo:
+        tracker.has_open_blocker(NUMBER, "issue")
+    assert excinfo.value.failure_class == "gitlab"
+
+
+@pytest.mark.parametrize("description", [None, ""], ids=["null", "empty"])
+def test_null_or_empty_description_means_no_declaration(
+    description: str | None,
+) -> None:
+    """§5.3: explicit ``null`` and ``""`` mean no declaration."""
+    client = _client_with("Blocked by: #12")
+    client.issues[NUMBER]["description"] = description
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is False
+
+
+# -- absent vs explicit false in the effective record (#967) -------------------
+
+
+def _description_blockers_record(value: bool | None) -> dict[str, object]:
+    """The workflow record of a minimal Workflow declaring ``value``."""
+    workflow = Workflow(
+        id="implement",
+        model="sonnet",
+        input=InputDecl(
+            type="issue", label=LABEL, description_blockers=value
+        ),
+        ceiling=AttemptCeiling(
+            cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+        ),
+        start="preflight",
+    )
+    config = WorkflowConfiguration(
+        version=4,
+        target=TargetRepository(
+            kind="github",
+            repository="OWNER/REPO",
+            base_branch="main",
+            token_env="GITHUB_TOKEN",
+        ),
+        models={},
+        worker=WorkerSettings(),
+        workflows={workflow.id: workflow},
+        skills=(),
+        source=Path("workflows.yaml"),
+    )
+    return _workflow_record(workflow, config)
+
+
+def test_absent_and_false_description_blockers_record_identically() -> None:
+    """§5.3/#967: absent and explicit ``false`` pin the same record/digest."""
+    absent = _description_blockers_record(None)
+    explicit_false = _description_blockers_record(False)
+    enabled = _description_blockers_record(True)
+
+    assert absent == explicit_false
+    assert sha256_effective_core({"workflow": absent}) == sha256_effective_core(
+        {"workflow": explicit_false}
+    )
+    assert sha256_effective_core({"workflow": absent}) != sha256_effective_core(
+        {"workflow": enabled}
+    )
+    enabled_input = enabled["input"]
+    assert isinstance(enabled_input, dict)
+    assert enabled_input["description_blockers"] is True
+
+
+# -- Claim read-back race and queue listing (#967) -----------------------------
+
+
+def test_blocker_added_before_readback_claims_nothing(tmp_path: Path) -> None:
+    """§5.3: a blocker landing between Selection and Claim read-back holds."""
+    client = _claimable_client()
+    client.issues[NUMBER]["description"] = "Ready to implement\n"
+    tracker = make_gitlab_tracker(client)
+    original_has_open_blocker = tracker.has_open_blocker
+    seen: list[int] = []
+
+    def has_open_blocker_at_readback(
+        number: int,
+        input_type: Any,
+        *,
+        description_blockers: bool | None = None,
+    ) -> bool:
+        seen.append(number)
+        result: bool = original_has_open_blocker(
+            number, input_type, description_blockers=description_blockers
+        )
+        if len(seen) == 1:
+            # Selection has judged the candidate; the Claim read-back
+            # (next call) must see the newly declared blocker.
+            client.issues[NUMBER]["description"] = "Blocked by: #12\n"
+        return result
+
+    tracker.has_open_blocker = has_open_blocker_at_readback
+    ledger = RunLedger(tmp_path / "ledger.db")
+    result = sweep_and_claim(
+        tracker,
+        _FakeCodeHost(),  # type: ignore[arg-type]
+        ledger,
+        _claim_config(tracker, description_blockers=True),
+    )
+    assert result is None
+    assert len(seen) >= 2
+    assert client.notes[NUMBER] == []
+    assert client.issues[NUMBER]["assignees"] == []
+
+
+def test_queue_list_omits_held_issue_until_blocker_closes(tmp_path: Path) -> None:
+    """§5.3/#967: ``queue list`` (and so ``next issue``) skips a held issue."""
+    client = _claimable_client()
+    tracker = make_gitlab_tracker(client)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    config = _claim_config(tracker, description_blockers=True)
+
+    held = list_eligible_inputs(
+        tracker, tracker, ledger, config, identity_mode="dedicated"
+    )
+    assert held.entries == ()
+    assert held.count == 0
+    assert held.complete is True
+
+    client.issues[BLOCKER]["state"] = "closed"
+    free = list_eligible_inputs(
+        tracker, tracker, ledger, config, identity_mode="dedicated"
+    )
+    assert [entry.number for entry in free.entries] == [NUMBER]
+    assert free.count == 1
+    assert free.entries[0].number == NUMBER
+
