@@ -87,7 +87,21 @@ def check_jira_gitlab_unsupported(
     (``draft: true``) are refused; the ready (non-draft) delivery an
     issue Workflow uses on GitLab stays valid, as does every option on
     GitHub.
+
+    ``description-blockers`` is the mirror refusal (§5.3, #939): it is
+    honoured only by the GitLab tracker, so declaring it anywhere else
+    — a GitHub or Jira tracker — is refused here, naming its YAML path,
+    while the GitLab-only pairing accepts it. Any explicit declaration
+    counts, ``false`` included, as on `pull-request` inputs.
     """
+    if workflow.input.description_blockers is not None and not is_gitlab_only_pairing(
+        target
+    ):
+        problems.add(
+            f"{workflow_where}.input.description-blockers",
+            "`description-blockers` applies only to a GitLab tracker "
+            "(the GitLab-only arrangement)",
+        )
     if not is_gitlab_pairing(target):
         return
     suffix = f"is not supported {_UNSUPPORTED_PAIRING}"

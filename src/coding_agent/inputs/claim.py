@@ -208,6 +208,10 @@ class ClaimConfig:
     exclude: tuple[str, ...] = ()
     drafts: str = "exclude"
     skip_open_agent_pr: bool = False
+    description_blockers: bool = False
+    """The pinned ``input.description-blockers`` setting (§5.3, #939): on a
+    GitLab tracker, blockers declared in the issue description count as
+    open blockers in every lane that reads ``has_open_blocker``."""
     base_branch: str = "main"
     agent_login: str = ""
     agent_id: int | None = None
@@ -660,7 +664,11 @@ def _guard_reason(
         candidate,
         selection_label=config.selection_label,
         label_authorised=authorised,
-        blocker_open=inputs.has_open_blocker(candidate.number, candidate.input_type),
+        blocker_open=inputs.has_open_blocker(
+            candidate.number,
+            candidate.input_type,
+            description_blockers=config.description_blockers,
+        ),
         claim_in_force=bool(in_force),
         target_repo=inputs.target_repo,
         agent_pr_open=agent_pr_open,
@@ -1481,7 +1489,11 @@ def _readback_failure(
         ),
         selection_label=config.selection_label,
         label_authorised=True,
-        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
+        blocker_open=inputs.has_open_blocker(
+            readback.number,
+            readback.input_type,
+            description_blockers=config.description_blockers,
+        ),
         claim_in_force=False,
         target_repo=inputs.target_repo,
         agent_pr_open=agent_pr_open,

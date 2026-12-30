@@ -640,6 +640,10 @@
                 "minItems": 1,
                 "type": "array"
               },
+              "description-blockers": {
+                "description": "Count blockers declared in the issue description (`Blocked by:` line or `Blocked by` heading) as open blockers (\u00a75.3; issue inputs on a GitLab tracker only).",
+                "type": "boolean"
+              },
               "drafts": {
                 "description": "Draft eligibility (pull-request inputs only).",
                 "enum": [

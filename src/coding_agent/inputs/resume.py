@@ -367,7 +367,11 @@ def _resume_guard_reason(
         record=record,
         declared=_declared(resume, record),
         resume_label=resume.resume_label,
-        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
+        blocker_open=inputs.has_open_blocker(
+            readback.number,
+            readback.input_type,
+            description_blockers=claim_config.description_blockers,
+        ),
         claim_in_force=bool(in_force),
         ci_result=ci_result,
         ci_unavailable=ci_unavailable,

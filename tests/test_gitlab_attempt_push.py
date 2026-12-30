@@ -191,8 +191,10 @@ class _FakeJiraInputs:
             actor_account_type="atlassian",
         )
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        _ = (number, input_type)
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
+        _ = (number, input_type, description_blockers)
         return False
 
     def assign_input(self, number: int, input_type: InputType) -> None:

@@ -109,6 +109,19 @@ def validate_input(
             "`skip-open-agent-pr` applies only to issue inputs",
         )
         skip = None
+    description_blockers = check_leaf(
+        problems, mapping, input_where, descs["description-blockers"]
+    )
+    if (
+        description_blockers is not None
+        and input_type is not None
+        and input_type != "issue"
+    ):
+        problems.add(
+            f"{workflow_where}.input.description-blockers",
+            "`description-blockers` applies only to issue inputs",
+        )
+        description_blockers = None
     relay_label = check_leaf(problems, mapping, input_where, descs["relay-label"])
     if (
         relay_label is not None
@@ -167,6 +180,7 @@ def validate_input(
         exclude=filters["exclude"],
         drafts=drafts,
         skip_open_agent_pr=skip,
+        description_blockers=description_blockers,
         relay_label=relay_label,
         ci_status=ci_status,
     )

@@ -347,8 +347,17 @@ class InputPort(AgentIdentityPort, Protocol):
         """
         ...
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        """Whether the input has an open native blocker (§5.2)."""
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
+        """Whether the input has an open native blocker (§5.2).
+
+        ``description_blockers`` is the Workflow's
+        ``input.description-blockers`` setting (§5.3): where a tracker
+        honours blockers declared in the description (the GitLab
+        tracker), a declared blocker counts exactly like a native one;
+        every other tracker has a native surface and ignores the flag.
+        """
         ...
 
     def assign_input(self, number: int, input_type: InputType) -> None:

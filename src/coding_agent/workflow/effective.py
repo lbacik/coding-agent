@@ -345,6 +345,13 @@ def _workflow_record(
     if workflow.input.ci_status is not None:
         assert isinstance(record["input"], dict)
         record["input"]["ci_status"] = list(workflow.input.ci_status)
+    if workflow.input.description_blockers is not None:
+        # Declared-only, like ``ci_status``: Workflows that never declare
+        # the setting record byte-identical bytes (ADR 0040 pattern).
+        assert isinstance(record["input"], dict)
+        record["input"]["description_blockers"] = (
+            workflow.input.description_blockers
+        )
     if workflow.ci_exclude:
         record["ci"] = {"exclude": list(workflow.ci_exclude)}
     # CI Resume rides only where declared, so Workflows without it record

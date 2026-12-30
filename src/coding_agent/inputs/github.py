@@ -510,13 +510,17 @@ class GitHubStepTracker:
                 latest = candidate
         return latest
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
         """Whether the input has an open native blocker (§5.2).
 
         ``issue_dependencies_summary.blocked_by`` counts open blockers only,
-        so a positive count decides with no further read.
+        so a positive count decides with no further read. The
+        ``description_blockers`` setting (§5.3) is GitLab-only and is
+        refused by ``config validate`` here, so it never arrives.
         """
-        _ = input_type
+        _ = input_type, description_blockers
         response = self._request("GET", self._issue_path(number))
         if response.status_code != 200:
             raise StepTrackerError(

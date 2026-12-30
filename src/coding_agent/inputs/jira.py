@@ -826,14 +826,18 @@ class JiraTracker:
             return True
         return _status_category_key(fields.get("status")) != _STATUS_DONE
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
         """Whether the issue has an open native blocker (§5.2).
 
         True only where an ``is blocked by`` link (either direction, with
         this issue on the blocked side) points at a linked issue whose
-        status category is not Done. Closed blockers do not block.
+        status category is not Done. Closed blockers do not block. The
+        ``description_blockers`` setting (§5.3) is GitLab-only and is
+        refused by ``config validate`` here, so it never arrives.
         """
-        _ = input_type
+        _ = input_type, description_blockers
         response = self._request(
             "GET",
             self._issue_path(number),

@@ -511,7 +511,11 @@ def _relay_guard_reason(
         record=record,
         declared=_declared(relay, record),
         relay_label=relay.relay_label,
-        blocker_open=inputs.has_open_blocker(readback.number, readback.input_type),
+        blocker_open=inputs.has_open_blocker(
+            readback.number,
+            readback.input_type,
+            description_blockers=claim_config.description_blockers,
+        ),
         claim_in_force=bool(in_force),
         agent_pr_open=agent_pr_open,
         require_all=claim_config.require_all,
