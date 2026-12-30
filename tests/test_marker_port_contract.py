@@ -66,6 +66,17 @@ class _PropertyBagTracker:
             return comment
         return None
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        _ = (number, input_type)
+        return [
+            comment
+            for comment in self._comments
+            if self._comment_marks.get(comment.comment_id) == marker
+            and comment.author_login == self.agent_login
+        ]
+
     def post_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
     ) -> InputComment:

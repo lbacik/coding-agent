@@ -32,7 +32,7 @@ from coding_agent.github.errors import CredentialFailure, GitHubFailure
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
-from coding_agent.inputs.port import InputType, LabeledEvent, TrackedInput
+from coding_agent.inputs.port import InputComment, InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime import step_recovery
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
@@ -488,6 +488,12 @@ def test_rec_17_a_credential_failure_records_and_propagates(
         def find_comment_by_marker(
             self, number: int, input_type: InputType, marker: AttemptMarker
         ) -> Any:
+            raise CredentialFailure("GET", f"/repos/o/r/issues/{number}/comments")
+
+        def find_comments_by_body_marker(
+            self, number: int, input_type: InputType, marker: AttemptMarker
+        ) -> list[InputComment]:
+            _ = (number, input_type, marker)
             raise CredentialFailure("GET", f"/repos/o/r/issues/{number}/comments")
 
         def post_comment(

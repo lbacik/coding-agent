@@ -454,6 +454,12 @@ def test_credential_failure_propagates_from_the_driver(ledger: RunLedger) -> Non
             _ = (number, input_type, marker)
             raise CredentialFailure("GET", "/repos/o/s/issues/7/comments")
 
+        def find_comments_by_body_marker(
+            self, number: int, input_type: InputType, marker: AttemptMarker
+        ) -> list[InputComment]:
+            _ = (number, input_type, marker)
+            raise CredentialFailure("GET", "/repos/o/s/issues/7/comments")
+
     tracker = _BadTracker(agent_id=1001)
     with pytest.raises(CredentialFailure):
         drive_effect(

@@ -13,10 +13,18 @@ Jira implements no code-host port.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+import pytest
+
 from coding_agent.github.client import GitHubClient
-from coding_agent.inputs.claim import claim_marker_for
+from coding_agent.inputs.claim import (
+    claim_comment_body,
+    claim_marker_for,
+    recover_unconfirmed_claim,
+)
+from coding_agent.inputs.errors import RateLimitExhausted
 from coding_agent.inputs.github import GitHubStepTracker
 from coding_agent.inputs.jira import JiraTracker, marker_property_value
 from coding_agent.inputs.tracker_common import (
@@ -29,6 +37,7 @@ from coding_agent.inputs.tracker_common import (
     is_idempotent_missing,
 )
 from coding_agent.jira.client import JiraClient
+from coding_agent.ledger.store import RunLedger, step_effect_key
 
 GITHUB_BASE_URL = "https://api.github.test"
 JIRA_BASE_URL = "https://jira.test"
@@ -332,3 +341,146 @@ def test_jira_label_removal_reads_before_it_writes(requests_mock: Any) -> None:
         "PUT",
         "GET",
     ]
+
+
+# -- #966: plural body-marker lookup ----------------------------------------
+
+
+def test_github_plural_body_marker_lookup_reads_every_page(
+    requests_mock: Any,
+) -> None:
+    """#966: the Agent token note on page two is found; the foreign copy is not."""
+    marker = claim_marker_for("implement#30/1")
+    tracker = _github()
+    rendered = tracker.format_marker(marker)
+    body = claim_comment_body(
+        "implement#30/1",
+        step_effect_key("implement#30/1", "", 0, 1),
+        rendered,
+        claim_token="token-github-page",
+    )
+    first = [_github_comment(n, "note", AGENT_LOGIN, AGENT_ID) for n in range(1, 101)]
+    second = [
+        _github_comment(101, f"copied {rendered}", "someone-else", 7),
+        _github_comment(102, body, AGENT_LOGIN, AGENT_ID),
+    ]
+    requests_mock.get(
+        f"{GITHUB_BASE_URL}/repos/octocat/sandbox/issues/30/comments",
+        [{"json": first}, {"json": second}],
+    )
+
+    found = tracker.find_comments_by_body_marker(30, "issue", marker)
+
+    assert [comment.comment_id for comment in found] == [102]
+    assert "token-github-page" in found[0].body
+
+
+def test_jira_plural_body_marker_lookup_pages_by_account_id(
+    requests_mock: Any,
+) -> None:
+    """#966: Jira plural lookup pages by offset and filters by accountId."""
+    marker = claim_marker_for("implement#42/1")
+    tracker = _jira()
+    rendered = tracker.format_marker(marker)
+    body = claim_comment_body(
+        "implement#42/1",
+        step_effect_key("implement#42/1", "", 0, 1),
+        rendered,
+        claim_token="token-jira-page",
+    )
+    first = [_jira_comment(n, "note", "human-1") for n in range(1, 51)]
+    second = [_jira_comment(n, "note", "human-1") for n in range(51, 100)]
+    second.append(_jira_comment(100, body, AGENT_ACCOUNT))
+    requests_mock.get(
+        f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment",
+        [
+            {"json": {"startAt": 0, "total": 100, "comments": first}},
+            {"json": {"startAt": 50, "total": 100, "comments": second}},
+        ],
+    )
+
+    found = tracker.find_comments_by_body_marker(42, "issue", marker)
+
+    assert [comment.comment_id for comment in found] == [100]
+    assert "token-jira-page" in found[0].body
+
+
+def test_jira_recovery_when_marker_property_put_was_interrupted(
+    requests_mock: Any, tmp_path: Path
+) -> None:
+    """#966 Jira window: POST landed, property PUT lost; body+account+token wins."""
+    tracker = _jira()
+    attempt = "implement#42/1"
+    marker = claim_marker_for(attempt)
+    body = claim_comment_body(
+        attempt,
+        step_effect_key(attempt, "", 0, 1),
+        tracker.format_marker(marker),
+        claim_token="token-jira-window",
+    )
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        ledger.open_attempt_if_intake_open(
+            attempt,
+            effective_configuration={"workflow": "implement"},
+            agent_identity_id=None,
+        )
+        ledger.record_step_effect_intent(
+            attempt,
+            "",
+            0,
+            1,
+            rendered_payload=body,
+            expected_target={"input": "issue#42", "kind": "claim"},
+        )
+        ledger.set_assigned_by_us(attempt, True)
+        requests_mock.post(
+            f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment",
+            status_code=201,
+            json=_jira_comment(9, body, AGENT_ACCOUNT),
+        )
+        requests_mock.put(
+            f"{JIRA_BASE_URL}/rest/api/3/comment/9/properties/attempt-marker",
+            status_code=500,
+            json={},
+        )
+        with pytest.raises(RateLimitExhausted):
+            tracker.post_claim_comment(42, "issue", body, marker)
+
+        listed = {"startAt": 0, "total": 1, "comments": [_jira_comment(9, body, AGENT_ACCOUNT)]}
+        requests_mock.get(
+            f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment",
+            [
+                {"json": listed},
+                {"json": listed},
+                {"json": listed},
+                {"json": {"startAt": 0, "total": 0, "comments": []}},
+            ],
+        )
+        requests_mock.get(
+            f"{JIRA_BASE_URL}/rest/api/3/comment/9/properties/attempt-marker",
+            status_code=404,
+            json={},
+        )
+        # The singular property-authoritative lookup sees nothing in the
+        # window; recovery must not mistake that for absence (#966).
+        assert tracker.find_comment_by_marker(42, "issue", marker) is None
+
+        requests_mock.delete(
+            f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/comment/9",
+            status_code=204,
+        )
+        requests_mock.put(
+            f"{JIRA_BASE_URL}/rest/api/3/issue/PROJ-42/assignee",
+            status_code=204,
+        )
+        recover_unconfirmed_claim(tracker, ledger, attempt, 42, "issue")
+
+        assert ledger.get_attempt(attempt).state == "released"
+        methods_paths = [
+            (entry.method, entry.path) for entry in requests_mock.request_history
+        ]
+        assert ("DELETE", "/rest/api/3/issue/proj-42/comment/9") in methods_paths
+        assert ("PUT", "/rest/api/3/issue/proj-42/assignee") in methods_paths
+    finally:
+        ledger.close()

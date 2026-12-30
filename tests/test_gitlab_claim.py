@@ -50,7 +50,9 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
+    _write_claim_writes,
     attempt_claim,
+    claim_comment_body,
     claim_marker_for,
     recover_unconfirmed_claim,
     release_claim,
@@ -69,7 +71,7 @@ from coding_agent.inputs.gitlab_tracker import (
 )
 from coding_agent.inputs.marker import AttemptMarker, format_attempt_marker
 from coding_agent.inputs.port import InputComment, InputType, LabeledEvent, TrackedInput
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.store import RunLedger, step_effect_key
 from coding_agent.runtime.step_finalisation import (
     perform_terminal_writes,
     render_terminal_comment,
@@ -1115,6 +1117,14 @@ class _GitLabMRClaimDouble:
         )
         return found
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        found: list[InputComment] = self.host.find_comments_by_body_marker(
+            number, input_type, marker
+        )
+        return found
+
 
 def _as_tracked(value: Any) -> TrackedInput:
     assert isinstance(value, TrackedInput)
@@ -1669,3 +1679,405 @@ def test_gitlab_mr_human_assignment_between_selection_and_readback_is_kept(
     assert client.mr_notes.get(MR_NUMBER, []) == []
     assert _mr_assignee_ids(client) == [HUMAN_ID]
     assert ledger.get_attempt("implement#31/1").state == "released"
+
+
+# --- #966: duplicate-worker token recovery over the real GitLab host/issue --
+
+
+def _gitlab_token_body(attempt: str, token: str, rendered_marker: str) -> str:
+    return claim_comment_body(
+        attempt,
+        step_effect_key(attempt, "", 0, 1),
+        rendered_marker,
+        claim_token=token,
+    )
+
+
+@pytest.mark.parametrize("landed", [True, False], ids=["landed", "not-landed"])
+def test_gitlab_duplicate_worker_lost_note_response_recovers_by_token(
+    tmp_path: Path, landed: bool
+) -> None:
+    """#966 rows: both Workers number implement#30/1; B's note POST gets a 502.
+
+    Landed: only B's note is deleted. Not landed: A's only note is untouched.
+    Either way A stays confirmed and assigned, B is released, and a later
+    sweep opens no second Attempt.
+    """
+    client = _claimable_client()
+    host = make_gitlab_code_host(client)
+    ledger_a = RunLedger(tmp_path / "a.db")
+    ledger_b = RunLedger(tmp_path / "b.db")
+    attempt = "implement#30/1"
+    try:
+        candidate = host.fetch_input(NUMBER, "issue")
+        ledger_a.open_attempt(
+            attempt,
+            effective_configuration={"workflow": "implement"},
+            agent_identity_id=AGENT_ID,
+        )
+        posted_a = _write_claim_writes(
+            host, ledger_a, attempt=attempt, candidate=candidate,
+            agent_login=AGENT_LOGIN,
+        )
+        ledger_a.set_attempt_state(attempt, "claim-confirmed")
+        ledger_b.open_attempt(
+            attempt,
+            effective_configuration={"workflow": "implement"},
+            agent_identity_id=AGENT_ID,
+        )
+        original_post = host.post_claim_comment
+
+        def lost_response(
+            number: int, input_type: InputType, body: str, marker: AttemptMarker
+        ) -> InputComment:
+            if landed:
+                original_post(number, input_type, body, marker)
+            raise StepTrackerError(
+                "POST notes returned 502",
+                method="POST",
+                path=f"projects/77/issues/{number}/notes",
+                status_code=502,
+                failure_class="gitlab",
+            )
+
+        host.post_claim_comment = lost_response
+        with pytest.raises(StepTrackerError):
+            _write_claim_writes(
+                host, ledger_b, attempt=attempt, candidate=candidate,
+                agent_login=AGENT_LOGIN,
+            )
+        del host.post_claim_comment
+        expected_ids = [posted_a.comment_id]
+        if landed:
+            expected_ids.append(client.notes[NUMBER][-1]["id"])
+        assert [n["id"] for n in client.notes[NUMBER]] == expected_ids
+
+        recover_unconfirmed_claim(host, ledger_b, attempt, NUMBER, "issue")
+
+        assert [n["id"] for n in client.notes[NUMBER]] == [posted_a.comment_id]
+        assert _assignee_ids(client) == [AGENT_ID]
+        assert ledger_b.get_attempt(attempt).state == "released"
+        assert ledger_a.get_attempt(attempt).state == "claim-confirmed"
+        assert (
+            sweep_and_claim(host, _FakeCodeHost(), ledger_b, _config(host))  # type: ignore[arg-type]
+            is None
+        )
+        assert [n["id"] for n in client.notes[NUMBER]] == [posted_a.comment_id]
+        assert not ledger_b.has_attempt("implement#30/2")
+        assert ledger_a.get_attempt(attempt).state == "claim-confirmed"
+    finally:
+        ledger_a.close()
+        ledger_b.close()
+
+
+def test_gitlab_issue_competing_claim_before_delete_keeps_assignment(
+    ledger: RunLedger,
+) -> None:
+    """#966 (GitLab issue): a Claim posted just before the delete is seen."""
+    client = _claimable_client()
+    tracker = _tracker(client)
+    claimed = sweep_and_claim(tracker, _FakeCodeHost(), ledger, _config(tracker))  # type: ignore[arg-type]
+    assert isinstance(claimed, ConfirmedClaim)
+    own_id = client.notes[NUMBER][0]["id"]
+    rival_body = _gitlab_token_body(
+        "implement#30/2",
+        "token-rival-issue",
+        format_attempt_marker(claim_marker_for("implement#30/2")),
+    )
+    original_delete = tracker.delete_comment
+
+    def competing_first(
+        number: int, input_type: InputType, comment_id: int
+    ) -> None:
+        client.notes[number].append(
+            {
+                "id": 950,
+                "body": rival_body,
+                "author": {"id": AGENT_ID, "username": AGENT_LOGIN},
+                "system": False,
+                "created_at": "2026-10-02T00:00:00Z",
+                "updated_at": "2026-10-02T00:00:00Z",
+            }
+        )
+        original_delete(number, input_type, comment_id)
+
+    tracker.delete_comment = competing_first
+    release_claim(tracker, ledger, "implement#30/1", NUMBER, "issue", own_id)
+
+    assert [n["id"] for n in client.notes[NUMBER]] == [950]
+    assert _assignee_ids(client) == [AGENT_ID]
+    assert ledger.get_attempt("implement#30/1").state == "released"
+
+
+def test_gitlab_mr_competing_claim_before_delete_keeps_assignment(
+    ledger: RunLedger,
+) -> None:
+    """#966 (GitLab MR): a Claim posted just before the delete is seen."""
+    client = _mr_claimable_client()
+    double = _mr_double(client)
+    claimed = sweep_and_claim(
+        double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+        merge_base_resolver=lambda _head, _tip: "t" * 40,
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    own_id = double.posted_ids[-1]
+    rival_body = _gitlab_token_body(
+        "implement#31/2",
+        "token-rival-mr",
+        format_attempt_marker(claim_marker_for("implement#31/2")),
+    )
+    original_delete = double.delete_comment
+
+    def competing_first(
+        number: int, input_type: InputType, comment_id: int
+    ) -> None:
+        client.mr_notes[number].append(_mr_note(950, rival_body))
+        original_delete(number, input_type, comment_id)
+
+    double.delete_comment = competing_first
+    release_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request", own_id)
+
+    assert [n["id"] for n in client.mr_notes[MR_NUMBER]] == [950]
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+    assert ledger.get_attempt("implement#31/1").state == "released"
+
+
+def test_gitlab_plural_body_marker_lookup_paginates_issue_and_mr() -> None:
+    """#966: the token-bearing note beyond the first page is found."""
+    client = _claimable_client()
+    marker = claim_marker_for("implement#30/7")
+    rendered = format_attempt_marker(marker)
+    issue_body = _gitlab_token_body("implement#30/7", "token-page-issue", rendered)
+    client.notes[NUMBER] = [
+        _mr_note(600, rendered, author_id=HUMAN_ID, username=HUMAN_LOGIN)
+    ] + [_mr_note(610 + i, "filler") for i in range(105)] + [
+        _mr_note(900, issue_body)
+    ]
+    tracker = _tracker(client)
+    found_issue = tracker.find_comments_by_body_marker(NUMBER, "issue", marker)
+    assert [c.comment_id for c in found_issue] == [900]
+
+    mr_marker = claim_marker_for("implement#31/7")
+    mr_rendered = format_attempt_marker(mr_marker)
+    mr_body = _gitlab_token_body("implement#31/7", "token-page-mr", mr_rendered)
+    client.mr_notes[MR_NUMBER] = [
+        _mr_note(600, mr_rendered, author_id=HUMAN_ID, username=HUMAN_LOGIN)
+    ] + [_mr_note(610 + i, "filler") for i in range(105)] + [
+        _mr_note(901, mr_body)
+    ]
+    host = make_gitlab_code_host(client)
+    found_mr = host.find_comments_by_body_marker(MR_NUMBER, "pull-request", mr_marker)
+    assert [c.comment_id for c in found_mr] == [901]
+
+
+# --- #966/#945: GitLab MR restart and lost-response settlement -------------
+
+
+def _mr_interrupt_setup(
+    ledger: RunLedger,
+) -> tuple[FakeGitLabClient, Any, Any]:
+    client = _mr_claimable_client()
+    double = _mr_double(client)
+    candidate = double.fetch_input(MR_NUMBER, "pull-request")
+    return client, double, candidate
+
+
+def test_gitlab_mr_restart_with_receipt_recovers(ledger: RunLedger) -> None:
+    """#945/#966: restart with a Claim receipt deletes by receipt id."""
+    client, double, candidate = _mr_interrupt_setup(ledger)
+    original_receipt = ledger.record_step_effect_receipt
+
+    def interrupt_after_receipt(*args: Any, **kwargs: Any) -> Any:
+        result = original_receipt(*args, **kwargs)
+        if args[3] == 1:
+            raise RuntimeError("interrupted after the Claim receipt")
+        return result
+
+    ledger.record_step_effect_receipt = interrupt_after_receipt  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="after the Claim receipt"):
+        attempt_claim(
+            double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+            candidate, identity_mode="dedicated",
+        )
+    del ledger.record_step_effect_receipt
+    assert len(client.mr_notes[MR_NUMBER]) == 1
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+
+    recover_unconfirmed_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request")
+
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == []
+    assert ledger.get_attempt("implement#31/1").state == "released"
+    assert len(double.posted_ids) == 1
+
+
+def test_gitlab_mr_restart_with_token_intent_no_receipt_recovers(
+    ledger: RunLedger,
+) -> None:
+    """#945/#966: landed note, lost response, no receipt: token recovery."""
+    client, double, candidate = _mr_interrupt_setup(ledger)
+
+    def boom() -> None:
+        raise RuntimeError("lost response after the note landed")
+
+    double.after_post = boom
+    with pytest.raises(RuntimeError, match="lost response"):
+        attempt_claim(
+            double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+            candidate, identity_mode="dedicated",
+        )
+    double.after_post = None
+    assert len(client.mr_notes[MR_NUMBER]) == 1
+    assert "claim-token" in client.mr_notes[MR_NUMBER][0]["body"]
+
+    recover_unconfirmed_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request")
+
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == []
+    assert ledger.get_attempt("implement#31/1").state == "released"
+    assert len(double.posted_ids) == 1
+
+
+def test_gitlab_mr_lost_response_after_assign_recovers(ledger: RunLedger) -> None:
+    """#945/#966: lost response after assign, before intent: unassign+release."""
+    client, double, candidate = _mr_interrupt_setup(ledger)
+    original_assign = double.assign_input
+
+    def lost_after_assign(number: int, input_type: InputType) -> None:
+        original_assign(number, input_type)
+        raise RuntimeError("lost response after assign")
+
+    double.assign_input = lost_after_assign
+    with pytest.raises(RuntimeError, match="after assign"):
+        attempt_claim(
+            double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+            candidate, identity_mode="dedicated",
+        )
+    del double.assign_input
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+    assert client.mr_notes[MR_NUMBER] == []
+
+    recover_unconfirmed_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request")
+
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == []
+    assert ledger.get_attempt("implement#31/1").state == "released"
+
+
+def test_gitlab_mr_lost_response_after_note_post_not_landed_recovers(
+    ledger: RunLedger,
+) -> None:
+    """#945/#966: 502 before the note lands: recovery deletes nothing."""
+    client, double, candidate = _mr_interrupt_setup(ledger)
+
+    def lost_before_post(
+        number: int, input_type: InputType, body: str, marker: AttemptMarker | None = None
+    ) -> InputComment:
+        _ = (number, input_type, body, marker)
+        raise StepTrackerError(
+            "POST notes returned 502",
+            method="POST",
+            path=f"merge_requests/{number}/notes",
+            status_code=502,
+            failure_class="gitlab",
+        )
+
+    double.post_claim_comment = lost_before_post
+    with pytest.raises(StepTrackerError):
+        attempt_claim(
+            double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+            candidate, identity_mode="dedicated",
+        )
+    del double.post_claim_comment
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+
+    recover_unconfirmed_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request")
+
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == []
+    assert ledger.get_attempt("implement#31/1").state == "released"
+
+
+def test_gitlab_mr_lost_response_after_note_deletion_recovers(
+    ledger: RunLedger,
+) -> None:
+    """#945/#966: delete landed but its response was lost; restart settles."""
+    client, double, candidate = _mr_interrupt_setup(ledger)
+
+    def boom() -> None:
+        raise RuntimeError("lost response after the note landed")
+
+    double.after_post = boom
+    with pytest.raises(RuntimeError, match="lost response"):
+        attempt_claim(
+            double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+            candidate, identity_mode="dedicated",
+        )
+    double.after_post = None
+    original_delete = double.delete_comment
+
+    def lost_after_delete(
+        number: int, input_type: InputType, comment_id: int
+    ) -> None:
+        original_delete(number, input_type, comment_id)
+        raise RuntimeError("lost response after the delete")
+
+    double.delete_comment = lost_after_delete
+    with pytest.raises(RuntimeError, match="after the delete"):
+        recover_unconfirmed_claim(
+            double, ledger, "implement#31/1", MR_NUMBER, "pull-request"
+        )
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == [AGENT_ID]
+    assert ledger.get_attempt("implement#31/1").state != "released"
+    del double.delete_comment
+
+    recover_unconfirmed_claim(double, ledger, "implement#31/1", MR_NUMBER, "pull-request")
+
+    assert client.mr_notes[MR_NUMBER] == []
+    assert _mr_assignee_ids(client) == []
+    assert ledger.get_attempt("implement#31/1").state == "released"
+
+
+@pytest.mark.parametrize("write_name", ["remove_label", "add_labels", "post_comment"])
+def test_gitlab_mr_lost_response_after_finalisation_writes_repeats_nothing(
+    ledger: RunLedger, write_name: str
+) -> None:
+    """#945/#966: restart after each finalisation write repeats no write."""
+    client = _mr_claimable_client()
+    double = _mr_double(client)
+    claimed = sweep_and_claim(
+        double, _FakeCodeHost(), ledger, _mr_config(double),  # type: ignore[arg-type]
+        merge_base_resolver=lambda _head, _tip: "t" * 40,
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    host = make_gitlab_code_host(client)
+    kwargs: dict[str, Any] = {
+        "inputs": host,
+        "code_host": _FakeCodeHost(),
+        "ledger": ledger,
+        "attempt_id": claimed.attempt_id,
+        "number": MR_NUMBER,
+        "input_type": "pull-request",
+        "selection_label": LABEL,
+        "end_labels": ("agent:done",),
+        "comment_body": _terminal_body(host, claimed.attempt_id),
+        "writes": terminal_writes_for_outcome(),
+    }
+    restore = _interrupt_after(host, write_name)
+    with pytest.raises(RuntimeError):
+        perform_terminal_writes(**kwargs)
+    restore()
+    perform_terminal_writes(**kwargs)
+
+    terminal_notes = [
+        note for note in client.mr_notes[MR_NUMBER] if "kind=terminal" in note["body"]
+    ]
+    assert len(terminal_notes) == 1
+    labels = client.merge_requests[MR_NUMBER]["labels"]
+    assert LABEL not in labels
+    assert "agent:done" in labels
+    assert _mr_assignee_ids(client) == []
+    posts = [call for call in client.calls if call.startswith("POST ")]
+    assert len(posts) == 2

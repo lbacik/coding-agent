@@ -698,17 +698,26 @@ def test_unconfirmed_claim_recovered_by_key(
     tracker.inputs[42] = _issue_input(assignees=("coding-agent",))
     key = step_effect_key("implement#42/1", "", 0, 1)
     stale = claim_marker_for("implement#42/1")
-    tracker.post_claim_comment(
-        42,
-        "issue",
-        f"stale claim {key}\n{format_attempt_marker(stale)}",
-        stale,
+    body = claim_comment_body(
+        "implement#42/1",
+        key,
+        format_attempt_marker(stale),
+        claim_token="token-recovered-by-key",
     )
     ledger.open_attempt(
         "implement#42/1",
         effective_configuration={"workflow": "implement"},
         agent_identity_id=1001,
     )
+    ledger.record_step_effect_intent(
+        "implement#42/1",
+        "",
+        0,
+        1,
+        rendered_payload=body,
+        expected_target={"input": "issue#42", "kind": "claim"},
+    )
+    tracker.post_claim_comment(42, "issue", body, stale)
     ledger.set_assigned_by_us("implement#42/1", True)
     recover_unconfirmed_claim(tracker, ledger, "implement#42/1", 42, "issue")
     assert tracker.comments == []

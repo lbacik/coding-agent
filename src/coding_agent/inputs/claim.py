@@ -27,9 +27,11 @@ release or finish it.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
@@ -316,16 +318,178 @@ class ReleasedClaim:
     reason: str
 
 
-def claim_comment_body(attempt: str, intent_key: str, marker_text: str) -> str:
+def claim_comment_body(
+    attempt: str, intent_key: str, marker_text: str, claim_token: str | None = None
+) -> str:
     """Render the Claim Comment body: the Attempt id and its marker (§6.1).
 
     ``marker_text`` is the adapter's rendering of the Claim Attempt Marker;
-    core never formats marker text itself.
+    core never formats marker text itself. ``claim_token``, when given, is
+    the per-Claim token (#966): a fresh value per Claim write proving this
+    Worker's note against another Worker sharing the Agent Identity and
+    Attempt id. The default preserves the legacy rendering, so existing
+    Claim Comments stay readable.
     """
-    return (
+    body = (
         f"coding-agent claims {attempt} for the {CLAIM_KIND}.\n\n{marker_text}\n"
         f"<!-- effect-intent {intent_key} -->\n"
     )
+    if claim_token is not None:
+        body += f"<!-- coding-agent claim-token {claim_token} -->\n"
+    return body
+
+
+CLAIM_TOKEN_RE = re.compile(r"<!-- coding-agent claim-token ([A-Za-z0-9._-]+) -->")
+"""A well-formed per-Claim token line in a Claim Comment body (§6.1, #966)."""
+
+_CLAIM_TOKEN_OPEN = "<!-- coding-agent claim-token"
+
+
+def _claim_token_state(body: str) -> tuple[str, str | None]:
+    """Classify a body's claim token: ``absent``, ``present`` or ``malformed``.
+
+    Exactly one well-formed token line is ``present``; zero opens is
+    ``absent`` (a legacy body); any other shape — multiple tokens, a
+    truncated or malformed token line, or the words ``claim-token``
+    without a well-formed line — is ``malformed`` evidence.
+    """
+    opens = body.count(_CLAIM_TOKEN_OPEN)
+    matches = CLAIM_TOKEN_RE.findall(body)
+    if opens == 0:
+        if "claim-token" in body:
+            return ("malformed", None)
+        return ("absent", None)
+    if opens != len(matches) or len(matches) != 1:
+        return ("malformed", None)
+    return ("present", matches[0])
+
+
+@dataclass(frozen=True)
+class _ClaimIntentEvidence:
+    """What the ledger proves about one Claim Comment intent (#966)."""
+
+    state: str
+    """``absent`` (cleanly), ``legacy`` (present, no token), ``token`` or
+    ``unreadable`` (getter/lister raised or the record is malformed)."""
+    token: str | None = None
+
+
+def _intent_evidence_from_record(
+    record: object, attempt: str, marker_text: str | None
+) -> _ClaimIntentEvidence:
+    """Classify one candidate intent record; malformed records are unreadable."""
+    attempt_id = getattr(record, "attempt_id", None)
+    step_id = getattr(record, "step_id", None)
+    execution = getattr(record, "execution_number", None)
+    ordinal = getattr(record, "ordinal", None)
+    status = getattr(record, "status", None)
+    payload = getattr(record, "rendered_payload", None)
+    target = getattr(record, "expected_target", None)
+    if (
+        attempt_id != attempt
+        or step_id != CLAIM_STEP
+        or execution != CLAIM_EXECUTION
+        or ordinal != CLAIM_COMMENT_ORDINAL
+        or not isinstance(status, str)
+        or not isinstance(payload, str)
+        or not isinstance(target, Mapping)
+    ):
+        return _ClaimIntentEvidence("unreadable")
+    if status != "intent":
+        # A receipt row is ownership evidence only through its remote
+        # id (checked by callers first); as intent evidence it is
+        # unreadable, never token evidence (#966 review).
+        return _ClaimIntentEvidence("unreadable")
+    state, token = _claim_token_state(payload)
+    if state == "malformed":
+        return _ClaimIntentEvidence("unreadable")
+    if state == "present":
+        if marker_text is not None and marker_text not in payload:
+            return _ClaimIntentEvidence("unreadable")
+        return _ClaimIntentEvidence("token", token)
+    return _ClaimIntentEvidence("legacy")
+
+
+def _claim_intent_evidence(
+    ledger: AttemptLookup, attempt: str, marker_text: str | None = None
+) -> _ClaimIntentEvidence:
+    """Read the Claim Comment intent without swallowing failures (#966).
+
+    Unlike :func:`_claim_comment_remote_id`, a getter/lister that raises
+    or returns a malformed record is ``unreadable`` evidence, never
+    treated as a cleanly absent intent.
+    """
+    getter = getattr(ledger, "get_step_effect", None)
+    if callable(getter):
+        try:
+            effect = getter(attempt, CLAIM_STEP, CLAIM_EXECUTION, CLAIM_COMMENT_ORDINAL)
+        except Exception:
+            return _ClaimIntentEvidence("unreadable")
+        if effect is None:
+            return _ClaimIntentEvidence("absent")
+        return _intent_evidence_from_record(effect, attempt, marker_text)
+    lister = getattr(ledger, "list_step_effects", None)
+    if callable(lister):
+        try:
+            effects = lister(attempt)
+        except Exception:
+            return _ClaimIntentEvidence("unreadable")
+        if effects is None:
+            return _ClaimIntentEvidence("unreadable")
+        try:
+            candidates = list(effects)
+        except Exception:
+            return _ClaimIntentEvidence("unreadable")
+        for candidate in candidates:
+            if (
+                getattr(candidate, "step_id", None) == CLAIM_STEP
+                and getattr(candidate, "execution_number", None) == CLAIM_EXECUTION
+                and getattr(candidate, "ordinal", None) == CLAIM_COMMENT_ORDINAL
+            ):
+                return _intent_evidence_from_record(candidate, attempt, marker_text)
+        return _ClaimIntentEvidence("absent")
+    return _ClaimIntentEvidence("unreadable")
+
+
+def _authoritative_claim_comments(
+    inputs: InputPort, number: int, input_type: InputType, attempt: str
+) -> list[InputComment]:
+    """Every Agent-authored comment carrying this Attempt's Claim marker.
+
+    Uses the port's plural body-marker lookup, which filters by each
+    provider's own Agent Identity rule (Jira by ``accountId``). A double
+    predating the plural lookup falls back to filtering its full comment
+    list the same way. Unreadable evidence raises ``StepTrackerError``.
+    """
+    marker = claim_marker_for(attempt)
+    lookup = getattr(inputs, "find_comments_by_body_marker", None)
+    try:
+        if callable(lookup):
+            found = lookup(number, input_type, marker)
+            if found is None:
+                raise StepTrackerError(
+                    f"claim comments on {input_type} {number} could not be read",
+                    method="GET",
+                    path=f"{input_type}/{number}/comments",
+                    failure_class="tracker",
+                )
+            return list(found)
+        rendered = inputs.format_marker(marker)
+        return [
+            comment
+            for comment in inputs.list_comments(number, input_type)
+            if rendered in comment.body
+            and input_author_matches_comment(inputs, comment)
+        ]
+    except (StepTrackerError, CredentialFailure, PermissionRefusal):
+        raise
+    except Exception as exc:
+        raise StepTrackerError(
+            f"claim comments on {input_type} {number} could not be read",
+            method="GET",
+            path=f"{input_type}/{number}/comments",
+            failure_class="tracker",
+        ) from exc
 
 
 def claim_marker_for(attempt: str) -> AttemptMarker:
@@ -394,16 +558,22 @@ def _claim_comment_remote_id(
 
 
 def _ledger_ends_claim_comment(
-    ledger: AttemptLookup, raw_attempt_id: str, comment_id: int
+    ledger: AttemptLookup,
+    raw_attempt_id: str,
+    comment_id: int,
+    comments: Sequence[InputComment] | None = None,
+    marker_text: str | None = None,
 ) -> bool:
     """Whether ledger evidence ends this specific Claim Comment (§6.1).
 
     The ledger's ``finished``/``released`` state or recorded outcome ends
     only the Claim Comment whose id the ledger's Claim receipt carries.
     A released record from one Worker — even with the same Attempt id —
-    leaves another Worker's live Claim in force. Where the ledger carries
-    no Claim receipt the owner cannot be identified, so the record keeps
-    its historical meaning and ends the comment.
+    leaves another Worker's live Claim in force. Without a receipt the
+    record ends a comment only where the intent carries a well-formed
+    per-Claim token and this comment is the token's unique match in the
+    complete input-scoped ``comments`` list (#966); missing, mismatched,
+    duplicate or unreadable evidence leaves the comment in force.
     """
     try:
         record = ledger.get_attempt(raw_attempt_id)
@@ -430,13 +600,28 @@ def _ledger_ends_claim_comment(
     if not is_over:
         return False
     owned = _claim_comment_remote_id(ledger, raw_attempt_id)
-    if owned is None:
-        return True
-    return owned == comment_id
+    if owned is not None:
+        return owned == comment_id
+    if comments is None:
+        return False
+    evidence = _claim_intent_evidence(ledger, raw_attempt_id, marker_text)
+    if evidence.state != "token" or evidence.token is None:
+        return False
+    matches = [
+        comment
+        for comment in comments
+        if _claim_token_state(comment.body) == ("present", evidence.token)
+    ]
+    return len(matches) == 1 and matches[0].comment_id == comment_id
 
 
 def attempt_finished_in_ledger(
-    ledger: AttemptLookup, raw_attempt_id: str, comment_id: int | None = None
+    ledger: AttemptLookup,
+    raw_attempt_id: str,
+    comment_id: int | None = None,
+    *,
+    comments: Sequence[InputComment] | None = None,
+    marker_text: str | None = None,
 ) -> bool:
     """Whether an Attempt id parsed from a marker is over in the ledger (§6.1).
 
@@ -447,11 +632,15 @@ def attempt_finished_in_ledger(
 
     Where ``comment_id`` is given, the ledger record ends only the Claim
     Comment it belongs to: the recorded Claim receipt must carry that
-    comment id. A released record for the same Attempt id from another
-    Worker leaves this comment in force.
+    comment id, or — with no receipt — the comment must be the unique
+    match for the intent's per-Claim token in ``comments`` (#966). A
+    released record for the same Attempt id from another Worker leaves
+    this comment in force.
     """
     if comment_id is not None:
-        return _ledger_ends_claim_comment(ledger, raw_attempt_id, comment_id)
+        return _ledger_ends_claim_comment(
+            ledger, raw_attempt_id, comment_id, comments, marker_text
+        )
     try:
         record = ledger.get_attempt(raw_attempt_id)
     except AssertionError:
@@ -501,9 +690,16 @@ def in_force_claim_comments(
         if parsed is None:
             continue
         raw_attempt_id = str(parsed)
-        if format_marker(claim_marker_for(raw_attempt_id)) not in comment.body:
+        rendered_marker = format_marker(claim_marker_for(raw_attempt_id))
+        if rendered_marker not in comment.body:
             continue
-        if attempt_finished_in_ledger(ledger, raw_attempt_id, comment.comment_id):
+        if attempt_finished_in_ledger(
+            ledger,
+            raw_attempt_id,
+            comment.comment_id,
+            comments=comments,
+            marker_text=rendered_marker,
+        ):
             continue
         if raw_attempt_id in trusted:
             continue
@@ -769,79 +965,118 @@ def _release_tracker_state(
     the caller's, and never runs when this cleanup fails closed: an
     unreadable comment list, an identity/marker mismatch on the
     receipted note, or ambiguous ownership raises instead, deleting
-    nothing and unassigning nothing (#945). A receipted note that is
-    reliably absent from this input's list is already deleted (the
-    successful no-op). With no receipt, ownership is settled by the
-    marker lookup scoped to this input before anything is deleted.
+    nothing and unassigning nothing (#945, #966). A receipted note that
+    is reliably absent from this input's list is already deleted (the
+    successful no-op).
+
+    Without a receipt, ownership is proved by the per-Claim token in
+    the recorded intent matched against the authoritative plural
+    body-marker lookup: exactly one token match deletes, zero matches
+    deletes nothing, and duplicate, malformed or unreadable evidence —
+    or a legacy intent carrying no token — fails closed with nothing
+    deleted, unassigned or released. A cleanly absent intent (the
+    interruption fell after assignment, before the intent) attempted
+    no comment, so nothing is deleted.
+
+    The unassign decision always uses a comment list read *after* the
+    delete (or after verified absence): a Claim posted between the
+    first list and the delete is therefore seen. This narrows, but
+    cannot eliminate, the race of a Claim posted after that fresh
+    read; there is no list-and-unassign transaction.
     """
     comments = inputs.list_comments(number, input_type)
     marker_text = inputs.format_marker(claim_marker_for(attempt))
 
-    def _verify(comment: InputComment) -> None:
-        if not input_author_matches_comment(inputs, comment) or (
-            marker_text not in comment.body
-        ):
-            raise StepTrackerError(
-                f"claim comment {comment.comment_id} on {input_type} "
-                f"{number} is not this Worker's verified Claim Comment",
-                method="DELETE",
-                path=f"{input_type}/{number}/comments/{comment.comment_id}",
-                failure_class="tracker",
-            )
+    def _fail(message: str, comment_id: int | None = None) -> StepTrackerError:
+        path = f"{input_type}/{number}/comments"
+        if comment_id is not None:
+            path += f"/{comment_id}"
+        return StepTrackerError(
+            message, method="DELETE", path=path, failure_class="tracker"
+        )
 
-    target_id: int | None = own_comment_id
+    delete_target_id: int | None = None
+    expected_absent_id: int | None = None
     if own_comment_id is not None:
-        matches = [c for c in comments if c.comment_id == own_comment_id]
-        verified = [
-            c
-            for c in matches
-            if input_author_matches_comment(inputs, c)
-            and marker_text in c.body
-        ]
+        authoritative = _authoritative_claim_comments(inputs, number, input_type, attempt)
+        verified = [c for c in authoritative if c.comment_id == own_comment_id]
         if len(verified) > 1:
-            raise StepTrackerError(
+            raise _fail(
                 f"claim comment {own_comment_id} on {input_type} {number} "
                 "is ambiguous",
-                method="DELETE",
-                path=f"{input_type}/{number}/comments/{own_comment_id}",
-                failure_class="tracker",
+                own_comment_id,
             )
-        if matches and not verified:
-            _verify(matches[0])  # raises the mismatch failure
-        # Reliably absent: already deleted; nothing to delete.
+        matches = [c for c in comments if c.comment_id == own_comment_id]
+        if verified:
+            delete_target_id = own_comment_id
+        elif matches:
+            raise _fail(
+                f"claim comment {own_comment_id} on {input_type} {number} "
+                "is not this Worker's verified Claim Comment",
+                own_comment_id,
+            )
+        else:
+            # Reliably absent (also absent from the authoritative
+            # lookup): already deleted; nothing to delete.
+            expected_absent_id = own_comment_id
     else:
-        found = inputs.find_comment_by_marker(
-            number, input_type, claim_marker_for(attempt)
-        )
-        if found is not None:
-            listed = [c for c in comments if c.comment_id == found.comment_id]
-            if len(listed) != 1:
-                raise StepTrackerError(
-                    f"claim comment {found.comment_id} on {input_type} "
-                    f"{number} could not be verified in a fresh read",
-                    method="DELETE",
-                    path=f"{input_type}/{number}/comments/{found.comment_id}",
-                    failure_class="tracker",
+        evidence = _claim_intent_evidence(ledger, attempt, marker_text)
+        if evidence.state == "unreadable":
+            raise _fail(
+                f"claim intent for {attempt} on {input_type} {number} "
+                "is unreadable; refusing to release an unproved Claim Comment"
+            )
+        if evidence.state == "legacy":
+            raise _fail(
+                f"claim intent for {attempt} on {input_type} {number} "
+                "predates per-Claim tokens and carries no receipt; "
+                "manual cleanup by an operator is required"
+            )
+        if evidence.state == "token":
+            token = evidence.token
+            assert token is not None
+            candidates = _authoritative_claim_comments(
+                inputs, number, input_type, attempt
+            )
+            token_matches: list[InputComment] = []
+            for candidate in candidates:
+                state, candidate_token = _claim_token_state(candidate.body)
+                if state == "malformed":
+                    raise _fail(
+                        f"claim comment {candidate.comment_id} on {input_type} "
+                        f"{number} carries malformed claim-token evidence",
+                        candidate.comment_id,
+                    )
+                if state == "present" and candidate_token == token:
+                    token_matches.append(candidate)
+            if len(token_matches) > 1:
+                raise _fail(
+                    f"claim token for {attempt} on {input_type} {number} "
+                    "matches more than one comment; ownership is ambiguous",
+                    token_matches[0].comment_id,
                 )
-            _verify(listed[0])
-            target_id = found.comment_id
-    if target_id is not None and any(
-        c.comment_id == target_id for c in comments
-    ):
-        inputs.delete_comment(number, input_type, target_id)
-    remaining = [
-        comment
-        for comment in in_force_claim_comments(
-            comments,
-            ledger,
-            inputs.agent_id,
-            inputs.format_marker,
+            if token_matches:
+                delete_target_id = token_matches[0].comment_id
+        # Cleanly absent intent: no comment was attempted; delete nothing.
+
+    if delete_target_id is not None:
+        inputs.delete_comment(number, input_type, delete_target_id)
+    fresh = inputs.list_comments(number, input_type)
+    watched_id = delete_target_id if delete_target_id is not None else expected_absent_id
+    if watched_id is not None and any(c.comment_id == watched_id for c in fresh):
+        raise _fail(
+            f"claim comment {watched_id} on {input_type} {number} "
+            "is still present after its delete",
+            watched_id,
         )
-        if comment.comment_id != target_id
-    ]
+    remaining = in_force_claim_comments(
+        fresh,
+        ledger,
+        inputs.agent_id,
+        inputs.format_marker,
+    )
     if not remaining:
         inputs.unassign_input(number, input_type)
-
 
 def release_claim(
     inputs: InputPort,
@@ -975,6 +1210,14 @@ def _write_claim_writes(
     intent, posts the Claim Comment bearing the Attempt Marker with
     ``CLAIM_KIND``, and records both receipts through the shared helper.
     The single intent → write → receipt path both lanes share.
+
+    The Claim Comment body carries a fresh per-Claim token (#966). The
+    returned intent record is checked before any POST: its payload must
+    exactly equal the rendered body, it must target this input and kind,
+    and it must carry no receipt. A missing, malformed, redacted or
+    mismatched record — including a pre-existing intent or receipt from
+    an earlier entry — fails closed before the POST; settlement and
+    recovery own re-entry and never blindly repost fresh bytes.
     """
     ledger.record_step_effect_intent(
         attempt,
@@ -994,21 +1237,43 @@ def _write_claim_writes(
     )
     marker = claim_marker_for(attempt)
     marker_text = inputs.format_marker(marker)
-    ledger.record_step_effect_intent(
+    claim_token = uuid4().hex
+    body = claim_comment_body(attempt, comment_key, marker_text, claim_token)
+    expected_target: dict[str, object] = {
+        "input": f"{candidate.input_type}#{candidate.number}",
+        "kind": CLAIM_KIND,
+    }
+    intent_record = ledger.record_step_effect_intent(
         attempt,
         CLAIM_STEP,
         CLAIM_EXECUTION,
         CLAIM_COMMENT_ORDINAL,
-        rendered_payload=claim_comment_body(attempt, comment_key, marker_text),
-        expected_target={
-            "input": f"{candidate.input_type}#{candidate.number}",
-            "kind": CLAIM_KIND,
-        },
+        rendered_payload=body,
+        expected_target=expected_target,
     )
+    if (
+        intent_record is None
+        or getattr(intent_record, "attempt_id", None) != attempt
+        or getattr(intent_record, "step_id", None) != CLAIM_STEP
+        or getattr(intent_record, "execution_number", None) != CLAIM_EXECUTION
+        or getattr(intent_record, "ordinal", None) != CLAIM_COMMENT_ORDINAL
+        or getattr(intent_record, "status", None) != "intent"
+        or getattr(intent_record, "remote_id", None) is not None
+        or getattr(intent_record, "rendered_payload", None) != body
+        or getattr(intent_record, "expected_target", None) != expected_target
+    ):
+        raise StepTrackerError(
+            f"claim intent for {attempt} on {candidate.input_type} "
+            f"{candidate.number} does not match the rendered Claim "
+            "Comment; refusing to post",
+            method="POST",
+            path=f"{candidate.input_type}/{candidate.number}/comments",
+            failure_class="tracker",
+        )
     posted = inputs.post_claim_comment(
         candidate.number,
         candidate.input_type,
-        claim_comment_body(attempt, comment_key, marker_text),
+        body,
         marker,
     )
     _record_claim_receipts(
@@ -2043,23 +2308,19 @@ def recover_unconfirmed_claim(
 
     The owned comment is the id the ledger's Claim receipt carries, so a
     restart never deletes another Worker's Claim Comment with the same
-    Attempt id. Where the ledger carries no receipt the lookup falls back
-    to the marker search.
+    Attempt id. Where the ledger carries no receipt, release proves
+    ownership from the intent's per-Claim token instead (#966): the
+    marker alone never identifies the note, and legacy or unreadable
+    evidence fails closed for operator cleanup.
     """
     owned_id = _claim_comment_remote_id(ledger, attempt)
-    if owned_id is not None:
-        release_claim(inputs, ledger, attempt, number, input_type, owned_id)
-        return
-    own: InputComment | None = inputs.find_comment_by_marker(
-        number, input_type, claim_marker_for(attempt)
-    )
     release_claim(
         inputs,
         ledger,
         attempt,
         number,
         input_type,
-        own.comment_id if own is not None else None,
+        owned_id,
     )
 
 

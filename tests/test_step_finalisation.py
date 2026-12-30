@@ -639,17 +639,26 @@ def test_restart_releases_unconfirmed_claim(
     tracker.inputs[NUMBER] = _issue(assignees=("coding-agent",))
     key_text = _key(ATTEMPT, "", 0, 1)
     claim_marker = claim_marker_for(ATTEMPT)
-    tracker.post_claim_comment(
-        NUMBER,
-        "issue",
-        f"stale claim {key_text}\n{format_attempt_marker(claim_marker)}",
-        claim_marker,
-    )
     ledger.open_attempt(
         ATTEMPT,
         effective_configuration={"workflow": "implement"},
         agent_identity_id=1001,
     )
+    body = claim_comment_body(
+        ATTEMPT,
+        key_text,
+        format_attempt_marker(claim_marker),
+        claim_token="token-restart-finalisation",
+    )
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        "",
+        0,
+        1,
+        rendered_payload=body,
+        expected_target={"input": f"issue#{NUMBER}", "kind": "claim"},
+    )
+    tracker.post_claim_comment(NUMBER, "issue", body, claim_marker)
     ledger.set_assigned_by_us(ATTEMPT, True)
     recovered = recover_unconfirmed_attempt(
         inputs=tracker, code_host=tracker,

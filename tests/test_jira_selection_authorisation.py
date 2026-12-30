@@ -25,8 +25,10 @@ import pytest
 from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
+    claim_comment_body,
     claim_marker_for,
     recover_unconfirmed_claim,
+    release_claim,
     sweep_and_claim,
 )
 from coding_agent.inputs.errors import InputNotFound, StepTrackerError
@@ -44,7 +46,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.jira.client import JiraClient
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.store import RunLedger, step_effect_key
 
 TEST_BASE_URL = "https://jira.test"
 PROJECT = "PROJ"
@@ -565,6 +567,18 @@ class _FakeJiraInputs:
                 return comment
         return None
 
+    def find_comments_by_body_marker(
+        self, number: int, input_type: InputType, marker: AttemptMarker
+    ) -> list[InputComment]:
+        _ = (number, input_type)
+        self.calls.append("find_comments_by_body_marker")
+        rendered = self.format_marker(marker)
+        return [
+            comment
+            for comment in self.comments
+            if rendered in comment.body and comment.author_login == self.agent_login
+        ]
+
     def delete_comment(
         self, number: int, input_type: InputType, comment_id: int
     ) -> None:
@@ -812,7 +826,7 @@ def test_jira_provider_failure_raises_for_retry(tmp_path: Path) -> None:
 
 
 def test_jira_recovery_deletes_unconfirmed_comment(tmp_path: Path) -> None:
-    """A recorded intent with a landed Claim Comment settles by marker."""
+    """A token intent with a landed Claim Comment settles by body+token (#966)."""
     inputs = _FakeJiraInputs()
     inputs.inputs[42] = _jira_issue(assignees=(AGENT_ACCOUNT,))
     ledger = RunLedger(tmp_path / "ledger.db")
@@ -820,14 +834,87 @@ def test_jira_recovery_deletes_unconfirmed_comment(tmp_path: Path) -> None:
     ledger.open_attempt_if_intake_open(
         attempt, effective_configuration={"workflow": "implement"}, agent_identity_id=None
     )
-    from coding_agent.inputs.claim import claim_marker_for
-
     marker = claim_marker_for(attempt)
-    from coding_agent.inputs.jira import format_jira_marker as _fmt
+    body = claim_comment_body(
+        attempt,
+        step_effect_key(attempt, "", 0, 1),
+        format_jira_marker(marker),
+        claim_token="token-jira-recovery",
+    )
+    ledger.record_step_effect_intent(
+        attempt,
+        "",
+        0,
+        1,
+        rendered_payload=body,
+        expected_target={"input": "issue#42", "kind": "claim"},
+    )
+    ledger.set_assigned_by_us(attempt, True)
 
-    posted = inputs.post_claim_comment(42, "issue", _fmt(marker), marker)
+    posted = inputs.post_claim_comment(42, "issue", body, marker)
     assert inputs.find_comment_by_marker(42, "issue", marker) is not None
     recover_unconfirmed_claim(inputs, ledger, attempt, 42, "issue")
     assert ledger.get_attempt(attempt) is not None
     assert ledger.get_attempt(attempt).state == "released"
     assert posted.comment_id not in [comment.comment_id for comment in inputs.comments]
+
+
+def test_jira_release_competing_claim_before_delete_keeps_assignment(
+    tmp_path: Path,
+) -> None:
+    """#966 (Jira): a Claim posted between the first list and delete is seen."""
+    inputs = _FakeJiraInputs()
+    inputs.inputs[42] = _jira_issue(assignees=(AGENT_ACCOUNT,))
+    ledger = RunLedger(tmp_path / "ledger.db")
+    attempt = "implement#42/1"
+    ledger.open_attempt_if_intake_open(
+        attempt, effective_configuration={"workflow": "implement"}, agent_identity_id=None
+    )
+    marker = claim_marker_for(attempt)
+    own = inputs.post_claim_comment(
+        42,
+        "issue",
+        claim_comment_body(
+            attempt,
+            step_effect_key(attempt, "", 0, 1),
+            format_jira_marker(marker),
+            claim_token="token-jira-own",
+        ),
+        marker,
+    )
+    ledger.record_step_effect_intent(
+        attempt,
+        "",
+        0,
+        1,
+        rendered_payload=inputs.comments[0].body,
+        expected_target={"input": "issue#42", "kind": "claim"},
+    )
+    ledger.record_step_effect_receipt(
+        attempt, "", 0, 1, remote_id=str(own.comment_id)
+    )
+    original_delete = inputs.delete_comment
+
+    def competing_first(number: int, input_type: InputType, comment_id: int) -> None:
+        rival = claim_marker_for("implement#42/2")
+        inputs.post_claim_comment(
+            number,
+            input_type,
+            claim_comment_body(
+                "implement#42/2",
+                step_effect_key("implement#42/2", "", 0, 1),
+                format_jira_marker(rival),
+                claim_token="token-jira-rival",
+            ),
+            rival,
+        )
+        original_delete(number, input_type, comment_id)
+
+    inputs.delete_comment = competing_first  # type: ignore[method-assign]
+    release_claim(inputs, ledger, attempt, 42, "issue", own.comment_id)
+
+    assert [c.comment_id for c in inputs.comments] != [own.comment_id]
+    assert len(inputs.comments) == 1
+    assert "token-jira-rival" in inputs.comments[0].body
+    assert inputs.inputs[42].assignees == (AGENT_ACCOUNT,)
+    assert ledger.get_attempt(attempt).state == "released"
