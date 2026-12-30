@@ -5,12 +5,15 @@ The containerised Worker speaks OpenAI Responses to its Model Gateway
 so the Worker starts and Attempts complete without a real provider:
 
 - a turn binding ``capability_probe`` (the Provider Capability Assertion's
-  forced probe) is answered with the probe call (``city: paris``);
+  forced probe) is answered with the probe call (``city: paris``). A
+  ``--startup-gate-file`` holding ``hold`` keeps that answer back, and with it
+  the Worker in ``starting``, until the fixture writes ``proceed`` or its
+  timeout expires (#929);
 - any other turn is answered with a ``report_step_result`` call reporting
   ``done``, so the Attempt completes without doing any work. A ``--gate-file``
   holding ``hold`` keeps that workflow-step answer (and the active Claim)
   observable until the fixture writes ``proceed`` or its timeout expires;
-  the probe never waits on the gate (#867).
+  the probe never waits on this gate (#867).
 
 Every response carries the LiteLLM identity headers the Worker asserts
 (``x-litellm-model-group`` naming the requested model, zero attempted
@@ -45,17 +48,25 @@ GATE_PROCEED = "proceed"
 DEFAULT_GATE_TIMEOUT_S = 25.0
 """How long a held workflow step waits for ``proceed`` before answering anyway (#867)."""
 
+DEFAULT_STARTUP_GATE_TIMEOUT_S = 300.0
+"""How long a held startup probe waits for ``proceed`` before answering anyway (#929).
+
+Longer than the suite needs between ``start-container`` and ``release``, and
+below the 600 s read timeout of the Worker's model client, so a held probe is
+always answered and never fails startup by itself.
+"""
+
 GATE_POLL_S = 0.05
-"""How often a held workflow step re-reads its gate file."""
+"""How often a held answer re-reads its gate file."""
 
 
 def _gate_blocks(gate_file: Path | None) -> bool:
-    """Whether a workflow step must stay active: the gate says ``hold`` (#867).
+    """Whether an answer must be held back: the gate says ``hold`` (#867, #929).
 
     A missing gate file, an unreadable one or one saying ``proceed`` lets the
-    step finish at once, so teardown or a crashed harness never hangs the
-    Worker; only an explicit ``hold`` keeps the active Claim observable for
-    the suite's read or control operation.
+    answer go at once, so teardown or a crashed harness never hangs the
+    Worker; only an explicit ``hold`` keeps the active Claim (or the
+    ``starting`` state) observable for the suite's read or control operation.
     """
     if gate_file is None:
         return False
@@ -67,7 +78,7 @@ def _gate_blocks(gate_file: Path | None) -> bool:
 
 
 def _wait_for_gate(gate_file: Path | None, timeout_s: float) -> None:
-    """Hold a workflow-step response until the fixture lets it proceed (#867)."""
+    """Hold a response until the fixture lets it proceed (#867, #929)."""
     if gate_file is None:
         return
     deadline = time.monotonic() + timeout_s
@@ -221,17 +232,12 @@ class _Handler(BaseHTTPRequestHandler):
         if refused is not None:
             self._send_json(400, refused)
             return
-        if "capability_probe" not in _tool_names(body):
-            raw_gate = getattr(self.server, "conformance_gate_file", None)
-            raw_timeout = getattr(
-                self.server, "conformance_gate_timeout", DEFAULT_GATE_TIMEOUT_S
-            )
-            gate_path = raw_gate if isinstance(raw_gate, Path) else None
-            try:
-                timeout_s = float(raw_timeout)
-            except (TypeError, ValueError):
-                timeout_s = DEFAULT_GATE_TIMEOUT_S
-            _wait_for_gate(gate_path, timeout_s)
+        server = self.server
+        assert isinstance(server, _GatewayServer)
+        if "capability_probe" in _tool_names(body):
+            _wait_for_gate(server.startup_gate_file, server.startup_gate_timeout)
+        else:
+            _wait_for_gate(server.gate_file, server.gate_timeout)
         payload = json.dumps(scripted_response(model, body)).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -240,6 +246,25 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(payload)
+
+
+class _GatewayServer(ThreadingHTTPServer):
+    """The HTTP server carrying the two gates its handler waits on."""
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        *,
+        gate_file: Path | None,
+        gate_timeout: float,
+        startup_gate_file: Path | None,
+        startup_gate_timeout: float,
+    ) -> None:
+        super().__init__(address, _Handler)
+        self.gate_file = gate_file
+        self.gate_timeout = gate_timeout
+        self.startup_gate_file = startup_gate_file
+        self.startup_gate_timeout = startup_gate_timeout
 
 
 class FakeLitellmServer:
@@ -265,13 +290,19 @@ def serve(
     host: str = "127.0.0.1",
     gate_file: Path | None = None,
     gate_timeout: float = DEFAULT_GATE_TIMEOUT_S,
+    startup_gate_file: Path | None = None,
+    startup_gate_timeout: float = DEFAULT_STARTUP_GATE_TIMEOUT_S,
 ) -> Iterator[FakeLitellmServer]:
     """Serve the fake gateway in a background thread until the block ends."""
     import threading
 
-    server = ThreadingHTTPServer((host, port), _Handler)
-    server.conformance_gate_file = gate_file  # type: ignore[attr-defined]
-    server.conformance_gate_timeout = gate_timeout  # type: ignore[attr-defined]
+    server = _GatewayServer(
+        (host, port),
+        gate_file=gate_file,
+        gate_timeout=gate_timeout,
+        startup_gate_file=startup_gate_file,
+        startup_gate_timeout=startup_gate_timeout,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -288,11 +319,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--gate-file", default=None)
     parser.add_argument("--gate-timeout", type=float, default=DEFAULT_GATE_TIMEOUT_S)
+    parser.add_argument("--startup-gate-file", default=None)
+    parser.add_argument(
+        "--startup-gate-timeout", type=float, default=DEFAULT_STARTUP_GATE_TIMEOUT_S
+    )
     args = parser.parse_args(argv)
-    server = ThreadingHTTPServer((args.host, args.port), _Handler)
-    gate_path = Path(args.gate_file) if args.gate_file else None
-    server.conformance_gate_file = gate_path  # type: ignore[attr-defined]
-    server.conformance_gate_timeout = float(args.gate_timeout)  # type: ignore[attr-defined]
+    server = _GatewayServer(
+        (args.host, args.port),
+        gate_file=Path(args.gate_file) if args.gate_file else None,
+        gate_timeout=args.gate_timeout,
+        startup_gate_file=Path(args.startup_gate_file) if args.startup_gate_file else None,
+        startup_gate_timeout=args.startup_gate_timeout,
+    )
     print(f"fake litellm on {args.host}:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()
