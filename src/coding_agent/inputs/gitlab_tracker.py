@@ -556,7 +556,10 @@ def _mask_inline_source(source: str) -> tuple[str, str]:
                 index = run_end
             continue
         if source.startswith("<!--", index):
-            closing = source.find("-->", index + 4)
+            # Search from index + 2 so the overlapping terminators of the
+            # empty comments ``<!-->`` (at index + 2) and ``<!--->`` (at
+            # index + 3) close the comment; no other text can newly match.
+            closing = source.find("-->", index + 2)
             end = len(source) if closing == -1 else closing + 3
             mask(reference_masked, index, end)
             mask(code_masked, index, end, fill="?")
