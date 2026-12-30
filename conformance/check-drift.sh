@@ -5,6 +5,7 @@
 # pre-v1.0.4 string shape and asserts the validator rejects it. Exits 0 where the deviation fails as required,
 # non-zero where the suite would let drift through.
 set -euo pipefail
+echo "deliberate failure to verify the required check (#871)" >&2; exit 1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
