@@ -116,6 +116,22 @@ WorkflowRunner = Callable[..., WorkflowResult]
 """Runs the Workflow graph for one Attempt (production or a test fake)."""
 
 
+def _attempt_inputs(ready: Ready) -> InputPort:
+    """The input port an Attempt publishes and finalises through.
+
+    Mirrors the poll loop's selection port in ``supervisor.py``: a
+    pull-request Workflow works on the Code Host's pull-request facet
+    (the merge-request port on GitLab), every other Workflow on the
+    Issue Tracker binding. On GitLab-only the tracker is the
+    issue-only binding, so routing a pull-request Attempt's terminal
+    notes, labels and Gate reads through it would write to issue
+    notes instead of the merge request (#948).
+    """
+    if ready.workflow.input.type == "pull-request":
+        return ready.code_host.pull_requests
+    return ready.tracker
+
+
 def _live_gate(
     inputs: InputPort,
     code_host: CodeHostPort,
@@ -343,6 +359,7 @@ def run_attempt(
     """
     assert isinstance(claimed, ConfirmedClaim)
     pin_facts = claimed.pin
+    attempt_inputs = _attempt_inputs(ready)
     canonical_remote = ready.canonical_remote
     registry = ready.registry
     # Git reaches the Code Host credential only through the credential
@@ -581,7 +598,7 @@ def run_attempt(
         # (§2.10, §10, CFG-41) — never the current file's bytes.
         operation_runner = PublishingOperationRunner(
             local=local_runner,
-            tracker=ready.tracker,
+            tracker=attempt_inputs,
             code_host=ready.code_host,
             workflow_id=ready.workflow.id,
             config_digest=ready.ledger.get_attempt(
@@ -663,7 +680,7 @@ def run_attempt(
         # or raises; a finalisation exception then propagates unchanged.
         try:
             _finalise_live_attempt(
-                inputs=ready.tracker,
+                inputs=attempt_inputs,
                 code_host=ready.code_host,
                 ledger=ready.ledger,
                 result=result,
@@ -678,7 +695,7 @@ def run_attempt(
                 helper=helper,
                 redact=registry,
                 gate=_live_gate(
-                    ready.tracker,
+                    attempt_inputs,
                     ready.code_host,
                     claimed.pin,
                     selection_label=ready.workflow.input.label,

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support.effective_config import full_effective_configuration
 from support.fake_gitlab import (
     AGENT_ID,
     AGENT_LOGIN,
@@ -44,14 +45,23 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     attempt_claim,
+    claim_marker_for,
     recover_unconfirmed_claim,
     sweep_and_claim,
     terminal_marker_for,
 )
 from coding_agent.inputs.gates import GateResult
+from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
+from coding_agent.ledger.records import AttemptPin
 from coding_agent.ledger.store import RunLedger
+from coding_agent.runtime.ci_resume import CiResumeRecord, parse_ci_resume_block
+from coding_agent.runtime.ci_status import read_ci_result
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.push_settlement import settle_push_intent
 from coding_agent.runtime.step_finalisation import (
+    FinalisationTarget,
+    WorkflowEnded,
+    finish_attempt,
     perform_terminal_writes,
     render_terminal_comment,
     terminal_writes_for_outcome,
@@ -62,9 +72,19 @@ from coding_agent.runtime.step_publication import (
     PublicationContext,
     PullRequestBranches,
     run_open_pull_request,
+    run_post_comment,
 )
 from coding_agent.runtime.step_recovery import settle_step_effect
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
+from coding_agent.worker.attempt_run import _decide_live_ci_resume
+from coding_agent.workflow.schema import (
+    AttemptCeiling,
+    CiResumeConfig,
+    InputDecl,
+    RouteTarget,
+    Workflow,
+    WorkflowStep,
+)
 
 LABEL = "agent:implement"
 NUMBER = 30
@@ -524,3 +544,324 @@ def test_gitlab_only_e2e_interrupted_after_finalisation_note_recovers(
         _assert_finished(world, claimed, revision)
     finally:
         world.ledger.close()
+
+
+# --- CI Resume offer publication on the MR (#948) ------------------------------
+
+MR_NUMBER = 31
+MR_ATTEMPT = "review#31/1"
+MR_HEAD = "a" * 40
+MR_TIP = "t" * 40
+MR_SELECTION_LABEL = "agent:review"
+MR_RESUME_LABEL = "ci:resume"
+
+
+def _resume_workflow() -> Workflow:
+    """A pull-request Workflow whose CI read ends unfinished while pending."""
+    return Workflow(
+        id="review",
+        model="sonnet",
+        input=InputDecl(type="pull-request", label=MR_SELECTION_LABEL),
+        ceiling=AttemptCeiling(
+            cost_usd=20,
+            effective_tokens=1000,
+            tool_calls=10,
+            wall_clock_minutes=5,
+        ),
+        start="ci",
+        defaults_routes={
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+        steps={
+            "ci": WorkflowStep(
+                id="ci",
+                operation="read-ci-status",
+                max_executions=1,
+                routes={
+                    "red": RouteTarget(end="failed"),
+                    "green": RouteTarget(end="completed"),
+                    "pending": RouteTarget(end="unfinished"),
+                    "none": RouteTarget(end="unfinished"),
+                },
+            ),
+        },
+        outcomes={"unfinished": ("ready-for-human",)},
+        ci_resume=CiResumeConfig(
+            max_resumes=2, label=MR_RESUME_LABEL, entry="ci"
+        ),
+    )
+
+
+def _resume_world(tmp_path: Path) -> tuple[FakeGitLabClient, Any, RunLedger]:
+    """MR 31 at the pushed head, one running CI job, and its Attempt pin."""
+    client = seeded_gitlab_client()
+    mr = client.merge_requests[MR_NUMBER]
+    mr["sha"] = MR_HEAD
+    mr["labels"] = [MR_SELECTION_LABEL]
+    mr["assignees"] = [{"id": AGENT_ID, "username": AGENT_LOGIN}]
+    mr["detailed_merge_status"] = "mergeable"
+    client.branches = {"main": MR_TIP}
+    client.mr_notes[MR_NUMBER] = []
+    client.pipelines = [
+        {"id": 11, "sha": MR_HEAD, "source": "push", "status": "running"}
+    ]
+    client.pipeline_jobs = {
+        11: [
+            {
+                "id": 1,
+                "name": "test",
+                "status": "running",
+                "allow_failure": False,
+                "web_url": "https://gitlab.example.test/jobs/1",
+                "pipeline": {"id": 11},
+            }
+        ]
+    }
+    host = make_gitlab_code_host(client)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    workflow = _resume_workflow()
+    ledger.open_attempt(
+        MR_ATTEMPT, effective_configuration=full_effective_configuration(workflow)
+    )
+    ledger.record_attempt_pin(
+        AttemptPin(
+            attempt_id=MR_ATTEMPT,
+            workflow_id="review",
+            input_type="pull-request",
+            input_number=MR_NUMBER,
+            title="a pull title",
+            body="a pull body",
+            fingerprint="fp",
+            base_revision=MR_TIP,
+            base_tip=MR_TIP,
+            input_head=MR_HEAD,
+            head_branch="feature",
+            base_branch="main",
+            selection_actor="alice",
+            selection_actor_id=42,
+            selection_actor_type="User",
+            selection_actor_at="2026-11-01T00:00:00Z",
+            identity_mode="dedicated",
+        )
+    )
+    # The push receipt: this Attempt landed MR_HEAD on its branch.
+    ledger.record_step_effect_intent(
+        MR_ATTEMPT,
+        "push",
+        1,
+        0,
+        rendered_payload="push",
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": "feature",
+            "revision": MR_HEAD,
+        },
+    )
+    ledger.record_step_effect_receipt(MR_ATTEMPT, "push", 1, 0, remote_id=MR_HEAD)
+    client.calls.clear()
+    return client, host, ledger
+
+
+def _live_offer(ledger: RunLedger) -> CiResumeRecord:
+    """The live offer decision for the pending read on the pushed head."""
+    result = WorkflowResult(
+        attempt_id=MR_ATTEMPT,
+        outcome="unfinished",
+        reason="ci pending",
+        ending_step="ci",
+        step_result="pending",
+        workflow_end="unfinished",
+        ended=True,
+    )
+    record = _decide_live_ci_resume(
+        ledger=ledger,
+        workflow=_resume_workflow(),
+        result=result,
+        number=MR_NUMBER,
+        attempt_branch="feature",
+    )
+    assert isinstance(record, CiResumeRecord), record
+    return record
+
+
+def _finish_offer(host: Any, ledger: RunLedger, record: CiResumeRecord) -> Any:
+    return finish_attempt(
+        inputs=host.pull_requests,
+        code_host=host,
+        ledger=ledger,
+        attempt_id=MR_ATTEMPT,
+        target=FinalisationTarget(
+            number=MR_NUMBER,
+            input_type="pull-request",
+            selection_label=MR_SELECTION_LABEL,
+        ),
+        decision=WorkflowEnded(
+            category="unfinished",
+            reason="ci pending",
+            ending_step="ci",
+            step_result="pending",
+            workflow_end="unfinished",
+        ),
+        end_labels_for={"unfinished": ("ready-for-human",)},
+        resume=record,
+    )
+
+
+def _assert_offer_on_mr(client: FakeGitLabClient) -> None:
+    notes = client.mr_notes[MR_NUMBER]
+    terminal = [note for note in notes if "kind=terminal" in note["body"]]
+    assert len(terminal) == 1
+    assert "ci-resume-record v1" in terminal[0]["body"]
+    assert MR_HEAD in terminal[0]["body"]
+    parsed = parse_ci_resume_block(terminal[0]["body"])
+    assert parsed is not None
+    assert parsed.head_sha == MR_HEAD
+    assert parsed.used == 0
+    assert parsed.limit == 2
+    labels = client.merge_requests[MR_NUMBER]["labels"]
+    assert MR_RESUME_LABEL in labels
+    assert MR_SELECTION_LABEL not in labels
+    assert "ready-for-human" not in labels
+    # No offer note ever reaches an issue: issue notes stay untouched.
+    for issue_notes in client.notes.values():
+        assert all("ci-resume-record" not in note["body"] for note in issue_notes)
+    assert client.issues[NUMBER]["state"] == "opened"
+
+
+def test_gitlab_only_resume_offer_publishes_once_on_the_mr(
+    tmp_path: Path,
+) -> None:
+    """#948: pushed head + pending read offers once, on the MR not an issue."""
+    client, host, ledger = _resume_world(tmp_path)
+    try:
+        # The adapter reads the pushed head's CI as pending.
+        assert read_ci_result(host=host, head_sha=MR_HEAD, exclude=()) == (
+            "pending",
+            MR_HEAD,
+        )
+        record = _live_offer(ledger)
+        assert record.head_sha == MR_HEAD
+        outcome = _finish_offer(host, ledger, record)
+        assert outcome.outcome == "unfinished"
+        _assert_offer_on_mr(client)
+        posts = [
+            call
+            for call in client.calls
+            if call.startswith("POST ") and "/notes" in call
+        ]
+        assert len(posts) == 1
+    finally:
+        ledger.close()
+
+
+def test_gitlab_only_resume_offer_restart_settles_exactly_once(
+    tmp_path: Path,
+) -> None:
+    """#948: restart mid-publication replays the offer with no second write."""
+    client, host, ledger = _resume_world(tmp_path)
+    try:
+        record = _live_offer(ledger)
+        original = _interrupt_after(host, "post_comment")
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _finish_offer(host, ledger, record)
+        host.post_comment = original
+        client.calls.clear()
+        outcome = _finish_offer(host, ledger, record)
+        assert outcome.outcome == "unfinished"
+        _assert_offer_on_mr(client)
+        posts = [
+            call
+            for call in client.calls
+            if call.startswith("POST ") and "/notes" in call
+        ]
+        assert posts == []
+    finally:
+        ledger.close()
+
+
+def test_gitlab_only_mr_quick_actions_refused_and_worker_notes_escaped(
+    tmp_path: Path,
+) -> None:
+    """#948 routing: model MR QA refused pre-intent; Worker notes escaped."""
+    client, host, ledger = _resume_world(tmp_path)
+    try:
+        mr_port = host.pull_requests
+        assert getattr(mr_port, "is_gitlab_tracker", False) is True
+        # A model-authored MR comment carrying a Quick Action is refused
+        # before any Effect Intent is recorded and no note lands.
+        ledger.open_step_execution(MR_ATTEMPT, "process", 1)
+        ledger.end_step_execution(
+            MR_ATTEMPT,
+            "process",
+            1,
+            result="done",
+            payload={"document": "Blocked.\n/close"},
+        )
+        outcome = run_post_comment(
+            context=PublicationContext(
+                attempt_id=MR_ATTEMPT,
+                workflow_id="review",
+                input_number=MR_NUMBER,
+                config_digest="cfg-digest-948",
+                inputs=mr_port,
+                code_host=host,
+                with_body="process.done.document",
+                ledger=ledger,
+                step_id="explain",
+                seq=1,
+                input_type="pull-request",
+            ),
+            workspace=tmp_path,
+        )
+        assert outcome.result == "error"
+        assert "Quick Action" in outcome.detail
+        assert ledger.get_step_effect(MR_ATTEMPT, "explain", 1, 0) is None
+        assert client.mr_notes[MR_NUMBER] == []
+        # Worker-composed Claim and terminal notes are escaped at the MR
+        # port, with the Attempt Marker byte-identical and findable.
+        marker_text = mr_port.format_marker(terminal_marker_for(MR_ATTEMPT))
+        body = render_terminal_comment(
+            attempt_id=MR_ATTEMPT,
+            outcome="unfinished",
+            marker_text=marker_text,
+            detail="/close the request",
+        )
+        perform_terminal_writes(
+            inputs=mr_port,
+            code_host=host,
+            ledger=ledger,
+            attempt_id=MR_ATTEMPT,
+            number=MR_NUMBER,
+            input_type="pull-request",
+            selection_label=MR_SELECTION_LABEL,
+            end_labels=(MR_RESUME_LABEL,),
+            comment_body=body,
+            writes=terminal_writes_for_outcome(),
+        )
+        terminal = [
+            note
+            for note in client.mr_notes[MR_NUMBER]
+            if "kind=terminal" in note["body"]
+        ]
+        assert len(terminal) == 1
+        assert "\\/close the request" in terminal[0]["body"]
+        assert marker_text in terminal[0]["body"]
+        assert find_gitlab_quick_action(terminal[0]["body"]) is None
+        found = mr_port.find_comment_by_marker(
+            MR_NUMBER, "pull-request", terminal_marker_for(MR_ATTEMPT)
+        )
+        assert found is not None
+        claim_marker = mr_port.format_marker(claim_marker_for(MR_ATTEMPT))
+        posted = mr_port.post_claim_comment(
+            MR_NUMBER,
+            "pull-request",
+            f"/merge\n{claim_marker}\n",
+            claim_marker_for(MR_ATTEMPT),
+        )
+        claim_note = client.mr_notes[MR_NUMBER][-1]
+        assert claim_note["id"] == posted.comment_id
+        assert "\\/merge" in claim_note["body"]
+        assert claim_marker in claim_note["body"]
+    finally:
+        ledger.close()

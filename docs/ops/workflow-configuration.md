@@ -498,13 +498,18 @@ its own state volume — drain the proven binding first (contract §16.4).
 
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
-`pull-request` inputs, draft delivery (`draft: true`) and the `drafts`
-input, `publish-review`, `read-ci-status`, the `ci-status` filter,
-`ci-resume`, `read-base-conflict`, `enable-auto-merge`,
+draft delivery (`draft: true`) and the `drafts` input, `publish-review`,
+the `ci-status` filter, `enable-auto-merge`,
 `report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
-Round Handoff. Use an `issue` input with ready (non-draft) merge
-request delivery on these pairings. GitHub configurations keep every
-option, on `version: 4` and `version: 5` alike.
+Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`, and
+`read-base-conflict` are refused on the Jira/GitLab pairing only: on
+GitLab-only they validate, and a pull-request Workflow resumes on the
+same merge request and exact published head when CI settles or a Base
+Conflict appears. Relays on a GitLab-only pull-request Workflow stay
+refused (`input.relay-label` and each `outcomes.<x>.relay`); issue-to-issue
+Relay there is unchanged. Use an `issue` input with ready (non-draft) merge
+request delivery for the remaining refused options on these pairings.
+GitHub configurations keep every option, on `version: 4` and `version: 5` alike.
 
 The mirror rule: `description-blockers` (see [Input
 selection](#input-selection)) is honoured only by the GitLab tracker,

@@ -81,6 +81,12 @@ class FakeGitLabClient:
     links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     merge_requests: dict[int, dict[str, Any]] = field(default_factory=dict)
     mr_blocks: dict[int, list[Any]] = field(default_factory=dict)
+    pipelines: list[dict[str, Any]] = field(default_factory=list)
+    """Pipeline rows served by the CI list endpoint, mutable per test."""
+    pipeline_jobs: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    """Pipeline id → job rows served by the pipeline-jobs endpoint."""
+    commit_statuses: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    """Head SHA → external commit-status rows for that exact SHA."""
     branches: dict[str, str] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
     forced: dict[tuple[str, str], tuple[int, dict[str, str]]] = field(
@@ -102,13 +108,16 @@ class FakeGitLabClient:
         return None
 
     def get(self, path: str, **kwargs: Any) -> FakeGitLabResponse:
-        _ = kwargs
-        return self.request("GET", path)
+        return self.request("GET", path, **kwargs)
 
     def request(
         self, method: str, path: str, **kwargs: Any
     ) -> FakeGitLabResponse:
         _ = kwargs.pop("headers", None)
+        params = kwargs.pop("params", None)
+        if params:
+            separator = "&" if "?" in path else "?"
+            path = f"{path}{separator}{urllib.parse.urlencode(params, doseq=True)}"
         self.calls.append(f"{method} {path}")
         forced = self._forced_response(method, path)
         if forced is not None:
@@ -179,6 +188,13 @@ class FakeGitLabClient:
             return self._issues_request(method, rest, query, body)
         if rest[:1] == ["merge_requests"]:
             return self._merge_requests_request(method, rest, query, body)
+        if rest[:1] == ["pipelines"] and method == "GET":
+            return self._pipelines_request(rest, query)
+        if rest[:2] == ["repository", "commits"] and method == "GET":
+            return self._commit_statuses_request(rest, query)
+        if rest[:1] == ["jobs"] and method == "GET":
+            # A job trace read; an absent job reads as an empty trace.
+            return FakeGitLabResponse(200, "trace")
         if rest[:2] == ["repository", "branches"] and method == "GET":
             branch = urllib.parse.unquote("/".join(rest[2:]))
             sha = self.branches.get(branch)
@@ -188,6 +204,48 @@ class FakeGitLabClient:
                 200, {"name": branch, "commit": {"id": sha}}
             )
         return FakeGitLabResponse(404, {"message": "404 Not Found"})
+
+    def _pipelines_request(
+        self, rest: list[str], query: dict[str, str]
+    ) -> FakeGitLabResponse:
+        """Pipelines list and per-pipeline jobs (#948, ADR 0050).
+
+        ``source=parent_pipeline`` reads only child pipelines; any
+        other read excludes them, mirroring the scripted fakes in
+        ``test_ci_status``. A ``sha`` filter keeps only that head.
+        """
+        if len(rest) == 1:
+            entries = [dict(pipeline) for pipeline in self.pipelines]
+            if query.get("source") == "parent_pipeline":
+                entries = [
+                    e for e in entries if e.get("source") == "parent_pipeline"
+                ]
+            else:
+                entries = [
+                    e for e in entries if e.get("source") != "parent_pipeline"
+                ]
+            sha = query.get("sha")
+            if sha:
+                entries = [e for e in entries if e.get("sha") == sha]
+            return _page(entries, query)
+        pipeline_id = int(rest[1])
+        if len(rest) == 3 and rest[2] == "jobs":
+            return _page(
+                [dict(job) for job in self.pipeline_jobs.get(pipeline_id, [])],
+                query,
+            )
+        return FakeGitLabResponse(404, {"message": "404 Pipeline Not Found"})
+
+    def _commit_statuses_request(
+        self, rest: list[str], query: dict[str, str]
+    ) -> FakeGitLabResponse:
+        """External commit statuses for one exact SHA (#948, ADR 0050)."""
+        if len(rest) == 4 and rest[3] == "statuses":
+            sha = urllib.parse.unquote(rest[2])
+            return _page(
+                [dict(row) for row in self.commit_statuses.get(sha, [])], query
+            )
+        return FakeGitLabResponse(404, {"message": "404 Commit Not Found"})
 
     def _issues_request(
         self,
@@ -402,6 +460,7 @@ class FakeGitLabClient:
                     "assignees": [],
                     "draft": title.startswith("Draft:"),
                     "work_in_progress": False,
+                    "detailed_merge_status": "mergeable",
                 }
                 self.merge_requests[iid] = mr
                 return FakeGitLabResponse(201, dict(mr))
@@ -548,6 +607,7 @@ def seeded_gitlab_client() -> FakeGitLabClient:
             "assignees": [],
             "draft": False,
             "work_in_progress": False,
+            "detailed_merge_status": "mergeable",
         }
     }
     client.branches = {"main": "t" * 40}

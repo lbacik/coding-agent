@@ -11,7 +11,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+import pytest
+import requests
+from support.fake_gitlab import (
+    AGENT_ID,
+    AGENT_LOGIN,
+    HUMAN_ID,
+    HUMAN_LOGIN,
+    FakeGitLabClient,
+    make_gitlab_code_host,
+    seeded_gitlab_client,
+)
 from support.fake_step_tracker import FakeStepTracker
 from support.markers import terminal_marker_text
 from support.workflow_config import load_config
@@ -925,3 +937,387 @@ def test_claimed_resume_reason_survives_the_ledger_round_trip(
     stored = ledger.get_attempt_pin(claimed.attempt_id)
     assert stored is not None
     assert stored.resume_reason == "base-conflict"
+
+
+# --- GitLab-only merge requests through the real adapter (#948) ----------------
+#
+# The same shared lane, driven through ``GitLabCodeHost.pull_requests``
+# over ``FakeGitLabClient``: the seeded MR 31 carries the offer, the
+# pipelines/jobs endpoints answer CI for the exact recorded head, and
+# ``detailed_merge_status`` answers the Base Conflict read.
+
+GL_NUMBER = 31
+GL_SOURCE_ATTEMPT = "review#31/1"
+GL_EFFECTIVE: Mapping[str, object] = {
+    "workflow": {
+        "id": WORKFLOW,
+        "input": {"label": SELECTION_LABEL},
+        "ci_resume": {"label": RESUME_LABEL, "max_resumes": 2, "entry": "ci"},
+    }
+}
+GL_CONFLICT_EFFECTIVE: Mapping[str, object] = {
+    "workflow": {
+        "id": WORKFLOW,
+        "input": {"label": SELECTION_LABEL},
+        "ci_resume": {
+            "label": RESUME_LABEL,
+            "max_resumes": 2,
+            "entry": "conflict",
+        },
+    }
+}
+
+
+def _gitlab_record(**overrides: object) -> CiResumeRecord:
+    fields: dict[str, object] = {
+        "source_attempt": GL_SOURCE_ATTEMPT,
+        "pull_request": GL_NUMBER,
+    }
+    fields.update(overrides)
+    return _record(**fields)
+
+
+def _gitlab_world() -> tuple[FakeGitLabClient, Any]:
+    """The seeded project with MR 31 offering a resume on ``HEAD``."""
+    client = seeded_gitlab_client()
+    mr = client.merge_requests[GL_NUMBER]
+    mr["sha"] = HEAD
+    mr["labels"] = [RESUME_LABEL]
+    mr["assignees"] = []
+    mr["detailed_merge_status"] = "mergeable"
+    client.branches = {"main": TIP}
+    client.mr_notes[GL_NUMBER] = []
+    host = make_gitlab_code_host(client)
+    return client, host
+
+
+def _gitlab_ci(client: FakeGitLabClient, job_status: str, *, sha: str = HEAD) -> None:
+    """One pipeline on ``sha`` whose single job reads ``job_status``."""
+    client.pipelines = [
+        {"id": 11, "sha": sha, "source": "push", "status": "running"}
+    ]
+    client.pipeline_jobs = {
+        11: [
+            {
+                "id": 1,
+                "name": "test",
+                "status": job_status,
+                "allow_failure": False,
+                "web_url": "https://gitlab.example.test/jobs/1",
+                "pipeline": {"id": 11},
+            }
+        ]
+    }
+    client.calls.clear()
+
+
+def _gitlab_post_offer(
+    client: FakeGitLabClient,
+    record: CiResumeRecord,
+    *,
+    author_id: int = AGENT_ID,
+) -> None:
+    """Seed the trusted (or spoofed) terminal offer note on the MR."""
+    client.mr_notes[GL_NUMBER] = [
+        {
+            "id": 910,
+            "body": _terminal(record.source_attempt, record),
+            "author": {
+                "id": author_id,
+                "username": AGENT_LOGIN if author_id == AGENT_ID else HUMAN_LOGIN,
+            },
+            "system": False,
+            "created_at": "2026-11-02T00:00:00Z",
+            "updated_at": "2026-11-02T00:00:00Z",
+        }
+    ]
+
+
+def _gitlab_configs(
+    effective: Mapping[str, object] = GL_EFFECTIVE, *, entry: str = "ci"
+) -> tuple[ClaimConfig, ResumeConfig]:
+    claim_config = ClaimConfig(
+        skip_open_agent_pr=False,
+        workflow_id=WORKFLOW,
+        input_type="pull-request",
+        selection_label=SELECTION_LABEL,
+        base_branch="main",
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        effective_configuration=dict(effective),
+    )
+    resume_config = ResumeConfig(
+        workflow_id=WORKFLOW,
+        resume_label=RESUME_LABEL,
+        entry=entry,
+        limit=2,
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        base_branch="main",
+        effective_configuration=dict(effective),
+    )
+    return claim_config, resume_config
+
+
+def _gitlab_sweep(
+    client: FakeGitLabClient,
+    host: Any,
+    ledger: RunLedger,
+    *,
+    effective: Mapping[str, object] = GL_EFFECTIVE,
+    entry: str = "ci",
+) -> tuple[Any, list[tuple[int, str]]]:
+    claim_config, resume_config = _gitlab_configs(effective, entry=entry)
+    diagnostics: list[tuple[int, str]] = []
+    claimed = sweep_and_claim(
+        host.pull_requests,
+        host,
+        ledger,
+        claim_config,
+        merge_base_resolver=lambda _head, _tip: TIP,
+        resume=resume_config,
+        resume_diagnose=lambda number, reason: diagnostics.append((number, reason)),
+    )
+    _ = client
+    return claimed, diagnostics
+
+
+def _gitlab_writes(client: FakeGitLabClient) -> list[str]:
+    return [
+        call
+        for call in client.calls
+        if call.startswith(("POST ", "PUT ", "DELETE "))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("job_status", "detail"),
+    [("success", "green"), ("failed", "red")],
+)
+def test_gitlab_settled_ci_claims_with_ci_settled_reason(
+    tmp_path: Path, job_status: str, detail: str
+) -> None:
+    """#948: red and green on the recorded head claim as ``ci-settled``."""
+    _ = detail
+    client, host = _gitlab_world()
+    _gitlab_ci(client, job_status)
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "ci-settled"
+        assert claimed.pin.resume_head_sha == HEAD
+        assert claimed.pin.resume_used == 1
+        assert claimed.pin.base_revision == TIP
+        assert claimed.resume_offer == _gitlab_record()
+        # The claim note lands on the MR and the MR is assigned to the agent.
+        assert len(client.mr_notes[GL_NUMBER]) == 2
+        assert client.merge_requests[GL_NUMBER]["assignees"]
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("job_status", ["running", "success"])
+def test_gitlab_base_conflict_claims_and_wins_over_settled_ci(
+    tmp_path: Path, job_status: str
+) -> None:
+    """#948: a confirmed conflict claims ``base-conflict``, even over green."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, job_status)
+    client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "base-conflict"
+    finally:
+        ledger.close()
+
+
+def test_gitlab_read_base_conflict_entry_claims(tmp_path: Path) -> None:
+    """#948: a ``read-base-conflict`` ci-resume entry claims the same way."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(
+            client, host, ledger, effective=GL_CONFLICT_EFFECTIVE, entry="conflict"
+        )
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "ci-settled"
+    finally:
+        ledger.close()
+
+
+def test_gitlab_pending_ci_with_unknown_conflict_waits_untouched(
+    tmp_path: Path,
+) -> None:
+    """#948: pending CI plus an unknown conflict leaves the offer waiting."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "running")
+    client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "checking"
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, _diagnostics = _gitlab_sweep(client, host, ledger)
+        assert claimed is None
+        assert _gitlab_writes(client) == []
+        assert len(client.mr_notes[GL_NUMBER]) == 1
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("mode", ["forced", "malformed", "timeout"])
+def test_gitlab_failed_ci_reads_fail_closed(tmp_path: Path, mode: str) -> None:
+    """#948: a failed, malformed or timed-out CI read claims nothing."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    _gitlab_post_offer(client, _gitlab_record())
+    if mode == "forced":
+        client.forced[("GET", "/projects/77/pipelines")] = (503, {})
+    elif mode == "malformed":
+        client.malformed_prefixes.add("/projects/77/pipelines")
+    else:
+        original = client.request
+
+        def timing_out(method: str, path: str, **kwargs: Any) -> Any:
+            if "/pipelines" in path:
+                raise requests.Timeout("timed out")
+            return original(method, path, **kwargs)
+
+        client.request = timing_out  # type: ignore[method-assign]
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, _diagnostics = _gitlab_sweep(client, host, ledger)
+        assert claimed is None
+        assert len(client.mr_notes[GL_NUMBER]) == 1
+        assert RESUME_LABEL in client.merge_requests[GL_NUMBER]["labels"]
+    finally:
+        ledger.close()
+
+
+def test_gitlab_changed_head_is_replaced_with_no_claim(tmp_path: Path) -> None:
+    """#948: someone else's new push replaces the offer; nothing claims."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success", sha=OTHER_HEAD)
+    _gitlab_post_offer(client, _gitlab_record())
+    client.merge_requests[GL_NUMBER]["sha"] = OTHER_HEAD
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, _diagnostics = _gitlab_sweep(client, host, ledger)
+        assert claimed is None
+        assert len(client.mr_notes[GL_NUMBER]) == 1
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-resume-label",
+        "spoofed-note",
+        "mismatched-record",
+        "already-claimed",
+        "exhausted",
+    ],
+)
+def test_gitlab_ineligible_offers_start_no_attempt(
+    tmp_path: Path, case: str
+) -> None:
+    """#948: missing label, spoof, claimed MR and exhaustion never claim."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    record = _gitlab_record()
+    if case == "missing-resume-label":
+        client.merge_requests[GL_NUMBER]["labels"] = [SELECTION_LABEL]
+    elif case == "spoofed-note":
+        _gitlab_post_offer(client, record, author_id=HUMAN_ID)
+    elif case == "mismatched-record":
+        _gitlab_post_offer(client, _gitlab_record(head_sha=OTHER_HEAD))
+    elif case == "already-claimed":
+        client.merge_requests[GL_NUMBER]["assignees"] = [
+            {"id": AGENT_ID, "username": AGENT_LOGIN}
+        ]
+    else:
+        record = _gitlab_record(used=2, limit=2)
+    if case not in ("spoofed-note", "mismatched-record"):
+        _gitlab_post_offer(client, record)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, _diagnostics = _gitlab_sweep(client, host, ledger)
+        assert claimed is None, case
+        assert len(client.mr_notes[GL_NUMBER]) == 1, case
+    finally:
+        ledger.close()
+
+
+def test_gitlab_concurrent_settle_and_conflict_claim_exactly_once(
+    tmp_path: Path,
+) -> None:
+    """#948: settle + conflict in one sweep consume exactly one resume."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "base-conflict"
+        assert claimed.pin.resume_used == 1
+        again, _ = _gitlab_sweep(client, host, ledger)
+        assert again is None
+        # Offer note plus exactly one Claim note on the MR.
+        assert len(client.mr_notes[GL_NUMBER]) == 2
+    finally:
+        ledger.close()
+
+
+def test_gitlab_resume_queue_lists_the_mr_the_sweep_claims(tmp_path: Path) -> None:
+    """#948: the ci-resume queue lane sees the MR the sweep then claims."""
+    from coding_agent.inputs.queue import (
+        RESUME_LANE,
+        iter_resume_eligible,
+        list_eligible_inputs,
+    )
+
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claim_config, resume_config = _gitlab_configs()
+        eligible = iter_resume_eligible(
+            host.pull_requests,
+            host,
+            ledger,
+            claim_config,
+            resume_config,
+            identity_mode="dedicated",
+        )
+        assert [(c.number, r) for c, r, _comment in eligible] == [
+            (GL_NUMBER, _gitlab_record())
+        ]
+        enumeration = list_eligible_inputs(
+            host.pull_requests,
+            host,
+            ledger,
+            claim_config,
+            resume=resume_config,
+            identity_mode="dedicated",
+        )
+        assert [(entry.number, entry.lane) for entry in enumeration.entries] == [
+            (GL_NUMBER, RESUME_LANE)
+        ]
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+    finally:
+        ledger.close()

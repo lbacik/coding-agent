@@ -13,6 +13,13 @@ reading CI status as ``none``, for instance, continues past a failed
 pipeline. The rule keys off the pairing: it applies to both GitLab-backed
 arrangements (Jira/GitLab and GitLab-only, #883, whose adapter limits are
 the same), and GitHub configurations are unaffected.
+
+#948 lifts part of that refusal for the GitLab-only pairing only: its
+merge-request facet now honours ``pull-request`` inputs, ``ci-resume``
+and the ``read-ci-status`` / ``read-base-conflict`` operations through
+the shared CI Resume lane, so those options validate there (Relays on a
+pull-request Workflow stay refused — they are outside this work). The
+Jira/GitLab pairing keeps refusing everything above.
 """
 
 from __future__ import annotations
@@ -37,6 +44,14 @@ _GITLAB_UNSUPPORTED_OPERATIONS = frozenset(
         "enable-auto-merge",
     }
 )
+
+_GITLAB_ONLY_SUPPORTED_OPERATIONS = frozenset(
+    {
+        "read-ci-status",
+        "read-base-conflict",
+    }
+)
+"""Operations the GitLab-only merge-request facet honours (#948)."""
 
 
 def is_jira_gitlab_pairing(
@@ -80,7 +95,13 @@ def check_jira_gitlab_unsupported(
     workflow: Workflow,
     target: TargetRepository | TargetV5 | None,
 ) -> None:
-    """Refuse each pilot-unsupported option on either GitLab pairing.
+    """Refuse each pilot-unsupported option on the GitLab pairings.
+
+    Per-option on GitLab-only (#948): ``pull-request`` inputs,
+    ``ci-resume`` and the ``read-ci-status`` / ``read-base-conflict``
+    operations validate there, while a pull-request Workflow's Relay
+    declarations (``input.relay-label``, ``outcomes.<x>.relay``) refuse.
+    Every other refusal below applies to both GitLab pairings.
 
     Every fault names its YAML path. Only the ``true`` spellings of
     ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
@@ -104,13 +125,30 @@ def check_jira_gitlab_unsupported(
         )
     if not is_gitlab_pairing(target):
         return
+    gitlab_only = is_gitlab_only_pairing(target)
     suffix = f"is not supported {_UNSUPPORTED_PAIRING}"
     input_where = f"{workflow_where}.input"
-    if workflow.input.type == "pull-request":
+    if workflow.input.type == "pull-request" and not gitlab_only:
         problems.add(
             f"{input_where}.type",
             f"`pull-request` inputs {suffix}",
         )
+    if gitlab_only and workflow.input.type == "pull-request":
+        # Relays stay outside the GitLab-only pull-request lane (#948):
+        # a pull-request Workflow neither receives a Relay
+        # (``input.relay-label``) nor sends one (``outcomes.<x>.relay``).
+        # Issue-to-issue Relay on this pairing is unchanged.
+        if workflow.input.relay_label is not None:
+            problems.add(
+                f"{input_where}.relay-label",
+                f"`relay-label` on a pull-request Workflow {suffix}",
+            )
+        for outcome in sorted(workflow.relays):
+            problems.add(
+                f"{workflow_where}.outcomes.{outcome}.relay",
+                f"`outcomes.{outcome}.relay` on a pull-request Workflow"
+                f" {suffix}",
+            )
     if workflow.input.drafts is not None:
         problems.add(
             f"{input_where}.drafts",
@@ -126,7 +164,7 @@ def check_jira_gitlab_unsupported(
             f"{input_where}.ci-status",
             f"the `ci-status` filter {suffix}",
         )
-    if workflow.ci_resume is not None:
+    if workflow.ci_resume is not None and not gitlab_only:
         problems.add(
             f"{workflow_where}.ci-resume",
             f"`ci-resume` {suffix}",
@@ -139,7 +177,9 @@ def check_jira_gitlab_unsupported(
     for step_id in sorted(workflow.steps):
         step = workflow.steps[step_id]
         step_where = f"{workflow_where}.steps.{step_id}"
-        if step.operation in _GITLAB_UNSUPPORTED_OPERATIONS:
+        if step.operation in _GITLAB_UNSUPPORTED_OPERATIONS and not (
+            gitlab_only and step.operation in _GITLAB_ONLY_SUPPORTED_OPERATIONS
+        ):
             problems.add(
                 f"{step_where}.operation",
                 f"`{step.operation}` {suffix}",

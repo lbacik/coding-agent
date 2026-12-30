@@ -2292,6 +2292,40 @@ def _listener_tracker_for(state: _StartupState, ports: WorkerPorts) -> Any:
     )
 
 
+def _listener_queue_inputs_for(state: _StartupState, ports: WorkerPorts) -> Any:
+    """The binding a queue read enumerates candidates through.
+
+    A GitLab-only pull-request Workflow queues merge requests, not
+    issues: the queue factory builds a fresh GitLab merge-request port
+    per read — never the Worker's instance, so even the transport
+    stays separate (the operator listener contract) — and
+    ``iter_resume_eligible`` sees the MR candidates the sweep claims
+    (#948). Every other arrangement keeps the ``next issue`` tracker.
+    """
+    if (
+        _is_gitlab_only_arrangement(state)
+        and state.selected is not None
+        and state.selected.input.type == "pull-request"
+    ):
+        assert state.instance_url is not None
+        assert state.gitlab_token is not None
+        assert state.gitlab_identity is not None
+        assert state.gitlab_project is not None
+        from coding_agent.inputs.gitlab_host import make_gitlab_code_host
+
+        return make_gitlab_code_host(
+            project_path=state.gitlab_project.path_with_namespace,
+            project_id=state.gitlab_project.project_id,
+            instance_url=state.instance_url,
+            token=state.gitlab_token,
+            agent_login=state.gitlab_identity.username,
+            agent_id=state.gitlab_identity.account_id,
+            base_branch=state.cfg.target.base_branch,
+            canonical_remote=state.canonical_remote,
+        ).pull_requests
+    return _listener_tracker_for(state, ports)
+
+
 def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: WorkerPorts, stack: ExitStack) -> Ready:
     """Configure intake, announce readiness and hand over Ready.
 
@@ -2306,12 +2340,19 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         # credentials stay scoped to their roles on Jira/GitLab).
         return _listener_tracker_for(state, ports)
 
+    def _listener_queue() -> Any:
+        # Queue reads enumerate the selected Workflow's input kind: a
+        # GitLab-only pull-request Workflow queues merge requests
+        # through a fresh MR port per read (#948); ``next issue``
+        # keeps the tracker above.
+        return _listener_queue_inputs_for(state, ports)
+
     state.operator_listener.configure_next_issue(
         state.claim_config, _listener_tracker, state.ledger, state.identity_mode
     )
     state.operator_listener.configure_queue(
         state.claim_config,
-        _listener_tracker,
+        _listener_queue,
         state.ledger,
         state.identity_mode,
         pickup=state.pickup_config,
