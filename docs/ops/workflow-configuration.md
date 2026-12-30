@@ -498,18 +498,88 @@ its own state volume — drain the proven binding first (contract §16.4).
 
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
-draft delivery (`draft: true`) and the `drafts` input, `publish-review`,
-the `ci-status` filter, `enable-auto-merge`,
+draft delivery (`draft: true`), `publish-review`, `enable-auto-merge`,
 `report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
-Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`, and
-`read-base-conflict` are refused on the Jira/GitLab pairing only: on
-GitLab-only they validate, and a pull-request Workflow resumes on the
+Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`,
+`read-base-conflict`, the `drafts` input, and the `ci-status` filter are
+refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
+a pull-request Workflow resumes on the
 same merge request and exact published head when CI settles or a Base
 Conflict appears. Relays on a GitLab-only pull-request Workflow stay
 refused (`input.relay-label` and each `outcomes.<x>.relay`); issue-to-issue
 Relay there is unchanged. Use an `issue` input with ready (non-draft) merge
 request delivery for the remaining refused options on these pairings.
 GitHub configurations keep every option, on `version: 4` and `version: 5` alike.
+
+A GitLab-only `merge` Workflow on `version: 5` selects merge requests by
+the human-applied Selection Label `agent:merge`, excludes drafts, and
+claims only heads whose CI Status is `red` or `none` — `none` meaning no
+selected checks for the exact head (no pipeline yet, a genuinely CI-less
+head, or a merged-result-only pipeline). Green and pending heads are left
+untouched, label in place, for a later poll to re-judge; the filter judges
+CI only, so a green head that later conflicts is still left to its own
+merge policy. CI Resume stays separate: a confirmed Base Conflict on the
+trusted offer head claims regardless of colour. The example has no Relay
+Label, requests no auto-merge and posts no review: the Worker prepares
+and pushes the source branch (`commit-and-push`) while the merge request
+remains open under its existing merge policy — the Worker never merges
+it. Spelling the tracker explicitly (`tracker: {kind: gitlab}`) validates
+the same example.
+
+```yaml
+version: 5
+target:
+  code-host:
+    kind: gitlab
+    repository: GROUP/SUBGROUP/PROJECT
+    token-env: GITLAB_TOKEN
+    instance-url: https://gitlab.example.com
+  base-branch: main
+models:
+  sonnet:
+    provider: anthropic
+    model: claude-sonnet-5
+    endpoint: messages
+    effort: medium
+    api-key-env: ANTHROPIC_API_KEY
+    prices-usd-per-mtok: {input: 2.00, output: 10.00, cache-read: 0.20, cache-write: 2.50}
+    context-window-tokens: 1000000
+    context-threshold-tokens: 80000
+    output-cap-tokens: 32000
+workflows:
+  merge:
+    model: sonnet
+    input: {type: pull-request, label: agent:merge, drafts: exclude, ci-status: [red, none]}
+    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: ci}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
+    steps:
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            fixed: {summary: document}
+        routes: {fixed: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: ci, no-changes: ci, stale-head: {end: failed}}
+      ci:
+        operation: read-ci-status
+        routes: {red: conflict, green: conflict, pending: {end: unfinished}, none: {end: unfinished}}
+      conflict:
+        operation: read-base-conflict
+        routes: {conflicting: {end: failed}, clear: {end: completed}, unknown: {end: unfinished}}
+```
+
+For this merge lane the instance floor is GitLab Self-Managed 17.9 (the
+first version with the commit-status parameters the CI reader uses), for
+CI reads only: there is no version probe, and the conditional startup
+probe — pipelines list plus base-tip commit statuses, read only where a
+Workflow uses `read-ci-status` or the `ci-status` filter — fails closed.
+The Worker imposes no Premium-tier gate for this lane.
 
 The mirror rule: `description-blockers` (see [Input
 selection](#input-selection)) is honoured only by the GitLab tracker,
@@ -521,7 +591,9 @@ personal access token for the project: the account needs at least the
 **Developer** project role (startup refuses a lower reported role), and
 the token needs the `api` scope for issues, notes, labels and merge
 requests plus repository push access (`write_repository`, which `api`
-includes); `read_api` alone cannot write. Startup is read-only: it
+includes); `read_api` alone cannot write. The same `api` scope covers
+the CI pipelines list and commit-status reads the `merge` lane makes.
+Startup is read-only: it
 verifies the numeric Agent Identity, the project, base branch and merge
 request access, that issues are enabled and readable (with label
 events, links and notes where an issue exists), with no Jira variable

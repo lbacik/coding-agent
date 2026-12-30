@@ -284,26 +284,6 @@ def test_published_v5_schema_matches_the_generator() -> None:
 def _unsupported_cases() -> list[tuple[str, str, str]]:
     return [
         (
-            "drafts input",
-            _one_workflow(
-                input_line=(
-                    "{type: pull-request, label: agent:review, drafts: include}"
-                ),
-                steps=_PULL_REQUEST_AGENT_WORK,
-            ),
-            "workflows.implement.input.drafts",
-        ),
-        (
-            "ci-status filter",
-            _one_workflow(
-                input_line=(
-                    "{type: pull-request, label: agent:review, ci-status: [green]}"
-                ),
-                steps=_PULL_REQUEST_AGENT_WORK,
-            ),
-            "workflows.implement.input.ci-status",
-        ),
-        (
             "publish-review",
             _one_workflow(
                 input_line="{type: pull-request, label: agent:review}",
@@ -446,9 +426,20 @@ def test_gitlab_only_refuses_each_excluded_option(
 
 
 def _resume_workflow_yaml() -> str:
-    """The #948 GitLab-only shape: pull-request + ci-resume + both reads."""
+    """The #948/#949 GitLab-only merge shape.
+
+    Pull-request input on the human Selection Label ``agent:merge`` with
+    ``drafts: exclude`` and the ``[red, none]`` CI filter, ``ci-resume``
+    entering at the ``read-ci-status`` step, a ``read-base-conflict``
+    step, and a reachable ``commit-and-push`` pushing fixes to the
+    source branch. No Relay Label, no auto-merge, no review: the merge
+    request stays open under its own merge policy.
+    """
     return _one_workflow(
-        input_line="{type: pull-request, label: agent:review}",
+        input_line=(
+            "{type: pull-request, label: agent:merge, drafts: exclude,"
+            " ci-status: [red, none]}"
+        ),
         extra=(
             "    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: ci}\n"
         ),
@@ -457,8 +448,11 @@ def _resume_workflow_yaml() -> str:
         agent:
           tools: [workspace-read]
           results:
-            reviewed: {body: document}
-        routes: {reviewed: ci}
+            fixed: {summary: document}
+        routes: {fixed: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: ci, no-changes: ci, stale-head: {end: failed}}
       ci:
         operation: read-ci-status
         routes: {red: conflict, green: conflict,
@@ -475,7 +469,7 @@ def _resume_workflow_yaml() -> str:
 def test_gitlab_only_accepts_pull_request_ci_resume_and_ci_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
 ) -> None:
-    """#948: pull-request, ci-resume and both read operations validate."""
+    """#948/#949: the merge shape validates on GitLab-only, both trackers."""
     _without_jira_env(monkeypatch)
     cfg, faults = load_config(
         _write(
@@ -486,7 +480,20 @@ def test_gitlab_only_accepts_pull_request_ci_resume_and_ci_reads(
     )
     assert faults == [], [(fault.path, fault.detail) for fault in faults]
     assert cfg is not None
-    assert cfg.workflows["implement"].ci_resume is not None
+    workflow = cfg.workflows["implement"]
+    assert workflow.input.type == "pull-request"
+    assert workflow.input.label == "agent:merge"
+    assert workflow.input.drafts == "exclude"
+    assert workflow.input.ci_status == ("red", "none")
+    assert workflow.input.relay_label is None
+    assert workflow.ci_resume is not None
+    assert workflow.ci_resume.entry == "ci"
+    assert workflow.steps["ci"].operation == "read-ci-status"
+    assert workflow.steps["conflict"].operation == "read-base-conflict"
+    assert workflow.steps["push"].operation == "commit-and-push"
+    operations = {step.operation for step in workflow.steps.values()}
+    assert "enable-auto-merge" not in operations
+    assert "publish-review" not in operations
 
 
 def test_gitlab_only_pull_request_without_ci_resume_validates(
@@ -511,7 +518,7 @@ def test_gitlab_only_pull_request_without_ci_resume_validates(
 def test_jira_gitlab_still_refuses_pull_request_ci_resume_and_ci_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same #948 shape still faults on Jira/GitLab at each YAML path."""
+    """The same #948/#949 shape still faults on Jira/GitLab, path by path."""
     _without_jira_env(monkeypatch)
     cfg, faults = load_config(
         _write(
@@ -524,10 +531,118 @@ def test_jira_gitlab_still_refuses_pull_request_ci_resume_and_ci_reads(
     paths = {fault.path for fault in faults}
     assert {
         "workflows.implement.input.type",
+        "workflows.implement.input.drafts",
+        "workflows.implement.input.ci-status",
         "workflows.implement.ci-resume",
         "workflows.implement.steps.ci.operation",
         "workflows.implement.steps.conflict.operation",
     } <= paths, [(fault.path, fault.detail) for fault in faults]
+
+
+@pytest.mark.parametrize("drafts", ["include", "exclude"])
+@pytest.mark.parametrize(
+    "ci_status",
+    ["[red]", "[green]", "[pending]", "[none]", "[red, none]",
+     "[red, green, pending, none]"],
+)
+def test_gitlab_only_accepts_drafts_and_ci_status_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drafts: str, ci_status: str
+) -> None:
+    """#949: both drafts values and every admissible CI list validate."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:merge,"
+                    f" drafts: {drafts}, ci-status: {ci_status}}}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+        )
+    )
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+
+
+@pytest.mark.parametrize("drafts", ["include", "exclude"])
+@pytest.mark.parametrize("ci_status", ["[red]", "[none]"])
+def test_jira_gitlab_refuses_drafts_and_ci_status_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drafts: str,
+    ci_status: str,
+) -> None:
+    """#949: Jira/GitLab still refuses both options at their YAML paths."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="jira"),
+            workflows=_one_workflow(
+                input_line=(
+                    "{type: pull-request, label: agent:merge,"
+                    f" drafts: {drafts}, ci-status: {ci_status}}}"
+                ),
+                steps=_PULL_REQUEST_AGENT_WORK,
+            ),
+        )
+    )
+    assert cfg is None
+    paths = {fault.path for fault in faults}
+    assert "workflows.implement.input.drafts" in paths, [
+        (fault.path, fault.detail) for fault in faults
+    ]
+    assert "workflows.implement.input.ci-status" in paths, [
+        (fault.path, fault.detail) for fault in faults
+    ]
+
+
+def _ops_guide_merge_example() -> str:
+    """The complete v5 merge example printed in the operator guide."""
+    import re
+
+    text = Path("docs/ops/workflow-configuration.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```yaml\n(.*?)```", text, flags=re.DOTALL)
+    for block in blocks:
+        if (
+            "agent:merge" in block
+            and "version: 5" in block
+            and "ci-status: [red, none]" in block
+        ):
+            return cast(str, block)
+    raise AssertionError("no GitLab-only merge example in the operator guide")
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_ops_guide_gitlab_only_merge_example_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """#949: the exact YAML printed in the ops guide validates as printed."""
+    _without_jira_env(monkeypatch)
+    example = _ops_guide_merge_example()
+    if tracker == "gitlab":
+        assert example.count("  base-branch: main") == 1, example
+        example = example.replace(
+            "  base-branch: main",
+            "  tracker: {kind: gitlab}\n  base-branch: main",
+            1,
+        )
+    path = tmp_path / "workflows.yaml"
+    path.write_text(example, encoding="utf-8")
+    cfg, faults = load_config(path)
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    workflow = cfg.workflows["merge"]
+    assert workflow.input.label == "agent:merge"
+    assert workflow.input.drafts == "exclude"
+    assert workflow.input.ci_status == ("red", "none")
+    assert workflow.input.relay_label is None
+    assert workflow.ci_resume is not None
+    assert workflow.ci_resume.entry == "ci"
+    assert workflow.steps["push"].operation == "commit-and-push"
 
 
 def test_gitlab_only_refuses_relay_on_a_pull_request_workflow(

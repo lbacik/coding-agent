@@ -11,15 +11,21 @@ and draft eligibility, ``publish-review``, ``read-ci-status``, the
 (#885) let an operator validate a Workflow that cannot work on GitLab —
 reading CI status as ``none``, for instance, continues past a failed
 pipeline. The rule keys off the pairing: it applies to both GitLab-backed
-arrangements (Jira/GitLab and GitLab-only, #883, whose adapter limits are
-the same), and GitHub configurations are unaffected.
+arrangements (Jira/GitLab and GitLab-only, #883, whose adapter limits were
+the same at the pilot), and GitHub configurations are unaffected. The
+per-option lifting for GitLab-only follows below.
 
 #948 lifts part of that refusal for the GitLab-only pairing only: its
 merge-request facet now honours ``pull-request`` inputs, ``ci-resume``
 and the ``read-ci-status`` / ``read-base-conflict`` operations through
 the shared CI Resume lane, so those options validate there (Relays on a
-pull-request Workflow stay refused — they are outside this work). The
-Jira/GitLab pairing keeps refusing everything above.
+pull-request Workflow stay refused — they are outside this work). #949
+completes the merge Workflow there: the ``drafts`` input and the
+``ci-status`` filter also validate on GitLab-only, through the same
+generic Selection-lane guards, so a ``merge`` Workflow can select on
+its human Selection Label with ``drafts: exclude`` and
+``ci-status: [red, none]``. The Jira/GitLab pairing keeps refusing
+everything above.
 """
 
 from __future__ import annotations
@@ -97,9 +103,10 @@ def check_jira_gitlab_unsupported(
 ) -> None:
     """Refuse each pilot-unsupported option on the GitLab pairings.
 
-    Per-option on GitLab-only (#948): ``pull-request`` inputs,
-    ``ci-resume`` and the ``read-ci-status`` / ``read-base-conflict``
-    operations validate there, while a pull-request Workflow's Relay
+    Per-option on GitLab-only (#948/#949): ``pull-request`` inputs,
+    ``ci-resume``, the ``read-ci-status`` / ``read-base-conflict``
+    operations, the ``drafts`` input and the ``ci-status`` filter
+    validate there, while a pull-request Workflow's Relay
     declarations (``input.relay-label``, ``outcomes.<x>.relay``) refuse.
     Every other refusal below applies to both GitLab pairings.
 
@@ -149,7 +156,7 @@ def check_jira_gitlab_unsupported(
                 f"`outcomes.{outcome}.relay` on a pull-request Workflow"
                 f" {suffix}",
             )
-    if workflow.input.drafts is not None:
+    if workflow.input.drafts is not None and not gitlab_only:
         problems.add(
             f"{input_where}.drafts",
             f"`drafts` {suffix}",
@@ -159,7 +166,7 @@ def check_jira_gitlab_unsupported(
             f"{input_where}.skip-open-agent-pr",
             f"`skip-open-agent-pr: true` {suffix}",
         )
-    if workflow.input.ci_status is not None:
+    if workflow.input.ci_status is not None and not gitlab_only:
         problems.add(
             f"{input_where}.ci-status",
             f"the `ci-status` filter {suffix}",
