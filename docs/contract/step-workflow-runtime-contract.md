@@ -373,19 +373,24 @@ refused by `config validate` on a `pull-request` input or on a tracker other tha
 `workflows.<id>.input.description-blockers` (§3, §2.11). Like every §5.3 filter it only narrows — it never authorises,
 removing a declaration never replaces the Selection Label — and it is evaluated at selection and at every Claim
 read-back (Selection, Pickup, Relay and CI Resume lanes alike), never at later Gates. Exactly two forms declare, each
-matched case-insensitively and outside fenced code blocks (the fence recognition the Quick Action scan uses):
+matched case-insensitively and outside fenced code blocks (declared
+   blockers are parsed with CommonMark (`markdown-it-py`): fences — indented, unclosed or inside a list item — and
+   section boundaries follow it, and inline code spans and backslash-escaped references declare nothing. The Quick
+   Action scan keeps its own, separate fence recognition, unchanged):
   1. a line beginning (after optional indent or a list marker) with `Blocked by:`, followed on that same line by the
      references — `Blocked by: #12, #15` (references on following lines do not belong to this form);
   2. a heading `Blocked by` of any level (ATX or setext, an optional colon or closing hashes allowed), with every
      reference up to the next heading counting.
   A reference is `#N` (an issue of the same project), a `group/project#N` path, or a full issue URL; a path or URL
-  naming the pinned project reads as that local `#N`, one naming another project counts as open and is logged, because
+  naming the pinned project (for a URL, on the pinned instance) reads as that local `#N`, one naming another
+  project, a single-segment `other#N` path, or any issue URL the Worker cannot place on its instance counts as
+  open and is logged without the URL or the description, because
   the Worker is bound to one project and must not silently ignore a declared blocker. A `#N` anywhere else — prose,
   `depends on`, `after #12`, inside a fence — declares nothing, and a section without references (`None - can start
   immediately`) declares no blocker. The issue is excluded while at least one declared blocker is not `closed`; an
   issue naming itself, or a cycle, simply stays excluded (only the direct references are read; the Worker does not
   resolve cycles). A declared blocker that does not exist or that the token cannot see (404) counts as open and is
-  logged with its number — the GitLab tracker's warning names the candidate and the reference, and the queue listing
+  logged with its number — the GitLab tracker's warning names the candidate (and that number for a local blocker; an unsupported reference is logged generically only, never with its URL or the description), and the queue listing
   shows the same `blocker` reason a native link shows. Any other failed or malformed read raises
   `StepTrackerError` with `failure_class="gitlab"` (a transient failure exhausts its in-place retries first, exactly
   as a native link read); neither outcome ever counts as "no blocker". An excluded candidate is left untouched:
