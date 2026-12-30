@@ -31,6 +31,7 @@ from langchain_core.tools import tool
 from support.gateway_assertions import (
     assert_gateway_identity_ok,
     assert_probe_request,
+    assert_provoked_retry_shows_none,
     assert_reasoning_carried_verbatim,
     assert_self_contained_request,
     assert_suppression_on_wire,
@@ -64,15 +65,16 @@ class LiveGatewayConfig:
     effort: Effort
     output_cap: int
     context_threshold: int
+    context_window: int
 
 
 def _live_config() -> LiveGatewayConfig:
     """The operator-provided gateway, or skip without it.
 
     ``TEST_GATEWAY_MODEL`` is the gateway's own L1 alias: the name the
-    gateway reports in ``x-litellm-model-group``. Effort, output cap and
-    context threshold default to the fake suite's values and are overridable
-    for a gateway whose L1 alias needs different ones.
+    gateway reports in ``x-litellm-model-group``. Effort, output cap,
+    context threshold and context window default to the fake suite's values
+    and are overridable for a gateway whose L1 alias needs different ones.
     """
     url = os.environ.get("TEST_GATEWAY_URL")
     api_key = os.environ.get("TEST_GATEWAY_API_KEY")
@@ -96,6 +98,9 @@ def _live_config() -> LiveGatewayConfig:
         output_cap=int(os.environ.get("TEST_GATEWAY_OUTPUT_CAP_TOKENS", "32000")),
         context_threshold=int(
             os.environ.get("TEST_GATEWAY_CONTEXT_THRESHOLD_TOKENS", "100000")
+        ),
+        context_window=int(
+            os.environ.get("TEST_GATEWAY_CONTEXT_WINDOW_TOKENS", "1000000")
         ),
     )
 
@@ -126,6 +131,7 @@ def _live_pin(config: LiveGatewayConfig) -> PinnedModel:
         gateway_url=config.url,
         output_cap_tokens=config.output_cap,
         context_threshold_tokens=config.context_threshold,
+        context_window_tokens=config.context_window,
     )
 
 
@@ -262,32 +268,29 @@ def test_live_gateway_two_turn_tool_loop_verbatim() -> None:
 def test_live_gateway_provoked_retry_shows_none() -> None:
     """GW-4: a provoked gateway retry shows none happened.
 
-    Provoked, not simulated: the capability pair's second leg is the same
-    request with a deliberately invalid effort, which the gateway answers
-    with a 400 — exactly the failure a gateway-side retry would fire on.
-    The row asserts the full per-request suppression was sent on both legs
-    and the surviving response carries no retry evidence. A gateway that
-    ignored the suppression would be caught by the evidence.
+    Provoked, not simulated: a request broken on purpose is answered with a
+    400 — exactly the failure a gateway-side retry would fire on. Which
+    request the gateway refuses depends on the upstream, so the shared
+    helper tries an invalid effort, then a forced tool choice, and fails
+    when neither is refused. The row asserts the full per-request
+    suppression was sent on every leg and that neither the refusal nor the
+    unprovoked answer carries retry evidence. A gateway that ignored the
+    suppression would be caught by the evidence.
     """
     config = _live_config()
     pin = _live_pin(config)
     recorder = _ForwardingRecorder()
     model = build_chat_model(pin, api_key=config.api_key, transport=recorder)
 
-    result = assert_provider_capability(
-        pin, model, _live_prices(pin), max_tokens=config.output_cap
-    )
+    refusal = assert_provoked_retry_shows_none(pin, model, lambda: recorder.bodies)
 
-    assert len(recorder.bodies) == 2
-    for body in recorder.bodies:
-        assert_suppression_on_wire(body)
-    # The failure-inducing leg went out as the invalid effort, suppressed.
-    assert recorder.bodies[1].get("reasoning") == {"effort": UNHONOURED_EFFORT}
-    check = check_gateway_response(pin, result.response)
-    assert check.violated is False
-    assert check.gateway is not None
-    assert check.gateway.attempted_retries == 0
-    _note_evidence("GW-4", result.response)
+    # A refusal without gateway headers proves less: the fact line says so.
+    evidence = "present" if refusal.gateway_headers else "absent"
+    _note_evidence(
+        "GW-4",
+        refusal.answer,
+        detail=f"provoked={refusal.cause} refusal_headers={evidence}",
+    )
 
 
 def test_live_gateway_provoked_fallback_shows_none() -> None:
