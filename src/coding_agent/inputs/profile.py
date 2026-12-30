@@ -74,8 +74,10 @@ class CodeHostProfile:
 
     The first entry is the git credential helper's store host (§18,
     L3-ERR-11): the token is written as
-    ``https://x-access-token:<token>@<redaction_hosts[0]>`` while the remote
-    URL stays the canonical credential-free form.
+    ``<scheme>://x-access-token:<token>@<redaction_hosts[0]>`` (the
+    verified remote's scheme, ``https`` unless the remote is an opted-in
+    plain-http GitLab remote) while the remote URL stays the canonical
+    credential-free form.
     """
 
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:

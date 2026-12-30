@@ -430,12 +430,19 @@ def validate_target(
     )
 
 
-def _canonical_https_provider_url(raw: str, subject: str) -> str:
+def _canonical_https_provider_url(
+    raw: str,
+    subject: str,
+    *,
+    allow_insecure_http: bool = False,
+    allow_http_hint: bool = False,
+) -> str:
     """Canonicalise a literal provider root URL (Jira site, GitLab instance).
 
-    ``https`` only with a host, an optional port and an optional path
-    prefix (GitLab sub-directory deployments). Userinfo, a query or a
-    fragment is refused, as is any other scheme or a missing host. The
+    ``https`` only (plus ``http`` where ``allow_insecure_http`` opts in,
+    GitLab instances only) with a host, an optional port and an optional
+    path prefix (GitLab sub-directory deployments). Userinfo, a query or
+    a fragment is refused, as is any other scheme or a missing host. The
     canonical form lowercases the scheme and host and drops a trailing
     ``/``, so two spellings of one URL produce the same record.
     """
@@ -446,7 +453,14 @@ def _canonical_https_provider_url(raw: str, subject: str) -> str:
     except ValueError as exc:
         raise ValueError(f"{subject} does not parse: {exc}") from exc
     scheme = parts.scheme.lower()
-    if scheme != "https":
+    if scheme == "http" and allow_insecure_http:
+        pass
+    elif scheme != "https":
+        if scheme == "http" and allow_http_hint:
+            raise ValueError(
+                f"{subject} must use 'https' (set "
+                "'target.code-host.allow-insecure-http: true' to allow 'http')"
+            )
         raise ValueError(f"{subject} must use 'https'")
     if parts.username or parts.password:
         raise ValueError(f"{subject} must not include userinfo")
@@ -555,11 +569,22 @@ def validate_target_v5(
     has_api_url_env = "api-url-env" in code_mapping
     has_instance_url = "instance-url" in code_mapping
     has_instance_url_env = "instance-url-env" in code_mapping
+    has_allow_insecure_http = "allow-insecure-http" in code_mapping
+    code_allow_insecure_http: bool | None = None
+    if has_allow_insecure_http:
+        code_allow_insecure_http = check_leaf(
+            problems,
+            code_mapping,
+            "target.code-host",
+            code_descs["allow-insecure-http"],
+        )
     code_api_url: str | None = None
     code_api_url_env: str | None = None
     code_instance_url: str | None = None
     code_instance_url_env: str | None = None
     api_ok = True
+    if has_allow_insecure_http and code_allow_insecure_http is None:
+        api_ok = False
     if code_kind == "github" or (code_kind is None):
         if has_api_url and has_api_url_env:
             problems.add(
@@ -597,6 +622,13 @@ def validate_target_v5(
                 "a 'github' code-host must not set it",
             )
             api_ok = False
+        if has_allow_insecure_http:
+            problems.add(
+                "target.code-host.allow-insecure-http",
+                "'target.code-host.allow-insecure-http' is a GitLab "
+                "Code Host capability: a 'github' code-host must not set it",
+            )
+            api_ok = False
         if code_repository is not None:
             owner, sep, repo = code_repository.partition("/")
             if not sep or not owner or not repo or "/" in repo:
@@ -630,7 +662,10 @@ def validate_target_v5(
             else:
                 try:
                     code_instance_url = _canonical_https_provider_url(
-                        raw_url, f"target.code-host.instance-url {raw_url!r}"
+                        raw_url,
+                        f"target.code-host.instance-url {raw_url!r}",
+                        allow_insecure_http=code_allow_insecure_http is True,
+                        allow_http_hint=True,
                     )
                 except ValueError as exc:
                     problems.add("target.code-host.instance-url", str(exc))
@@ -911,6 +946,7 @@ def validate_target_v5(
         api_url_env=code_api_url_env,
         instance_url=code_instance_url,
         instance_url_env=code_instance_url_env,
+        allow_insecure_http=code_allow_insecure_http,
     )
     return TargetV5(
         code_host=code_host,

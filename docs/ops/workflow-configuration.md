@@ -462,7 +462,28 @@ target:
 
 The GitLab `repository` is the full namespace/project path (subgroups
 allowed); exactly one of `instance-url` / `instance-url-env` is required
-(https only, no userinfo, query or fragment). The Jira tracker pins one
+(https only, no userinfo, query or fragment). A GitLab Self-Managed
+instance reachable only on a private network may instead run over plain
+`http`, as an explicit opt-in on the GitLab Code Host (off by default, and
+refused on a GitHub Code Host):
+
+```yaml
+    instance-url: http://gitlab.internal.example
+    allow-insecure-http: true
+```
+
+It is a separate key, not a relaxed scheme, so a typo in the URL cannot
+send the token in clear text: without it, `http` is refused naming the
+option, and with `instance-url-env` the scheme is checked when the
+variable is resolved at startup (the refusal names the variable, never
+its value). With it, the Git remote's scheme must equal the instance's,
+startup prints one notice that the token travels in clear text, and a
+redirect from the instance is refused rather than followed with the
+token. This is acceptable only where the instance is never exposed — a
+private network — and the bot token is limited to one project; prefer
+`https` everywhere else. The Jira `site-url` stays `https` only.
+
+The Jira tracker pins one
 Cloud project (`site-url`, `cloud-id`, `project-key`) with distinct
 `email-env` / `token-env` references: the Jira and GitLab credentials must
 differ, both values plus the Jira email are registered for redaction before

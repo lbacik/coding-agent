@@ -110,6 +110,15 @@ BINDING_FIELDS: tuple[str, ...] = (
 )
 """Every field one verified binding carries in the digested identity core."""
 
+BINDING_OPTIONAL_FIELDS: tuple[str, ...] = ("allow_insecure_http",)
+"""Optional binding fields, present only where the option is set (#941).
+
+Records pinned before the plain-http opt-in carry none of these keys, so
+their digests are unchanged; a record with the opt-in carries
+``allow_insecure_http: true`` on the GitLab Code Host binding (both roles
+of the GitLab-only arrangement, which share the one instance).
+"""
+
 
 class PinnedConfigurationRefused(Exception):
     """An unfinished Attempt's pinned record cannot be recovered from (§16).
@@ -890,6 +899,7 @@ def build_verified_bindings(
     token_env: str,
     tracker_write_address: str,
     code_host_write_address: str,
+    allow_insecure_http: bool | None = None,
 ) -> dict[str, dict[str, object]]:
     """Build the two verified GitHub bindings for a ``version: 5`` record.
 
@@ -898,6 +908,8 @@ def build_verified_bindings(
     credential-free remote). ``repository_id``/``owner_id`` are ``None``
     where the startup probe carried no numeric id; the record still pins the
     remaining identity and recovery compares what is pinned.
+    ``allow_insecure_http`` (GitLab only, #941) joins the shared binding
+    only where set, so records without the opt-in are unchanged.
     """
     shared: dict[str, object] = {
         "provider": provider,
@@ -910,6 +922,8 @@ def build_verified_bindings(
         "base_branch": base_branch,
         "token_env": token_env,
     }
+    if allow_insecure_http is True:
+        shared["allow_insecure_http"] = True
     tracker = dict(shared)
     tracker["write_address"] = tracker_write_address
     code_host = dict(shared)
@@ -935,6 +949,7 @@ def build_verified_jira_gitlab_bindings(
     code_host_token_env: str,
     code_host_write_address: str,
     base_branch: str,
+    code_host_allow_insecure_http: bool | None = None,
 ) -> dict[str, dict[str, object]]:
     """Build the verified Jira tracker and GitLab Code Host bindings.
 
@@ -971,6 +986,8 @@ def build_verified_jira_gitlab_bindings(
         "token_env": code_host_token_env,
         "write_address": code_host_write_address,
     }
+    if code_host_allow_insecure_http is True:
+        code_host["allow_insecure_http"] = True
     return {"tracker": tracker, "code_host": code_host}
 
 
@@ -985,6 +1002,7 @@ def build_verified_gitlab_bindings(
     token_env: str,
     tracker_write_address: str,
     code_host_write_address: str,
+    allow_insecure_http: bool | None = None,
 ) -> dict[str, dict[str, object]]:
     """Build the verified GitLab-only bindings for a ``version: 5`` record.
 
@@ -1009,6 +1027,7 @@ def build_verified_gitlab_bindings(
         token_env=token_env,
         tracker_write_address=tracker_write_address,
         code_host_write_address=code_host_write_address,
+        allow_insecure_http=allow_insecure_http,
     )
 
 
@@ -1047,7 +1066,7 @@ def find_binding_mismatch(
         new_role = current.get(role)
         if not isinstance(old_role, Mapping) or not isinstance(new_role, Mapping):
             return (role, "binding", old_role, new_role)
-        for field in BINDING_FIELDS:
+        for field in BINDING_FIELDS + BINDING_OPTIONAL_FIELDS:
             old_value = old_role.get(field)
             new_value = new_role.get(field)
             if old_value != new_value:
@@ -1402,7 +1421,13 @@ def _is_valid_binding_entry(value: object) -> bool:
         return False
     if not _is_non_empty_string(value.get("write_address")):
         return False
-    return set(value.keys()) == set(BINDING_FIELDS)
+    keys = set(value.keys())
+    if keys == set(BINDING_FIELDS):
+        return True
+    return (
+        keys == set(BINDING_FIELDS) | set(BINDING_OPTIONAL_FIELDS)
+        and value.get("allow_insecure_http") is True
+    )
 
 
 def _is_valid_bindings_section(value: object) -> bool:

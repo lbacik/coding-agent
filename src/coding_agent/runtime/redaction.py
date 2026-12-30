@@ -357,6 +357,7 @@ def temporary_git_credential_helper(
     profile: CodeHostProfile = GITHUB_PROFILE,
     host: str | None = None,
     remote_url: str | None = None,
+    scheme: str | None = None,
 ) -> Iterator[GitCredentialHelper]:
     """Hold a short-lived git credential helper for one Attempt (§18).
 
@@ -365,24 +366,37 @@ def temporary_git_credential_helper(
     newline is refused rather than written. The store entry host is the
     verified remote's host where ``host`` or ``remote_url`` is given, else
     the profile's first redaction host, so the remote URL itself stays the
-    canonical credential-free form.
+    canonical credential-free form. The entry scheme is the verified
+    remote's scheme where ``remote_url`` is given (git matches stored
+    credentials by protocol), else ``https``.
     """
     if not token:
         raise ValueError("temporary_git_credential_helper needs a non-empty token")
     if "\n" in token or "\r" in token:
         raise ValueError("token must not contain a newline")
+    entry_scheme = "https"
+    if scheme is not None:
+        entry_scheme = scheme.lower()
+        if entry_scheme not in ("http", "https"):
+            raise ValueError("credential_helper scheme must be 'http' or 'https'")
     if remote_url is not None:
-        try:
-            host = credential_host_for_remote(remote_url)
-        except ValueError:
-            host = None
+        from urllib.parse import urlsplit
+
+        remote_scheme = urlsplit(remote_url).scheme.lower()
+        if scheme is None and remote_scheme in ("http", "https"):
+            entry_scheme = remote_scheme
+        if host is None:
+            try:
+                host = credential_host_for_remote(remote_url)
+            except ValueError:
+                host = None
     if host is None:
         host = profile.redaction_hosts[0]
     descriptor, tmp_name = tempfile.mkstemp(prefix="coding-agent-git-credentials-")
     try:
         os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(f"https://x-access-token:{token}@{host}\n")
+            handle.write(f"{entry_scheme}://x-access-token:{token}@{host}\n")
         yield GitCredentialHelper(store_file=Path(tmp_name))
     finally:
         try:
