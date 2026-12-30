@@ -7,6 +7,7 @@ reports only the destination scheme and host.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -25,6 +26,40 @@ class GitLabRedirectRefused(StepTrackerError):
 
 
 _PLAIN_HTTP_HINT = " (set 'target.code-host.allow-insecure-http: true' to allow 'http')"
+
+DEFAULT_TIMEOUT: tuple[float, float] = (10.0, 10.0)
+"""The connect and read timeout every GitLab request carries by default."""
+
+TimeoutValue = float | int | tuple[float | int, float | int] | list[float | int]
+"""A validated ``requests`` timeout: one bound, or ``(connect, read)``."""
+
+
+def _validated_timeout(value: Any) -> float | tuple[float, float]:
+    """Normalise a timeout, rejecting any form that leaves a leg unbounded.
+
+    Accepts a positive finite number (bounding connect and read alike)
+    or a tuple/list of exactly two such numbers (connect, read),
+    normalised to a tuple. ``None``, booleans, NaN/infinity,
+    non-positive values, wrong lengths and non-numbers raise.
+    """
+
+    def _valid_part(part: Any) -> bool:
+        return (
+            isinstance(part, (int, float))
+            and not isinstance(part, bool)
+            and math.isfinite(float(part))
+            and float(part) > 0
+        )
+
+    if isinstance(value, (tuple, list)):
+        if len(value) == 2 and all(_valid_part(part) for part in value):
+            return (float(value[0]), float(value[1]))
+    elif _valid_part(value):
+        return float(value)
+    raise ValueError(
+        f"invalid GitLab timeout {value!r}: expected a positive finite "
+        "number or a (connect, read) pair of positive finite numbers"
+    )
 
 
 def canonical_gitlab_instance_url(
@@ -65,7 +100,9 @@ class GitLabClient:
         *,
         base_url: str,
         session: requests.Session | None = None,
+        timeout: TimeoutValue = DEFAULT_TIMEOUT,
     ) -> None:
+        self._timeout = _validated_timeout(timeout)
         self._token = token
         self._base_url = base_url.rstrip("/")
         self._session = session or requests.Session()
@@ -82,6 +119,7 @@ class GitLabClient:
         extra_headers: dict[str, str] | None = kwargs.pop("headers", None)
         if extra_headers:
             headers.update(extra_headers)
+        kwargs["timeout"] = _validated_timeout(kwargs.pop("timeout", self._timeout))
         if urlsplit(self._base_url).scheme == "http":
             # Requests prepares a possible next request even with following
             # disabled. Inspect the response before it parses Location.

@@ -263,6 +263,35 @@ def test_closing_reference_in_another_repository_is_absent() -> None:
     assert pin.absent_reason == "another-repository"
 
 
+def test_gitlab_foreign_closing_reference_is_another_repository() -> None:
+    tracker = _tracker()
+    tracker.inputs[ISSUE] = _issue()
+    tracker.closing_issue_references[PULL] = (
+        ClosingIssueReference(
+            number=ISSUE, repository="octocat/sandbox#gitlab-project:999"
+        ),
+    )
+    pin = _resolve(tracker, _pull())
+    assert not pin.present
+    assert pin.absent_reason == "another-repository"
+    assert _fetch_numbers(tracker) == []
+
+
+def test_gitlab_same_and_foreign_closing_references_are_several() -> None:
+    tracker = _tracker()
+    tracker.inputs[ISSUE] = _issue()
+    tracker.closing_issue_references[PULL] = (
+        ClosingIssueReference(number=ISSUE, repository="octocat/sandbox"),
+        ClosingIssueReference(
+            number=ISSUE, repository="octocat/sandbox#gitlab-project:999"
+        ),
+    )
+    pin = _resolve(tracker, _pull())
+    assert not pin.present
+    assert pin.absent_reason == "several"
+    assert _fetch_numbers(tracker) == []
+
+
 def test_closing_reference_read_failure_is_absent_unreadable() -> None:
     tracker = _tracker()
     tracker.fail_on = "list_closing_issue_references"

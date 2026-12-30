@@ -445,9 +445,15 @@ class GitLabCodeHost:
         """List this merge request's closing issues per GitLab (§7.4, ADR 0046).
 
         Reads the project's ``closes_issues`` endpoint for the merge
-        request — GitLab's own closing set, scoped to this project, so
-        every reference reports this host's repository. A failed read
-        raises, folded into an absent ``unreadable`` by the caller.
+        request — GitLab's own closing set. An entry whose
+        ``project_id`` is this project reports this host's repository;
+        an entry from another project reports a distinct
+        ``<target>#gitlab-project:<id>`` repository, so the caller
+        resolves it to ``another-repository`` (or ``several`` beside a
+        same-project entry) and never pins a local issue of the same
+        number (#970). An entry without a usable ``project_id`` or
+        ``iid`` fails closed. A failed read raises, folded into an
+        absent ``unreadable`` by the caller.
         """
         response = self._get(
             f"/projects/{self.project_id}/merge_requests/{number}/closes_issues"
@@ -463,15 +469,32 @@ class GitLabCodeHost:
                 f"GET closes_issues/{number} returned an unexpected body",
                 failure_class="gitlab",
             )
+        def _positive_int(entry: dict[str, Any], field: str) -> int:
+            raw = entry.get(field)
+            if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
+                raise StepTrackerError(
+                    f"GET closes_issues/{number} returned an entry "
+                    f"with an invalid {field} {raw!r}",
+                    failure_class="gitlab",
+                )
+            return raw
+
         references: list[ClosingIssueReference] = []
         for entry in body:
             if not isinstance(entry, dict):
-                continue
-            raw_iid = entry.get("iid")
-            if not isinstance(raw_iid, int) or isinstance(raw_iid, bool):
-                continue
+                raise StepTrackerError(
+                    f"GET closes_issues/{number} returned a non-object entry",
+                    failure_class="gitlab",
+                )
+            raw_iid = _positive_int(entry, "iid")
+            raw_project_id = _positive_int(entry, "project_id")
+            repository = (
+                self.target_repo
+                if raw_project_id == self.project_id
+                else f"{self.target_repo}#gitlab-project:{raw_project_id}"
+            )
             references.append(
-                ClosingIssueReference(number=raw_iid, repository=self.target_repo)
+                ClosingIssueReference(number=raw_iid, repository=repository)
             )
         return tuple(references)
 

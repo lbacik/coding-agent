@@ -836,6 +836,11 @@ class GitLabTracker:
         the Claim is refused. The actor type is ``Bot`` only when the
         lookup reports ``bot: true`` and ``User`` only when it reports
         ``bot: false``; a failed lookup raises a provider failure.
+        An event whose label was deleted (an explicit ``label: null``
+        with a valid envelope and no fallback name) is skipped wherever
+        it sits, so it cannot block a valid addition; an unreadable
+        label name or a malformed matching/deleted-label event raises
+        instead of silently discarding the history (#970).
         """
         base_path = (
             self._merge_request_path(number)
@@ -861,25 +866,19 @@ class GitLabTracker:
                 break
             page_number += 1
 
+        def _usable_event_id(event: dict[str, Any]) -> int | None:
+            event_id = event.get("id")
+            if isinstance(event_id, int) and not isinstance(event_id, bool):
+                return event_id
+            return None
+
         def _chronology(event: dict[str, Any]) -> tuple[str, int]:
             created = event.get("created_at")
-            event_id = event.get("id")
+            event_id = _usable_event_id(event)
             return (
                 created if isinstance(created, str) else "",
-                event_id
-                if isinstance(event_id, int) and not isinstance(event_id, bool)
-                else 0,
+                event_id if event_id is not None else 0,
             )
-
-        def _label_name(event: dict[str, Any]) -> str | None:
-            raw_label = event.get("label")
-            if isinstance(raw_label, dict):
-                name = raw_label.get("name")
-            elif isinstance(raw_label, str):
-                name = raw_label
-            else:
-                name = event.get("label_name")
-            return name if isinstance(name, str) else None
 
         def _valid_created_at(value: Any) -> bool:
             if not isinstance(value, str) or not value.strip():
@@ -892,18 +891,7 @@ class GitLabTracker:
                 return False
             return True
 
-        matching: list[tuple[dict[str, Any], str]] = []
-        for event in events:
-            name = _label_name(event)
-            if name is None:
-                return None
-            if name != label:
-                continue
-            event_id = event.get("id")
-            if not isinstance(event_id, int) or isinstance(event_id, bool):
-                return None
-            if not _valid_created_at(event.get("created_at")):
-                return None
+        def _action_of(event: dict[str, Any]) -> str | None:
             action = event.get("action")
             if action is None:
                 milestone = event.get("event")
@@ -914,9 +902,76 @@ class GitLabTracker:
                     if milestone == "unlabeled"
                     else None
                 )
-            if action not in ("add", "remove"):
-                return None
-            matching.append((event, str(action)))
+            return str(action) if action in ("add", "remove") else None
+
+        def _envelope_error(event: dict[str, Any]) -> str | None:
+            """Why an event's envelope is unreadable, or ``None`` when valid."""
+            if _usable_event_id(event) is None:
+                return "invalid event id (missing or non-integer id)"
+            if not _valid_created_at(event.get("created_at")):
+                return "invalid created_at"
+            if _action_of(event) is None:
+                return "missing or unrecognised action"
+            return None
+
+        def _unreadable(event: dict[str, Any], reason: str) -> StepTrackerError:
+            event_id = _usable_event_id(event)
+            suffix = f" (event id {event_id})" if event_id is not None else ""
+            return StepTrackerError(
+                f"GET {path} returned an unreadable resource label "
+                f"event: {reason}{suffix}",
+                method="GET",
+                path=path,
+                failure_class="gitlab",
+            )
+
+        matching: list[tuple[dict[str, Any], str]] = []
+        for event in events:
+            raw_label = event.get("label")
+            if isinstance(raw_label, dict):
+                dict_name = raw_label.get("name")
+                if not isinstance(dict_name, str):
+                    raise _unreadable(
+                        event, "label name is missing or not a string"
+                    )
+                name = dict_name
+            elif isinstance(raw_label, str):
+                name = raw_label
+            else:
+                # ``label_name`` is the fallback only where the label
+                # itself is not a dict/string carrying the name.
+                fallback = event.get("label_name")
+                if fallback is None:
+                    if "label" in event and raw_label is None:
+                        # A deleted label: GitLab nullifies ``label_id``
+                        # and exposes a null label. Skip such an event
+                        # only when its envelope is otherwise valid, so
+                        # it never blocks a valid addition (#970).
+                        envelope_error = _envelope_error(event)
+                        if envelope_error is not None:
+                            raise _unreadable(
+                                event,
+                                "deleted-label event (label is null) "
+                                f"has an invalid envelope: {envelope_error}",
+                            )
+                        continue
+                    raise _unreadable(event, "no readable label name")
+                if not isinstance(fallback, str):
+                    raise _unreadable(
+                        event, "label_name fallback is not a string"
+                    )
+                name = fallback
+            if name != label:
+                continue
+            envelope_error = _envelope_error(event)
+            if envelope_error is not None:
+                raise _unreadable(
+                    event,
+                    f"malformed event for label {label!r}: {envelope_error}",
+                )
+            action = _action_of(event)
+            assert action is not None
+            matching.append((event, action))
 
         effective: dict[str, Any] | None = None
         for event, action in sorted(matching, key=lambda pair: _chronology(pair[0])):

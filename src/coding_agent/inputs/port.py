@@ -266,8 +266,11 @@ class ClosingIssueReference:
 
     ``repository`` is the issue's repository as ``owner/name`` where the
     host reports one (GitHub cross-repository closing references named in
-    the pull-request body); an adapter whose host scopes references to
-    its own repository reports that repository.
+    the pull-request body). Where the issue is in another
+    repository/project the adapter reports a value distinct from the
+    target repository (an adapter-specific sentinel where the host
+    reports no repository name), so the caller resolves the reference
+    to ``another-repository`` rather than pinning a local issue.
     """
 
     number: int
