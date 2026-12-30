@@ -1,9 +1,8 @@
 """The thin transport under the GitLab Self-Managed Code Host adapter.
 
-Mirrors ``coding_agent.github.client``: no retry, no translation, no GitLab
-object model here. Authentication is the ``PRIVATE-TOKEN`` header; the
-secret itself is never logged or copied into an exception: only status
-codes, paths and header values travel outward.
+Mirrors ``coding_agent.github.client``. Authentication uses the
+``PRIVATE-TOKEN`` header. A refused redirect from a plain HTTP instance
+reports only the destination scheme and host.
 """
 
 from __future__ import annotations
@@ -13,71 +12,30 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from coding_agent.http_url import (
+    canonical_http_root,
+    is_http_redirect,
+    redirect_destination,
+)
+from coding_agent.inputs.errors import StepTrackerError
 
-def _canonical_instance_url(
-    raw: str,
-    subject: str,
-    *,
-    include_detail: bool,
-    allow_insecure_http: bool = False,
-) -> str:
-    """Canonicalise a GitLab instance root URL.
 
-    ``https`` only (plus ``http`` where ``allow_insecure_http`` opts in)
-    with a host, an optional port and an optional path prefix
-    (sub-directory deployments). Userinfo, a query or a fragment is
-    refused, as is any other scheme or a missing host. The canonical form
-    lowercases the scheme and host and drops a trailing ``/``.
-    """
-    from urllib.parse import urlsplit
+class GitLabRedirectRefused(StepTrackerError):
+    """An authenticated plain HTTP API call received a redirect."""
 
-    try:
-        parts = urlsplit(raw)
-    except ValueError as exc:
-        if include_detail:
-            raise ValueError(f"{subject} does not parse: {exc}") from exc
-        raise ValueError(f"{subject} does not parse") from None
-    scheme = parts.scheme.lower()
-    if scheme == "http" and allow_insecure_http:
-        pass
-    elif scheme != "https":
-        if scheme == "http":
-            raise ValueError(
-                f"{subject} must use 'https' (set "
-                "'target.code-host.allow-insecure-http: true' to allow 'http')"
-            )
-        raise ValueError(f"{subject} must use 'https'")
-    if parts.username or parts.password:
-        raise ValueError(f"{subject} must not include userinfo")
-    host = (parts.hostname or "").lower()
-    if not host:
-        raise ValueError(f"{subject} must include a host")
-    try:
-        port = parts.port
-    except ValueError as exc:
-        if include_detail:
-            raise ValueError(f"{subject} has a bad port: {exc}") from exc
-        raise ValueError(f"{subject} has a bad port") from None
-    if parts.query:
-        raise ValueError(f"{subject} must not include a query")
-    if parts.fragment:
-        raise ValueError(f"{subject} must not include a fragment")
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = host if port is None else f"{host}:{port}"
-    path = parts.path.rstrip("/")
-    return f"{scheme}://{netloc}{path}"
+
+_PLAIN_HTTP_HINT = " (set 'target.code-host.allow-insecure-http: true' to allow 'http')"
 
 
 def canonical_gitlab_instance_url(
     raw: str, *, allow_insecure_http: bool = False
 ) -> str:
     """Canonicalise a literal ``target.code-host.instance-url`` value."""
-    return _canonical_instance_url(
+    return canonical_http_root(
         raw,
         f"target.code-host.instance-url {raw!r}",
-        include_detail=True,
-        allow_insecure_http=allow_insecure_http,
+        allow_http=allow_insecure_http,
+        http_refusal_hint=_PLAIN_HTTP_HINT,
     )
 
 
@@ -89,29 +47,13 @@ def resolve_gitlab_instance_url(
     raw = get(env_name)
     if not isinstance(raw, str) or not raw:
         raise ValueError(f"{env_name} is not set")
-    return _canonical_instance_url(
+    return canonical_http_root(
         raw,
         str(env_name),
         include_detail=False,
-        allow_insecure_http=allow_insecure_http,
+        allow_http=allow_insecure_http,
+        http_refusal_hint=_PLAIN_HTTP_HINT,
     )
-
-
-def _redirect_target_shown(location: str, base_url: str) -> str:
-    """One redirect target shown as ``scheme://host[:port]``, nothing else.
-
-    A relative Location inherits the base scheme and host. The path, any
-    userinfo and any credential never travel into a refusal message.
-    """
-    target = urlsplit(location)
-    base = urlsplit(base_url)
-    scheme = target.scheme.lower() or base.scheme.lower()
-    host = (target.hostname or base.hostname or "").lower()
-    try:
-        port = target.port
-    except ValueError:
-        port = None
-    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
 
 
 class GitLabClient:
@@ -140,27 +82,29 @@ class GitLabClient:
         extra_headers: dict[str, str] | None = kwargs.pop("headers", None)
         if extra_headers:
             headers.update(extra_headers)
-        base_scheme = urlsplit(self._base_url).scheme.lower()
-        if base_scheme == "http":
-            # A plain-http instance must never bounce the token elsewhere:
-            # refuse a redirect here, naming only the target scheme and
-            # host, rather than following it with the credential attached.
+        if urlsplit(self._base_url).scheme == "http":
+            # Requests prepares a possible next request even with following
+            # disabled. Inspect the response before it parses Location.
             kwargs["allow_redirects"] = False
-            response = self._session.request(method, url, headers=headers, **kwargs)
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("Location") or response.headers.get(
-                    "location", ""
-                )
-                raise ValueError(
-                    "the GitLab instance redirected the request to "
-                    f"{_redirect_target_shown(location, self._base_url)}: "
-                    "refusing to follow "
-                    "a redirect with the token; configure "
-                    "'target.code-host.instance-url' to address the "
-                    "instance directly"
-                )
-            return response
+            hooks = (kwargs.get("hooks") or {}).get("response") or self._session.hooks["response"]
+            if callable(hooks):
+                hooks = [hooks]
+            kwargs["hooks"] = {"response": [self._refuse_redirect, *hooks]}
         return self._session.request(method, url, headers=headers, **kwargs)
+
+    def _refuse_redirect(self, response: requests.Response, **_kwargs: Any) -> None:
+        location = response.headers.get("Location", "")
+        if is_http_redirect(response.status_code, location):
+            target = redirect_destination(location, response.url)
+            if self._token:
+                target = target.replace(self._token, "[redacted]")
+            response.close()
+            raise GitLabRedirectRefused(
+                f"the GitLab instance redirected the request to {target}; redirect refused",
+                method=response.request.method,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
 
     def get(self, path: str, **kwargs: Any) -> requests.Response:
         """One authenticated ``GET``."""

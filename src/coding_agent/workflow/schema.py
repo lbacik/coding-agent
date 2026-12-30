@@ -632,10 +632,12 @@ class TargetCodeHost:
         "bool",
         required=False,
         description=(
-            "Allow a plain-http GitLab instance URL: the token then "
+            "Allow a GitLab instance URL over plain HTTP. The token then "
             "travels in clear text, so this is acceptable only on a "
             "private network with a bot token limited to one project. "
-            "GitLab Code Hosts only; off by default."
+            "With a plain HTTP instance, the Worker refuses API and Git "
+            "redirects at startup and during later operations. "
+            "GitLab Code Hosts only. Off by default."
         ),
         label="'target.code-host.allow-insecure-http'",
         default=None,

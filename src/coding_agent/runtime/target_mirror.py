@@ -96,23 +96,9 @@ class TargetMirror:
         The token never outlives the call: the helper file is removed when
         the call returns.
         """
-        host = self._credential_host
-        if host is None:
-            try:
-                from coding_agent.runtime.redaction import credential_host_for_remote
-
-                host = credential_host_for_remote(self._canonical_remote)
-            except ValueError:
-                host = None
-        if host is not None:
-            helper_ctx = temporary_git_credential_helper(
-                self._token, host=host, remote_url=self._canonical_remote
-            )
-        else:
-            helper_ctx = temporary_git_credential_helper(
-                self._token, remote_url=self._canonical_remote
-            )
-        with helper_ctx as helper:
+        with temporary_git_credential_helper(
+            self._token, host=self._credential_host, remote_url=self._canonical_remote
+        ) as helper:
             yield helper
 
     @contextmanager

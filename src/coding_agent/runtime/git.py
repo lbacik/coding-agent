@@ -24,12 +24,15 @@ L3-ERR-11, REC-INT-5, P-HND-1, P-HND-2, P-HND-3, P-HND-4.
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from coding_agent.http_url import is_http_redirect, redirect_destination
 from coding_agent.inputs.profile import (
     GITHUB_PROFILE,
     CodeHostProfile,
@@ -66,6 +69,34 @@ def _command_args(args: Sequence[str], helper: GitCredentialHelper | None) -> li
     return command
 
 
+_CURL_TRACE = re.compile(r"^\d\d:\d\d:\d\d\.\d+\s+http\.c:\d+\s+(.*)$")
+_HTTP_STATUS = re.compile(r"HTTP/\S+ (\d{3})(?:\s|$)")
+
+
+def _http_git_diagnostic(stderr: str, remote: str) -> tuple[str | None, str]:
+    """Keep the curl trace private and extract the last response's redirect."""
+    status = 0
+    location = ""
+    diagnostics = []
+    for line in stderr.split("\n"):
+        trace = _CURL_TRACE.match(line)
+        if trace is None:
+            diagnostics.append(line)
+            continue
+        header = trace[1].removeprefix("<= Recv header: ")
+        if header == trace[1]:
+            continue
+        response = _HTTP_STATUS.match(header)
+        if response is not None:
+            status = int(response[1])
+            location = ""
+        elif header.lower().startswith("location:"):
+            location = header.partition(":")[2].strip()
+    if is_http_redirect(status, location):
+        return redirect_destination(location, remote), ""
+    return None, "\n".join(diagnostics)
+
+
 def _run(
     args: list[str],
     *,
@@ -75,13 +106,46 @@ def _run(
 ) -> str:
     command = _command_args(args, helper)
     registry = registry_from(redact)
+    http_remote = helper.http_remote if helper is not None else None
+    env = None
+    if http_remote is not None:
+        command[1:1] = ["-c", "http.followRedirects=false"]
+        # Git's ordinary errors omit Location with redirects disabled. Read
+        # headers from captured stderr so no trace is written to a log or file.
+        env = dict(
+            os.environ, GIT_TRACE_CURL="2", GIT_TRACE_CURL_NO_DATA="1", GIT_TRACE_REDACT="1"
+        )
+        # A URL-specific setting takes precedence over the generic setting.
+        # Separate key and value so an '=' in the remote path stays in the key.
+        try:
+            config_index = int(env.get("GIT_CONFIG_COUNT") or "0")
+        except ValueError:
+            raise GitFailure("invalid GIT_CONFIG_COUNT for Git transport") from None
+        env[f"GIT_CONFIG_KEY_{config_index}"] = f"http.{http_remote}.followRedirects"
+        env[f"GIT_CONFIG_VALUE_{config_index}"] = "false"
+        env["GIT_CONFIG_COUNT"] = str(config_index + 1)
     try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            errors="replace" if http_remote is not None else None,
+        )
     except OSError as exc:
         message = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
         raise GitFailure(message) from exc
+    stderr = result.stderr
+    if http_remote is not None:
+        destination, stderr = _http_git_diagnostic(stderr, http_remote)
+        if destination is not None:
+            raise GitFailure(
+                registry.redact(f"Git remote redirected to {destination}; redirect refused")
+            )
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
+        detail = (stderr or result.stdout).strip()
         message = registry.redact(f"{' '.join(command)!r} failed: {detail}")
         raise GitFailure(message)
     return result.stdout.strip()
