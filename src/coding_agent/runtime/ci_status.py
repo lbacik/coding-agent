@@ -24,6 +24,7 @@ from coding_agent.inputs.ci_status import (
     trim_log_tails,
 )
 from coding_agent.inputs.port import CiActionsJob, CiCommitStatus
+from coding_agent.runtime.redaction import Redactable, registry_from
 
 
 class CiStatusHost(Protocol):
@@ -109,6 +110,7 @@ def run_read_ci_status(
     head_sha: str,
     exclude: tuple[str, ...] = (),
     archive_dir: Path | None = None,
+    redactions: Redactable = None,
 ) -> CiStatusOutcome:
     """Read the CI Status of the Input Head at this moment (ADR 0040).
 
@@ -117,7 +119,12 @@ def run_read_ci_status(
     ``context``. Every check counts (``all``) minus ``exclude``, matched
     exactly against the job name or the status context. No waiting: the
     state is returned at once.
+
+    Job logs and provider text are redacted here, before a log is cut to
+    its tail, hashed or archived (§9.7, §18): a cut through a secret would
+    leave a fragment no later redaction recognises.
     """
+    registry = registry_from(redactions)
     jobs = host.list_ci_actions_jobs(head_sha)
     statuses = host.list_ci_commit_statuses(head_sha)
     entries, checks, failed_jobs = _check_entries(jobs, statuses)
@@ -155,7 +162,7 @@ def run_read_ci_status(
         if key not in selected_keys and job.job_name not in selected_keys:
             continue
         try:
-            full = host.fetch_ci_job_log(job.job_id) or ""
+            full = registry.redact(host.fetch_ci_job_log(job.job_id) or "")
         except Exception:
             full = ""
         raw = full.encode("utf-8")
@@ -194,6 +201,9 @@ def run_read_ci_status(
         except Exception:
             pass
 
+    selected_entries = [
+        dict(registry.redact_json(entry)) for entry in selected_entries
+    ]
     facts: dict[str, object] = {
         "revision": head_sha,
         "result": result,

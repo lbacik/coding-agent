@@ -73,6 +73,7 @@ from coding_agent.runtime.git import (
     head_revision,
     read_file_at_revision,
 )
+from coding_agent.runtime.redaction import Redactable
 from coding_agent.runtime.step_limits import AttemptBudgets
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
 from coding_agent.validate.harness import CommandContext, run_validation_contract
@@ -1772,6 +1773,8 @@ class LocalOperationRunner:
     """The Code Host port ``read-ci-status`` reads through (ADR 0040)."""
     ci_exclude: tuple[str, ...] = ()
     """Check names excluded from the CI Status judgement (ADR 0040)."""
+    redactions: Redactable = None
+    """The registered secrets redacted from job logs ``read-ci-status`` reads (§18)."""
 
     def _pinned_text_and_sources(self) -> tuple[str | None, tuple[str, ...]]:
         """The pinned profile text and the locations searched for it."""
@@ -2000,6 +2003,7 @@ class LocalOperationRunner:
                     head_sha=head_sha,
                     exclude=tuple(self.ci_exclude),
                     archive_dir=archive_dir,
+                    redactions=self.redactions,
                 )
             except GateFailed:
                 raise

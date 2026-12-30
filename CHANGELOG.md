@@ -15,6 +15,11 @@
   applied by a since-deleted bot counted as a human's. A `bot: false`
   actor must now also be returned with `exclude_internal=true`; otherwise
   the candidate is refused with zero writes (#950).
+- Fixed `read-ci-status` storing failed job logs unredacted in the Attempt
+  Archive (`content/<digest>` and `<step>.<n>.facts.json`), on GitHub and
+  GitLab alike. The model, the Transcript and the Run Ledger already got
+  redacted text. Archives written before this fix can hold a secret that a
+  CI job printed; rotate it or delete the archive (#950).
 - Fixed GitLab merge-request selection (and the CI Resume lane) always
   failing on GitLab CE: the native-blocker guard reads the Enterprise-only
   `/blocks` endpoint, which CE answers 404. Where the merge request reads
