@@ -67,7 +67,12 @@ def _check_entries(
             "workflow": job.workflow_name,
             "name": job.job_name,
             "source": "actions-job",
-            "state": job.conclusion if job.conclusion is not None else job.status,
+            "state": job.raw_status
+            or (job.conclusion if job.conclusion is not None else job.status),
+            "normalized_state": job.conclusion
+            if job.conclusion is not None
+            else job.status,
+            "allow_failure": job.allow_failure,
             "bucket": bucket,
             "head_sha": job.head_sha,
             "details_url": job.details_url,
@@ -85,7 +90,9 @@ def _check_entries(
                 "workflow": "",
                 "name": status.context,
                 "source": "commit-status",
-                "state": status.state,
+                "state": status.raw_status or status.state,
+                "normalized_state": status.state,
+                "allow_failure": status.allow_failure,
                 "bucket": bucket,
                 "head_sha": status.head_sha,
                 "details_url": status.target_url,

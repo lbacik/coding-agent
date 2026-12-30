@@ -20,7 +20,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import requests
 
@@ -127,6 +127,145 @@ def _next_page_after(
     if count == _MR_PAGE_SIZE:
         return expected
     return None
+
+
+_CI_PAGE_SIZE = 100
+"""GitLab list page size for CI reads (ADR 0050)."""
+
+_MAX_CI_PAGES = 100
+"""Hard page bound for CI reads; exceeding it fails closed, never truncates (ADR 0050)."""
+
+_GITLAB_JOB_QUEUED_STATUSES = frozenset(
+    {"created", "waiting_for_resource", "preparing", "pending", "scheduled"}
+)
+"""GitLab pipeline job states that have not started running yet (ADR 0050)."""
+
+_GITLAB_JOB_STATUSES = frozenset(
+    {"success", "failed", "canceled", "skipped", "running", "manual"}
+    | _GITLAB_JOB_QUEUED_STATUSES
+)
+"""Every GitLab pipeline job status the CI Status mapping knows (ADR 0050)."""
+
+_GITLAB_COMMIT_STATUS_STATES = frozenset(
+    {
+        "success",
+        "skipped",
+        "failed",
+        "canceled",
+        "error",
+        "pending",
+        "created",
+        "waiting_for_resource",
+        "preparing",
+        "running",
+        "scheduled",
+        "manual",
+    }
+)
+"""Every GitLab commit-status state the CI Status mapping knows (ADR 0050)."""
+
+_GITLAB_COMMIT_STATUS_PENDING_STATES = frozenset(
+    {
+        "pending",
+        "created",
+        "waiting_for_resource",
+        "preparing",
+        "running",
+        "scheduled",
+    }
+)
+"""GitLab commit-status states that have not settled yet (ADR 0050)."""
+
+
+def _ci_malformed(what: str) -> StepTrackerError:
+    """One fail-closed malformed GitLab CI read (ADR 0050)."""
+    return StepTrackerError(
+        f"GET returned a malformed {what}", failure_class="gitlab"
+    )
+
+
+def _ci_pipeline_id_and_sha(entry: dict[str, Any]) -> tuple[int, str]:
+    """Validate one pipeline entry's identity fields (ADR 0050)."""
+    pipeline_id = entry.get("id")
+    sha = entry.get("sha")
+    if type(pipeline_id) is not int or not isinstance(sha, str):
+        raise _ci_malformed("pipeline entry (non-integer id or missing sha)")
+    return pipeline_id, sha
+
+
+def _validate_ci_job(entry: dict[str, Any], pipeline_id: int) -> dict[str, Any]:
+    """Validate one pipeline job entry against the requested pipeline (ADR 0050)."""
+    job_id = entry.get("id")
+    name = entry.get("name")
+    status = entry.get("status")
+    allow_failure = entry.get("allow_failure")
+    pipeline = entry.get("pipeline")
+    job_pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
+    if (
+        type(job_id) is not int
+        or not isinstance(name, str)
+        or not name
+        or not isinstance(status, str)
+        or status not in _GITLAB_JOB_STATUSES
+        or type(allow_failure) is not bool
+        or type(job_pipeline_id) is not int
+        or job_pipeline_id != pipeline_id
+    ):
+        raise _ci_malformed(
+            "pipeline job entry (bad id, name, status, allow_failure or pipeline)"
+        )
+    return entry
+
+
+def _gitlab_job_to_port(
+    entry: dict[str, Any], *, head_sha: str, pipeline_id: int
+) -> CiActionsJob:
+    """Normalise one GitLab pipeline job into the shared vocabulary (ADR 0050)."""
+    raw_status = str(entry["status"])
+    allow_failure = bool(entry["allow_failure"])
+    if raw_status == "success":
+        status, conclusion = "completed", "success"
+    elif raw_status == "failed":
+        status, conclusion = "completed", "failure"
+    elif raw_status == "canceled":
+        status, conclusion = "completed", "cancelled"
+    elif raw_status == "skipped":
+        status, conclusion = "completed", "skipped"
+    elif raw_status == "running":
+        status, conclusion = "in_progress", None
+    elif raw_status in _GITLAB_JOB_QUEUED_STATUSES:
+        status, conclusion = "queued", None
+    elif allow_failure:  # manual, optional: never blocks
+        status, conclusion = "completed", "neutral"
+    else:  # manual, blocking: waits for a human
+        status, conclusion = "waiting", None
+    web_url = entry.get("web_url")
+    return CiActionsJob(
+        job_id=int(entry["id"]),
+        run_id=pipeline_id,
+        workflow_name="",
+        job_name=str(entry["name"]),
+        status=status,
+        conclusion=conclusion,
+        head_sha=head_sha,
+        details_url=web_url if isinstance(web_url, str) else "",
+        raw_status=raw_status,
+        allow_failure=allow_failure,
+    )
+
+
+def _gitlab_commit_status_state(raw_status: str, allow_failure: bool) -> str:
+    """Normalise one GitLab commit-status state for classification (ADR 0050)."""
+    if raw_status in ("success", "skipped"):
+        return "success"
+    if raw_status in ("failed", "canceled"):
+        return "failure"
+    if raw_status == "error":
+        return "error"
+    if raw_status in _GITLAB_COMMIT_STATUS_PENDING_STATES:
+        return "pending"
+    # manual: an optional manual status never blocks; a blocking one pends.
+    return "success" if allow_failure else "pending"
 
 
 @dataclass
@@ -1141,15 +1280,212 @@ class GitLabCodeHost:
         _ = number
         return False
 
+    def _ci_get_pages(
+        self, path: str, params: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Read every page of one GitLab CI list, fail-closed (ADR 0050).
+
+        Follows ``X-Next-Page`` when the header is present, else the
+        full-page rule. More than ``_MAX_CI_PAGES`` pages, a non-200
+        status, a non-JSON or non-list body, or a non-object entry
+        raises: a partial read must never read as ``none`` or ``green``.
+        """
+        entries: list[dict[str, Any]] = []
+        page = 1
+        pages_read = 0
+        while True:
+            if pages_read >= _MAX_CI_PAGES:
+                raise StepTrackerError(
+                    f"GET {path} exceeded {_MAX_CI_PAGES} pages",
+                    method="GET",
+                    path=path,
+                    failure_class="gitlab",
+                )
+            response = self._get(path, params={**params, "page": page})
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET {path} returned {response.status_code}",
+                    method="GET",
+                    path=path,
+                    status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise _ci_malformed(f"body from {path}") from exc
+            if not isinstance(body, list) or not all(
+                isinstance(entry, dict) for entry in body
+            ):
+                raise _ci_malformed(f"body from {path}")
+            entries.extend(body)
+            pages_read += 1
+            next_page = response.headers.get("X-Next-Page")
+            if next_page is not None:
+                if not next_page.strip():
+                    break
+                try:
+                    page = int(next_page)
+                except ValueError as exc:
+                    raise _ci_malformed(f"X-Next-Page header from {path}") from exc
+                continue
+            if len(body) < _CI_PAGE_SIZE:
+                break
+            page += 1
+        return entries
+
+    def _ci_inventory(
+        self, head_sha: str
+    ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[int, str]]:
+        """The fresh pipeline/job inventory for the exact head (ADR 0050).
+
+        Main pipelines plus same-project child pipelines (identity
+        suppression only) for ``head_sha`` exactly, with every job
+        attempt of each. Pipelines for any other SHA — older, or the
+        synthetic merged-result SHA — are excluded and never fetched.
+        Cross-project downstream pipelines are never traversed.
+        """
+        base = f"/projects/{self.project_id}"
+        pipeline_params: dict[str, Any] = {
+            "sha": head_sha,
+            "order_by": "id",
+            "sort": "asc",
+            "per_page": _CI_PAGE_SIZE,
+        }
+        main_raw = self._ci_get_pages(f"{base}/pipelines", pipeline_params)
+        child_raw = self._ci_get_pages(
+            f"{base}/pipelines",
+            {**pipeline_params, "source": "parent_pipeline"},
+        )
+
+        def on_head(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            selected: list[dict[str, Any]] = []
+            for entry in raw:
+                _, sha = _ci_pipeline_id_and_sha(entry)
+                if sha == head_sha:
+                    selected.append(entry)
+            return selected
+
+        main_pipelines = on_head(main_raw)
+        seen_ids = {int(entry["id"]) for entry in main_pipelines}
+        child_pipelines = [
+            entry
+            for entry in on_head(child_raw)
+            if int(entry["id"]) not in seen_ids
+        ]
+        jobs_by_pipeline: dict[int, list[dict[str, Any]]] = {}
+        identity: dict[int, str] = {}
+        for entry in [*main_pipelines, *child_pipelines]:
+            pipeline_id = int(entry["id"])
+            raw_jobs = self._ci_get_pages(
+                f"{base}/pipelines/{pipeline_id}/jobs",
+                {"include_retried": "true", "per_page": _CI_PAGE_SIZE},
+            )
+            jobs = [_validate_ci_job(job, pipeline_id) for job in raw_jobs]
+            jobs_by_pipeline[pipeline_id] = jobs
+            for job in jobs:
+                identity[int(job["id"])] = str(job["name"])
+        return main_pipelines, jobs_by_pipeline, identity
+
     def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
-        """List pipeline jobs for the head SHA."""
-        _ = head_sha
-        return []
+        """List main-pipeline jobs for the exact head SHA (ADR 0050).
+
+        Latest attempt per ``(pipeline, name)``, then latest pipeline per
+        job name across pipelines; bridges count as ordinary jobs and
+        child pipelines never count.
+        """
+        main_pipelines, jobs_by_pipeline, _identity = self._ci_inventory(head_sha)
+        latest_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
+        for entry in main_pipelines:
+            pipeline_id = int(entry["id"])
+            latest_attempt: dict[str, dict[str, Any]] = {}
+            for job in jobs_by_pipeline.get(pipeline_id, []):
+                name = str(job["name"])
+                current = latest_attempt.get(name)
+                if current is None or int(job["id"]) > int(current["id"]):
+                    latest_attempt[name] = job
+            for name, job in latest_attempt.items():
+                winner = latest_by_name.get(name)
+                if winner is None or pipeline_id > winner[0]:
+                    latest_by_name[name] = (pipeline_id, job)
+        return [
+            _gitlab_job_to_port(job, head_sha=head_sha, pipeline_id=pipeline_id)
+            for name, (pipeline_id, job) in sorted(latest_by_name.items())
+        ]
 
     def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
-        """List commit statuses for the head SHA."""
-        _ = head_sha
-        return []
+        """List external commit statuses for the exact head SHA (ADR 0050).
+
+        A status row that is a pipeline job (exact id+name in the
+        inventory, child pipelines included) is suppressed; the same id
+        under a different name is malformed. Same-name distinct external
+        statuses always count, deduped by name with the highest id.
+        """
+        _main, _jobs, identity = self._ci_inventory(head_sha)
+        path = (
+            f"/projects/{self.project_id}/repository/commits/"
+            f"{quote(head_sha, safe='')}/statuses"
+        )
+        raw = self._ci_get_pages(
+            path,
+            {
+                "all": "true",
+                "order_by": "id",
+                "sort": "asc",
+                "per_page": _CI_PAGE_SIZE,
+            },
+        )
+        latest_by_name: dict[str, dict[str, Any]] = {}
+        for entry in raw:
+            status_id = entry.get("id")
+            name = entry.get("name")
+            raw_status = entry.get("status")
+            allow_failure = entry.get("allow_failure")
+            sha = entry.get("sha")
+            if (
+                type(status_id) is not int
+                or not isinstance(name, str)
+                or not name
+                or not isinstance(raw_status, str)
+                or raw_status not in _GITLAB_COMMIT_STATUS_STATES
+                or type(allow_failure) is not bool
+                or not isinstance(sha, str)
+            ):
+                raise _ci_malformed(
+                    "commit status entry (bad id, name, status, allow_failure or sha)"
+                )
+            if sha != head_sha:
+                continue
+            inventory_name = identity.get(status_id)
+            if inventory_name is not None:
+                if inventory_name == name:
+                    continue
+                raise _ci_malformed(
+                    "commit status entry (job id under a different name)"
+                )
+            current = latest_by_name.get(name)
+            if current is None or status_id > int(current["id"]):
+                latest_by_name[name] = entry
+        statuses: list[CiCommitStatus] = []
+        for name in sorted(latest_by_name):
+            entry = latest_by_name[name]
+            raw_status = str(entry["status"])
+            allow_failure = bool(entry["allow_failure"])
+            description = entry.get("description")
+            target_url = entry.get("target_url")
+            statuses.append(
+                CiCommitStatus(
+                    context=name,
+                    state=_gitlab_commit_status_state(raw_status, allow_failure),
+                    description=description if isinstance(description, str) else None,
+                    target_url=target_url if isinstance(target_url, str) else "",
+                    head_sha=head_sha,
+                    status_id=int(entry["id"]),
+                    raw_status=raw_status,
+                    allow_failure=allow_failure,
+                )
+            )
+        return statuses
 
     def fetch_base_conflict(self, number: int) -> BaseConflictState:
         """Whether the merge request conflicts on its base."""
@@ -1162,9 +1498,23 @@ class GitLabCodeHost:
         return BaseConflictState(mergeable=True, mergeable_state="clean")
 
     def fetch_ci_job_log(self, job_id: int) -> str:
-        """Fetch one pipeline job log."""
-        _ = job_id
-        return ""
+        """Fetch one pipeline job trace as text (ADR 0050).
+
+        Anything but a 200 — including the 404 of an absent job or log —
+        raises; the shared runtime turns that into an empty tail while
+        keeping the failure ``red``.
+        """
+        path = f"/projects/{self.project_id}/jobs/{job_id}/trace"
+        response = self._get(path)
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET {path} returned {response.status_code}",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return response.text or ""
 
 
 def resolve_code_host_instance_url(target: Any, env: Any) -> str:
@@ -1220,20 +1570,94 @@ def verify_code_host_at_startup(
 
 
 def probe_code_host_ci_permissions(
-    *, instance_url: str, token: str, project_id: int
+    *, instance_url: str, token: str, project_id: int, base_branch: str = "main"
 ) -> None:
-    """Probe pipeline read permission; permission refusals raise (§18)."""
+    """Probe the GitLab CI Status reads; every failure raises (§18, ADR 0050).
+
+    The pipelines list must read 200 with a list body, the base branch
+    must resolve to a tip commit, and that tip's commit statuses must
+    read 200 with a list body. A 401/403 names the read it refused
+    (pipelines vs commit-status); any other status, a malformed body
+    or a transport failure raises too — the probe never passes silently.
+    The documented floor is GitLab Self-Managed 17.9 (the commit-status
+    ``pipeline_id``/``order_by``/``sort`` parameters); no version probe.
+    """
     from coding_agent.gitlab.client import GitLabClient as _GitLabClient
     from coding_agent.gitlab.client import api_base_for_instance as _api_base
     from coding_agent.gitlab.startup import StartupCheckFailed as _CheckFailed
 
     client = _GitLabClient(token, base_url=_api_base(instance_url))
-    response = client.get(f"/projects/{project_id}/pipelines?per_page=1")
-    if response.status_code in (401, 403):
+
+    def read_list(path: str, *, read_name: str) -> list[Any]:
+        try:
+            response = client.get(path)
+        except requests.RequestException as exc:
+            raise _CheckFailed(
+                f"GitLab CI permission probe failed: the {read_name} read "
+                f"did not complete ({exc})"
+            ) from exc
+        if response.status_code in (401, 403):
+            raise _CheckFailed(
+                f"GitLab CI permission probe failed: the {read_name} read "
+                f"returned {response.status_code} (role code_host, "
+                "provider gitlab, category permission-refusal)"
+            )
+        if response.status_code != 200:
+            raise _CheckFailed(
+                f"GitLab CI permission probe failed: the {read_name} read "
+                f"returned {response.status_code}"
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise _CheckFailed(
+                f"GitLab CI permission probe failed: the {read_name} read "
+                f"returned no JSON body: {exc}"
+            ) from exc
+        if not isinstance(body, list):
+            raise _CheckFailed(
+                f"GitLab CI permission probe failed: the {read_name} read "
+                "returned a malformed body (expected a list)"
+            )
+        return body
+
+    read_list(
+        f"/projects/{project_id}/pipelines?per_page=1", read_name="pipelines"
+    )
+    branch_path = (
+        f"/projects/{project_id}/repository/branches/{quote(base_branch, safe='')}"
+    )
+    try:
+        tip_response = client.get(branch_path)
+    except requests.RequestException as exc:
         raise _CheckFailed(
-            "GitLab CI permission probe failed (role code_host, "
-            "provider gitlab, category permission-refusal)"
+            "GitLab CI permission probe failed: the base-branch read "
+            f"did not complete ({exc})"
+        ) from exc
+    if tip_response.status_code != 200:
+        raise _CheckFailed(
+            "GitLab CI permission probe failed: the base-branch read "
+            f"returned {tip_response.status_code}"
         )
+    try:
+        tip_body = tip_response.json()
+    except ValueError as exc:
+        raise _CheckFailed(
+            f"GitLab CI permission probe failed: the base-branch read "
+            f"returned no JSON body: {exc}"
+        ) from exc
+    commit = tip_body.get("commit", {}) if isinstance(tip_body, dict) else {}
+    tip = commit.get("id") if isinstance(commit, dict) else None
+    if not isinstance(tip, str) or not tip:
+        raise _CheckFailed(
+            "GitLab CI permission probe failed: cannot resolve the "
+            f"base tip of {base_branch}"
+        )
+    read_list(
+        f"/projects/{project_id}/repository/commits/{quote(tip, safe='')}"
+        "/statuses?per_page=1",
+        read_name="commit-status",
+    )
 
 
 def fetch_code_host_profile_text(

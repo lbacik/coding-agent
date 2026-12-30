@@ -11,15 +11,20 @@ Row ids: INP-22, OP-29, OP-30, CFG-47 (new rows for #767).
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from support.fake_step_tracker import FakeStepTracker
 from support.workflow_config import load_config
 
+from coding_agent.gitlab.client import GitLabClient
+from coding_agent.gitlab.startup import StartupCheckFailed as GitLabStartupCheckFailed
 from coding_agent.identity.startup import StartupCheckFailed
 from coding_agent.inputs.ci_status import (
     CI_RESULTS,
@@ -29,7 +34,12 @@ from coding_agent.inputs.ci_status import (
     trim_log_tails,
 )
 from coding_agent.inputs.claim import ClaimConfig, attempt_claim
+from coding_agent.inputs.errors import HostFailure, StepTrackerError
 from coding_agent.inputs.github import probe_ci_status_permissions
+from coding_agent.inputs.gitlab_host import (
+    GitLabCodeHost,
+    probe_code_host_ci_permissions,
+)
 from coding_agent.inputs.port import (
     CiActionsJob,
     CiCommitStatus,
@@ -894,3 +904,560 @@ def test_probe_ci_status_second_403_names_commit_statuses(
     )
     with pytest.raises(StartupCheckFailed, match="Commit statuses: read"):
         probe_ci_status_permissions(owner="o", repo="r", token="t", base_branch="main")
+
+
+# --- GitLab Code Host CI Status (ADR 0050) -------------------------------------
+
+GITLAB_BASE_URL = "https://gitlab.example.test/api/v4"
+GITLAB_PROJECT_ID = 77
+
+
+def _gitlab_host() -> GitLabCodeHost:
+    """The GitLab Code Host over its production client type (no network)."""
+    return GitLabCodeHost(
+        project_path="group/project",
+        project_id=GITLAB_PROJECT_ID,
+        instance_url="https://gitlab.example.test",
+        client=GitLabClient("gitlab-token-secret", base_url=GITLAB_BASE_URL),
+        agent_login="coding-agent",
+        agent_id=1001,
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
+    )
+
+
+def _gl_pipeline(pipeline_id: int, *, sha: str = HEAD) -> dict[str, Any]:
+    return {
+        "id": pipeline_id,
+        "sha": sha,
+        "ref": "main",
+        "source": "push",
+        "status": "success",
+        "web_url": f"https://gitlab.example.test/pipelines/{pipeline_id}",
+    }
+
+
+def _gl_job(
+    job_id: int,
+    name: str,
+    status: str,
+    pipeline_id: int,
+    *,
+    allow_failure: bool = False,
+    bridge: bool = False,
+) -> dict[str, Any]:
+    job: dict[str, Any] = {
+        "id": job_id,
+        "name": name,
+        "status": status,
+        "allow_failure": allow_failure,
+        "web_url": f"https://gitlab.example.test/jobs/{job_id}",
+        "pipeline": {"id": pipeline_id},
+        "commit": {"id": HEAD},
+    }
+    if bridge:
+        job["downstream_pipeline"] = {
+            "id": 999,
+            "project": {"id": 4242},
+            "status": "failed",
+        }
+    return job
+
+
+def _gl_status(
+    status_id: int,
+    name: str,
+    status: str,
+    *,
+    allow_failure: bool = False,
+    sha: str = HEAD,
+) -> dict[str, Any]:
+    return {
+        "id": status_id,
+        "name": name,
+        "status": status,
+        "allow_failure": allow_failure,
+        "sha": sha,
+        "target_url": f"https://gitlab.example.test/statuses/{status_id}",
+        "description": "external",
+    }
+
+
+class _GitLabCiFake:
+    """Scripted GitLab pipelines/jobs/statuses/traces over ``requests_mock``."""
+
+    def __init__(
+        self,
+        *,
+        pipelines: list[dict[str, Any]] | None = None,
+        child_pipelines: list[dict[str, Any]] | None = None,
+        jobs: dict[int, list[dict[str, Any]]] | None = None,
+        statuses: list[dict[str, Any]] | None = None,
+        traces: dict[int, str | int] | None = None,
+        page_size: int = 100,
+    ) -> None:
+        self.pipelines = pipelines or []
+        self.child_pipelines = child_pipelines or []
+        self.jobs = jobs or {}
+        self.statuses = statuses or []
+        self.traces = traces or {}
+        self.page_size = page_size
+
+    def _page(self, request: Any, context: Any, items: list[dict[str, Any]]) -> str:
+        page = int(request.qs.get("page", ["1"])[0])
+        start = (page - 1) * self.page_size
+        batch = items[start : start + self.page_size]
+        if start + self.page_size < len(items):
+            context.headers["X-Next-Page"] = str(page + 1)
+        return json.dumps(batch)
+
+    def install(self, requests_mock: Any) -> None:
+        """Register every GitLab CI endpoint the adapter reads."""
+
+        def pipelines_callback(request: Any, context: Any) -> str:
+            source = request.qs.get("source", [""])[0]
+            items = self.child_pipelines if source == "parent_pipeline" else self.pipelines
+            return self._page(request, context, items)
+
+        def jobs_callback(request: Any, context: Any) -> str:
+            pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+            return self._page(request, context, self.jobs.get(pipeline_id, []))
+
+        def statuses_callback(request: Any, context: Any) -> str:
+            return self._page(request, context, self.statuses)
+
+        def trace_callback(request: Any, context: Any) -> str:
+            job_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+            trace = self.traces.get(job_id, 404)
+            if isinstance(trace, int):
+                context.status_code = trace
+                return ""
+            return trace
+
+        base = f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}"
+        requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
+        requests_mock.get(
+            re.compile(rf"{re.escape(base)}/pipelines/\d+/jobs"),
+            text=jobs_callback,
+        )
+        requests_mock.get(
+            f"{base}/repository/commits/{HEAD}/statuses", text=statuses_callback
+        )
+        requests_mock.get(
+            re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), text=trace_callback
+        )
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "expected"),
+    [("success", "failed", "red"), ("failed", "success", "green")],
+)
+def test_gitlab_latest_pipeline_per_job_name_wins(
+    requests_mock: Any, older: str, newer: str, expected: str
+) -> None:
+    """ADR 0050: competing branch/MR pipelines on one SHA — highest pipeline id per job name wins, both directions."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5), _gl_pipeline(9)],
+        jobs={
+            5: [_gl_job(50, "test", older, 5)],
+            9: [_gl_job(90, "test", newer, 9)],
+        },
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD) == (expected, HEAD)
+
+
+def test_gitlab_synthetic_sha_pipeline_never_counts(requests_mock: Any) -> None:
+    """ADR 0050: a merged-result (synthetic SHA) pipeline alone contributes nothing."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, sha=OTHER_HEAD)],
+        jobs={5: [_gl_job(50, "test", "failed", 5)]},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD) == ("none", HEAD)
+
+
+def test_gitlab_fresh_push_without_pipeline_is_none(requests_mock: Any) -> None:
+    """ADR 0040 decision 4 / ADR 0050: no pipeline yet on the exact head reads ``none``."""
+    _GitLabCiFake(pipelines=[]).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD) == ("none", HEAD)
+
+
+def test_gitlab_ci_less_head_is_none(requests_mock: Any) -> None:
+    """ADR 0050: a head with pipelines only for other SHAs and no statuses reads ``none`` too."""
+    _GitLabCiFake(pipelines=[_gl_pipeline(5, sha=OTHER_HEAD)]).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD) == ("none", HEAD)
+
+
+@pytest.mark.parametrize(
+    ("attempts", "expected"),
+    [
+        ([(10, "failed"), (11, "success")], "green"),
+        ([(10, "success"), (11, "failed")], "red"),
+    ],
+)
+def test_gitlab_retried_job_buckets_by_latest_attempt(
+    requests_mock: Any, attempts: list[tuple[int, str]], expected: str
+) -> None:
+    """ADR 0050: the latest attempt (highest job id) of a retried job counts."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(jid, "test", status, 5) for jid, status in attempts]},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "allow_failure", "expected"),
+    [
+        ("success", False, "green"),
+        ("failed", False, "red"),
+        ("failed", True, "red"),
+        ("canceled", False, "red"),
+        ("skipped", False, "green"),
+        ("running", False, "pending"),
+        ("preparing", False, "pending"),
+        ("created", False, "pending"),
+        ("pending", False, "pending"),
+        ("scheduled", False, "pending"),
+        ("waiting_for_resource", False, "pending"),
+        ("manual", False, "pending"),
+        ("manual", True, "green"),
+    ],
+)
+def test_gitlab_job_states_bucket_per_policy(
+    requests_mock: Any, status: str, allow_failure: bool, expected: str
+) -> None:
+    """ADR 0050: every GitLab job state normalises per the recorded policy."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "test", status, 5, allow_failure=allow_failure)]},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == expected
+
+
+def test_gitlab_failed_bridge_counts_and_child_pipeline_never_counts(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: a bridge is an ordinary job; same-project child-pipeline jobs never count."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        child_pipelines=[_gl_pipeline(6)],
+        jobs={
+            5: [_gl_job(50, "deploy", "failed", 5, bridge=True)],
+            6: [_gl_job(60, "child", "success", 6)],
+        },
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_successful_bridge_with_failed_child_is_green(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: child-pipeline failures (same project) do not redden the head."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        child_pipelines=[_gl_pipeline(6)],
+        jobs={
+            5: [_gl_job(50, "deploy", "success", 5, bridge=True)],
+            6: [_gl_job(60, "child", "failed", 6)],
+        },
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "green"
+
+
+def test_gitlab_external_status_same_name_distinct_id_counts_separately(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: a same-name external status with a distinct id counts beside the job."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "test", "success", 5)]},
+        statuses=[_gl_status(99, "test", "failed")],
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_commit_status_row_for_a_job_is_suppressed_by_identity(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: the commit-status row of a job (same id + name) never double-counts."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "test", "success", 5)]},
+        statuses=[_gl_status(50, "test", "failed")],
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "green"
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        ([_gl_status(20, "ext", "success"), _gl_status(21, "ext", "failed")], "red"),
+        ([_gl_status(20, "ext", "failed"), _gl_status(21, "ext", "success")], "green"),
+    ],
+)
+def test_gitlab_commit_statuses_dedupe_by_name_highest_id(
+    requests_mock: Any, statuses: list[dict[str, Any]], expected: str
+) -> None:
+    """ADR 0050: external statuses dedupe by name, highest id wins."""
+    _GitLabCiFake(statuses=statuses).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "allow_failure", "expected"),
+    [
+        ("success", False, "green"),
+        ("skipped", False, "green"),
+        ("failed", False, "red"),
+        ("canceled", True, "red"),
+        ("error", False, "red"),
+        ("pending", False, "pending"),
+        ("running", False, "pending"),
+        ("preparing", False, "pending"),
+        ("manual", False, "pending"),
+        ("manual", True, "green"),
+    ],
+)
+def test_gitlab_commit_status_states_bucket_per_policy(
+    requests_mock: Any, status: str, allow_failure: bool, expected: str
+) -> None:
+    """ADR 0050: every GitLab commit-status state normalises per the recorded policy."""
+    _GitLabCiFake(
+        statuses=[_gl_status(20, "ext", status, allow_failure=allow_failure)]
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == expected
+
+
+def test_gitlab_run_read_ci_status_failed_job_log_tail_and_raw_facts(
+    requests_mock: Any,
+) -> None:
+    """§10.10/ADR 0050: a failing GitLab job yields the capped redacted tail; facts carry raw + normalised state."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(7, "e2e", "failed", 5)]},
+        traces={7: "boom\n" * 5000},
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["name"] == "e2e"
+    assert entry["state"] == "failed"
+    assert entry["normalized_state"] == "failure"
+    assert entry["allow_failure"] is False
+    assert entry["bucket"] == "failure"
+    assert entry["run_id"] == 5
+    tail = entry["log_tail"]
+    assert isinstance(tail, str) and tail.endswith("boom\n") and len(tail) <= 8000
+    assert outcome.blobs
+
+
+def test_gitlab_unavailable_trace_keeps_red_with_empty_tail(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: a 404 trace cannot hide the failure."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(7, "e2e", "failed", 5, bridge=True)]},
+        traces={7: 404},
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["log_tail"] == ""
+
+
+def test_gitlab_selection_reads_no_traces(requests_mock: Any) -> None:
+    """ADR 0050: the ``ci-status`` selection filter never fetches a trace."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(7, "e2e", "failed", 5)]},
+        traces={7: "boom\n"},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+    assert all("/trace" not in request.path for request in requests_mock.request_history)
+
+
+def test_gitlab_exclude_rules_match_job_and_status_names(requests_mock: Any) -> None:
+    """§5.3/ADR 0050: operation and filter share the same ``ci.exclude`` rules."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "e2e", "failed", 5)]},
+        statuses=[_gl_status(99, "codecov", "failed")],
+        traces={50: "boom\n"},
+    ).install(requests_mock)
+    host = _gitlab_host()
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("e2e",))[0] == "red"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("codecov",))[0] == "red"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("e2e", "codecov"))[0] == "none"
+    outcome = run_read_ci_status(host=host, head_sha=HEAD, exclude=("e2e",))
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list)
+    assert [str(entry["name"]) for entry in checks if isinstance(entry, dict)] == ["codecov"]
+
+
+def test_gitlab_malformed_later_pipeline_page_fails_closed(requests_mock: Any) -> None:
+    """ADR 0050: a malformed second page raises; it never reads ``none`` or ``green``."""
+
+    def pipelines_callback(request: Any, context: Any) -> str:
+        page = int(request.qs.get("page", ["1"])[0])
+        if page == 1:
+            context.headers["X-Next-Page"] = "2"
+            return json.dumps([_gl_pipeline(5)])
+        return json.dumps({"not": "a list"})
+
+    base = f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}"
+    requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
+    with pytest.raises(StepTrackerError):
+        read_ci_result(host=_gitlab_host(), head_sha=HEAD)
+
+
+def test_gitlab_denied_pipeline_read_fails_closed(requests_mock: Any) -> None:
+    """ADR 0050: a denied pipeline read raises so selection excludes fail-closed."""
+    requests_mock.get(
+        f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}/pipelines",
+        status_code=403,
+        json={"message": "Forbidden"},
+    )
+    with pytest.raises(HostFailure):
+        read_ci_result(host=_gitlab_host(), head_sha=HEAD)
+
+
+def test_gitlab_unknown_job_status_raises(requests_mock: Any) -> None:
+    """ADR 0050: an unknown GitLab job status is a malformed read, never a bucket."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "test", "exploded", 5)]},
+    ).install(requests_mock)
+    with pytest.raises(StepTrackerError):
+        _gitlab_host().list_ci_actions_jobs(HEAD)
+
+
+def test_gitlab_paginated_reads_follow_next_page(requests_mock: Any) -> None:
+    """ADR 0050: pipelines, jobs and statuses are all read across pages."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5), _gl_pipeline(6)],
+        jobs={
+            5: [_gl_job(50, "a", "success", 5)],
+            6: [_gl_job(60, "b", "failed", 6)],
+        },
+        statuses=[_gl_status(20, "ext", "success"), _gl_status(21, "ext2", "success")],
+        page_size=1,
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+# --- GitLab startup probe (§18, ADR 0050) ---------------------------------------
+
+
+def _install_gitlab_probe_fake(
+    requests_mock: Any,
+    *,
+    pipelines_status: int = 200,
+    pipelines_body: Any = None,
+    branch_status: int = 200,
+    statuses_status: int = 200,
+    statuses_body: Any = None,
+) -> None:
+    base = f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}"
+    requests_mock.get(
+        f"{base}/pipelines",
+        status_code=pipelines_status,
+        json=[] if pipelines_body is None else pipelines_body,
+    )
+    requests_mock.get(
+        f"{base}/repository/branches/main",
+        status_code=branch_status,
+        json={"commit": {"id": HEAD}},
+    )
+    requests_mock.get(
+        f"{base}/repository/commits/{HEAD}/statuses",
+        status_code=statuses_status,
+        json=[] if statuses_body is None else statuses_body,
+    )
+
+
+def test_gitlab_probe_passes_on_readable_pipelines_and_statuses(
+    requests_mock: Any,
+) -> None:
+    """§18/ADR 0050: both CI reads probe clean."""
+    _install_gitlab_probe_fake(requests_mock)
+    probe_code_host_ci_permissions(
+        instance_url="https://gitlab.example.test",
+        token="t",
+        project_id=GITLAB_PROJECT_ID,
+        base_branch="main",
+    )
+
+
+def test_gitlab_probe_403_names_the_pipelines_read(requests_mock: Any) -> None:
+    """§18/ADR 0050: a pipelines 403 names the pipelines read."""
+    _install_gitlab_probe_fake(requests_mock, pipelines_status=403)
+    with pytest.raises(GitLabStartupCheckFailed, match="pipelines"):
+        probe_code_host_ci_permissions(
+            instance_url="https://gitlab.example.test",
+            token="t",
+            project_id=GITLAB_PROJECT_ID,
+            base_branch="main",
+        )
+
+
+def test_gitlab_probe_second_403_names_the_commit_status_read(
+    requests_mock: Any,
+) -> None:
+    """§18/ADR 0050: a commit-status 403 names its own read."""
+    _install_gitlab_probe_fake(requests_mock, statuses_status=403)
+    with pytest.raises(GitLabStartupCheckFailed, match="commit-status"):
+        probe_code_host_ci_permissions(
+            instance_url="https://gitlab.example.test",
+            token="t",
+            project_id=GITLAB_PROJECT_ID,
+            base_branch="main",
+        )
+
+
+def test_gitlab_probe_500_on_pipelines_raises_instead_of_passing(
+    requests_mock: Any,
+) -> None:
+    """§18/ADR 0050: a 500 probe read refuses startup; it never passes silently."""
+    _install_gitlab_probe_fake(requests_mock, pipelines_status=500)
+    with pytest.raises(GitLabStartupCheckFailed):
+        probe_code_host_ci_permissions(
+            instance_url="https://gitlab.example.test",
+            token="t",
+            project_id=GITLAB_PROJECT_ID,
+            base_branch="main",
+        )
+
+
+def test_gitlab_probe_timeout_raises_instead_of_passing(requests_mock: Any) -> None:
+    """§18/ADR 0050: a timed-out probe read refuses startup."""
+    requests_mock.get(
+        f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}/pipelines",
+        exc=requests.Timeout("slow"),
+    )
+    with pytest.raises(GitLabStartupCheckFailed, match="pipelines"):
+        probe_code_host_ci_permissions(
+            instance_url="https://gitlab.example.test",
+            token="t",
+            project_id=GITLAB_PROJECT_ID,
+            base_branch="main",
+        )
+
+
+def test_gitlab_probe_malformed_statuses_body_raises(requests_mock: Any) -> None:
+    """§18/ADR 0050: a non-list commit-status probe body refuses startup."""
+    _install_gitlab_probe_fake(requests_mock, statuses_body={"not": "a list"})
+    with pytest.raises(GitLabStartupCheckFailed):
+        probe_code_host_ci_permissions(
+            instance_url="https://gitlab.example.test",
+            token="t",
+            project_id=GITLAB_PROJECT_ID,
+            base_branch="main",
+        )

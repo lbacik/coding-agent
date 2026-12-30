@@ -22,6 +22,7 @@ port each call site needs, and one production object serves them all.
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -54,10 +55,13 @@ from coding_agent.inputs.errors import (
     StepTrackerError,
 )
 from coding_agent.inputs.github import GitHubStepTracker
+from coding_agent.inputs.gitlab_host import GitLabCodeHost
 from coding_agent.inputs.gitlab_tracker import GitLabTracker
 from coding_agent.inputs.jira import JiraTracker
 from coding_agent.inputs.port import (
     AgentIdentityPort,
+    CiActionsJob,
+    CiCommitStatus,
     CodeHostPort,
     InputPort,
     IssueTrackerPort,
@@ -772,6 +776,287 @@ def test_jira_host_literal_lives_only_in_the_adapter() -> None:
         and _HOST_LITERAL_RE.search(path.read_text(encoding="utf-8")) is not None
     ]
     assert offenders == []
+
+
+# --- GitLab Code Host CI Status adapter (ADR 0050) ------------------------------
+
+GL_HEAD = "a" * 40
+GL_OTHER_HEAD = "b" * 40
+
+
+def _make_gitlab_code_host() -> GitLabCodeHost:
+    """The GitLab Code Host over its production client type (no network)."""
+    return GitLabCodeHost(
+        project_path="group/project",
+        project_id=77,
+        instance_url="https://gitlab.example.test",
+        client=GitLabClient("gitlab-token-secret", base_url=TEST_GITLAB_BASE_URL),
+        agent_login="coding-agent",
+        agent_id=1001,
+        sleep=lambda _seconds: None,
+        now=lambda: 0.0,
+    )
+
+
+def _ci_pipeline(pipeline_id: int, *, sha: str = GL_HEAD) -> dict[str, Any]:
+    return {
+        "id": pipeline_id,
+        "sha": sha,
+        "ref": "main",
+        "source": "push",
+        "status": "success",
+        "web_url": f"https://gitlab.example.test/pipelines/{pipeline_id}",
+    }
+
+
+def _ci_job(
+    job_id: int,
+    name: str,
+    status: str,
+    pipeline_id: int,
+    *,
+    allow_failure: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": job_id,
+        "name": name,
+        "status": status,
+        "allow_failure": allow_failure,
+        "web_url": f"https://gitlab.example.test/jobs/{job_id}",
+        "pipeline": {"id": pipeline_id},
+        "commit": {"id": GL_HEAD},
+    }
+
+
+def _ci_status(
+    status_id: int,
+    name: str,
+    status: str,
+    *,
+    allow_failure: bool = False,
+    sha: str = GL_HEAD,
+) -> dict[str, Any]:
+    return {
+        "id": status_id,
+        "name": name,
+        "status": status,
+        "allow_failure": allow_failure,
+        "sha": sha,
+        "target_url": f"https://gitlab.example.test/statuses/{status_id}",
+        "description": "external",
+    }
+
+
+def _install_gitlab_ci(
+    requests_mock: Any,
+    *,
+    pipelines: list[dict[str, Any]] | None = None,
+    child_pipelines: list[dict[str, Any]] | None = None,
+    jobs: dict[int, list[dict[str, Any]]] | None = None,
+    statuses: list[dict[str, Any]] | None = None,
+    traces: dict[int, str] | None = None,
+) -> None:
+    """Register the GitLab CI endpoints for one adapter read (single page)."""
+    pipelines = pipelines or []
+    child_pipelines = child_pipelines or []
+    jobs = jobs or {}
+    traces = traces or {}
+
+    def pipelines_callback(request: Any, context: Any) -> str:
+        _ = context
+        items = (
+            child_pipelines
+            if request.qs.get("source", [""])[0] == "parent_pipeline"
+            else pipelines
+        )
+        return json.dumps(items)
+
+    def jobs_callback(request: Any, context: Any) -> str:
+        _ = context
+        pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+        return json.dumps(jobs.get(pipeline_id, []))
+
+    def trace_callback(request: Any, context: Any) -> str:
+        job_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+        if job_id not in traces:
+            context.status_code = 404
+            return ""
+        return traces[job_id]
+
+    base = f"{TEST_GITLAB_BASE_URL}/projects/77"
+    requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
+    requests_mock.get(re.compile(rf"{re.escape(base)}/pipelines/\d+/jobs"), text=jobs_callback)
+    requests_mock.get(
+        f"{base}/repository/commits/{GL_HEAD}/statuses", json=statuses or []
+    )
+    requests_mock.get(re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), text=trace_callback)
+
+
+def test_gitlab_ci_port_facts_default_raw_status_and_allow_failure() -> None:
+    """ADR 0050: the port additions default, so the GitHub adapter is unchanged."""
+    job = CiActionsJob(
+        job_id=1,
+        run_id=2,
+        workflow_name="",
+        job_name="test",
+        status="completed",
+        conclusion="success",
+        head_sha=GL_HEAD,
+        details_url="",
+    )
+    status = CiCommitStatus(
+        context="ext",
+        state="success",
+        description=None,
+        target_url="",
+        head_sha=GL_HEAD,
+    )
+    assert job.raw_status is None and job.allow_failure is None
+    assert status.raw_status is None and status.allow_failure is None
+
+
+def test_gitlab_code_host_jobs_normalise_states_and_latest_attempt(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: GitLab statuses normalise into the shared classifier vocabulary."""
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5)],
+        jobs={
+            5: [
+                _ci_job(10, "test", "failed", 5),
+                _ci_job(11, "test", "success", 5),
+                _ci_job(12, "blocked-manual", "manual", 5),
+                _ci_job(13, "optional-manual", "manual", 5, allow_failure=True),
+                _ci_job(14, "optional-failed", "failed", 5, allow_failure=True),
+            ]
+        },
+    )
+    jobs = _make_gitlab_code_host().list_ci_actions_jobs(GL_HEAD)
+    by_name = {job.job_name: job for job in jobs}
+    assert by_name["test"].job_id == 11
+    assert by_name["test"].conclusion == "success"
+    assert by_name["test"].status == "completed"
+    assert by_name["test"].raw_status == "success"
+    assert by_name["test"].allow_failure is False
+    assert by_name["test"].workflow_name == ""
+    assert by_name["test"].run_id == 5
+    assert by_name["blocked-manual"].status == "waiting"
+    assert by_name["blocked-manual"].conclusion is None
+    assert by_name["blocked-manual"].raw_status == "manual"
+    assert by_name["optional-manual"].conclusion == "neutral"
+    assert by_name["optional-manual"].allow_failure is True
+    assert by_name["optional-failed"].conclusion == "failure"
+
+
+def test_gitlab_code_host_jobs_latest_pipeline_wins_child_excluded(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: highest pipeline id wins per job name; child-pipeline jobs never list."""
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5), _ci_pipeline(9)],
+        child_pipelines=[_ci_pipeline(6)],
+        jobs={
+            5: [_ci_job(50, "test", "failed", 5)],
+            9: [_ci_job(90, "test", "success", 9)],
+            6: [_ci_job(60, "child", "failed", 6)],
+        },
+    )
+    jobs = _make_gitlab_code_host().list_ci_actions_jobs(GL_HEAD)
+    assert [(job.job_name, job.job_id) for job in jobs] == [("test", 90)]
+
+
+def test_gitlab_code_host_statuses_suppress_job_rows_by_identity(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: same id+name suppresses (incl. child rows); distinct ids count."""
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5)],
+        child_pipelines=[_ci_pipeline(6)],
+        jobs={
+            5: [_ci_job(50, "test", "success", 5)],
+            6: [_ci_job(60, "childjob", "success", 6)],
+        },
+        statuses=[
+            _ci_status(50, "test", "failed"),
+            _ci_status(60, "childjob", "failed"),
+            _ci_status(61, "childjob", "failed"),
+            _ci_status(99, "test", "error"),
+        ],
+    )
+    statuses = _make_gitlab_code_host().list_ci_commit_statuses(GL_HEAD)
+    by_context = {status.context: status for status in statuses}
+    assert set(by_context) == {"test", "childjob"}
+    assert by_context["test"].status_id == 99
+    assert by_context["test"].state == "error"
+    assert by_context["test"].raw_status == "error"
+    assert by_context["childjob"].status_id == 61
+    assert by_context["childjob"].state == "failure"
+
+
+def test_gitlab_code_host_status_same_id_different_name_raises(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050: an id match with a different name is malformed, never suppressed."""
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5)],
+        jobs={5: [_ci_job(50, "test", "success", 5)]},
+        statuses=[_ci_status(50, "other", "failed")],
+    )
+    with pytest.raises(StepTrackerError):
+        _make_gitlab_code_host().list_ci_commit_statuses(GL_HEAD)
+
+
+def test_gitlab_code_host_status_other_sha_excluded(requests_mock: Any) -> None:
+    """ADR 0050: a commit status for another SHA cannot determine this head."""
+    _install_gitlab_ci(
+        requests_mock,
+        statuses=[_ci_status(20, "ext", "failed", sha=GL_OTHER_HEAD)],
+    )
+    assert _make_gitlab_code_host().list_ci_commit_statuses(GL_HEAD) == []
+
+
+def test_gitlab_code_host_job_missing_allow_failure_raises(requests_mock: Any) -> None:
+    """ADR 0050: a job without a boolean ``allow_failure`` is malformed."""
+    job = _ci_job(50, "test", "failed", 5)
+    del job["allow_failure"]
+    _install_gitlab_ci(
+        requests_mock, pipelines=[_ci_pipeline(5)], jobs={5: [job]}
+    )
+    with pytest.raises(StepTrackerError):
+        _make_gitlab_code_host().list_ci_actions_jobs(GL_HEAD)
+
+
+def test_gitlab_code_host_job_pipeline_mismatch_raises(requests_mock: Any) -> None:
+    """ADR 0050: a job whose ``pipeline.id`` is not the requested pipeline is malformed."""
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5)],
+        jobs={5: [_ci_job(50, "test", "failed", 999)]},
+    )
+    with pytest.raises(StepTrackerError):
+        _make_gitlab_code_host().list_ci_actions_jobs(GL_HEAD)
+
+
+def test_gitlab_code_host_non_list_pipelines_body_raises(requests_mock: Any) -> None:
+    """ADR 0050: a non-list pipelines body fails closed."""
+    requests_mock.get(
+        f"{TEST_GITLAB_BASE_URL}/projects/77/pipelines", json={"not": "a list"}
+    )
+    with pytest.raises(StepTrackerError):
+        _make_gitlab_code_host().list_ci_actions_jobs(GL_HEAD)
+
+
+def test_gitlab_code_host_trace_text_and_404_raises(requests_mock: Any) -> None:
+    """ADR 0050: a 200 trace is the log text; a 404 raises (the runtime keeps ``red``)."""
+    _install_gitlab_ci(requests_mock, traces={7: "line\n"})
+    host = _make_gitlab_code_host()
+    assert host.fetch_ci_job_log(7) == "line\n"
+    with pytest.raises(StepTrackerError):
+        host.fetch_ci_job_log(8)
 
 
 # --- GitLab merge-request intake (#943) ---
