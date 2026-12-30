@@ -83,7 +83,10 @@ from coding_agent.runtime.redaction import Redactable, registry_from
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
-    from coding_agent.inputs.linked_issue import LinkedIssuePin
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsPin,
+        LinkedIssuePin,
+    )
     from coding_agent.operator.commands import CommandRecord
 
 __all__ = [
@@ -495,6 +498,18 @@ class RunLedger:
     ) -> LinkedIssuePin | None:
         """Delegate to :class:`PinStore`."""
         return self._pins.get_pinned_linked_issue(attempt_id)
+
+    def record_pinned_linked_issue_comments(
+        self, attempt_id: str, pin: LinkedIssueCommentsPin
+    ) -> LinkedIssueCommentsPin:
+        """Delegate to :class:`PinStore`."""
+        return self._pins.record_pinned_linked_issue_comments(attempt_id, pin)
+
+    def get_pinned_linked_issue_comments(
+        self, attempt_id: str
+    ) -> LinkedIssueCommentsPin | None:
+        """Delegate to :class:`PinStore`."""
+        return self._pins.get_pinned_linked_issue_comments(attempt_id)
 
     def record_merge_pending(
         self,

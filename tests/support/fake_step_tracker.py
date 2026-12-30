@@ -55,6 +55,9 @@ class FakeStepTracker:
     repo: str = "sandbox"
     agent_login: str = "coding-agent"
     agent_id: int | None = 1001
+    account_id: str | None = None
+    """An opaque Jira-style account id; when set, the fake reads as a
+    Jira tracker (ADR 0050's ``identity-unavailable`` tests)."""
     owner_id: int = 999
     profile: CodeHostProfile = GITHUB_PROFILE
     calls: list[tuple[str, tuple[object, ...]]] = field(default_factory=list)
@@ -72,6 +75,17 @@ class FakeStepTracker:
     blockers_open: dict[int, bool] = field(default_factory=dict)
     base_tip: str = _FAKE_BASE_TIP
     comments: list[InputComment] = field(default_factory=list)
+    comments_by_input: dict[tuple[int, str], list[InputComment]] = field(
+        default_factory=dict
+    )
+    """Per-input comment buckets (ADR 0050).
+
+    Writes routed by ``(number, input_type)`` are recorded in the
+    bucket for that input as well as in the legacy global
+    ``comments`` list, so a comment seeded for one input
+    (``seed_input_comments``) is read back for that input only and
+    never leaks through the global list into another input's read.
+    """
     reviews: list[InputReview] = field(default_factory=list)
     opened_pull_requests: list[InputPullRequest] = field(default_factory=list)
     _next_pull_number: int = field(default=101, repr=False)
@@ -257,12 +271,34 @@ class FakeStepTracker:
         )
         self._next_comment_id += 1
         self.comments.append(comment)
+        self.comments_by_input.setdefault((number, input_type), []).append(comment)
         return comment
+
+    def _comments_for(self, number: int, input_type: InputType) -> list[InputComment]:
+        """The comments visible on one input: legacy global plus its bucket.
+
+        The global list preserves the historical behaviour every
+        existing test seeds through; per-input buckets add only that
+        input's own routed writes and seeded comments, deduplicated
+        by comment id in posting order.
+        """
+        seen: set[int] = set()
+        visible: list[InputComment] = []
+        bucket = self.comments_by_input.get((number, input_type), [])
+        for comment in [*self.comments, *bucket]:
+            # Dedupe by object identity, not comment id: routed writes
+            # record the same object in both lists, while seeded
+            # comments may legitimately share an id with a later post.
+            if id(comment) in seen:
+                continue
+            seen.add(id(comment))
+            visible.append(comment)
+        return visible
 
     def list_comments(self, number: int, input_type: InputType) -> list[InputComment]:
         """List the input's comments, oldest first."""
         self._record("list_comments", number, input_type)
-        return list(self.comments)
+        return self._comments_for(number, input_type)
 
     def _author_matches(self, login: str, account_id: int | None) -> bool:
         if self.agent_id is not None:
@@ -275,7 +311,7 @@ class FakeStepTracker:
         """Find our comment by Attempt Marker."""
         rendered = self.format_marker(marker)
         self._record("find_comment_by_marker", number, input_type, rendered)
-        for comment in self.comments:
+        for comment in self._comments_for(number, input_type):
             if rendered not in comment.body:
                 continue
             if not self._author_matches(comment.author_login, comment.author_id):
@@ -291,6 +327,12 @@ class FakeStepTracker:
         self.comments = [
             comment for comment in self.comments if comment.comment_id != comment_id
         ]
+        for key in self.comments_by_input:
+            self.comments_by_input[key] = [
+                comment
+                for comment in self.comments_by_input[key]
+                if comment.comment_id != comment_id
+            ]
 
     def post_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
@@ -307,6 +349,7 @@ class FakeStepTracker:
         )
         self._next_comment_id += 1
         self.comments.append(comment)
+        self.comments_by_input.setdefault((number, input_type), []).append(comment)
         return comment
 
     def seed_comments(
@@ -324,6 +367,20 @@ class FakeStepTracker:
                 )
             )
             self._next_comment_id += 1
+
+    def seed_input_comments(
+        self,
+        number: int,
+        input_type: InputType,
+        comments: list[InputComment],
+    ) -> None:
+        """Plant comments on one input only (ADR 0050 tests).
+
+        The comments are recorded in that input's bucket and never in
+        the legacy global list, so a read for another input cannot
+        pick them up by accident.
+        """
+        self.comments_by_input.setdefault((number, input_type), []).extend(comments)
 
     def seed_foreign_marker_comment(self, marker: str) -> InputComment:
         """Plant a human comment carrying our marker: never our receipt."""

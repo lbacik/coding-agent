@@ -188,6 +188,16 @@ Claim and pinned (ADR 0046). Absent — with its reason — where no source
 names one. Rejected required, in issue Workflows and as an operation
 body reference."""
 
+INPUT_LINKED_ISSUE_COMMENTS_REF = "input.linked-issue.comments"
+"""The reserved declared-input reference for a linked issue's Trusted Comments (§7.4).
+
+Accepted only as `{optional: input.linked-issue.comments}` on an agent
+step of a pull-request Workflow: the Trusted Comments on the linked
+issue, read once at Claim and pinned (ADR 0050, as ADR 0035 for
+``input.comments``). Absent — with its reason — where no linked issue
+was pinned or the comment list could not be read or trusted. Rejected
+required, in issue Workflows and as an operation body reference."""
+
 DEFAULT_ROUND_HANDOFF_PICKUP_LABEL = "round-finished"
 """The default Pickup Label for an opted-in issue Workflow (§8).
 

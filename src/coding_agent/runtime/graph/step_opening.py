@@ -13,7 +13,10 @@ from langchain_core.messages import (
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
-    from coding_agent.inputs.linked_issue import LinkedIssuePin
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsPin,
+        LinkedIssuePin,
+    )
 
 from coding_agent.runtime.graph.step_deps import (
     AgentStepDeps,
@@ -30,6 +33,7 @@ from coding_agent.skillbundle.activation import (
 )
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
+    INPUT_LINKED_ISSUE_COMMENTS_REF,
     INPUT_LINKED_ISSUE_REF,
     RELAY_NOTE_REF,
     ROUND_HANDOFF_NOTE_REF,
@@ -163,6 +167,7 @@ def resolve_step_inputs(
     relay_note: str | None = None,
     pinned_comments: Sequence[PinnedComment] = (),
     linked_issue: LinkedIssuePin | None = None,
+    linked_issue_comments: LinkedIssueCommentsPin | None = None,
 ) -> tuple[dict[str, object | None], str | None]:
     """Resolve the step's declared inputs against latest executions (§9.7).
 
@@ -181,7 +186,11 @@ def resolve_step_inputs(
     no Trusted Comments. The special ``input.linked-issue`` input reads
     the Attempt's pinned linked-issue resolution (ADR 0046): identity
     and provenance, or the absent reason — never the title/body text,
-    which the entry frame's data block renders.
+    which the entry frame's data block renders. The special
+    ``input.linked-issue.comments`` input reads the linked issue's
+    pinned Trusted Comments (ADR 0050): identity summaries per
+    comment, or the unavailable reason — never full text, which the
+    entry frame's data block renders.
     """
     assert step.agent is not None
     resolved: dict[str, object | None] = {}
@@ -196,6 +205,13 @@ def resolve_step_inputs(
             from coding_agent.inputs.linked_issue import linked_issue_summary
 
             resolved[text] = linked_issue_summary(linked_issue)
+            continue
+        if text == INPUT_LINKED_ISSUE_COMMENTS_REF:
+            from coding_agent.inputs.linked_issue import (
+                linked_issue_comments_summary,
+            )
+
+            resolved[text] = linked_issue_comments_summary(linked_issue_comments)
             continue
         if text == ROUND_HANDOFF_NOTE_REF:
             if handoff_note is not None:
@@ -315,6 +331,29 @@ def linked_issue_block_for(step: WorkflowStep, attempt: StepAttemptFacts) -> str
     return render_linked_issue_block(attempt.linked_issue)
 
 
+def linked_issue_comments_block_for(
+    step: WorkflowStep, attempt: StepAttemptFacts
+) -> str | None:
+    """The pinned linked-issue Trusted Comments block for a declaring step (§7.4).
+
+    ``None`` where the step declares no
+    ``input.linked-issue.comments``: only declaring steps see the
+    pinned set. The block frames each comment as data — like the
+    linked issue's title and body — or tells the step why the
+    comments are unavailable (ADR 0050).
+    """
+    assert step.agent is not None
+    if not any(
+        ref.reference == INPUT_LINKED_ISSUE_COMMENTS_REF for ref in step.agent.inputs
+    ):
+        return None
+    from coding_agent.inputs.linked_issue import (
+        render_linked_issue_comments_block,
+    )
+
+    return render_linked_issue_comments_block(attempt.linked_issue_comments)
+
+
 def compose_step_opening(
     step: WorkflowStep,
     deps: AgentStepDeps,
@@ -334,6 +373,9 @@ def compose_step_opening(
     linked_block = linked_issue_block_for(step, deps.attempt)
     if linked_block is not None:
         parts.append(_Human(content=linked_block))
+    linked_comments_block = linked_issue_comments_block_for(step, deps.attempt)
+    if linked_comments_block is not None:
+        parts.append(_Human(content=linked_comments_block))
     if resolved:
         lines = ["# Declared inputs"]
         for reference in sorted(resolved):
@@ -389,6 +431,9 @@ def compose_inherited_opening(
     inherited_linked = linked_issue_block_for(step, deps.attempt)
     if inherited_linked is not None:
         parts.append(_Human(content=inherited_linked))
+    inherited_linked_comments = linked_issue_comments_block_for(step, deps.attempt)
+    if inherited_linked_comments is not None:
+        parts.append(_Human(content=inherited_linked_comments))
     if source.refused_source:
         prior_heading = (
             f"# Prior work from step {source.source_step}#{source.source_seq} "

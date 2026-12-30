@@ -295,7 +295,61 @@ class SchemaStore:
                 body TEXT NOT NULL DEFAULT '',
                 source TEXT,
                 digest TEXT,
+                author_id INTEGER,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+        # ADR 0050: the linked issue author's numeric id, retained from
+        # the Claim fetch as the trust anchor for its comments, on
+        # ledger files written before it was recorded.
+        linked_columns = {
+            str(row[1])
+            for row in self._ctx.connection.execute(
+                "PRAGMA table_info(pinned_linked_issues)"
+            ).fetchall()
+        }
+        if "author_id" not in linked_columns:
+            self._ctx.connection.execute(
+                "ALTER TABLE pinned_linked_issues ADD COLUMN author_id INTEGER"
+            )
+        # Additive: the Trusted Comments on the linked issue pinned at
+        # a pull-request Claim (ADR 0050). Kept apart from
+        # ``pinned_comment_sets``/``pinned_input_comments`` so
+        # finalisation never misreads them as late comments on the
+        # pull request itself. One set row per declaring Attempt,
+        # available or unavailable-with-reason; comment rows as the
+        # existing pinned-comment shape.
+        self._ctx.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pinned_linked_issue_comment_sets (
+                attempt_id TEXT PRIMARY KEY,
+                present INTEGER NOT NULL,
+                absent_reason TEXT,
+                issue_number INTEGER,
+                set_digest TEXT,
+                comment_count INTEGER NOT NULL,
+                issue_author_id INTEGER,
+                owner_id INTEGER,
+                agent_id INTEGER,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self._ctx.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pinned_linked_issue_comments (
+                attempt_id TEXT NOT NULL,
+                comment_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                author_id INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT,
+                edited INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                workflow_id TEXT,
+                PRIMARY KEY (attempt_id, comment_id)
             )
             """
         )

@@ -13,6 +13,7 @@ from coding_agent.workflow.checks.refs import (
 )
 from coding_agent.workflow.schema import (
     INPUT_COMMENTS_REF,
+    INPUT_LINKED_ISSUE_COMMENTS_REF,
     INPUT_LINKED_ISSUE_REF,
     RELAY_NOTE_REF,
     ROUND_HANDOFF_NOTE_REF,
@@ -198,6 +199,7 @@ def required_inputs_for(
                     RELAY_NOTE_REF,
                     INPUT_COMMENTS_REF,
                     INPUT_LINKED_ISSUE_REF,
+                    INPUT_LINKED_ISSUE_COMMENTS_REF,
                 ):
                     continue
                 parsed = _resolve_required_ref(workflow, declared.reference)

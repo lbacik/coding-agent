@@ -262,7 +262,11 @@ already open.
   pull-request Workflow may declare `{optional: input.linked-issue}` to be framed the
   issue the pull request is for, pinned once at Claim from the Relay record, a trusted
   Attempt Marker, or the Code Host's closing references — so a review can judge the
-  change against what was asked, not against its author's summary of it.
+  change against what was asked, not against its author's summary of it. Declaring
+  `{optional: input.linked-issue.comments}` instead (or as well) frames that issue's
+  Trusted Comments, pinned at the same Claim under the same trust and framing as an
+  issue's own `input.comments` — a `triage` brief posted on the issue reaches the
+  review step as its document, and later posts or edits are never seen.
 
 A minimal Workflow, trimmed from the example — readiness, one agent step, validation with one
 fix-up round, then push and a pull request:

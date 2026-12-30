@@ -53,6 +53,7 @@ from coding_agent.runtime.graph.step_deps import (
 from coding_agent.runtime.graph.step_opening import (
     _prompt_text,
     comments_block_for,
+    linked_issue_comments_block_for,
 )
 from coding_agent.runtime.graph.subagent import (
     SubagentBase,
@@ -109,6 +110,7 @@ def _advisor_opening_text(
         attempt_header=header,
         workflow_input=workflow_input,
         comments=comments_block_for(step, deps.attempt),
+        linked_issue_comments=linked_issue_comments_block_for(step, deps.attempt),
         declared_inputs=declared_inputs,
         prompt_text=prompt_text,
         question=question,

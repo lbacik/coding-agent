@@ -27,7 +27,10 @@ from coding_agent.ledger.stores.types import AttemptState
 
 if TYPE_CHECKING:
     from coding_agent.inputs.comments import PinnedComment
-    from coding_agent.inputs.linked_issue import LinkedIssuePin
+    from coding_agent.inputs.linked_issue import (
+        LinkedIssueCommentsPin,
+        LinkedIssuePin,
+    )
 
 class ClaimLedger(Protocol):
     """The ledger surface the claim path needs (intake, pins and claim writes)."""
@@ -88,6 +91,21 @@ class ClaimLedger(Protocol):
     def record_pinned_linked_issue(
         self, attempt_id: str, pin: LinkedIssuePin
     ) -> None:
+        ...
+
+    def get_pinned_linked_issue(
+        self, attempt_id: str
+    ) -> LinkedIssuePin | None:
+        ...
+
+    def record_pinned_linked_issue_comments(
+        self, attempt_id: str, pin: LinkedIssueCommentsPin
+    ) -> LinkedIssueCommentsPin:
+        ...
+
+    def get_pinned_linked_issue_comments(
+        self, attempt_id: str
+    ) -> LinkedIssueCommentsPin | None:
         ...
 
     def resolve_next_command(

@@ -2142,6 +2142,7 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
     from coding_agent.inputs.linked_issue import (
         issue_workflow_ids,
         workflow_declares_linked_issue,
+        workflow_declares_linked_issue_comments,
     )
 
     state.claim_config = ClaimConfig(
@@ -2179,6 +2180,9 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         profile_text=state.loaded.profile_text,
         comments_declared=workflow_declares_input_comments(state.selected),
         linked_issue_declared=workflow_declares_linked_issue(state.selected),
+        linked_issue_comments_declared=workflow_declares_linked_issue_comments(
+            state.selected
+        ),
         issue_workflow_ids=issue_workflow_ids(state.cfg.workflows),
     )
     # The Round Handoff pickup lane runs ahead of the Selection
