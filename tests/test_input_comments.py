@@ -401,6 +401,53 @@ def test_empty_set_renders_as_present() -> None:
     assert "No Trusted Comments were pinned at Claim." in block
 
 
+def test_overridden_per_comment_limit_renders_boundary_whole() -> None:
+    body = "x" * 12000
+    (selected,) = _select([_comment(60, body, author_id=ISSUE_AUTHOR_ID)])
+    (pinned,) = pin_trusted_comments([selected])
+    block = render_comments_block(
+        [pinned], max_comment_chars=12000, max_comments_chars=96000
+    )
+    assert body in block
+    assert "truncated" not in block
+
+
+def test_overridden_per_comment_limit_truncates_one_over() -> None:
+    body = "x" * 12001
+    (selected,) = _select([_comment(61, body, author_id=ISSUE_AUTHOR_ID)])
+    (pinned,) = pin_trusted_comments([selected])
+    block = render_comments_block(
+        [pinned], max_comment_chars=12000, max_comments_chars=96000
+    )
+    assert body not in block
+    assert body[:12000] in block
+    assert "12001 characters total" in block
+
+
+def test_overridden_aggregate_limit_drops_oldest_whole() -> None:
+    comments = [
+        _comment(70 + index, "z" * 100, author_id=ISSUE_AUTHOR_ID)
+        for index in range(3)
+    ]
+    pinned = pin_trusted_comments(_select(comments))
+    block = render_comments_block(
+        pinned, max_comment_chars=12000, max_comments_chars=250
+    )
+    assert "earlier Trusted Comment" in block
+    assert "omitted; full content is in the Attempt Archive" in block
+    assert "## Comment 70 " not in block
+    assert "## Comment 72 " in block
+
+
+def test_newest_comment_alone_over_aggregate_is_kept() -> None:
+    comments = [_comment(80, "z" * 500, author_id=ISSUE_AUTHOR_ID)]
+    pinned = pin_trusted_comments(_select(comments))
+    block = render_comments_block(
+        pinned, max_comment_chars=12000, max_comments_chars=250
+    )
+    assert "z" * 500 in block
+
+
 def test_new_trusted_comments_reports_only_unpinned() -> None:
     comments = _fixture_comments()
     pinned = pin_trusted_comments(_select(comments))

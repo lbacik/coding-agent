@@ -14,6 +14,7 @@ from coding_agent.runtime.graph.step_opening import (
     _list_item_plural,
 )
 from coding_agent.workflow.schema import (
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
     EnumType,
     FieldType,
     ListType,
@@ -49,16 +50,33 @@ def _received_text(value: object) -> str:
     return _json_type_name(value)
 
 
-def validate_payload_value(field_type: FieldType, value: object) -> str | None:
-    """Return the violation where ``value`` breaks ``field_type`` (§9.5)."""
+def validate_payload_value(
+    field_type: FieldType,
+    value: object,
+    *,
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+) -> str | None:
+    """Return the violation where ``value`` breaks ``field_type`` (§9.5).
+
+    A ``trusted-document`` value additionally carries the per-comment
+    Trusted Comment length rule (ADR 0051): its stripped text — the
+    text a receiving step recovers from the published comment, so a
+    disclaimer or ``Supersedes`` line counts and surrounding whitespace
+    does not — must fit ``trusted_comment_max_chars`` Python characters.
+    """
     if isinstance(field_type, ListType):
         if not isinstance(value, list):
             return (
-                f"expected a JSON array of {_list_item_plural(field_type.item)}, "
+                "expected a JSON array of "
+                f"{_list_item_plural(field_type.item, trusted_comment_max_chars)}, "
                 f"got {_received_text(value)}"
             )
         for index, item in enumerate(value):
-            error = validate_payload_value(field_type.item, item)
+            error = validate_payload_value(
+                field_type.item,
+                item,
+                trusted_comment_max_chars=trusted_comment_max_chars,
+            )
             if error is not None:
                 return f"list item {index}: {error}"
         return None
@@ -66,7 +84,7 @@ def validate_payload_value(field_type: FieldType, value: object) -> str | None:
         if value not in field_type.values:
             return f"expected one of [{', '.join(field_type.values)}], got {value!r}"
         return None
-    if field_type == "document":
+    if field_type == "document" or field_type == "trusted-document":
         if not isinstance(value, str):
             return (
                 "expected a non-blank document string, "
@@ -74,6 +92,17 @@ def validate_payload_value(field_type: FieldType, value: object) -> str | None:
             )
         if not value.strip():
             return "expected a non-blank document string, got blank string"
+        if field_type == "trusted-document":
+            measured = len(value.strip())
+            if measured > trusted_comment_max_chars:
+                excess = measured - trusted_comment_max_chars
+                return (
+                    f"trusted document is {measured} characters, exceeding "
+                    f"the {trusted_comment_max_chars}-character limit by "
+                    f"{excess}; shorten it to at most "
+                    f"{trusted_comment_max_chars} characters including any "
+                    "disclaimer text"
+                )
         return None
     if field_type == "string":
         if not isinstance(value, str):
@@ -105,6 +134,7 @@ def validate_step_report(
     *,
     evidence: EvidenceStore,
     tree_id: str,
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
 ) -> tuple[str | None, dict[str, object] | None, list[str]]:
     """Validate one Step Result report (§9.5).
 
@@ -130,7 +160,11 @@ def validate_step_report(
             errors.append(f"missing payload field {name!r} for result {result!r}")
             continue
         field_type = schema[name]
-        violation = validate_payload_value(field_type, payload[name])
+        violation = validate_payload_value(
+            field_type,
+            payload[name],
+            trusted_comment_max_chars=trusted_comment_max_chars,
+        )
         if violation is not None:
             errors.append(f"field {name!r}: {violation}")
             continue

@@ -644,7 +644,7 @@ def store_step_artifacts(
     registry = registry_from(redactions)
     stored: dict[str, str] = {}
     for name, field_type in schema.items():
-        if field_type != "document":
+        if field_type not in ("document", "trusted-document"):
             continue
         content = payload.get(name)
         assert isinstance(content, str)

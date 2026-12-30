@@ -46,6 +46,10 @@ from coding_agent.skillbundle.activation import (
 from coding_agent.validate.runner import (
     CommandRunner,
 )
+from coding_agent.workflow.schema import (
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
+)
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,15 @@ class StepAttemptFacts:
     unavailable-with-reason, it rides here for declaring steps; the
     comments are framed as data, never instructions.
     """
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+    """Per-comment Trusted Comment cap in force for this Attempt (ADR 0051).
+
+    Read from the pinned Effective Configuration at Claim (never the
+    live file); also the limit a ``trusted-document`` Step Result field
+    is checked against.
+    """
+    trusted_comments_max_chars: int = DEFAULT_TRUSTED_COMMENTS_MAX_CHARS
+    """Aggregate Trusted Comment cap pinned for this Attempt (ADR 0051)."""
 
 
 @dataclass(frozen=True)

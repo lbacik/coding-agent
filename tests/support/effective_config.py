@@ -410,6 +410,8 @@ def make_test_record(
                 "poll_interval_seconds": 5,
                 "shutdown_grace_seconds": 30,
                 "command_timeout_seconds": 600.0,
+                "trusted_comment_max_chars": 8000,
+                "trusted_comments_max_chars": 64000,
             },
             "skills": [],
         },

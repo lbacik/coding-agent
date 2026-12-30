@@ -17,16 +17,20 @@ from typing import TYPE_CHECKING, Literal
 from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.port import InputComment
 from coding_agent.inputs.tracker_common import authored_by_agent
-from coding_agent.workflow.schema import INPUT_COMMENTS_REF
+from coding_agent.workflow.schema import (
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
+    INPUT_COMMENTS_REF,
+)
 
 if TYPE_CHECKING:
     from coding_agent.workflow.schema import Workflow
 
-MAX_PINNED_COMMENT_CHARS = 8000
-"""Code-owned cap on one pinned comment's framed characters (ADR 0035)."""
+MAX_PINNED_COMMENT_CHARS = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+"""Default cap on one pinned comment's framed characters (ADR 0035, ADR 0051)."""
 
-MAX_PINNED_COMMENTS_CHARS = 64000
-"""Code-owned cap on the whole pinned set's framed characters (ADR 0035)."""
+MAX_PINNED_COMMENTS_CHARS = DEFAULT_TRUSTED_COMMENTS_MAX_CHARS
+"""Default cap on the whole pinned set's framed characters (ADR 0035, ADR 0051)."""
 
 CommentRole = Literal[
     "issue-author", "repository-owner", "agent-identity", "worker-publication"
@@ -266,29 +270,39 @@ def comments_set_digest(pinned: Sequence[PinnedComment]) -> str:
     return next(iter(blob))
 
 
-def _cap_body(body: str) -> tuple[str, bool]:
-    """Cap one comment's framed text, reporting whether it was truncated."""
-    if len(body) <= MAX_PINNED_COMMENT_CHARS:
+def _cap_body(body: str, limit: int = MAX_PINNED_COMMENT_CHARS) -> tuple[str, bool]:
+    """Cap one comment's framed text at ``limit``, reporting truncation."""
+    if len(body) <= limit:
         return body, False
-    omitted = len(body) - MAX_PINNED_COMMENT_CHARS
+    omitted = len(body) - limit
     marker = (
         f"... [truncated: {len(body)} characters total, "
         f"{omitted} omitted; full comment is in the Attempt Archive]"
     )
-    return f"{body[:MAX_PINNED_COMMENT_CHARS]}\n{marker}", True
+    return f"{body[:limit]}\n{marker}", True
 
 
 def render_comments_block(
-    pinned: Sequence[PinnedComment], *, header: str | None = None
+    pinned: Sequence[PinnedComment],
+    *,
+    header: str | None = None,
+    max_comment_chars: int = MAX_PINNED_COMMENT_CHARS,
+    max_comments_chars: int = MAX_PINNED_COMMENTS_CHARS,
 ) -> str:
     """Render the pinned set as the receiving step's data block (§7.4, §9.2).
 
-    All Trusted Comments, oldest first, each capped with an explicit marker
-    pointing to the full copy in the Attempt Archive. Where the capped set
-    exceeds the total budget the oldest comments are dropped whole and one
-    line says how many earlier comments were omitted. ``header`` replaces
-    the block's first line only (the linked-issue comments of ADR 0050);
-    the data framing that follows it is unchanged.
+    All Trusted Comments, oldest first, each capped at
+    ``max_comment_chars`` with an explicit marker pointing to the full
+    copy in the Attempt Archive. Where the capped set exceeds the
+    aggregate ``max_comments_chars`` budget the oldest comments are
+    dropped whole and one line says how many earlier comments were
+    omitted; the newest comment is kept even where it alone exceeds
+    the aggregate. Counts are Python ``len()``: capped text including
+    the truncation marker counts toward the aggregate, the block
+    heading does not. ``header`` replaces the block's first line only
+    (the linked-issue comments of ADR 0050); the data framing that
+    follows it is unchanged. The defaults are the §2.1 defaults
+    (ADR 0051); production callers pass the Attempt's pinned limits.
     """
     header_line = (
         header
@@ -304,12 +318,12 @@ def render_comments_block(
         return header + "\n\nNo Trusted Comments were pinned at Claim."
     capped: list[tuple[PinnedComment, str]] = []
     for comment in pinned:
-        text, _ = _cap_body(comment.body)
+        text, _ = _cap_body(comment.body, max_comment_chars)
         capped.append((comment, text))
     kept: list[tuple[PinnedComment, str]] = []
     total = 0
     for comment, text in reversed(capped):
-        if kept and total + len(text) > MAX_PINNED_COMMENTS_CHARS:
+        if kept and total + len(text) > max_comments_chars:
             break
         kept.append((comment, text))
         total += len(text)

@@ -71,6 +71,7 @@ from coding_agent.workflow.effective import (
     build_effective_configuration,
     dumps_effective_canonical,
     is_full_effective_configuration,
+    pinned_trusted_comment_limits,
     sha256_effective_core,
 )
 from coding_agent.workflow.schema import (
@@ -721,6 +722,45 @@ def test_changing_file_level_settings_moves_the_digest() -> None:
         )
     )
     assert before != after
+
+
+def test_trusted_comment_limits_pin_and_tolerantly_read() -> None:
+    members = (_alpha_member(), _beta_member())
+    bodies = {"alpha": _alpha_delivery(), "beta": BETA_BODY}
+    workflow = _fixed_workflow()
+    config = _fixed_config(workflow)
+    changed = dataclasses.replace(
+        config,
+        worker=dataclasses.replace(
+            config.worker,
+            trusted_comment_max_chars=12000,
+            trusted_comments_max_chars=96000,
+        ),
+    )
+    changed_inputs = _fixed_run_inputs(members, bodies, workflow=workflow, config=changed)
+    record = build_effective_configuration(
+        changed_inputs, workflow=workflow, pin=TEST_PIN, prices=TEST_PRICES
+    )
+    file_section = record["file"]
+    assert isinstance(file_section, dict)
+    worker_section = file_section["worker"]
+    assert isinstance(worker_section, dict)
+    assert worker_section["trusted_comment_max_chars"] == 12000
+    assert worker_section["trusted_comments_max_chars"] == 96000
+    assert pinned_trusted_comment_limits(record) == (12000, 96000)
+
+    legacy: dict[str, object] = {"file": {"worker": {}}}
+    assert pinned_trusted_comment_limits(legacy) == (8000, 64000)
+    malformed = {
+        "file": {
+            "worker": {
+                "trusted_comment_max_chars": True,
+                "trusted_comments_max_chars": "soon",
+            }
+        }
+    }
+    assert pinned_trusted_comment_limits(malformed) == (8000, 64000)
+    assert pinned_trusted_comment_limits(None) == (8000, 64000)
 
 
 def _overlaid_member(paths: tuple[str, ...]) -> BundleMember:

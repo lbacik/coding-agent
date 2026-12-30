@@ -76,6 +76,7 @@ from coding_agent.runtime.step_publication import (
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.validate.runner import CommandRunner, ExecutedCommand
 from coding_agent.workflow.schema import (
+    Agent,
     AttemptCeiling,
     InputDecl,
     RouteTarget,
@@ -191,8 +192,11 @@ def _open_pr_kwargs(
     step_id: str = "open-pr",
     seq: int = 1,
     with_body: str | None = "process.done.document",
+    field_name: str = "document",
+    workflow_steps: dict[str, WorkflowStep] | None = None,
+    trusted_comment_max_chars: int = 8000,
 ) -> dict[str, object]:
-    _seed_document(ledger, ATTEMPT, text)
+    _seed_document(ledger, ATTEMPT, text, field=field_name)
     return {
         "context": PublicationContext(
             attempt_id=ATTEMPT,
@@ -209,6 +213,8 @@ def _open_pr_kwargs(
             ledger=ledger,
             step_id=step_id,
             seq=seq,
+            workflow_steps=workflow_steps or {},
+            trusted_comment_max_chars=trusted_comment_max_chars,
         ),
         "git": _pub_git(repo),
         "issue_title": "Add a greeting",
@@ -456,8 +462,11 @@ def _publish_kwargs(
     step_id: str = "publish",
     seq: int = 1,
     with_body: str | None = "process.done.document",
+    field_name: str = "document",
+    workflow_steps: dict[str, WorkflowStep] | None = None,
+    trusted_comment_max_chars: int = 8000,
 ) -> dict[str, object]:
-    _seed_document(ledger, ATTEMPT, text)
+    _seed_document(ledger, ATTEMPT, text, field=field_name)
     tracker.inputs[input_number] = TrackedInput(
         number=input_number,
         input_type="pull-request",
@@ -488,6 +497,8 @@ def _publish_kwargs(
             ledger=ledger,
             step_id=step_id,
             seq=seq,
+            workflow_steps=workflow_steps or {},
+            trusted_comment_max_chars=trusted_comment_max_chars,
         ),
         "workspace": Path("/tmp"),
         "expected_head": expected_head,
@@ -612,8 +623,11 @@ def _comment_kwargs(
     step_id: str = "explain",
     seq: int = 1,
     with_body: str | None = "process.done.document",
+    field_name: str = "document",
+    workflow_steps: dict[str, WorkflowStep] | None = None,
+    trusted_comment_max_chars: int = 8000,
 ) -> dict[str, object]:
-    _seed_document(ledger, ATTEMPT, text)
+    _seed_document(ledger, ATTEMPT, text, field=field_name)
     return {
         "context": PublicationContext(
             attempt_id=ATTEMPT,
@@ -631,6 +645,8 @@ def _comment_kwargs(
             step_id=step_id,
             seq=seq,
             input_type=input_type,
+            workflow_steps=workflow_steps or {},
+            trusted_comment_max_chars=trusted_comment_max_chars,
         ),
         "workspace": Path("/tmp"),
     }
@@ -655,6 +671,256 @@ def test_post_comment_posts_one_comment(
     assert record is not None
     assert record.status == "receipt"
     assert record.remote_id == str(outcome.comment_id)
+
+
+def _trusted_step(field_type: str = "trusted-document") -> dict[str, WorkflowStep]:
+    return {
+        "process": WorkflowStep(
+            id="process",
+            agent=Agent(results={"done": {"brief": field_type}}),
+        )
+    }
+
+
+def test_trusted_over_limit_post_comment_refused_before_intent(
+    ledger: RunLedger,
+) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12001,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert "12001" in outcome.detail
+    assert "12000" in outcome.detail
+    assert tracker.comments == []
+    record = ledger.get_step_effect(ATTEMPT, "explain", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_at_limit_post_comment_posts(ledger: RunLedger) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "posted"
+    assert len(tracker.comments) == 1
+
+
+def test_plain_document_over_comment_limit_still_posts(ledger: RunLedger) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12001,
+            workflow_steps=_trusted_step("document"),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "posted"
+    assert len(tracker.comments) == 1
+
+
+def test_trusted_host_fit_truncated_post_comment_refused(
+    ledger: RunLedger,
+) -> None:
+    from dataclasses import replace
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    tracker = FakeStepTracker(agent_id=1001)
+    tracker.profile = replace(GITHUB_PROFILE, max_body_chars=1000)
+    outcome = run_post_comment(
+        **_comment_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 5000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert tracker.comments == []
+    record = ledger.get_step_effect(ATTEMPT, "explain", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_over_limit_open_pull_request_refused_before_intent(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_open_pull_request(
+        **_open_pr_kwargs(  # type: ignore[arg-type]
+            repo,
+            tracker,
+            ledger,
+            "x" * 12001,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert "12001" in outcome.detail
+    assert "12000" in outcome.detail
+    assert tracker.opened_pull_requests == []
+    record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_host_fit_truncated_open_pull_request_refused(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    from dataclasses import replace
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    tracker.profile = replace(GITHUB_PROFILE, max_body_chars=1000)
+    outcome = run_open_pull_request(
+        **_open_pr_kwargs(  # type: ignore[arg-type]
+            repo,
+            tracker,
+            ledger,
+            "x" * 5000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert tracker.opened_pull_requests == []
+    record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_over_limit_publish_review_refused_before_intent(
+    ledger: RunLedger,
+) -> None:
+    tracker = FakeStepTracker(agent_id=1001)
+    outcome = run_publish_review(
+        **_publish_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 12001,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert "12001" in outcome.detail
+    assert "12000" in outcome.detail
+    assert tracker.reviews == []
+    record = ledger.get_step_effect(ATTEMPT, "publish", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_trusted_host_fit_truncated_publish_review_refused(
+    ledger: RunLedger,
+) -> None:
+    from dataclasses import replace
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    tracker = FakeStepTracker(agent_id=1001)
+    tracker.profile = replace(GITHUB_PROFILE, max_body_chars=1000)
+    outcome = run_publish_review(
+        **_publish_kwargs(  # type: ignore[arg-type]
+            tracker,
+            ledger,
+            "x" * 5000,
+            with_body="process.done.brief",
+            field_name="brief",
+            workflow_steps=_trusted_step(),
+            trusted_comment_max_chars=12000,
+        )
+    )
+    assert outcome.result == "error"
+    assert tracker.reviews == []
+    record = ledger.get_step_effect(ATTEMPT, "publish", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_runner_trusted_over_limit_open_pull_request_refused(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Production wiring: the runner threads steps + limit into the context."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_document(ledger, ATTEMPT, "x" * 12001, field="brief")
+    runner = _publishing_runner(
+        tmp_path,
+        repo,
+        tracker,
+        workflow_steps=_trusted_step(),
+        trusted_comment_max_chars=12000,
+    )
+    step = WorkflowStep(
+        id="open-pr",
+        operation="open-pull-request",
+        with_body="process.done.brief",
+    )
+    execution = runner.run(step, 1, ATTEMPT, ledger)
+    assert execution.result == "error"
+    assert tracker.opened_pull_requests == []
+    record = ledger.get_step_effect(ATTEMPT, "open-pr", 1, 0)
+    assert record is None or record.status == "not-performed"
+
+
+def test_runner_trusted_over_limit_publish_review_refused(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Production wiring: publish-review gets the same threaded limit."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tracker = FakeStepTracker(agent_id=1001)
+    _seed_document(ledger, ATTEMPT, "x" * 12001, field="brief")
+    runner = _publishing_runner(
+        tmp_path,
+        repo,
+        tracker,
+        input_type="pull-request",
+        expected_head="h" * 40,
+        workflow_steps=_trusted_step(),
+        trusted_comment_max_chars=12000,
+    )
+    step = WorkflowStep(
+        id="publish",
+        operation="publish-review",
+        with_body="process.done.brief",
+    )
+    execution = runner.run(step, 1, ATTEMPT, ledger)
+    assert execution.result == "error"
+    assert tracker.reviews == []
+    record = ledger.get_step_effect(ATTEMPT, "publish", 1, 0)
+    assert record is None or record.status == "not-performed"
 
 
 def test_post_comment_idempotent_by_marker(ledger: RunLedger) -> None:
@@ -1004,6 +1270,8 @@ def _publishing_runner(
     *,
     input_type: str = "issue",
     expected_head: str | None = None,
+    workflow_steps: dict[str, WorkflowStep] | None = None,
+    trusted_comment_max_chars: int = 8000,
 ) -> PublishingOperationRunner:
     evidence_dir = tmp_path / "evidence"
     evidence_dir.mkdir(exist_ok=True)
@@ -1031,6 +1299,8 @@ def _publishing_runner(
         issue_title="Add a greeting",
         base_branch="main",
         base_revision="b" * 40,
+        workflow_steps=workflow_steps or {},
+        trusted_comment_max_chars=trusted_comment_max_chars,
     )
 
 

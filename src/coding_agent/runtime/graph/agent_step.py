@@ -599,6 +599,7 @@ class _StepConversation:
         name, accepted_payload, violations = validate_step_report(
             self.step, args.get("result"), payload,
             evidence=self.deps.evidence, tree_id=self.deps.tree_id,
+            trusted_comment_max_chars=self.deps.attempt.trusted_comment_max_chars,
         )
         if name is None:
             return "; ".join(violations)

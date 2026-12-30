@@ -34,8 +34,8 @@ Matrix row ids: OP-7 … OP-12, OP-14 (with S6), OP-17 … OP-20, REC-4 (with S2
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
@@ -86,7 +86,11 @@ from coding_agent.runtime.step_operations import (
     verify_claimed_handoff,
 )
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit
-from coding_agent.workflow.schema import DEFAULT_AUTO_MERGE_METHOD, WorkflowStep
+from coding_agent.workflow.schema import (
+    DEFAULT_AUTO_MERGE_METHOD,
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    WorkflowStep,
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,15 @@ class PublicationContext:
     step_id: str = "publication"
     seq: int = 1
     input_type: InputType | None = None
+    workflow_steps: Mapping[str, WorkflowStep] = field(default_factory=dict)
+    """The Workflow's steps, to resolve a ``with.body`` field's type.
+
+    A ``trusted-document`` body is rechecked against
+    ``trusted_comment_max_chars`` before any Effect Intent (ADR 0051);
+    empty (the default) leaves every body a plain ``document``.
+    """
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+    """The effective per-comment Trusted Comment limit (ADR 0051)."""
 
 
 @dataclass(frozen=True)
@@ -1413,6 +1426,25 @@ def run_open_pull_request(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
+    refusal = _trusted_document_refusal(context, document)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return OpenPullRequestOutcome(
+            result="error",
+            revision=None,
+            pull_number=None,
+            pull_url=None,
+            facts={
+                "tree_id": tree,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     try:
         clean = git.is_clean()
     except Exception as exc:
@@ -1581,6 +1613,27 @@ def run_open_pull_request(
         effect_marker=marker_text,
         max_body_chars=code_host.profile.max_body_chars,
     )
+    refusal = _trusted_document_refusal(context, document, rendered_body=body)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return OpenPullRequestOutcome(
+            result="error",
+            revision=None,
+            pull_number=None,
+            pull_url=None,
+            facts={
+                "tree_id": tree,
+                "branch": head_branch,
+                "revision": revision,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     if is_gitlab_delivery:
         # The Quick Action duty runs over the final rendered
         # description — after truncation — and before any create
@@ -1999,6 +2052,24 @@ def run_publish_review(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
+    refusal = _trusted_document_refusal(context, document)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return PublishReviewOutcome(
+            result="error",
+            head=None,
+            review_id=None,
+            facts={
+                "tree_id": tree,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     try:
         readback = inputs.fetch_input(input_number, "pull-request")
     except CredentialFailure:
@@ -2049,6 +2120,24 @@ def run_publish_review(
         effect_marker=code_host.format_marker(marker),
         max_body_chars=code_host.profile.max_body_chars,
     )
+    refusal = _trusted_document_refusal(context, document, rendered_body=body)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return PublishReviewOutcome(
+            result="error",
+            head=head,
+            review_id=None,
+            facts={
+                "tree_id": tree,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     outcome = drive_effect(
         identity=EffectIdentity(
             attempt_id=attempt_id,
@@ -2148,6 +2237,73 @@ def run_publish_review(
     )
 
 
+def _with_body_is_trusted_document(
+    steps: Mapping[str, WorkflowStep], with_body: str | None
+) -> bool:
+    """Whether ``with.body`` names a scalar ``trusted-document`` field.
+
+    The declared type is the opt-in (ADR 0051): trusted-ness derives
+    from the Workflow graph, never from the document's length or text.
+    """
+    if not with_body:
+        return False
+    parts = with_body.split(".")
+    if len(parts) != 3:
+        return False
+    step_id, result_name, field_name = parts
+    step = steps.get(step_id)
+    if step is None or step.agent is None:
+        return False
+    schema = step.agent.results.get(result_name)
+    if schema is None:
+        return False
+    return schema.get(field_name) == "trusted-document"
+
+
+def _trusted_document_refusal(
+    context: PublicationContext,
+    document: str,
+    rendered_body: str | None = None,
+) -> tuple[str, int, int] | None:
+    """The fail-closed reason where a ``trusted-document`` body must not post.
+
+    Returns ``(reason, measured, limit)`` — an over-limit document, or
+    (where ``rendered_body`` is given) one host-fit truncation would
+    cut, recognised by the truncation marker ``_fit_document`` stamps
+    with the document's own length. ``None`` for a plain ``document``
+    body or a trusted document that fits whole. The count is the
+    recipient-recovered stripped text (ADR 0051).
+    """
+    if not _with_body_is_trusted_document(context.workflow_steps, context.with_body):
+        return None
+    measured = len(document.strip())
+    limit = context.trusted_comment_max_chars
+    if measured > limit:
+        return (
+            (
+                f"error: trusted document {context.with_body!r} is {measured} "
+                f"characters, exceeding the {limit}-character limit by "
+                f"{measured - limit}; refusing to post an incomplete brief"
+            ),
+            measured,
+            limit,
+        )
+    if rendered_body is not None and (
+        f"[truncated: {len(document)} characters total," in rendered_body
+    ):
+        return (
+            (
+                f"error: trusted document {context.with_body!r} is {measured} "
+                f"characters (within the {limit}-character limit) but would "
+                "be truncated to fit the host body limit; refusing to post "
+                "an incomplete brief"
+            ),
+            measured,
+            limit,
+        )
+    return None
+
+
 def run_post_comment(
     *,
     context: PublicationContext,
@@ -2156,7 +2312,11 @@ def run_post_comment(
     """Post one comment on the input issue or pull request (§10.7).
 
     The named ``document`` renders with a provenance footer carrying no
-    revision. On a GitLab issue a ``document`` carrying an active Quick
+    revision. A ``trusted-document`` body over the effective per-comment
+    limit — or one host-fit truncation would cut — is refused as
+    ``error`` before its intent is recorded, with a not-performed record
+    instead (ADR 0051); a plain ``document`` posts either way. On a
+    GitLab issue a ``document`` carrying an active Quick
     Action is refused as ``error`` before its intent is recorded (#881).
     There is no facts-mode comment. ``requires`` is checked for
     the revision being published before any write; the Gate runs before the
@@ -2210,6 +2370,27 @@ def run_post_comment(
             facts={"tree_id": tree, "with_body": with_body},
             detail=f"error: {exc}",
         )
+    # A trusted brief is refused whole rather than posted cut
+    # (ADR 0051): the count is the recipient-recovered stripped text —
+    # disclaimer and ``Supersedes`` lines count, the runtime footer and
+    # Attempt Marker do not.
+    refusal = _trusted_document_refusal(context, document)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return PostCommentOutcome(
+            result="error",
+            comment_id=None,
+            facts={
+                "tree_id": tree,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     if input_type in ("issue", "pull-request"):
         # A GitLab issue or merge-request note executes Quick Actions
         # (#881, #945): a document carrying one is refused through the
@@ -2244,6 +2425,26 @@ def run_post_comment(
         effect_marker=code_host.format_marker(marker),
         max_body_chars=code_host.profile.max_body_chars,
     )
+    # Inside the comment limit yet host-fit-truncated by
+    # ``_fit_document``: posting would still hand the recipient a cut
+    # brief, so refuse it the same way, before any intent.
+    refusal = _trusted_document_refusal(context, document, rendered_body=body)
+    if refusal is not None:
+        reason, measured, limit = refusal
+        ledger.record_step_effect_not_performed(
+            attempt_id, step_id, seq, 0, reason=reason
+        )
+        return PostCommentOutcome(
+            result="error",
+            comment_id=None,
+            facts={
+                "tree_id": tree,
+                "with_body": with_body,
+                "trusted_comment_chars": measured,
+                "trusted_comment_max_chars": limit,
+            },
+            detail=reason,
+        )
     outcome = drive_effect(
         identity=EffectIdentity(
             attempt_id=attempt_id,
@@ -2345,6 +2546,10 @@ class PublishingOperationRunner:
     claimed_work_commit: str | None = None
     claimed_ref: str | None = None
     claimed_base_revision: str | None = None
+    workflow_steps: Mapping[str, WorkflowStep] = field(default_factory=dict)
+    """The Workflow's steps, for ``trusted-document`` body checks (ADR 0051)."""
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+    """The effective per-comment Trusted Comment limit (ADR 0051)."""
 
     def run(
         self,
@@ -2421,6 +2626,8 @@ class PublishingOperationRunner:
                 ledger=ledger,
                 step_id=step.id,
                 seq=seq,
+                workflow_steps=self.workflow_steps,
+                trusted_comment_max_chars=self.trusted_comment_max_chars,
             ),
             git=self.local.git,
             issue_title=self.issue_title,
@@ -2475,6 +2682,8 @@ class PublishingOperationRunner:
                 ledger=ledger,
                 step_id=step.id,
                 seq=seq,
+                workflow_steps=self.workflow_steps,
+                trusted_comment_max_chars=self.trusted_comment_max_chars,
             ),
             workspace=self.local.git.workspace,
             expected_head=self.local.expected_head,
@@ -2517,6 +2726,8 @@ class PublishingOperationRunner:
                 step_id=step.id,
                 seq=seq,
                 input_type=cast(InputType, self.local.input_type),
+                workflow_steps=self.workflow_steps,
+                trusted_comment_max_chars=self.trusted_comment_max_chars,
             ),
             workspace=self.local.git.workspace,
         )

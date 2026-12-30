@@ -32,6 +32,7 @@ from coding_agent.skillbundle.activation import (
     deliver_activation,
 )
 from coding_agent.workflow.schema import (
+    DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
     INPUT_COMMENTS_REF,
     INPUT_LINKED_ISSUE_COMMENTS_REF,
     INPUT_LINKED_ISSUE_REF,
@@ -82,8 +83,18 @@ def compose_attempt_header(attempt: StepAttemptFacts) -> str:
     return "\n".join(lines)
 
 
-def compose_result_contract(step: WorkflowStep) -> str:
-    """The step's Step Result contract: names, payloads, how to report (§9.2)."""
+def compose_result_contract(
+    step: WorkflowStep,
+    *,
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+) -> str:
+    """The step's Step Result contract: names, payloads, how to report (§9.2).
+
+    A ``trusted-document`` field carries the Attempt's effective
+    per-comment Trusted Comment limit (ADR 0051) so the authoring step
+    writes to the same budget the receiving step enforces; a plain
+    ``document`` field's wording is unchanged.
+    """
     assert step.agent is not None
     lines = [
         ("Step Result contract: report exactly one result with the "
@@ -95,7 +106,10 @@ def compose_result_contract(step: WorkflowStep) -> str:
         if not schema:
             lines.append(f"- {name}: no payload")
             continue
-        fields = ", ".join(f"{fname}: {_field_type_text(ftype)}" for fname, ftype in sorted(schema.items()))
+        fields = ", ".join(
+            f"{fname}: {_field_type_text(ftype, trusted_comment_max_chars)}"
+            for fname, ftype in sorted(schema.items())
+        )
         lines.append(f"- {name}: {fields}")
     lines.append(
         f"Call {REPORT_TOOL_NAME} with `result` naming the result and "
@@ -106,10 +120,18 @@ def compose_result_contract(step: WorkflowStep) -> str:
     return "\n".join(lines)
 
 
-def _scalar_shape_text(scalar: str) -> str:
+def _scalar_shape_text(
+    scalar: str, trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+) -> str:
     """Payload-shape wording for one scalar field type (§9.2)."""
     if scalar == "evidence-ref":
         return 'test identifier string (a test id as passed to the tests tools), e.g. "tests/test_x.py::test_z"'
+    if scalar == "trusted-document":
+        return (
+            "non-blank string (document text, at most "
+            f"{trusted_comment_max_chars} characters including any disclaimer "
+            "text; runtime footer excluded)"
+        )
     if scalar == "document":
         return "non-blank string (document text)"
     if scalar == "string":
@@ -121,10 +143,18 @@ def _scalar_shape_text(scalar: str) -> str:
     return scalar
 
 
-def _list_item_plural(item: str) -> str:
+def _list_item_plural(
+    item: str, trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS
+) -> str:
     """Plural wording for the items of a ``{list: T}`` field (§9.2)."""
     if item == "evidence-ref":
         return "test identifier strings"
+    if item == "trusted-document":
+        return (
+            "non-blank strings (document texts, at most "
+            f"{trusted_comment_max_chars} characters each including any "
+            "disclaimer text; runtime footer excluded)"
+        )
     if item == "document":
         return "non-blank strings (document texts)"
     if item == "string":
@@ -136,12 +166,21 @@ def _list_item_plural(item: str) -> str:
     return f"{item} values"
 
 
-def _field_type_text(field_type: FieldType) -> str:
+def _field_type_text(
+    field_type: FieldType,
+    trusted_comment_max_chars: int = DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+) -> str:
     """Render a payload field type as a payload shape, never DSL (§9.2)."""
     if isinstance(field_type, ListType):
         item = field_type.item
         if item == "evidence-ref":
             return 'JSON array of test identifier strings (test ids as passed to the tests tools), e.g. ["tests/test_x.py", "tests/test_y.py::test_z"]'
+        if item == "trusted-document":
+            return (
+                "JSON array of non-blank strings (document texts, at most "
+                f"{trusted_comment_max_chars} characters each including any "
+                'disclaimer text; runtime footer excluded), e.g. ["first note", "second note"]'
+            )
         if item == "document":
             return 'JSON array of non-blank strings (document texts), e.g. ["first note", "second note"]'
         if item == "string":
@@ -154,7 +193,7 @@ def _field_type_text(field_type: FieldType) -> str:
     if isinstance(field_type, EnumType):
         quoted = ", ".join(f'"{value}"' for value in field_type.values)
         return f"one of {quoted}"
-    return _scalar_shape_text(str(field_type))
+    return _scalar_shape_text(str(field_type), trusted_comment_max_chars)
 
 
 _REF_RE = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*)\.(facts|(?:[a-z0-9]+(?:-[a-z0-9]+)*)\.(?:[a-z0-9]+(?:-[a-z0-9]+)*))")
@@ -312,7 +351,11 @@ def comments_block_for(step: WorkflowStep, attempt: StepAttemptFacts) -> str | N
         return None
     from coding_agent.inputs.comments import render_comments_block
 
-    return render_comments_block(attempt.comments)
+    return render_comments_block(
+        attempt.comments,
+        max_comment_chars=attempt.trusted_comment_max_chars,
+        max_comments_chars=attempt.trusted_comments_max_chars,
+    )
 
 
 def linked_issue_block_for(step: WorkflowStep, attempt: StepAttemptFacts) -> str | None:
@@ -351,7 +394,11 @@ def linked_issue_comments_block_for(
         render_linked_issue_comments_block,
     )
 
-    return render_linked_issue_comments_block(attempt.linked_issue_comments)
+    return render_linked_issue_comments_block(
+        attempt.linked_issue_comments,
+        max_comment_chars=attempt.trusted_comment_max_chars,
+        max_comments_chars=attempt.trusted_comments_max_chars,
+    )
 
 
 def compose_step_opening(
@@ -385,7 +432,14 @@ def compose_step_opening(
             else:
                 lines.append(f"- {reference}: {json.dumps(value, sort_keys=True, default=str)}")
         parts.append(_Human(content="\n".join(lines)))
-    parts.append(_Human(content=compose_result_contract(step)))
+    parts.append(
+        _Human(
+            content=compose_result_contract(
+                step,
+                trusted_comment_max_chars=deps.attempt.trusted_comment_max_chars,
+            )
+        )
+    )
     for body in instruction_texts(step, deps):
         parts.append(_Human(content=body))
     return parts
@@ -472,7 +526,14 @@ def compose_inherited_opening(
                     f"- {reference}: {json.dumps(value, sort_keys=True, default=str)}"
                 )
         parts.append(_Human(content="\n".join(input_lines)))
-    parts.append(_Human(content=compose_result_contract(step)))
+    parts.append(
+        _Human(
+            content=compose_result_contract(
+                step,
+                trusted_comment_max_chars=deps.attempt.trusted_comment_max_chars,
+            )
+        )
+    )
     for body in instruction_texts(step, deps):
         parts.append(_Human(content=body))
     return parts

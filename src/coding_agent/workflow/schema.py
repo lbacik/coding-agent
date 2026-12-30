@@ -99,8 +99,19 @@ refused (§9.4)."""
 METERS: tuple[str, ...] = ("cost-usd", "effective-tokens", "tool-calls", "wall-clock-minutes")
 """The four limit dimensions (§11.1)."""
 
-FIELD_TYPES: tuple[str, ...] = ("document", "string", "integer", "boolean", "evidence-ref")
-"""Scalar Step Result payload field types (§2.4)."""
+FIELD_TYPES: tuple[str, ...] = (
+    "document",
+    "trusted-document",
+    "string",
+    "integer",
+    "boolean",
+    "evidence-ref",
+)
+"""Scalar Step Result payload field types (§2.4).
+
+``trusted-document`` is a ``document`` carrying the Trusted Comment
+per-comment length rule: the runtime refuses a report whose stripped
+text exceeds the effective per-comment limit (ADR 0051)."""
 
 TARGET_KINDS: tuple[str, ...] = ("github", "gitlab")
 """Allowed `target.kind` values (§2.1)."""
@@ -310,6 +321,12 @@ DEFAULT_MAX_PARALLEL_SUBAGENTS = 2
 
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 600.0
 """Default per-command timeout in seconds (§2.1, §11.5)."""
+
+DEFAULT_TRUSTED_COMMENT_MAX_CHARS = 8000
+"""Default per-comment cap for Trusted Comments (§2.1, §7.4, ADR 0051)."""
+
+DEFAULT_TRUSTED_COMMENTS_MAX_CHARS = 64000
+"""Default aggregate cap for a pinned Trusted Comment set (§2.1, §7.4, ADR 0051)."""
 
 MAX_COMMAND_TIMEOUT_SECONDS = 3600.0
 """Code-owned upper bound for the per-command timeout (§2.1, §11.5)."""
@@ -824,6 +841,30 @@ class WorkerSettings:
             "times out a correct tree."
         ),
         default=DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    )
+    trusted_comment_max_chars: int = described(
+        "trusted-comment-max-chars",
+        "positive_int",
+        required=False,
+        description=(
+            "Per-comment cap, in characters, on one Trusted Comment's "
+            "framed text as a declaring step receives it (§7.4; ADR 0051). "
+            "A comment over the cap is truncated with an omission marker. "
+            "Must not exceed `trusted-comments-max-chars`."
+        ),
+        default=DEFAULT_TRUSTED_COMMENT_MAX_CHARS,
+    )
+    trusted_comments_max_chars: int = described(
+        "trusted-comments-max-chars",
+        "positive_int",
+        required=False,
+        description=(
+            "Aggregate cap, in characters, on a whole pinned Trusted "
+            "Comment set as a declaring step receives it (§7.4; ADR 0051). "
+            "Where the capped set exceeds it the oldest comments are "
+            "dropped whole and an omission line says how many."
+        ),
+        default=DEFAULT_TRUSTED_COMMENTS_MAX_CHARS,
     )
 
 

@@ -461,6 +461,18 @@
           "description": "SIGTERM grace for the live Attempt.",
           "exclusiveMinimum": 0,
           "type": "number"
+        },
+        "trusted-comment-max-chars": {
+          "default": 8000,
+          "description": "Per-comment cap, in characters, on one Trusted Comment's framed text as a declaring step receives it (\u00a77.4; ADR 0051). A comment over the cap is truncated with an omission marker. Must not exceed `trusted-comments-max-chars`.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "trusted-comments-max-chars": {
+          "default": 64000,
+          "description": "Aggregate cap, in characters, on a whole pinned Trusted Comment set as a declaring step receives it (\u00a77.4; ADR 0051). Where the capped set exceeds it the oldest comments are dropped whole and an omission line says how many.",
+          "minimum": 1,
+          "type": "integer"
         }
       },
       "required": [],
@@ -1351,7 +1363,8 @@
                                 "document",
                                 "evidence-ref",
                                 "integer",
-                                "string"
+                                "string",
+                                "trusted-document"
                               ]
                             },
                             {
@@ -1364,7 +1377,8 @@
                                     "document",
                                     "evidence-ref",
                                     "integer",
-                                    "string"
+                                    "string",
+                                    "trusted-document"
                                   ]
                                 }
                               },
@@ -1391,7 +1405,7 @@
                               "type": "object"
                             }
                           ],
-                          "description": "A payload field type (\u00a72.4): a scalar, `{list: T}` or `{enum: [...]}`. Scalars: document, string, integer, boolean, evidence-ref. See docs/ops/workflow-configuration.md."
+                          "description": "A payload field type (\u00a72.4): a scalar, `{list: T}` or `{enum: [...]}`. Scalars: document, trusted-document, string, integer, boolean, evidence-ref. See docs/ops/workflow-configuration.md."
                         },
                         "description": "A result payload: field -> type.",
                         "propertyNames": {
