@@ -84,7 +84,7 @@ worker: {...}      # optional: poll interval, shutdown grace, command timeout
   the three token keys `context-window-tokens`,
   `context-threshold-tokens` and `output-cap-tokens` (all required
   positive integers), and the optional `max-rounds` round bound (a plain
-  integer between 1 and 32; omitted means 8). `max-rounds` bounds every
+  integer between 1 and 128; omitted means 8). `max-rounds` bounds every
   Advisor call and Sub-agent run the pin answers: one round is one model
   response plus its tool results, and reaching the bound without a report
   ends the run `no-report` / `round-limit`. It is an additional stop,
@@ -1403,7 +1403,7 @@ workflows:
   then the question — and returns its report (or its ending) as the tool
   result. The Advisor binds the Sub-agent read-only tools plus its own
   `report_advice` exit, runs at most the answering pin's `max-rounds`
-  bound (default 8, at most 32), and counts against the
+  bound (default 8, at most 128), and counts against the
   calling step's allowance and the Attempt Ceiling at the Advisor pin's
   prices. The runtime never checks whether the caller follows an answer.
 

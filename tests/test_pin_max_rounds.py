@@ -1,7 +1,7 @@
 """A per-pin ``max-rounds`` bound for Advisor and Sub-agent runs (#691).
 
 Contract: the Workflow Configuration's ``models.<id>.max-rounds`` (optional
-plain integer 1–32, omitted means 8) bounds every Advisor call and
+plain integer 1–128, omitted means 8) bounds every Advisor call and
 Sub-agent run the pin answers; the Step Execution loop itself has no round
 bound.
 """
@@ -103,7 +103,7 @@ def test_omitted_max_rounds_means_eight(
     assert cfg.models["sonnet"].max_rounds == DEFAULT_MAX_ROUNDS == 8
 
 
-@pytest.mark.parametrize("value", ["1", "8", "16", "32"])
+@pytest.mark.parametrize("value", ["1", "8", "16", "32", "33", "128"])
 def test_max_rounds_edges_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
@@ -117,11 +117,11 @@ def test_max_rounds_edges_accepted(
     assert cfg.models["sonnet"].max_rounds == int(value)
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "33", "10000"])
+@pytest.mark.parametrize("value", ["0", "-1", "129", "10000"])
 def test_max_rounds_range_violations_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    """Out-of-range bounds are refused, naming the path and the 1–32 range."""
+    """Out-of-range bounds are refused, naming the path and the 1–128 range."""
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     text = _with_max_rounds(_minimal_config(), f"    max-rounds: {value}\n")
@@ -130,10 +130,7 @@ def test_max_rounds_range_violations_refused(
     assert cfg is None
     assert faults
     assert any("models.sonnet.max-rounds" in str(fault) for fault in faults)
-    if int(value) < 1:
-        assert any(">= 1" in str(fault) for fault in faults)
-    else:
-        assert any("between 1 and 32" in str(fault) for fault in faults)
+    assert any("between 1 and 128" in str(fault) for fault in faults)
 
 
 @pytest.mark.parametrize("value", ["true", "1.5", '"16"'])
@@ -149,7 +146,7 @@ def test_max_rounds_non_integers_refused(
     assert cfg is None
     assert faults
     assert any("models.sonnet.max-rounds" in str(fault) for fault in faults)
-    assert any("between 1 and 32" in str(fault) for fault in faults)
+    assert any("between 1 and 128" in str(fault) for fault in faults)
 
 
 def test_configured_pin_carries_max_rounds() -> None:
@@ -185,22 +182,27 @@ def test_configured_pin_carries_max_rounds() -> None:
 
 
 def test_pinned_model_rejects_out_of_range() -> None:
-    with pytest.raises(ValueError):
-        PinnedModel(
-            provider="anthropic",
-            model="claude-sonnet-5",
-            endpoint="messages",
-            effort="medium",
-            max_rounds=0,
-        )
-    with pytest.raises(ValueError):
-        PinnedModel(
-            provider="anthropic",
-            model="claude-sonnet-5",
-            endpoint="messages",
-            effort="medium",
-            max_rounds=MAX_ROUNDS_CAP + 1,
-        )
+    from typing import Any
+
+    pin = PinnedModel(
+        provider="anthropic",
+        model="claude-sonnet-5",
+        endpoint="messages",
+        effort="medium",
+        max_rounds=128,
+    )
+    assert pin.max_rounds == 128
+    assert MAX_ROUNDS_CAP == 128
+    bad_values: list[Any] = [0, -1, 129, True, 1.5, "16"]
+    for bad in bad_values:
+        with pytest.raises(ValueError, match="between 1 and 128"):
+            PinnedModel(
+                provider="anthropic",
+                model="claude-sonnet-5",
+                endpoint="messages",
+                effort="medium",
+                max_rounds=bad,
+            )
 
 
 def _ai_with_call(
@@ -345,6 +347,143 @@ def test_advisor_raised_bound_reports_after_eight(tmp_path: Path) -> None:
     assert "16-round bound" in advisor_tool_result_text(limited, "triage")
 
 
+def test_subagent_bound_above_32_continues_past_round_32(tmp_path: Path) -> None:
+    """A Sub-agent with bound 64 reads past round 32 and reports."""
+    from support.scripted_model import ScriptedModel
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("hello\n", encoding="utf-8")
+    script = _read_script(40)
+    _do_report(script)
+    model = ScriptedModel(script)
+
+    result = run_subagent(
+        model,
+        task=SubagentTask(
+            description="look",
+            instructions="read the workspace files",
+            call_id="s1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            max_rounds=64,
+        ),
+    )
+
+    assert result.status == "reported"
+    assert result.reason == "reported"
+    assert result.report == "findings"
+    assert result.max_rounds == 64
+    assert len(model.invocations) == 41
+
+
+def test_subagent_last_round_at_bound_64_binds_only_report(
+    tmp_path: Path,
+) -> None:
+    """At the configured bound's last round only the report tool is bound."""
+    from support.scripted_model import ScriptedModel
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("hello\n", encoding="utf-8")
+    script = _read_script(63)
+    _do_report(script)
+    model = ScriptedModel(script)
+
+    result = run_subagent(
+        model,
+        task=SubagentTask(
+            description="look",
+            instructions="read the workspace files",
+            call_id="s1",
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            max_rounds=64,
+        ),
+    )
+
+    assert result.status == "reported"
+    assert len(model.invocations) == 64
+    assert model.bind_history[-1] == (None, ["report_subagent"])
+    assert "read_file" in model.bind_history[-2][1]
+
+
+def test_advisor_bound_above_32_continues_past_round_32(tmp_path: Path) -> None:
+    """An Advisor with bound 64 reads past round 32 and reports."""
+    from support.scripted_model import ScriptedModel
+
+    from coding_agent.runtime.graph.advisor import (
+        REPORT_ADVICE_TOOL,
+        build_advisor_tools,
+    )
+    from coding_agent.runtime.graph.subagent import SubagentRecord
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("hello\n", encoding="utf-8")
+    script = _read_script(40)
+    script.append(
+        _ai_with_call(REPORT_ADVICE_TOOL, {"answer": "advice"}, "adv-1")
+    )
+    model = ScriptedModel(script)
+    record = SubagentRecord(description="advisor")
+    tools = build_advisor_tools(workspace, record)
+
+    result = run_subagent(
+        model,
+        task=SubagentTask(
+            description="advisor",
+            instructions="a question",
+            call_id="advisor-0",
+            opening_text="advisor opening",
+            report_tool_name=REPORT_ADVICE_TOOL,
+            tool_set=tools,
+            shared_record=record,
+        ),
+        resources=SubagentResources(
+            workspace=workspace,
+        ),
+        limits=SubagentLimits(
+            max_rounds=64,
+        ),
+    )
+
+    assert result.status == "reported"
+    assert result.max_rounds == 64
+    assert len(model.invocations) == 41
+
+
+def test_committed_schemas_state_the_128_cap() -> None:
+    """Both published schemas show `maximum: 128` and match their generators."""
+    import json
+
+    from coding_agent.workflow.jsonschema import (
+        dump_workflow_json_schema,
+        dump_workflow_v5_json_schema,
+    )
+
+    cases = [
+        ("schemas/workflow-v4.schema.json", dump_workflow_json_schema()),
+        ("schemas/workflow-v5.schema.json", dump_workflow_v5_json_schema()),
+    ]
+    for path, generated in cases:
+        committed = Path(path).read_text(encoding="utf-8")
+        assert committed == generated
+        schema = json.loads(committed)
+        prop = schema["properties"]["models"]["additionalProperties"][
+            "properties"
+        ]["max-rounds"]
+        assert prop["maximum"] == 128
+        assert prop["minimum"] == 1
+        assert "at most 128" in prop["description"]
+
+
 def test_ended_payloads_carry_the_bound_in_force() -> None:
     result = SubagentResult(
         call_id="s1",
@@ -430,8 +569,13 @@ def test_effective_record_pins_the_bound() -> None:
     del legacy["max_rounds"]
     assert _is_valid_pin_section(legacy)
 
+    for raised in (33, 128):
+        raised_record = dict(record)
+        raised_record["max_rounds"] = raised
+        assert _is_valid_pin_section(raised_record)
+
     bad = dict(record)
-    bad["max_rounds"] = 33
+    bad["max_rounds"] = 129
     assert not _is_valid_pin_section(bad)
 
     test_record = make_test_record()

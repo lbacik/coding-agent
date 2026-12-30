@@ -171,8 +171,8 @@
             "type": "object"
           },
           "max-rounds": {
-            "description": "The round bound for Advisor calls and Sub-agent runs this pin answers (default 8, at most 32). A round is one model response plus its tool results; reaching the bound without a report ends the run `no-report` / `round-limit`.",
-            "maximum": 32,
+            "description": "The round bound for Advisor calls and Sub-agent runs this pin answers (default 8, at most 128). A round is one model response plus its tool results; reaching the bound without a report ends the run `no-report` / `round-limit`.",
+            "maximum": 128,
             "minimum": 1,
             "type": "integer"
           },

@@ -90,13 +90,14 @@ run with this bound: the run ends ``no-report`` / ``round-limit`` where it
 reaches the bound without a report.
 """
 
-MAX_ROUNDS_CAP = 32
+MAX_ROUNDS_CAP = 128
 """The code-owned maximum round bound (defect guard, §8, §9).
 
-Four times the default: it covers the observed failure class (an Advisor
-that needs roughly twice the default to read before it can report) while
-catching typos such as 10000. The static validator refuses ``max-rounds``
-above this cap; the Step Execution loop itself has no round bound.
+Sixteen times the default: it covers a Sub-agent or Advisor reviewing a
+large change that needs many rounds to read before it can report, while
+still catching typos such as 10000. The static validator refuses
+``max-rounds`` above this cap; the Step Execution loop itself has no round
+bound.
 """
 
 
