@@ -71,18 +71,18 @@ package. Run it in the project environment (`uv run`).
   instance's container (an Unstarted Instance's first start) and waits for
   the fresh Worker to settle the same way, so the next read sees
   `starting` rather than the old `draining` Worker (#869). It holds the
-  startup gate first: the fake gateway keeps back its answer to the
-  Worker's `provider-capability` probe, so the Worker stays in `starting`
+  startup gate first: the fake gateway keeps back its answers to the
+  Worker's Provider Capability Assertion, so the Worker stays in `starting`
   until `release` however fast it starts (#929). A start by `setup` or by
   `release` itself is not held.
 - **`stop-container`** opens the startup gate, so a Worker still held in
   `starting` can act on the signal, and stops the Worker's container
   (`docker stop`).
 - **`terminate`** holds the model gate, sends `SIGTERM`
-  (`docker kill -s TERM`), opens it and the startup gate so a blocked model
-  or startup probe returns promptly with the signal already observed, waits for the old Worker to
-  exit and re-holds the gate, so the next start observes a fresh Worker
-  (#869).
+  (`docker kill -s TERM`), opens the model gate and the startup gate so a
+  blocked model or startup check returns promptly with the signal already
+  observed, waits for the old Worker to exit and re-holds the model gate,
+  so the next start observes a fresh Worker (#869).
 - **`crash`** with `point: now` `SIGKILL`s the Worker; any other point is
   `unsupported` (`crash-point`).
 - **`set-issue`** plants or drops an issue in the fake tracker's state

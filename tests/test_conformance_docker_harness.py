@@ -301,7 +301,7 @@ def _model_argv(host_dir: Path) -> list[str]:
         "--gate-timeout",
         f"{harness.MODEL_GATE_TIMEOUT_S:g}",
         "--startup-gate-file",
-        "/sidecar/startup-gate",
+        f"/sidecar/{harness.STARTUP_GATE_FILENAME}",
     ]
 
 
@@ -1796,7 +1796,9 @@ def test_teardown_after_during_export_hold_still_cleans_up(
 
 def _startup_gate(tmp_path: Path) -> str:
     """What the model sidecar reads before it answers a startup probe."""
-    return (_host_dir(tmp_path) / "startup-gate").read_text(encoding="utf-8").strip()
+    return (  # type: ignore[no-any-return]
+        (_host_dir(tmp_path) / harness.STARTUP_GATE_FILENAME).read_text(encoding="utf-8").strip()
+    )
 
 
 def _gate_at(

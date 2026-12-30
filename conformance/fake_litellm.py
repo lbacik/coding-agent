@@ -5,9 +5,9 @@ The containerised Worker speaks OpenAI Responses to its Model Gateway
 so the Worker starts and Attempts complete without a real provider:
 
 - a turn binding ``capability_probe`` (the Provider Capability Assertion's
-  forced probe) is answered with the probe call (``city: paris``). A
-  ``--startup-gate-file`` holding ``hold`` keeps that answer back, and with it
-  the Worker in ``starting``, until the fixture writes ``proceed`` or its
+  tool-call probes) is answered with the probe call (``city: paris``). A
+  ``--startup-gate-file`` holding ``hold`` keeps these answers back, and with
+  them the Worker in ``starting``, until the fixture writes ``proceed`` or its
   timeout expires (#929);
 - any other turn is answered with a ``report_step_result`` call reporting
   ``done``, so the Attempt completes without doing any work. A ``--gate-file``
