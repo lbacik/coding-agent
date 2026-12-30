@@ -168,10 +168,19 @@ _GITLAB_JOB_QUEUED_STATUSES = frozenset(
 """GitLab pipeline job states that have not started running yet (ADR 0050)."""
 
 _GITLAB_JOB_STATUSES = frozenset(
-    {"success", "failed", "canceled", "skipped", "running", "manual"}
+    {
+        "success",
+        "failed",
+        "canceled",
+        "canceling",
+        "skipped",
+        "running",
+        "manual",
+        "waiting_for_callback",
+    }
     | _GITLAB_JOB_QUEUED_STATUSES
 )
-"""Every GitLab pipeline job status the CI Status mapping knows (ADR 0050)."""
+"""Every GitLab pipeline job/pipeline status the CI Status mapping knows (ADR 0050)."""
 
 _GITLAB_COMMIT_STATUS_STATES = frozenset(
     {
@@ -187,6 +196,8 @@ _GITLAB_COMMIT_STATUS_STATES = frozenset(
         "running",
         "scheduled",
         "manual",
+        "canceling",
+        "waiting_for_callback",
     }
 )
 """Every GitLab commit-status state the CI Status mapping knows (ADR 0050)."""
@@ -199,6 +210,8 @@ _GITLAB_COMMIT_STATUS_PENDING_STATES = frozenset(
         "preparing",
         "running",
         "scheduled",
+        "canceling",
+        "waiting_for_callback",
     }
 )
 """GitLab commit-status states that have not settled yet (ADR 0050)."""
@@ -258,8 +271,10 @@ def _gitlab_job_to_port(
         status, conclusion = "completed", "cancelled"
     elif raw_status == "skipped":
         status, conclusion = "completed", "skipped"
-    elif raw_status == "running":
+    elif raw_status in ("running", "canceling"):
         status, conclusion = "in_progress", None
+    elif raw_status == "waiting_for_callback":
+        status, conclusion = "waiting", None
     elif raw_status in _GITLAB_JOB_QUEUED_STATUSES:
         status, conclusion = "queued", None
     elif allow_failure:  # manual, optional: never blocks
@@ -293,6 +308,15 @@ def _gitlab_commit_status_state(raw_status: str, allow_failure: bool) -> str:
         return "pending"
     # manual: an optional manual status never blocks; a blocking one pends.
     return "success" if allow_failure else "pending"
+
+
+def _gitlab_pipeline_status_state(raw_status: str) -> str:
+    """Normalise a jobless pipeline's own status for classification (ADR 0050)."""
+    if raw_status in ("success", "skipped"):
+        return "success"
+    if raw_status in ("failed", "canceled"):
+        return "failure"
+    return "pending"
 
 
 @dataclass
@@ -1614,14 +1638,26 @@ class GitLabCodeHost:
 
     def _ci_inventory(
         self, head_sha: str
-    ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[int, str]]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[int, list[dict[str, Any]]],
+        dict[int, str],
+        dict[str, Any] | None,
+    ]:
         """The fresh pipeline/job inventory for the exact head (ADR 0050).
 
         Main pipelines plus same-project child pipelines (identity
         suppression only) for ``head_sha`` exactly, with every job
-        attempt of each. Pipelines for any other SHA — older, or the
-        synthetic merged-result SHA — are excluded and never fetched.
-        Cross-project downstream pipelines are never traversed.
+        attempt of each and every bridge from ``/bridges`` (GitLab does
+        not serve bridges through ``/jobs``). Pipelines for any other
+        SHA — older, or the synthetic merged-result SHA — are excluded
+        and never fetched. Cross-project downstream pipelines are
+        never traversed.
+
+        The fourth element is the highest-id main pipeline with zero
+        jobs and zero bridges, whose own ``status`` is validated (every
+        such pipeline's is), or ``None``: it becomes the synthetic
+        ``gitlab/pipeline`` commit status when reported.
         """
         base = f"/projects/{self.project_id}"
         pipeline_params: dict[str, Any] = {
@@ -1660,19 +1696,51 @@ class GitLabCodeHost:
                 {"include_retried": "true", "per_page": _CI_PAGE_SIZE},
             )
             jobs = [_validate_ci_job(job, pipeline_id) for job in raw_jobs]
-            jobs_by_pipeline[pipeline_id] = jobs
-            for job in jobs:
-                identity[int(job["id"])] = str(job["name"])
-        return main_pipelines, jobs_by_pipeline, identity
+            raw_bridges = self._ci_get_pages(
+                f"{base}/pipelines/{pipeline_id}/bridges",
+                {"per_page": _CI_PAGE_SIZE},
+            )
+            bridges = [_validate_ci_job(bridge, pipeline_id) for bridge in raw_bridges]
+            for item in [*jobs, *bridges]:
+                identity[int(item["id"])] = str(item["name"])
+            # A downstream-carrying entry in the jobs response is a bridge
+            # served through the wrong endpoint; real bridges are read
+            # from /bridges above and merge with jobs for main pipelines.
+            counted_jobs = [job for job in jobs if not job.get("downstream_pipeline")]
+            if pipeline_id in seen_ids:
+                jobs_by_pipeline[pipeline_id] = [*counted_jobs, *bridges]
+            else:
+                jobs_by_pipeline[pipeline_id] = counted_jobs
+        synthetic_pipeline: dict[str, Any] | None = None
+        for entry in main_pipelines:
+            pipeline_id = int(entry["id"])
+            if jobs_by_pipeline.get(pipeline_id):
+                continue
+            pipeline_status = entry.get("status")
+            if (
+                not isinstance(pipeline_status, str)
+                or pipeline_status not in _GITLAB_JOB_STATUSES
+            ):
+                raise _ci_malformed(
+                    "pipeline entry (missing or unknown status for a jobless pipeline)"
+                )
+            if synthetic_pipeline is None or pipeline_id > int(
+                synthetic_pipeline["id"]
+            ):
+                synthetic_pipeline = entry
+        return main_pipelines, jobs_by_pipeline, identity, synthetic_pipeline
 
     def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
         """List main-pipeline jobs for the exact head SHA (ADR 0050).
 
         Latest attempt per ``(pipeline, name)``, then latest pipeline per
-        job name across pipelines; bridges count as ordinary jobs and
-        child pipelines never count.
+        job name across pipelines; bridges (read from ``/bridges``)
+        count as ordinary jobs merged with jobs and child pipelines
+        never count.
         """
-        main_pipelines, jobs_by_pipeline, _identity = self._ci_inventory(head_sha)
+        main_pipelines, jobs_by_pipeline, _identity, _synthetic = self._ci_inventory(
+            head_sha
+        )
         latest_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
         for entry in main_pipelines:
             pipeline_id = int(entry["id"])
@@ -1694,12 +1762,15 @@ class GitLabCodeHost:
     def list_ci_commit_statuses(self, head_sha: str) -> list[CiCommitStatus]:
         """List external commit statuses for the exact head SHA (ADR 0050).
 
-        A status row that is a pipeline job (exact id+name in the
-        inventory, child pipelines included) is suppressed; the same id
-        under a different name is malformed. Same-name distinct external
-        statuses always count, deduped by name with the highest id.
+        A status row that is a pipeline job or bridge (exact id+name in
+        the inventory, child pipelines included) is suppressed; the
+        same id under a different name is malformed. Same-name distinct
+        external statuses always count, deduped by name with the
+        highest id. A jobless main pipeline's synthetic
+        ``gitlab/pipeline`` status is appended after them, never
+        deduped against a real external status of that name.
         """
-        _main, _jobs, identity = self._ci_inventory(head_sha)
+        _main, _jobs, identity, synthetic_pipeline = self._ci_inventory(head_sha)
         path = (
             f"/projects/{self.project_id}/repository/commits/"
             f"{quote(head_sha, safe='')}/statuses"
@@ -1761,6 +1832,21 @@ class GitLabCodeHost:
                     status_id=int(entry["id"]),
                     raw_status=raw_status,
                     allow_failure=allow_failure,
+                )
+            )
+        if synthetic_pipeline is not None:
+            synthetic_status = str(synthetic_pipeline["status"])
+            synthetic_url = synthetic_pipeline.get("web_url")
+            statuses.append(
+                CiCommitStatus(
+                    context="gitlab/pipeline",
+                    state=_gitlab_pipeline_status_state(synthetic_status),
+                    description=f"pipeline {int(synthetic_pipeline['id'])}",
+                    target_url=synthetic_url if isinstance(synthetic_url, str) else "",
+                    head_sha=head_sha,
+                    status_id=None,
+                    raw_status=synthetic_status,
+                    allow_failure=None,
                 )
             )
         return statuses
@@ -1866,7 +1952,10 @@ class GitLabCodeHost:
                 status_code=response.status_code,
                 failure_class="gitlab",
             )
-        return response.text or ""
+        # Charset-less text/plain must not fall back to ISO-8859-1
+        # (``response.text``): GitLab traces are UTF-8, invalid bytes
+        # become replacement characters.
+        return (response.content or b"").decode("utf-8", errors="replace")
 
 
 def resolve_code_host_instance_url(target: Any, env: Any) -> str:

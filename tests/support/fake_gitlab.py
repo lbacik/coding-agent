@@ -11,6 +11,7 @@ and payload code against it.
 
 from __future__ import annotations
 
+import json
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,6 +38,14 @@ class FakeGitLabResponse:
     @property
     def text(self) -> str:
         return str(self.payload)
+
+    @property
+    def content(self) -> bytes:
+        if isinstance(self.payload, bytes):
+            return self.payload
+        if isinstance(self.payload, str):
+            return self.payload.encode("utf-8")
+        return json.dumps(self.payload).encode("utf-8")
 
     def json(self) -> Any:
         return self.payload
@@ -87,6 +96,8 @@ class FakeGitLabClient:
     """Pipeline rows served by the CI list endpoint, mutable per test."""
     pipeline_jobs: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     """Pipeline id → job rows served by the pipeline-jobs endpoint."""
+    pipeline_bridges: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    """Pipeline id → bridge rows served by the pipeline-bridges endpoint."""
     commit_statuses: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     """Head SHA → external commit-status rows for that exact SHA."""
     branches: dict[str, str] = field(default_factory=dict)
@@ -234,6 +245,11 @@ class FakeGitLabClient:
         if len(rest) == 3 and rest[2] == "jobs":
             return _page(
                 [dict(job) for job in self.pipeline_jobs.get(pipeline_id, [])],
+                query,
+            )
+        if len(rest) == 3 and rest[2] == "bridges":
+            return _page(
+                [dict(bridge) for bridge in self.pipeline_bridges.get(pipeline_id, [])],
                 query,
             )
         return FakeGitLabResponse(404, {"message": "404 Pipeline Not Found"})

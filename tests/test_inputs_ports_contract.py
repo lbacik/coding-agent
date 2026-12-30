@@ -858,13 +858,15 @@ def _install_gitlab_ci(
     pipelines: list[dict[str, Any]] | None = None,
     child_pipelines: list[dict[str, Any]] | None = None,
     jobs: dict[int, list[dict[str, Any]]] | None = None,
+    bridges: dict[int, list[dict[str, Any]]] | None = None,
     statuses: list[dict[str, Any]] | None = None,
-    traces: dict[int, str] | None = None,
+    traces: dict[int, str | bytes] | None = None,
 ) -> None:
     """Register the GitLab CI endpoints for one adapter read (single page)."""
     pipelines = pipelines or []
     child_pipelines = child_pipelines or []
     jobs = jobs or {}
+    bridges = bridges or {}
     traces = traces or {}
 
     def pipelines_callback(request: Any, context: Any) -> str:
@@ -881,20 +883,28 @@ def _install_gitlab_ci(
         pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
         return json.dumps(jobs.get(pipeline_id, []))
 
-    def trace_callback(request: Any, context: Any) -> str:
+    def bridges_callback(request: Any, context: Any) -> str:
+        _ = context
+        pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+        return json.dumps(bridges.get(pipeline_id, []))
+
+    def trace_callback(request: Any, context: Any) -> bytes:
+        context.headers["Content-Type"] = "text/plain"
         job_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
         if job_id not in traces:
             context.status_code = 404
-            return ""
-        return traces[job_id]
+            return b""
+        trace = traces[job_id]
+        return trace if isinstance(trace, bytes) else trace.encode("utf-8")
 
     base = f"{TEST_GITLAB_BASE_URL}/projects/77"
     requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
     requests_mock.get(re.compile(rf"{re.escape(base)}/pipelines/\d+/jobs"), text=jobs_callback)
+    requests_mock.get(re.compile(rf"{re.escape(base)}/pipelines/\d+/bridges"), text=bridges_callback)
     requests_mock.get(
         f"{base}/repository/commits/{GL_HEAD}/statuses", json=statuses or []
     )
-    requests_mock.get(re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), text=trace_callback)
+    requests_mock.get(re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), content=trace_callback)
 
 
 def test_gitlab_ci_port_facts_default_raw_status_and_allow_failure() -> None:
@@ -1062,6 +1072,40 @@ def test_gitlab_code_host_trace_text_and_404_raises(requests_mock: Any) -> None:
     assert host.fetch_ci_job_log(7) == "line\n"
     with pytest.raises(StepTrackerError):
         host.fetch_ci_job_log(8)
+
+
+def test_gitlab_code_host_bridge_from_bridges_endpoint_suppresses_its_status_row(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: a bridge read from ``/bridges`` counts; its status row is suppressed by identity."""
+    bridge = _ci_job(51, "deploy", "failed", 5)
+    bridge["downstream_pipeline"] = {"id": 999, "status": "failed"}
+    _install_gitlab_ci(
+        requests_mock,
+        pipelines=[_ci_pipeline(5)],
+        bridges={5: [bridge]},
+        statuses=[_ci_status(51, "deploy", "failed"), _ci_status(52, "deploy", "success")],
+    )
+    host = _make_gitlab_code_host()
+    jobs = host.list_ci_actions_jobs(GL_HEAD)
+    assert [(j.job_id, j.job_name, j.conclusion) for j in jobs] == [
+        (51, "deploy", "failure")
+    ]
+    statuses = host.list_ci_commit_statuses(GL_HEAD)
+    assert [(s.status_id, s.context, s.state) for s in statuses] == [
+        (52, "deploy", "success")
+    ]
+
+
+def test_gitlab_code_host_trace_decoded_utf8_with_replacement(requests_mock: Any) -> None:
+    """ADR 0050/#968: traces decode as UTF-8 ignoring charset; invalid bytes are replaced."""
+    _install_gitlab_ci(
+        requests_mock,
+        traces={7: "✗ błąd\n".encode(), 8: b"bad \xff byte\n"},
+    )
+    host = _make_gitlab_code_host()
+    assert host.fetch_ci_job_log(7) == "✗ błąd\n"
+    assert host.fetch_ci_job_log(8) == "bad � byte\n"
 
 
 # --- GitLab merge-request intake (#943) ---
