@@ -483,6 +483,11 @@ Round Handoff. Use an `issue` input with ready (non-draft) merge
 request delivery on these pairings. GitHub configurations keep every
 option, on `version: 4` and `version: 5` alike.
 
+The mirror rule: `description-blockers` (see [Input
+selection](#input-selection)) is honoured only by the GitLab tracker,
+so it is refused on the Jira/GitLab pairing and on GitHub
+configurations, naming `workflows.<id>.input.description-blockers`.
+
 On the GitLab-only arrangement the one token is the bot account's GitLab
 personal access token for the project: the account needs at least the
 **Developer** project role (startup refuses a lower reported role), and
@@ -532,6 +537,7 @@ input:
   require-any: [...]
   exclude: [ready-for-human, wontfix]
   skip-open-agent-pr: true     # issue Workflows only
+  # description-blockers: true # issue Workflows on a GitLab tracker only (§5.3)
   # relay-label: triaged       # issue or pull-request Workflows; opts in to receive Relays
   # drafts: include | exclude  # pull-request Workflows only; default exclude
   # ci-status: [red]           # pull-request Workflows only; CI Status eligibility (ADR 0040)
@@ -573,6 +579,24 @@ input:
   Attempt Marker of this Workflow for that issue. A pull request from
   another Workflow's Attempt (for example a `triage` draft) does not
   skip the issue.
+- **`description-blockers`** (issues only, GitLab tracker only): when
+  `true`, a blocker declared in the issue description counts like a
+  native blocking link: the issue waits while any declared blocker is
+  open. This is for GitLab Free, where native blocking links need a
+  paid tier and teams write the dependency in the description instead.
+  Two forms declare, case-insensitively and outside fenced code blocks:
+  a `Blocked by: #12, #15` line (references on that line only), and a
+  `Blocked by` heading of any level with every reference up to the next
+  heading. A `#N` anywhere else means nothing, and a `None` section
+  declares nothing. A reference to another project
+  (`group/project#12` or a full issue URL) counts as open and is
+  logged, as is a declared blocker that does not exist or is not
+  visible to the token; any other failed read refuses the poll rather
+  than counting as "no blocker". The setting only narrows: it never
+  authorises, native blocking links keep counting whatever it says,
+  and `config validate` refuses it on pull-request inputs and on
+  GitHub/Jira trackers. Off or absent, nothing changes. The queue
+  listing shows the same `blocker` reason as a native link.
 - **`relay-label`** (issues and pull requests, optional, no default): opts the Workflow
   in to receive a [Relay](#relay-from-one-workflow-to-another) from another
   Workflow of the same file. It is distinct from the Selection Label and

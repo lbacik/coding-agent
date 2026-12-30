@@ -415,6 +415,7 @@ def _build_probe_lane_configs(
         else None,
         ci_exclude=tuple(selected.ci_exclude),
         skip_open_agent_pr=bool(selected.input.skip_open_agent_pr),
+        description_blockers=bool(selected.input.description_blockers),
         base_branch=base_branch,
         agent_login=agent_login,
         agent_id=agent_id,

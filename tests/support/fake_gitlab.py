@@ -496,7 +496,9 @@ def seeded_gitlab_client() -> FakeGitLabClient:
     return client
 
 
-def make_gitlab_tracker(client: FakeGitLabClient) -> Any:
+def make_gitlab_tracker(
+    client: FakeGitLabClient, *, description_blockers: bool = False
+) -> Any:
     """The GitLab issue tracker over ``client`` with no real sleeping."""
     from coding_agent.inputs.gitlab_tracker import GitLabTracker
 
@@ -507,6 +509,7 @@ def make_gitlab_tracker(client: FakeGitLabClient) -> Any:
         client=client,  # type: ignore[arg-type]
         agent_login=AGENT_LOGIN,
         agent_id=AGENT_ID,
+        description_blockers=description_blockers,
         sleep=lambda _seconds: None,
         now=lambda: 0.0,
     )

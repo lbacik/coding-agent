@@ -34,12 +34,13 @@ paired with a separate code host.
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import requests
 
@@ -271,6 +272,169 @@ def escape_gitlab_quick_actions(body: str) -> str:
     return escaped
 
 
+_logger = logging.getLogger(__name__)
+"""Where a declared blocker that cannot be read as a local issue is logged.
+
+The inputs layer carries no event channel of its own, so the one
+diagnostic this adapter owes the operator — a declared blocker that is
+missing, invisible or in another project, which looks exactly like a
+blocker that is merely still open — goes to this logger with the
+candidate and the reference named. The queue listing shows the same
+``blocker`` reason a native link shows, so no new reason exists.
+"""
+
+_BLOCKED_BY_LINE_RE = re.compile(
+    r"^[ \t]{0,3}(?:[-*+][ \t]+|\d{1,9}[.)][ \t]+)?blocked by[ \t]*:[ \t]*(.*)$",
+    re.IGNORECASE,
+)
+"""One declared-blocker line form (§5.3, #939): ``Blocked by:`` at the start
+of a line (optional indent or list marker), references after the colon."""
+
+_ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*)$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:=+|-+)[ \t]*$")
+_BLOCKED_BY_HEADING_RE = re.compile(r"^blocked by[ \t]*:?$", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]{}|]+", re.IGNORECASE)
+_URL_ISSUE_RE = re.compile(r"/(?:-/)?issues/(\d+)/?$")
+_PATH_REFERENCE_RE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)#(\d+)"
+)
+_LOCAL_REFERENCE_RE = re.compile(r"(?<![\w/#-])#(\d+)")
+
+
+@dataclass(frozen=True)
+class _DeclaredBlockers:
+    """The blockers one description declares (§5.3): local iids and foreign refs."""
+
+    local: tuple[int, ...]
+    foreign: tuple[str, ...]
+
+
+def _references_in(
+    fragment: str,
+    project_path: str,
+    local: list[int],
+    seen_local: set[int],
+    foreign: list[str],
+    seen_foreign: set[str],
+) -> None:
+    """Collect the issue references of one declared fragment.
+
+    A full URL, or a ``group/project#N`` path, names its own project: the
+    pinned project reads as a local ``#N``, any other project is a
+    foreign reference the caller counts as open. A bare ``#N`` is a
+    same-project reference. URLs are masked first so a ``#N`` fragment
+    or path segment inside one is never read as a local reference.
+    """
+    masked = list(fragment)
+
+    def mask(start: int, end: int) -> None:
+        for position in range(start, end):
+            masked[position] = " "
+
+    for match in _URL_RE.finditer(fragment):
+        token = match.group(0).rstrip(".,;:!?")
+        url_match = _URL_ISSUE_RE.search(unquote(urlsplit(token).path))
+        if url_match is not None:
+            path = unquote(urlsplit(token).path)
+            project = path[: url_match.start()].strip("/")
+            number = int(url_match.group(1))
+            reference = token
+            if project_path and project.lower() == project_path.lower():
+                if number not in seen_local:
+                    seen_local.add(number)
+                    local.append(number)
+            elif reference not in seen_foreign:
+                seen_foreign.add(reference)
+                foreign.append(reference)
+        mask(match.start(), match.end())
+    text = "".join(masked)
+    for match in _PATH_REFERENCE_RE.finditer(text):
+        project, digits = match.group(1), match.group(2)
+        number = int(digits)
+        if project_path and project.lower() == project_path.lower():
+            if number not in seen_local:
+                seen_local.add(number)
+                local.append(number)
+        else:
+            reference = f"{project}#{digits}"
+            if reference not in seen_foreign:
+                seen_foreign.add(reference)
+                foreign.append(reference)
+        mask(match.start(), match.end())
+    for match in _LOCAL_REFERENCE_RE.finditer("".join(masked)):
+        number = int(match.group(1))
+        if number not in seen_local:
+            seen_local.add(number)
+            local.append(number)
+
+
+def _is_blocked_by_heading(heading_text: str) -> bool:
+    """Whether one heading's text is exactly ``Blocked by`` (colon optional)."""
+    text = re.sub(r"[ \t]+#+$", "", heading_text.strip())
+    return _BLOCKED_BY_HEADING_RE.match(text) is not None
+
+
+def declared_blockers_in_description(
+    description: str, project_path: str
+) -> _DeclaredBlockers:
+    """The blockers a description declares, in the two §5.3 forms (#939).
+
+    Only a ``Blocked by:`` line (references on that line alone) and a
+    ``Blocked by`` heading section (every reference up to the next
+    heading, of any level) declare; matching is case-insensitive and
+    lines inside a fenced code block — the same fence recognition the
+    Quick Action scan uses — never declare and never end a section. A
+    ``#N`` anywhere else means nothing, and a section without references
+    declares no blocker.
+    """
+    lines = split_markdown_lines(description)
+    fenced = fenced_line_indices(lines)
+    local: list[int] = []
+    seen_local: set[int] = set()
+    foreign: list[str] = []
+    seen_foreign: set[str] = set()
+    in_section = False
+    index = 0
+    while index < len(lines):
+        if index in fenced:
+            index += 1
+            continue
+        line = lines[index]
+        heading = _ATX_HEADING_RE.match(line)
+        if heading is not None:
+            in_section = _is_blocked_by_heading(heading.group(1))
+            index += 1
+            continue
+        blocked_by_line = _BLOCKED_BY_LINE_RE.match(line)
+        if blocked_by_line is not None:
+            _references_in(
+                blocked_by_line.group(1),
+                project_path,
+                local,
+                seen_local,
+                foreign,
+                seen_foreign,
+            )
+            index += 1
+            continue
+        if (
+            index + 1 < len(lines)
+            and index + 1 not in fenced
+            and _SETEXT_UNDERLINE_RE.match(lines[index + 1])
+            and not line.lstrip().startswith(("-", "*", "+"))
+        ):
+            # A setext heading ends (or opens) a section; a list item is
+            # never heading text, so ``- #12`` followed by ``---`` keeps
+            # its reference and ``---`` is a thematic break.
+            in_section = _is_blocked_by_heading(line)
+            index += 2
+            continue
+        if in_section:
+            _references_in(line, project_path, local, seen_local, foreign, seen_foreign)
+        index += 1
+    return _DeclaredBlockers(local=tuple(local), foreign=tuple(foreign))
+
+
 def _read_error(method: str, path: str, response: requests.Response) -> StepTrackerError:
     """Build the read failure for one non-200 response (§14.4)."""
     return StepTrackerError(
@@ -378,6 +542,13 @@ class GitLabTracker:
     client: GitLabClient
     agent_login: str = ""
     agent_id: int | None = None
+    description_blockers: bool = False
+    """Whether blockers declared in issue descriptions count (§5.3, #939).
+
+    The tracker's own default, used when a ``has_open_blocker`` call does
+    not name the Workflow's setting explicitly; callers that run under a
+    Workflow pass its ``input.description-blockers`` per call.
+    """
     sleep: Callable[[float], None] = time.sleep
     now: Callable[[], float] = time.time
     _profile: CodeHostProfile = GITHUB_PROFILE
@@ -732,8 +903,61 @@ class GitLabTracker:
 
     # --- Blockers (§5.2) ---
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        """Whether the issue has an open native blocker (§5.2).
+    def has_open_blocker(
+        self,
+        number: int,
+        input_type: InputType,
+        *,
+        description_blockers: bool | None = None,
+    ) -> bool:
+        """Whether the issue has an open blocker (§5.2, §5.3).
+
+        A native ``is_blocked_by`` link whose other issue is not closed
+        always counts. When the Workflow's ``input.description-blockers``
+        setting is on (passed per call, or this tracker's own
+        ``description_blockers`` default when the caller omits it), a
+        blocker the description declares in one of the two §5.3 forms
+        counts the same way. With the setting off the declared form is
+        not even read: behaviour and requests are those of the native
+        check alone.
+
+        Every declared blocker is read before the answer is given, even
+        when one is already known open: a declared blocker that does not
+        exist (or that the token cannot see, a 404) counts as open and
+        is logged with its number, a reference to another project
+        likewise counts as open and is logged, and any other failed or
+        malformed read raises :class:`StepTrackerError` classed
+        ``gitlab``. A declaration only ever narrows: it never
+        authorises, and only the direct references are read — a cycle or
+        a self-reference simply stays excluded, with no recursion.
+        """
+        _ = input_type
+        blocked = self._has_open_native_blocker(number)
+        enabled = (
+            self.description_blockers
+            if description_blockers is None
+            else description_blockers
+        )
+        if not enabled:
+            return blocked
+        declared = declared_blockers_in_description(
+            self._read_description(number), self.project_path
+        )
+        for reference in declared.foreign:
+            _logger.warning(
+                "issue %s declares blocker %s in its description, which is "
+                "not an issue of this project; treating it as an open blocker",
+                number,
+                reference,
+            )
+            blocked = True
+        for blocker_number in declared.local:
+            if self._declared_blocker_is_open(blocker_number, number):
+                blocked = True
+        return blocked
+
+    def _has_open_native_blocker(self, number: int) -> bool:
+        """The native ``is_blocked_by`` read (§5.2), validated in full.
 
         An ``is_blocked_by`` link whose other issue is not closed counts;
         ``blocks`` and ``relates_to`` links and closed blockers do not.
@@ -746,7 +970,6 @@ class GitLabTracker:
         counting as "no blocker": every entry is validated, so a
         malformed entry raises even when an open blocker was already seen.
         """
-        _ = input_type
         path = f"{self._issue_path(number)}/links"
         response = self._request("GET", path)
         if response.status_code != 200:
@@ -793,6 +1016,57 @@ class GitLabTracker:
             if state != "closed":
                 blocked = True
         return blocked
+
+    def _read_description(self, number: int) -> str:
+        """The issue's description text; any failed or malformed read raises."""
+        path = self._issue_path(number)
+        response = self._request("GET", path)
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        payload = self._dict_body(response, "GET", path)
+        description = payload.get("description")
+        if description is None:
+            return ""
+        if not isinstance(description, str):
+            raise StepTrackerError(
+                f"GET {path} returned an issue without a text description",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return description
+
+    def _declared_blocker_is_open(self, blocker_number: int, number: int) -> bool:
+        """Whether one declared blocker is not closed (§5.3).
+
+        A 404 — the issue does not exist, or the token cannot see it —
+        counts as open and is logged with its number; any other non-200
+        status or a malformed body raises, never counts as no blocker.
+        """
+        path = self._issue_path(blocker_number)
+        response = self._request("GET", path)
+        if response.status_code == 404:
+            _logger.warning(
+                "issue %s declares blocker #%s in its description, but that "
+                "issue was not found; treating it as an open blocker",
+                number,
+                blocker_number,
+            )
+            return True
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        payload = self._dict_body(response, "GET", path)
+        state = payload.get("state")
+        if not isinstance(state, str):
+            raise StepTrackerError(
+                f"GET {path} returned a declared blocker without a state",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return state != "closed"
 
     # --- Claim writes (§6) ---
 
@@ -1053,6 +1327,7 @@ def make_gitlab_tracker(
     client: GitLabClient | None = None,
     agent_login: str = "",
     agent_id: int | None = None,
+    description_blockers: bool = False,
 ) -> GitLabTracker:
     """Build the production GitLab issue tracker for the Agent Identity.
 
@@ -1077,6 +1352,7 @@ def make_gitlab_tracker(
         client=transport,
         agent_login=agent_login,
         agent_id=agent_id,
+        description_blockers=description_blockers,
         _profile=profile,
     )
 
@@ -1089,6 +1365,7 @@ GitLabIssueTracker = GitLabTracker
 __all__ = [
     "GitLabIssueTracker",
     "GitLabTracker",
+    "declared_blockers_in_description",
     "escape_gitlab_quick_actions",
     "fenced_line_indices",
     "find_gitlab_quick_action",

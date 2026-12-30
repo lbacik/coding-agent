@@ -502,8 +502,10 @@ class _FakeJiraInputs:
             raise InputNotFound("GET", f"/rest/api/3/issue/{self.project}-{number}")
         return held
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        _ = (number, input_type)
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
+        _ = (number, input_type, description_blockers)
         self.calls.append("has_open_blocker")
         return False
 

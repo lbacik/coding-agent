@@ -200,8 +200,11 @@ class FakeStepTracker:
         self._record("read_labeled_event", number, input_type, label)
         return self.labeled_events.get((number, label))
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
+    def has_open_blocker(
+        self, number: int, input_type: InputType, *, description_blockers: bool = False
+    ) -> bool:
         """Whether the input has an open native blocker."""
+        _ = description_blockers
         self._record("has_open_blocker", number, input_type)
         return self.blockers_open.get(number, False)
 

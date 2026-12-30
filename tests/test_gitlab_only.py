@@ -528,6 +528,82 @@ def test_excluded_options_still_refused_with_jira_and_allowed_with_github(
     assert cfg is not None
 
 
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_description_blockers_validates_on_the_gitlab_only_pairing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """§5.3 (#939): the setting is accepted on the GitLab tracker."""
+    _without_jira_env(monkeypatch)
+    workflows_yaml = _one_workflow(
+        input_line=(
+            "{type: issue, label: agent:implement, description-blockers: true}"
+        ),
+        steps=_AGENT_WORK,
+    )
+    cfg, faults = load_config(
+        _write(tmp_path, _gitlab_only_target(tracker=tracker), workflows=workflows_yaml)
+    )
+    assert faults == [], [f"{f.path}: {f.detail}" for f in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].input.description_blockers is True
+
+
+@pytest.mark.parametrize(
+    ("tracker", "code_kind"),
+    [("jira", "gitlab"), ("omitted", "github")],
+    ids=["jira-tracker", "github"],
+)
+def test_description_blockers_refused_off_the_gitlab_tracker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str, code_kind: str
+) -> None:
+    """§5.3 (#939): off GitLab the setting refuses, naming its YAML path."""
+    _without_jira_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    workflows_yaml = _one_workflow(
+        input_line=(
+            "{type: issue, label: agent:implement, description-blockers: true}"
+        ),
+        steps=_AGENT_WORK,
+    )
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker=tracker, code_kind=code_kind),
+            workflows=workflows_yaml,
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.input.description-blockers" in [
+        f.path for f in faults
+    ]
+
+
+def test_description_blockers_refused_on_a_pull_request_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§5.3 (#939): the setting applies to issue inputs only."""
+    _without_jira_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    workflows_yaml = _one_workflow(
+        input_line=(
+            "{type: pull-request, label: agent:review,"
+            " description-blockers: true}"
+        ),
+        steps=_PULL_REQUEST_AGENT_WORK,
+    )
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="omitted", code_kind="github"),
+            workflows=workflows_yaml,
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.input.description-blockers" in [
+        f.path for f in faults
+    ]
+
+
 def test_gitlab_only_issue_ready_merge_request_validates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

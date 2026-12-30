@@ -242,11 +242,13 @@ def test_custom_total_is_reported() -> None:
     (``kind``/``content``/``api-key-env``/``url``/``url-env``, #889,
     ADR 0047): ``kind``, ``content`` and ``url`` are ``custom`` (closed
     membership resp. URL canonicalisation with bespoke refusals), so the
-    custom count becomes 19.
+    custom count becomes 19. #939 adds the 57th leaf, ``input.description-
+    blockers``, a plain ``bool`` leaf like ``skip-open-agent-pr``: the
+    custom count stays 19.
     """
     found = _custom_leaves()
     assert len(found) == 19, f"custom set changed: {sorted(found)}"
-    assert _leaf_total() == 56, f"leaf total changed: {_leaf_total()}"
+    assert _leaf_total() == 57, f"leaf total changed: {_leaf_total()}"
 
 
 def test_containers_are_pinned() -> None:
@@ -306,7 +308,7 @@ def test_custom_share_stays_small() -> None:
     ``ci-status`` CI Status filter, the ``target.api-url`` pair and the
     ``tracing`` section), not a slice
     subtotal. Byte-identity and the bespoke contract fault texts force
-    19/56 — past a strict quarter, so this bound documents the deliberate
+    19/57 — past a strict quarter, so this bound documents the deliberate
     exception rather than the original tripwire: any growth past it fails
     here and in the pinned set above. If that happens, stop and report back
     on #466 instead of adding more customs: the descriptor language may
@@ -314,7 +316,7 @@ def test_custom_share_stays_small() -> None:
     """
     customs = len(_custom_leaves())
     total = _leaf_total()
-    assert total == 56, f"leaf total changed: {total}"
+    assert total == 57, f"leaf total changed: {total}"
     assert customs / total <= 0.35, (
         f"{customs}/{total} leaves are custom: report back on #466"
     )
@@ -401,6 +403,7 @@ def test_derived_vocabulary_matches_literals() -> None:
         "exclude",
         "drafts",
         "skip-open-agent-pr",
+        "description-blockers",
         "relay-label",
         "ci-status",
     }
@@ -508,6 +511,7 @@ def test_described_map_preserves_declaration_order() -> None:
         "exclude",
         "drafts",
         "skip-open-agent-pr",
+        "description-blockers",
         "relay-label",
         "ci-status",
     ]
@@ -634,6 +638,7 @@ def test_schema_defaults_come_from_dataclass_defaults() -> None:
     assert "default" not in input_props["exclude"]
     assert "default" not in input_props["drafts"]
     assert "default" not in input_props["skip-open-agent-pr"]
+    assert "default" not in input_props["description-blockers"]
 
     ceiling = schema_properties(AttemptCeiling)
     assert all("default" not in prop for prop in ceiling.values())

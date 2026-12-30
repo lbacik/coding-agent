@@ -64,6 +64,9 @@ class GitLabCodeHost:
     client: GitLabClient
     agent_login: str
     agent_id: int | None = None
+    description_blockers: bool = False
+    """The issue tracker's declared-blocker default (§5.3), used when a
+    ``has_open_blocker`` call omits the Workflow's setting."""
     base_branch: str = "main"
     canonical_remote: str = ""
     sleep: Callable[[float], None] = field(default_factory=lambda: __import__("time").sleep)
@@ -114,6 +117,7 @@ class GitLabCodeHost:
                 client=self.client,
                 agent_login=self.agent_login,
                 agent_id=self.agent_id,
+                description_blockers=self.description_blockers,
                 sleep=self.sleep,
                 now=self.now,
                 _profile=self.profile,
@@ -456,11 +460,24 @@ class GitLabCodeHost:
         _ = number, label
         return None
 
-    def has_open_blocker(self, number: int, input_type: InputType) -> bool:
-        """Whether an issue has an open blocker (merge requests: no surface)."""
+    def has_open_blocker(
+        self,
+        number: int,
+        input_type: InputType,
+        *,
+        description_blockers: bool | None = None,
+    ) -> bool:
+        """Whether an issue has an open blocker (merge requests: no surface).
+
+        An explicit per-Workflow setting wins; where the caller omits
+        it, the issue tracker's own ``description_blockers`` default
+        (this host's field, passed at construction) applies.
+        """
         if input_type == "issue":
-            return self._issues().has_open_blocker(number, input_type)
-        _ = number, input_type
+            return self._issues().has_open_blocker(
+                number, input_type, description_blockers=description_blockers
+            )
+        _ = number, input_type, description_blockers
         return False
 
     # --- Gate and delivery reads ---

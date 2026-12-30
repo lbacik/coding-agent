@@ -2153,6 +2153,7 @@ def _startup_phase_finalize_ready_assemble(state: _StartupState, state_dir: Path
         else None,
         ci_exclude=tuple(state.selected.ci_exclude),
         skip_open_agent_pr=bool(state.selected.input.skip_open_agent_pr),
+        description_blockers=bool(state.selected.input.description_blockers),
         base_branch=state.cfg.target.base_branch,
         agent_login=(
             state.jira_identity.display_name

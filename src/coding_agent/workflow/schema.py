@@ -941,6 +941,17 @@ class InputDecl:
         ),
         default=None,
     )
+    description_blockers: bool | None = described(
+        "description-blockers",
+        "bool",
+        required=False,
+        description=(
+            "Count blockers declared in the issue description "
+            "(`Blocked by:` line or `Blocked by` heading) as open "
+            "blockers (§5.3; issue inputs on a GitLab tracker only)."
+        ),
+        default=None,
+    )
     relay_label: str | None = described(
         "relay-label",
         "nonempty_str",
