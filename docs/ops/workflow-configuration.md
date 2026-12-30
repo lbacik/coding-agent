@@ -566,29 +566,66 @@ workflows:
   merge:
     model: sonnet
     input: {type: pull-request, label: agent:merge, drafts: exclude, ci-status: [red, none]}
-    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: ci}
+    ci-resume: {max-resumes: 2, label: 'ci:resume', entry: conflict}
     limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
-    start: work
+    start: conflict
     defaults:
       max-executions: 1
       routes: {error: {end: failed}, limit-exceeded: {end: unfinished}}
     steps:
-      work:
+      conflict:
+        operation: read-base-conflict
+        routes: {conflicting: sync, clear: ci, unknown: ci}
+      sync:
+        operation: update-from-base
+        routes: {merged: resolve, conflicted: resolve, up-to-date: ci}
+      ci:
+        operation: read-ci-status
+        routes: {red: resolve, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}
+      resolve:
         agent:
-          tools: [workspace-read]
+          tools: [workspace-read, workspace-write]
+          inputs:
+            - optional: ci.facts
+            - optional: sync.facts
+            - optional: conflict.facts
           results:
             fixed: {summary: document}
         routes: {fixed: push}
       push:
         operation: commit-and-push
-        routes: {pushed: ci, no-changes: ci, stale-head: {end: failed}}
-      ci:
+        routes: {pushed: confirm, no-changes: confirm, stale-head: {end: failed}}
+      confirm:
         operation: read-ci-status
-        routes: {red: conflict, green: conflict, pending: {end: unfinished}, none: {end: unfinished}}
-      conflict:
-        operation: read-base-conflict
-        routes: {conflicting: {end: failed}, clear: {end: completed}, unknown: {end: unfinished}}
+        routes: {red: {end: failed}, green: {end: completed}, pending: {end: unfinished}, none: {end: unfinished}}
 ```
+
+The example checks for a Base Conflict first, then reads CI on the
+exact head. A `red` result goes to `resolve` on the first pass and on
+a resume alike (the Resume entry is `conflict`, which routes
+`clear`/`unknown` on to `ci`), and `red` never ends `completed`.
+`resolve` receives the CI facts — including failed-job log tails —
+through its declared `ci.facts` input, edits files with
+`workspace-write`, and pushes through `commit-and-push`; `confirm`
+then reads CI on the pushed head, so `green` there is confirmation
+on the new head. `confirm.red` ends `failed` rather than retrying
+inside the same Attempt: that also covers a `no-changes` push on a
+still-red head, which has nothing new to confirm. There is no
+in-Attempt retry loop and no second conflict read after `confirm`.
+When `sync` leaves a pending merge (a `merged` or `conflicted`
+result), the agent edits only the conflicted paths, and the push
+records that pending parent; a CI fix is a later single-parent
+commit, because a merge commit's tree may differ from the automatic
+merge result only in conflicted paths. A Base Conflict is repaired
+through this same path: `conflicting` goes to `sync` and then
+`resolve`, never straight to `failed`. `unknown -> ci` treats an
+unreadable conflict state as no evidence either way, so a following
+`green` is CI confirmation, not proof that no conflict exists.
+`pending`/`none` at `confirm` ends `unfinished` and makes a Resume
+Offer only on a head this series published; a head the series did
+not publish makes no offer. The Worker pushes the source branch and
+the merge request stays open under its own merge policy — the
+Worker never merges it.
 
 For this merge lane the instance floor is GitLab Self-Managed 17.9 (the
 first version with the commit-status parameters the CI reader uses), for

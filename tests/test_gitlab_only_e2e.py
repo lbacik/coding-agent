@@ -20,12 +20,20 @@ restart settlement) and §15.3 (finalisation).
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessage
+from support.agent_step_deps import (
+    FakeCommandRunner,
+    make_agent_step_deps,
+    make_attempt,
+    make_budgets,
+)
 from support.effective_config import full_effective_configuration
 from support.fake_gitlab import (
     AGENT_ID,
@@ -39,6 +47,9 @@ from support.fake_gitlab import (
     seeded_gitlab_client,
     user_payload,
 )
+from support.scripted_model import ScriptedModel
+from support.workflow_config import load_config
+from test_gitlab_only import _ops_guide_merge_example
 
 from coding_agent.identity.commit_identity import attempt_branch_name
 from coding_agent.inputs.claim import (
@@ -53,11 +64,17 @@ from coding_agent.inputs.claim import (
 )
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.gitlab_tracker import find_gitlab_quick_action
+from coding_agent.inputs.port import CiActionsJob
+from coding_agent.inputs.resume import ResumeConfig
 from coding_agent.ledger.records import AttemptPin
 from coding_agent.ledger.store import RunLedger
+from coding_agent.profile.services import SocketServiceProber
+from coding_agent.profile.toolchain import load_toolchain_matrix
 from coding_agent.runtime.ci_resume import CiResumeRecord, parse_ci_resume_block
 from coding_agent.runtime.ci_status import read_ci_result
-from coding_agent.runtime.graph.workflow_graph import WorkflowResult
+from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
+from coding_agent.runtime.graph.step_tools import REPORT_TOOL_NAME
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult, run_workflow
 from coding_agent.runtime.push_settlement import settle_push_intent
 from coding_agent.runtime.step_finalisation import (
     FinalisationTarget,
@@ -67,7 +84,11 @@ from coding_agent.runtime.step_finalisation import (
     render_terminal_comment,
     terminal_writes_for_outcome,
 )
-from coding_agent.runtime.step_operations import ValidationRegistry, run_commit_and_push
+from coding_agent.runtime.step_operations import (
+    LocalOperationRunner,
+    ValidationRegistry,
+    run_commit_and_push,
+)
 from coding_agent.runtime.step_publication import (
     ClaimedRevision,
     PublicationContext,
@@ -897,14 +918,16 @@ def _merge_claim_config(
     )
 
 
-def _merge_ci(client: FakeGitLabClient, job_status: str | None) -> None:
+def _merge_ci(
+    client: FakeGitLabClient, job_status: str | None, *, sha: str = MR_HEAD
+) -> None:
     """One pipeline on the exact head; ``None`` means no pipeline at all."""
     if job_status is None:
         client.pipelines = []
         client.pipeline_jobs = {}
     else:
         client.pipelines = [
-            {"id": 11, "sha": MR_HEAD, "source": "push", "status": "running"}
+            {"id": 11, "sha": sha, "source": "push", "status": "running"}
         ]
         client.pipeline_jobs = {
             11: [
@@ -1174,3 +1197,637 @@ def test_gitlab_only_merge_readback_ci_failure_releases_claim(
         assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
     finally:
         ledger.close()
+
+
+# --- The ops-guide merge example, run end to end (#969) -----------------------
+#
+# The YAML is taken verbatim from the guide (``_ops_guide_merge_example`` in
+# ``test_gitlab_only``) and driven through ``run_workflow`` with the production
+# executor: a real agent step (scripted model, real workspace-write tools), a
+# real ``LocalOperationRunner`` over a local bare remote, and CI / conflict
+# reads through the GitLab fake. The only test-local double is
+# ``_PushedHeadCiHost``: GitLab starts a pipeline on a push, so a pushed head
+# with no recorded pipeline reads ``pending`` until the test settles it.
+
+GUIDE_RESUME_LABEL = "ci:resume"
+
+
+@dataclass
+class _GuideWorld:
+    repo: Path
+    bare: Path
+    base_tip: str
+    old_head: str
+    client: FakeGitLabClient
+    host: Any
+    ledger: RunLedger
+    workflow: Workflow
+
+
+class _PushedHeadCiHost:
+    """Delegate to the GitLab host; an unrecorded head reads as running CI."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def list_ci_actions_jobs(self, head_sha: str) -> list[CiActionsJob]:
+        jobs: list[CiActionsJob] = self._inner.list_ci_actions_jobs(head_sha)
+        if jobs:
+            return jobs
+        return [
+            CiActionsJob(
+                job_id=99,
+                run_id=99,
+                workflow_name="ci",
+                job_name="test",
+                status="in_progress",
+                conclusion=None,
+                head_sha=head_sha,
+                details_url="https://gitlab.example.test/jobs/99",
+            )
+        ]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _guide_workflow(tmp_path: Path) -> Workflow:
+    """The exact v5 merge example printed in the ops guide, loaded."""
+    path = tmp_path / "guide-workflows.yaml"
+    path.write_text(_ops_guide_merge_example(), encoding="utf-8")
+    cfg, faults = load_config(path)
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    return cfg.workflows["merge"]
+
+
+def _guide_ci(client: FakeGitLabClient, sha: str, job_status: str) -> None:
+    """One pipeline on ``sha`` whose single job reads ``job_status``."""
+    _merge_ci(client, job_status, sha=sha)
+
+
+def _guide_world(
+    tmp_path: Path,
+    *,
+    job_status: str = "failed",
+    merge_status: str = "mergeable",
+    conflicted_base: bool = False,
+) -> _GuideWorld:
+    """A real git repo (``feature`` at the old MR head) plus the fake MR 31."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-qb", "main", cwd=repo)
+    _git("config", "user.email", "agent@example.com", cwd=repo)
+    _git("config", "user.name", "agent", cwd=repo)
+    (repo / "file.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    (repo / "other.txt").write_text("other\n", encoding="utf-8")
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-qm", "base", cwd=repo)
+    base_tip = _git("rev-parse", "HEAD", cwd=repo)
+    _git("checkout", "-qb", "feature", cwd=repo)
+    (repo / "file.txt").write_text("line1\nfeature\nline3\n", encoding="utf-8")
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-qm", "feature work", cwd=repo)
+    old_head = _git("rev-parse", "HEAD", cwd=repo)
+    if conflicted_base:
+        _git("checkout", "-q", "main", cwd=repo)
+        (repo / "file.txt").write_text("line1\nbase\nline3\n", encoding="utf-8")
+        _git("add", "-A", cwd=repo)
+        _git("commit", "-qm", "base moves", cwd=repo)
+        base_tip = _git("rev-parse", "HEAD", cwd=repo)
+        _git("checkout", "-q", "feature", cwd=repo)
+    bare = _init_bare(tmp_path / "remote.git")
+    _git("push", "-q", str(bare), "main", "feature", cwd=repo)
+
+    client = seeded_gitlab_client()
+    mr = client.merge_requests[MR_NUMBER]
+    mr["sha"] = old_head
+    mr["labels"] = [MERGE_LABEL]
+    mr["assignees"] = []
+    mr["draft"] = False
+    mr["work_in_progress"] = False
+    mr["detailed_merge_status"] = merge_status
+    client.branches = {"main": base_tip, "feature": old_head}
+    client.mr_notes[MR_NUMBER] = []
+    client.mr_label_events[MR_NUMBER] = [
+        _event(1, "add", HUMAN_ID, HUMAN_LOGIN, T_ADD_HUMAN, label=MERGE_LABEL)
+    ]
+    _guide_ci(client, old_head, job_status)
+    client.calls.clear()
+    return _GuideWorld(
+        repo=repo,
+        bare=bare,
+        base_tip=base_tip,
+        old_head=old_head,
+        client=client,
+        host=make_gitlab_code_host(client),
+        ledger=RunLedger(tmp_path / "ledger.db"),
+        workflow=_guide_workflow(tmp_path),
+    )
+
+
+def _guide_model(edit: tuple[str, str] | None) -> ScriptedModel:
+    """A model that optionally writes one file, then reports ``fixed``."""
+    messages: list[AIMessage] = []
+    if edit is not None:
+        messages.append(
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": edit[0], "content": edit[1]},
+                        "id": "w1",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+        )
+    messages.append(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": REPORT_TOOL_NAME,
+                    "args": {
+                        "result": "fixed",
+                        "payload_json": json.dumps({"summary": "fixed"}),
+                    },
+                    "id": "r1",
+                    "type": "tool_call",
+                }
+            ],
+        )
+    )
+    return ScriptedModel(messages)
+
+
+def _run_guide_attempt(
+    world: _GuideWorld,
+    tmp_path: Path,
+    *,
+    attempt_id: str,
+    head: str,
+    model: ScriptedModel,
+    start_step: str | None = None,
+) -> WorkflowResult:
+    """Run one Attempt of the guide Workflow through the production executor."""
+    evidence_dir = tmp_path / "evidence" / attempt_id.replace("#", "_").replace("/", "_")
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    deps = make_agent_step_deps(
+        model=model,
+        workspace=world.repo,
+        tmp_path=tmp_path,
+        attempt=make_attempt(
+            attempt_id=attempt_id,
+            workflow_id="merge",
+            input_type="pull-request",
+            input_number=MR_NUMBER,
+            title="a pull title",
+            body="a pull body",
+            base_revision=world.base_tip,
+            current_revision=head,
+        ),
+        ledger=world.ledger,
+        budgets=make_budgets(world.workflow, attempt_id=attempt_id),
+        attempt_branch="feature",
+        evidence_dir=evidence_dir,
+    )
+    operations = LocalOperationRunner(
+        git=_workspace_git(world.repo, world.bare),
+        start_commit=head,
+        matrix=load_toolchain_matrix(
+            {
+                "schema": 2,
+                "toolchains": {
+                    "python": {
+                        "version": "3.13.9",
+                        "package_managers": {"uv": {"version": "0.6.1"}},
+                    },
+                },
+            }
+        ),
+        service_env={},
+        prober=SocketServiceProber(),
+        runner=FakeCommandRunner(),
+        evidence_dir=evidence_dir,
+        attempt_branch="feature",
+        input_type="pull-request",
+        head_branch="feature",
+        expected_head=head,
+        base_tip=world.base_tip,
+        input_number=MR_NUMBER,
+        code_host=_PushedHeadCiHost(world.host),
+    )
+    return run_workflow(
+        workflow=world.workflow,
+        attempt_id=attempt_id,
+        ledger=world.ledger,
+        step_executor=ProductionStepExecutor(
+            agent_deps=deps, operation_runner=operations
+        ),
+        start_step=start_step,
+    )
+
+
+def _guide_executions(ledger: RunLedger, attempt_id: str) -> list[tuple[str, str | None]]:
+    return [
+        (record.step_id, record.result)
+        for record in ledger.list_step_executions(attempt_id)
+    ]
+
+
+def _guide_remote_head(world: _GuideWorld) -> str:
+    return _git("rev-parse", "refs/heads/feature", cwd=world.bare)
+
+
+def _guide_model_text(model: ScriptedModel) -> str:
+    return " ".join(
+        str(message.content)
+        for invocation in model.invocations
+        for message in invocation
+    )
+
+
+def _guide_finish_offer(
+    world: _GuideWorld, attempt_id: str, result: WorkflowResult
+) -> CiResumeRecord:
+    """Decide and publish the Resume Offer for an unfinished Attempt, for real."""
+    record = _decide_live_ci_resume(
+        ledger=world.ledger,
+        workflow=world.workflow,
+        result=result,
+        number=MR_NUMBER,
+        attempt_branch="feature",
+    )
+    assert isinstance(record, CiResumeRecord), record
+    outcome = finish_attempt(
+        inputs=world.host.pull_requests,
+        code_host=world.host,
+        ledger=world.ledger,
+        attempt_id=attempt_id,
+        target=FinalisationTarget(
+            number=MR_NUMBER,
+            input_type="pull-request",
+            selection_label=MERGE_LABEL,
+        ),
+        decision=WorkflowEnded(
+            category="unfinished",
+            reason=result.reason or "ci pending",
+            ending_step=result.ending_step,
+            step_result=result.step_result,
+            workflow_end="unfinished",
+        ),
+        end_labels_for={"unfinished": ("ready-for-human",)},
+        resume=record,
+    )
+    assert outcome.outcome == "unfinished"
+    return record
+
+
+def _guide_resume_entry(world: _GuideWorld) -> str:
+    """The guide Workflow's own ``ci-resume.entry`` (asserted ``conflict``)."""
+    assert world.workflow.ci_resume is not None
+    return world.workflow.ci_resume.entry
+
+
+def _guide_resume_claim(world: _GuideWorld) -> ConfirmedClaim:
+    """A real resume sweep claim on the offer the previous Attempt published."""
+    ci_resume = world.workflow.ci_resume
+    assert ci_resume is not None
+    effective = {
+        "workflow": {
+            "id": "merge",
+            "input": {"label": MERGE_LABEL},
+            "ci_resume": {
+                "label": ci_resume.label,
+                "max_resumes": ci_resume.max_resumes,
+                "entry": ci_resume.entry,
+            },
+        }
+    }
+    claim_config = ClaimConfig(
+        workflow_id="merge",
+        input_type="pull-request",
+        selection_label=MERGE_LABEL,
+        base_branch="main",
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        effective_configuration=effective,
+        drafts="exclude",
+        ci_status=("red", "none"),
+    )
+    resume_config = ResumeConfig(
+        workflow_id="merge",
+        resume_label=ci_resume.label,
+        entry=ci_resume.entry,
+        limit=ci_resume.max_resumes,
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        base_branch="main",
+        effective_configuration=effective,
+    )
+    diagnostics: list[tuple[int, str]] = []
+    claimed = sweep_and_claim(
+        world.host.pull_requests,
+        world.host,
+        world.ledger,
+        claim_config,
+        merge_base_resolver=lambda _head, _tip: world.base_tip,
+        resume=resume_config,
+        resume_diagnose=lambda number, reason: diagnostics.append((number, reason)),
+    )
+    assert isinstance(claimed, ConfirmedClaim), (claimed, diagnostics)
+    return claimed
+
+
+def _guide_reflect_push(world: _GuideWorld, new_head: str) -> None:
+    """GitLab shows the pushed source-branch head on the MR."""
+    world.client.merge_requests[MR_NUMBER]["sha"] = new_head
+    world.client.branches["feature"] = new_head
+
+
+def test_ops_guide_merge_example_repairs_red_ci_and_resumes_to_green(
+    tmp_path: Path,
+) -> None:
+    """#969: the guide example fixes failed CI, pushes, resumes, ends completed.
+
+    Failed CI on the MR head reaches the agent as ``ci.facts`` (with the
+    failed job's log tail); the scripted model edits a file and the push
+    fast-forwards the source branch. ``confirm`` reads the pushed head as
+    ``pending``, so the Attempt ends ``unfinished`` with a Resume Offer on
+    exactly that head. A red CI result on the resumed Attempt routes back to
+    ``resolve`` (never ``completed``), pushes again, and a green result on
+    the next resume completes. The MR stays open throughout.
+    """
+    world = _guide_world(tmp_path, job_status="failed")
+    try:
+        claimed = sweep_and_claim(
+            world.host.pull_requests,
+            world.host,
+            world.ledger,
+            _merge_claim_config(),
+            merge_base_resolver=lambda _head, _tip: world.base_tip,
+        )
+        assert isinstance(claimed, ConfirmedClaim)
+        assert claimed.pin.input_head == world.old_head
+
+        # First pass: red -> resolve -> push -> confirm(pending).
+        model = _guide_model(("fix.txt", "fixed once\n"))
+        result = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id=claimed.attempt_id,
+            head=world.old_head,
+            model=model,
+        )
+        assert result.outcome == "unfinished", result
+        assert result.ending_step == "confirm"
+        assert result.step_result == "pending"
+        executions = _guide_executions(world.ledger, claimed.attempt_id)
+        assert executions[0] == ("conflict", "clear")
+        assert ("ci", "red") in executions
+        assert ("resolve", "fixed") in executions
+        assert ("push", "pushed") in executions
+        assert "write_file" in model.bound_tool_names
+        offered_text = _guide_model_text(model)
+        assert "log_tail" in offered_text
+        assert "trace" in offered_text
+
+        head2 = _guide_remote_head(world)
+        assert head2 != world.old_head
+        assert _git("rev-parse", "HEAD", cwd=world.repo) == head2
+        assert _git("show", "feature:fix.txt", cwd=world.bare) == "fixed once"
+        _guide_reflect_push(world, head2)
+
+        record = _guide_finish_offer(world, claimed.attempt_id, result)
+        assert record.head_sha == head2
+        assert record.used == 0
+        labels = world.client.merge_requests[MR_NUMBER]["labels"]
+        assert GUIDE_RESUME_LABEL in labels
+        assert MERGE_LABEL not in labels
+
+        # Resume 1: CI on head2 is red again -> resolve, push, confirm(pending).
+        _guide_ci(world.client, head2, "failed")
+        resumed = _guide_resume_claim(world)
+        assert resumed.attempt_id == "merge#31/2"
+        assert resumed.pin.input_head == head2
+        model2 = _guide_model(("fix.txt", "fixed twice\n"))
+        result2 = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id=resumed.attempt_id,
+            head=head2,
+            model=model2,
+            start_step=_guide_resume_entry(world),
+        )
+        assert result2.outcome == "unfinished", result2
+        assert result2.ending_step == "confirm"
+        assert result2.step_result == "pending"
+        executions2 = _guide_executions(world.ledger, resumed.attempt_id)
+        assert executions2[0] == ("conflict", "clear")
+        assert ("ci", "red") in executions2
+        assert ("resolve", "fixed") in executions2
+        assert ("push", "pushed") in executions2
+        head3 = _guide_remote_head(world)
+        assert head3 != head2
+        assert _git("show", "feature:fix.txt", cwd=world.bare) == "fixed twice"
+        _guide_reflect_push(world, head3)
+
+        record2 = _guide_finish_offer(world, resumed.attempt_id, result2)
+        assert record2.head_sha == head3
+        assert record2.used == 1
+
+        # Resume 2: CI on head3 is green -> conflict(clear) -> ci(green).
+        _guide_ci(world.client, head3, "success")
+        resumed2 = _guide_resume_claim(world)
+        assert resumed2.attempt_id == "merge#31/3"
+        idle_model = ScriptedModel([])
+        result3 = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id=resumed2.attempt_id,
+            head=head3,
+            model=idle_model,
+            start_step=_guide_resume_entry(world),
+        )
+        assert result3.outcome == "completed", result3
+        assert result3.ending_step == "ci"
+        assert result3.step_result == "green"
+        assert idle_model.invocations == []
+
+        # The merge request was never merged or closed.
+        mr = world.client.merge_requests[MR_NUMBER]
+        assert mr["state"] == "opened"
+        assert not any(
+            "/merge_requests/31/merge" in call for call in world.client.calls
+        )
+        assert not any(call.startswith("DELETE ") for call in world.client.calls)
+    finally:
+        world.ledger.close()
+
+
+def test_ops_guide_merge_no_changes_on_a_red_head_fails_at_confirm(
+    tmp_path: Path,
+) -> None:
+    """#969: ``no-changes`` + ``confirm.red`` ends ``failed``, never completed."""
+    world = _guide_world(tmp_path, job_status="failed")
+    try:
+        model = _guide_model(None)
+        result = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id="merge#31/1",
+            head=world.old_head,
+            model=model,
+        )
+        assert result.outcome == "failed", result
+        assert result.ending_step == "confirm"
+        assert result.step_result == "red"
+        executions = _guide_executions(world.ledger, "merge#31/1")
+        assert ("push", "no-changes") in executions
+        assert ("confirm", "red") in executions
+        assert _guide_remote_head(world) == world.old_head
+    finally:
+        world.ledger.close()
+
+
+def test_ops_guide_merge_unknown_conflict_routes_to_ci(tmp_path: Path) -> None:
+    """#969: ``conflict.unknown`` goes to ``ci``; a green there completes."""
+    world = _guide_world(
+        tmp_path, job_status="success", merge_status="checking"
+    )
+    try:
+        result = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id="merge#31/1",
+            head=world.old_head,
+            model=ScriptedModel([]),
+        )
+        assert result.outcome == "completed", result
+        assert _guide_executions(world.ledger, "merge#31/1") == [
+            ("conflict", "unknown"),
+            ("ci", "green"),
+        ]
+    finally:
+        world.ledger.close()
+
+
+def test_ops_guide_merge_pending_without_a_push_makes_no_offer(
+    tmp_path: Path,
+) -> None:
+    """#969: a pending read on a head the series never published offers nothing."""
+    world = _guide_world(tmp_path, job_status="running")
+    try:
+        result = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id="merge#31/1",
+            head=world.old_head,
+            model=ScriptedModel([]),
+        )
+        assert result.outcome == "unfinished", result
+        assert result.ending_step == "ci"
+        assert result.step_result == "pending"
+        record = _decide_live_ci_resume(
+            ledger=world.ledger,
+            workflow=world.workflow,
+            result=result,
+            number=MR_NUMBER,
+            attempt_branch="feature",
+        )
+        assert not isinstance(record, CiResumeRecord)
+    finally:
+        world.ledger.close()
+
+
+def test_ops_guide_merge_base_conflict_is_repaired_as_a_merge_commit(
+    tmp_path: Path,
+) -> None:
+    """#969: a resumed Base Conflict is repaired as a two-parent merge commit.
+
+    After a first Attempt publishes a fix and a Resume Offer, the base moves
+    onto the same lines: the resume claim (entry ``conflict``) routes
+    ``conflicting -> sync -> resolve -> push``. The pushed commit's parents
+    are the Input Head and the pinned Base Tip, the agent edited only the
+    conflicted path, and every other path keeps its Input Head content.
+    """
+    world = _guide_world(tmp_path, job_status="failed")
+    try:
+        claimed = sweep_and_claim(
+            world.host.pull_requests,
+            world.host,
+            world.ledger,
+            _merge_claim_config(),
+            merge_base_resolver=lambda _head, _tip: world.base_tip,
+        )
+        assert isinstance(claimed, ConfirmedClaim)
+        result = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id=claimed.attempt_id,
+            head=world.old_head,
+            model=_guide_model(("fix.txt", "fixed\n")),
+        )
+        assert result.outcome == "unfinished", result
+        head2 = _guide_remote_head(world)
+        _guide_reflect_push(world, head2)
+        record = _guide_finish_offer(world, claimed.attempt_id, result)
+        assert record.head_sha == head2
+
+        # The base branch moves onto the feature's lines after the offer.
+        _git("checkout", "-q", "main", cwd=world.repo)
+        (world.repo / "file.txt").write_text(
+            "line1\nbase\nline3\n", encoding="utf-8"
+        )
+        _git("add", "-A", cwd=world.repo)
+        _git("commit", "-qm", "base moves", cwd=world.repo)
+        new_tip = _git("rev-parse", "HEAD", cwd=world.repo)
+        _git("checkout", "-q", "feature", cwd=world.repo)
+        _git("push", "-q", str(world.bare), "main", cwd=world.repo)
+        world.base_tip = new_tip
+        world.client.branches["main"] = new_tip
+        world.client.merge_requests[MR_NUMBER]["detailed_merge_status"] = (
+            "conflict"
+        )
+        _guide_ci(world.client, head2, "running")
+
+        resumed = _guide_resume_claim(world)
+        assert resumed.attempt_id == "merge#31/2"
+        assert resumed.pin.input_head == head2
+        assert resumed.pin.resume_reason == "base-conflict"
+        model = _guide_model(("file.txt", "line1\nresolved\nline3\n"))
+        result2 = _run_guide_attempt(
+            world,
+            tmp_path,
+            attempt_id=resumed.attempt_id,
+            head=head2,
+            model=model,
+            start_step=_guide_resume_entry(world),
+        )
+        # confirm reads the pushed head as pending (no pipeline recorded).
+        assert result2.outcome == "unfinished", result2
+        executions = _guide_executions(world.ledger, resumed.attempt_id)
+        assert executions[0] == ("conflict", "conflicting")
+        assert ("sync", "conflicted") in executions
+        assert ("resolve", "fixed") in executions
+        assert ("push", "pushed") in executions
+        model_text = _guide_model_text(model)
+        assert "conflicted_paths" in model_text
+        assert "file.txt" in model_text
+
+        pushed = _guide_remote_head(world)
+        parents = _git("rev-list", "--parents", "-n", "1", pushed, cwd=world.bare)
+        assert parents.split()[1:] == [head2, new_tip]
+        assert (
+            _git("show", "feature:file.txt", cwd=world.bare)
+            == "line1\nresolved\nline3"
+        )
+        # Non-conflicted paths are exactly as on the Input Head.
+        for path in ("other.txt", "fix.txt"):
+            assert _git("show", f"feature:{path}", cwd=world.bare) == _git(
+                "show", f"{head2}:{path}", cwd=world.repo
+            )
+    finally:
+        world.ledger.close()
