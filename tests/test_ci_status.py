@@ -926,13 +926,19 @@ def _gitlab_host() -> GitLabCodeHost:
     )
 
 
-def _gl_pipeline(pipeline_id: int, *, sha: str = HEAD) -> dict[str, Any]:
+def _gl_pipeline(
+    pipeline_id: int,
+    *,
+    sha: str = HEAD,
+    status: str = "success",
+    source: str = "push",
+) -> dict[str, Any]:
     return {
         "id": pipeline_id,
         "sha": sha,
         "ref": "main",
-        "source": "push",
-        "status": "success",
+        "source": source,
+        "status": status,
         "web_url": f"https://gitlab.example.test/pipelines/{pipeline_id}",
     }
 
@@ -992,13 +998,15 @@ class _GitLabCiFake:
         pipelines: list[dict[str, Any]] | None = None,
         child_pipelines: list[dict[str, Any]] | None = None,
         jobs: dict[int, list[dict[str, Any]]] | None = None,
+        bridges: dict[int, list[dict[str, Any]]] | None = None,
         statuses: list[dict[str, Any]] | None = None,
-        traces: dict[int, str | int] | None = None,
+        traces: dict[int, str | bytes | int] | None = None,
         page_size: int = 100,
     ) -> None:
         self.pipelines = pipelines or []
         self.child_pipelines = child_pipelines or []
         self.jobs = jobs or {}
+        self.bridges = bridges or {}
         self.statuses = statuses or []
         self.traces = traces or {}
         self.page_size = page_size
@@ -1023,16 +1031,24 @@ class _GitLabCiFake:
             pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
             return self._page(request, context, self.jobs.get(pipeline_id, []))
 
+        def bridges_callback(request: Any, context: Any) -> str:
+            pipeline_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
+            return self._page(request, context, self.bridges.get(pipeline_id, []))
+
         def statuses_callback(request: Any, context: Any) -> str:
             return self._page(request, context, self.statuses)
 
-        def trace_callback(request: Any, context: Any) -> str:
+        def trace_callback(request: Any, context: Any) -> bytes:
+            # No charset: a charset-less text/plain trace, as GitLab serves.
+            context.headers["Content-Type"] = "text/plain"
             job_id = int(request.path.rstrip("/").rsplit("/", 2)[-2])
             trace = self.traces.get(job_id, 404)
             if isinstance(trace, int):
                 context.status_code = trace
-                return ""
-            return trace
+                return b""
+            if isinstance(trace, bytes):
+                return trace
+            return trace.encode("utf-8")
 
         base = f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}"
         requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
@@ -1041,10 +1057,14 @@ class _GitLabCiFake:
             text=jobs_callback,
         )
         requests_mock.get(
+            re.compile(rf"{re.escape(base)}/pipelines/\d+/bridges"),
+            text=bridges_callback,
+        )
+        requests_mock.get(
             f"{base}/repository/commits/{HEAD}/statuses", text=statuses_callback
         )
         requests_mock.get(
-            re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), text=trace_callback
+            re.compile(rf"{re.escape(base)}/jobs/\d+/trace"), content=trace_callback
         )
 
 
@@ -1141,8 +1161,8 @@ def test_gitlab_failed_bridge_counts_and_child_pipeline_never_counts(
     _GitLabCiFake(
         pipelines=[_gl_pipeline(5)],
         child_pipelines=[_gl_pipeline(6)],
+        bridges={5: [_gl_job(50, "deploy", "failed", 5, bridge=True)]},
         jobs={
-            5: [_gl_job(50, "deploy", "failed", 5, bridge=True)],
             6: [_gl_job(60, "child", "success", 6)],
         },
     ).install(requests_mock)
@@ -1156,8 +1176,8 @@ def test_gitlab_successful_bridge_with_failed_child_is_green(
     _GitLabCiFake(
         pipelines=[_gl_pipeline(5)],
         child_pipelines=[_gl_pipeline(6)],
+        bridges={5: [_gl_job(50, "deploy", "success", 5, bridge=True)]},
         jobs={
-            5: [_gl_job(50, "deploy", "success", 5, bridge=True)],
             6: [_gl_job(60, "child", "failed", 6)],
         },
     ).install(requests_mock)
@@ -1260,7 +1280,7 @@ def test_gitlab_unavailable_trace_keeps_red_with_empty_tail(
     """ADR 0050: a 404 trace cannot hide the failure."""
     _GitLabCiFake(
         pipelines=[_gl_pipeline(5)],
-        jobs={5: [_gl_job(7, "e2e", "failed", 5, bridge=True)]},
+        bridges={5: [_gl_job(7, "e2e", "failed", 5, bridge=True)]},
         traces={7: 404},
     ).install(requests_mock)
     outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
@@ -1351,6 +1371,363 @@ def test_gitlab_paginated_reads_follow_next_page(requests_mock: Any) -> None:
         page_size=1,
     ).install(requests_mock)
     assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+# --- GitLab jobless pipelines, bridges, transient states, traces (#968) -------
+
+
+def test_gitlab_jobless_failed_pipeline_is_red_synthetic_check(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: a failed pipeline with no jobs/bridges is a synthetic ``gitlab/pipeline`` check."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="failed")],
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["name"] == "gitlab/pipeline"
+    assert entry["source"] == "commit-status"
+    assert entry["state"] == "failed"
+    assert entry["normalized_state"] == "failure"
+    assert entry["allow_failure"] is None
+    assert entry["description"] == "pipeline 5"
+    assert entry["status_id"] is None
+    assert entry["details_url"] == "https://gitlab.example.test/pipelines/5"
+    assert all("/trace" not in request.path for request in requests_mock.request_history)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("success", "green"),
+        ("skipped", "green"),
+        ("failed", "red"),
+        ("canceled", "red"),
+        ("running", "pending"),
+        ("canceling", "pending"),
+        ("manual", "pending"),
+        ("waiting_for_callback", "pending"),
+        ("created", "pending"),
+    ],
+)
+def test_gitlab_jobless_pipeline_statuses_bucket(
+    requests_mock: Any, status: str, expected: str
+) -> None:
+    """ADR 0050/#968: every jobless pipeline status maps, never ``none`` for a reported pipeline."""
+    _GitLabCiFake(pipelines=[_gl_pipeline(5, status=status)]).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == expected
+
+
+def test_gitlab_newer_jobless_failed_pipeline_reddens_older_green_jobs(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: a newer failed jobless pipeline never reads ``green`` from older jobs."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5), _gl_pipeline(9, status="failed")],
+        jobs={5: [_gl_job(50, "test", "success", 5)]},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_newer_jobless_success_supersedes_older_jobless_failed(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: only the highest-id jobless pipeline is the synthetic check."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="failed"), _gl_pipeline(9)],
+    ).install(requests_mock)
+    host = _gitlab_host()
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "green"
+    statuses = host.list_ci_commit_statuses(HEAD)
+    assert [(s.context, s.description) for s in statuses] == [
+        ("gitlab/pipeline", "pipeline 9")
+    ]
+
+
+def test_gitlab_older_jobless_failed_stays_when_newer_pipeline_has_jobs(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: a newer pipeline with jobs does not supersede an older jobless failure."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="failed"), _gl_pipeline(9)],
+        jobs={9: [_gl_job(90, "test", "success", 9)]},
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_jobless_pipeline_unknown_status_raises_even_if_not_selected(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: every jobless pipeline's status is validated, selected or not."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="exploded"), _gl_pipeline(9, status="failed")],
+    ).install(requests_mock)
+    with pytest.raises(StepTrackerError):
+        _gitlab_host().list_ci_commit_statuses(HEAD)
+
+
+def test_gitlab_jobless_pipeline_missing_status_raises(requests_mock: Any) -> None:
+    """ADR 0050/#968: a jobless pipeline without a string status is malformed."""
+    pipeline = _gl_pipeline(5)
+    del pipeline["status"]
+    _GitLabCiFake(pipelines=[pipeline]).install(requests_mock)
+    with pytest.raises(StepTrackerError):
+        _gitlab_host().list_ci_commit_statuses(HEAD)
+
+
+def test_gitlab_external_status_named_gitlab_pipeline_coexists_with_synthetic(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: the synthetic check is appended, never deduped against a real external status."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="failed")],
+        statuses=[_gl_status(99, "gitlab/pipeline", "success")],
+    ).install(requests_mock)
+    host = _gitlab_host()
+    statuses = host.list_ci_commit_statuses(HEAD)
+    assert [(s.context, s.status_id, s.state) for s in statuses] == [
+        ("gitlab/pipeline", 99, "success"),
+        ("gitlab/pipeline", None, "failure"),
+    ]
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_exclude_gitlab_pipeline_removes_only_matching_checks(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: ``ci.exclude`` matching ``gitlab/pipeline`` leaves other checks."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, status="failed"), _gl_pipeline(9)],
+        jobs={9: [_gl_job(90, "e2e", "failed", 9)]},
+    ).install(requests_mock)
+    host = _gitlab_host()
+    outcome = run_read_ci_status(host=host, head_sha=HEAD, exclude=("gitlab/pipeline",))
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list)
+    assert [str(entry["name"]) for entry in checks if isinstance(entry, dict)] == ["e2e"]
+
+
+def test_gitlab_failed_bridge_and_external_success_same_name_is_red(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: a same-name external success never hides a failed bridge."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        bridges={5: [_gl_job(51, "deploy", "failed", 5, bridge=True)]},
+        statuses=[
+            _gl_status(51, "deploy", "failed"),
+            _gl_status(52, "deploy", "success"),
+        ],
+    ).install(requests_mock)
+    host = _gitlab_host()
+    jobs = host.list_ci_actions_jobs(HEAD)
+    assert [(j.job_id, j.job_name, j.conclusion) for j in jobs] == [
+        (51, "deploy", "failure")
+    ]
+    # The bridge's own status row (51) is suppressed; the distinct external 52 counts.
+    statuses = host.list_ci_commit_statuses(HEAD)
+    assert [(s.status_id, s.context, s.state) for s in statuses] == [
+        (52, "deploy", "success")
+    ]
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "red"
+
+
+def test_gitlab_failed_bridge_in_child_pipeline_never_counts(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: child bridges are identity-only; a failed child bridge never reddens."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        child_pipelines=[_gl_pipeline(6)],
+        jobs={5: [_gl_job(50, "test", "success", 5)]},
+        bridges={6: [_gl_job(61, "deploy", "failed", 6, bridge=True)]},
+        statuses=[_gl_status(61, "deploy", "failed")],
+    ).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "green"
+
+
+def test_gitlab_bridge_served_only_via_jobs_is_not_counted(
+    requests_mock: Any,
+) -> None:
+    """ADR 0050/#968: bridges come from ``/bridges``; a downstream-carrying jobs entry is not a bridge."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(51, "deploy", "failed", 5, bridge=True)]},
+    ).install(requests_mock)
+    host = _gitlab_host()
+    assert host.list_ci_actions_jobs(HEAD) == []
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "green"
+
+
+def test_gitlab_bridge_unknown_status_raises(requests_mock: Any) -> None:
+    """ADR 0050/#968: an unknown bridge status is malformed like an unknown job status."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        bridges={5: [_gl_job(51, "deploy", "exploded", 5, bridge=True)]},
+    ).install(requests_mock)
+    with pytest.raises(StepTrackerError):
+        _gitlab_host().list_ci_actions_jobs(HEAD)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_status"),
+    [("canceling", "in_progress"), ("waiting_for_callback", "waiting")],
+)
+def test_gitlab_transient_job_statuses_are_pending(
+    requests_mock: Any, status: str, expected_status: str
+) -> None:
+    """ADR 0050/#968: ``canceling``/``waiting_for_callback`` jobs pend, normalised per the brief."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(50, "test", status, 5)]},
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "pending"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert entry["state"] == status
+    assert entry["normalized_state"] == expected_status
+
+
+@pytest.mark.parametrize("status", ["canceling", "waiting_for_callback"])
+def test_gitlab_transient_commit_statuses_are_pending(
+    requests_mock: Any, status: str
+) -> None:
+    """ADR 0050/#968: ``canceling``/``waiting_for_callback`` commit statuses pend."""
+    _GitLabCiFake(statuses=[_gl_status(20, "ext", status)]).install(requests_mock)
+    assert read_ci_result(host=_gitlab_host(), head_sha=HEAD)[0] == "pending"
+
+
+def test_gitlab_unknown_commit_status_raises(requests_mock: Any) -> None:
+    """ADR 0050/#968: an unknown commit-status state still fails closed."""
+    _GitLabCiFake(statuses=[_gl_status(20, "ext", "exploded")]).install(requests_mock)
+    with pytest.raises(StepTrackerError):
+        _gitlab_host().list_ci_commit_statuses(HEAD)
+
+
+def test_gitlab_duo_workflow_pipeline_counts(requests_mock: Any) -> None:
+    """ADR 0050/#968: ``duo_workflow`` counts like every other main-pipeline source."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5, source="duo_workflow")],
+        jobs={5: [_gl_job(50, "duo", "failed", 5)]},
+    ).install(requests_mock)
+    host = _gitlab_host()
+    assert read_ci_result(host=host, head_sha=HEAD)[0] == "red"
+    assert read_ci_result(host=host, head_sha=HEAD, exclude=("duo",))[0] == "none"
+
+
+def test_gitlab_trace_utf8_without_charset_preserved(requests_mock: Any) -> None:
+    """ADR 0050/#968: a charset-less UTF-8 trace decodes as UTF-8 in tail and archive."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(7, "e2e", "failed", 5)]},
+        traces={7: "✗ błąd\n".encode()},
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert "✗ błąd" in str(entry["log_tail"])
+    assert "✗ błąd" in b"".join(outcome.blobs.values()).decode("utf-8")
+
+
+def test_gitlab_trace_invalid_utf8_replaced(requests_mock: Any) -> None:
+    """ADR 0050/#968: invalid UTF-8 trace bytes become U+FFFD and the read still completes."""
+    _GitLabCiFake(
+        pipelines=[_gl_pipeline(5)],
+        jobs={5: [_gl_job(7, "e2e", "failed", 5)]},
+        traces={7: b"bad \xff byte\n"},
+    ).install(requests_mock)
+    outcome = run_read_ci_status(host=_gitlab_host(), head_sha=HEAD)
+    assert outcome.result == "red"
+    checks = outcome.facts["checks"]
+    assert isinstance(checks, list) and len(checks) == 1
+    entry = checks[0]
+    assert isinstance(entry, dict)
+    assert "�" in str(entry["log_tail"])
+
+
+def _install_gitlab_page_failure(
+    requests_mock: Any, *, endpoint: str, mode: str
+) -> None:
+    """Install CI endpoints whose ``endpoint`` second page fails per ``mode``."""
+
+    def fail(context: Any) -> str:
+        if mode == "500":
+            context.status_code = 500
+            return ""
+        if mode == "nonlist":
+            return json.dumps({"not": "a list"})
+        return "not-json{"
+
+    def paged(request: Any, context: Any, items: list[dict[str, Any]]) -> str:
+        page = int(request.qs.get("page", ["1"])[0])
+        if mode == "bound":
+            context.headers["X-Next-Page"] = str(page + 1)
+            return json.dumps(items)
+        if page >= 2:
+            return fail(context)
+        context.headers["X-Next-Page"] = "2"
+        return json.dumps(items)
+
+    def plain(items: list[dict[str, Any]]) -> str:
+        return json.dumps(items)
+
+    def pipelines_callback(request: Any, context: Any) -> str:
+        items = [] if endpoint == "statuses" else [_gl_pipeline(5)]
+        return paged(request, context, items) if endpoint == "pipelines" else plain(items)
+
+    def jobs_callback(request: Any, context: Any) -> str:
+        return paged(request, context, []) if endpoint == "jobs" else plain([])
+
+    def bridges_callback(request: Any, context: Any) -> str:
+        return paged(request, context, []) if endpoint == "bridges" else plain([])
+
+    def statuses_callback(request: Any, context: Any) -> str:
+        return paged(request, context, []) if endpoint == "statuses" else plain([])
+
+    base = f"{GITLAB_BASE_URL}/projects/{GITLAB_PROJECT_ID}"
+    requests_mock.get(f"{base}/pipelines", text=pipelines_callback)
+    requests_mock.get(
+        re.compile(rf"{re.escape(base)}/pipelines/\d+/jobs"), text=jobs_callback
+    )
+    requests_mock.get(
+        re.compile(rf"{re.escape(base)}/pipelines/\d+/bridges"),
+        text=bridges_callback,
+    )
+    requests_mock.get(
+        f"{base}/repository/commits/{HEAD}/statuses", text=statuses_callback
+    )
+
+
+@pytest.mark.parametrize("endpoint", ["pipelines", "jobs", "bridges", "statuses"])
+@pytest.mark.parametrize("mode", ["500", "nonlist", "badjson"])
+def test_gitlab_malformed_or_failed_later_page_raises(
+    requests_mock: Any, endpoint: str, mode: str
+) -> None:
+    """ADR 0050/#968 (#946): a page-2 500 or malformed body fails closed for every CI list."""
+    _install_gitlab_page_failure(requests_mock, endpoint=endpoint, mode=mode)
+    # A 500 exhausts the retry layer as a HostFailure; malformed bodies
+    # are StepTrackerErrors (a HostFailure subclass).
+    with pytest.raises(HostFailure):
+        read_ci_result(host=_gitlab_host(), head_sha=HEAD)
+
+
+@pytest.mark.parametrize("endpoint", ["pipelines", "jobs", "bridges", "statuses"])
+def test_gitlab_page_bound_fails_closed(requests_mock: Any, endpoint: str) -> None:
+    """ADR 0050/#968 (#946): an endless next-page chain raises at the bound, never truncates."""
+    _install_gitlab_page_failure(requests_mock, endpoint=endpoint, mode="bound")
+    with pytest.raises(HostFailure):
+        read_ci_result(host=_gitlab_host(), head_sha=HEAD)
 
 
 # --- GitLab startup probe (§18, ADR 0050) ---------------------------------------
