@@ -70,13 +70,19 @@ package. Run it in the project environment (`uv run`).
 - **`start-container`** waits for any old Worker to exit, starts the
   instance's container (an Unstarted Instance's first start) and waits for
   the fresh Worker to settle the same way, so the next read sees
-  `starting` rather than the old `draining` Worker (#869).
-- **`stop-container`** stops the Worker's container (`docker stop`).
+  `starting` rather than the old `draining` Worker (#869). It holds the
+  startup gate first: the fake gateway keeps back its answers to the
+  Worker's Provider Capability Assertion, so the Worker stays in `starting`
+  until `release` however fast it starts (#929). A start by `setup` or by
+  `release` itself is not held.
+- **`stop-container`** opens the startup gate, so a Worker still held in
+  `starting` can act on the signal, and stops the Worker's container
+  (`docker stop`).
 - **`terminate`** holds the model gate, sends `SIGTERM`
-  (`docker kill -s TERM`), opens the gate so the blocked model returns
-  promptly with the signal already observed, waits for the old Worker to
-  exit and re-holds the gate, so the next start observes a fresh Worker
-  (#869).
+  (`docker kill -s TERM`), opens the model gate and the startup gate so a
+  blocked model or startup check returns promptly with the signal already
+  observed, waits for the old Worker to exit and re-holds the model gate,
+  so the next start observes a fresh Worker (#869).
 - **`crash`** with `point: now` `SIGKILL`s the Worker; any other point is
   `unsupported` (`crash-point`).
 - **`set-issue`** plants or drops an issue in the fake tracker's state
@@ -87,7 +93,8 @@ package. Run it in the project environment (`uv run`).
   transport failure) reads; `partial` is `unsupported`
   (`tracker-state`).
 - **`release`** clears any `during-export` hold so a paused export resumes,
-  then answers `released: true`. The model gate stays held across
+  opens the startup gate and waits for the Worker to leave `starting`, then
+  answers `released: true`. The model gate stays held across
   `release` (#867), so the Claim stays observable for the suite's read or
   control operation.
 - **`grow-archive`** appends bytes to the Attempt archive's

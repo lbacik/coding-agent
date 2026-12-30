@@ -237,3 +237,30 @@ def test_held_workflow_step_times_out_bounded(tmp_path: Path) -> None:
     assert elapsed < 5.0, "a missing proceed must still finish bounded"
     calls = [o for o in body["output"] if o.get("type") == "function_call"]
     assert calls[0]["name"] == "report_step_result"
+
+
+def test_probe_waits_for_the_startup_gate(tmp_path: Path) -> None:
+    """A held startup probe keeps the Worker in ``starting`` until released (#929)."""
+    gate = tmp_path / "startup-gate"
+    gate.write_text("hold", encoding="utf-8")
+    with fake_litellm.serve(
+        port=0, startup_gate_file=gate, startup_gate_timeout=5.0
+    ) as server:
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _call() -> None:
+            status, _, body = _post(server.port, _probe_body())
+            outcome["status"] = status
+            outcome["body"] = body
+            done.set()
+
+        worker = threading.Thread(target=_call, daemon=True)
+        worker.start()
+        assert done.wait(timeout=0.4) is False, "a held startup probe must not answer"
+        gate.write_text("proceed", encoding="utf-8")
+        assert done.wait(timeout=5.0) is True, "proceed must let startup continue"
+        worker.join(timeout=5.0)
+    assert outcome["status"] == 200
+    calls = [o for o in outcome["body"]["output"] if o.get("type") == "function_call"]
+    assert [c["name"] for c in calls] == ["capability_probe"]

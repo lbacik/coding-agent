@@ -300,6 +300,8 @@ def _model_argv(host_dir: Path) -> list[str]:
         f"/sidecar/{harness.MODEL_GATE_FILENAME}",
         "--gate-timeout",
         f"{harness.MODEL_GATE_TIMEOUT_S:g}",
+        "--startup-gate-file",
+        f"/sidecar/{harness.STARTUP_GATE_FILENAME}",
     ]
 
 
@@ -1787,3 +1789,79 @@ def test_teardown_after_during_export_hold_still_cleans_up(
         ["docker", "network", "rm", NETWORK],
         ["docker", "volume", "rm", "-f", VOLUME],
     ]
+
+
+# --- keeping a restarted Worker in ``starting`` (#929) -------------------------
+
+
+def _startup_gate(tmp_path: Path) -> str:
+    """What the model sidecar reads before it answers a startup probe."""
+    return (  # type: ignore[no-any-return]
+        (_host_dir(tmp_path) / harness.STARTUP_GATE_FILENAME).read_text(encoding="utf-8").strip()
+    )
+
+
+def _gate_at(
+    docker: FakeDocker, tmp_path: Path, wanted: Callable[[list[str]], bool]
+) -> tuple[Callable[..., Any], list[str]]:
+    """A runner noting the startup gate whenever a ``wanted`` argv runs."""
+    seen: list[str] = []
+
+    def run(argv: list[str], stdin: str | None = None) -> Any:
+        if wanted(argv):
+            seen.append(_startup_gate(tmp_path))
+        return docker(argv, stdin)
+
+    return run, seen
+
+
+def test_start_container_holds_startup_until_release(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """The gate is held before the Worker runs, and only ``release`` opens it."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.running = ["false", "true"]
+    built = make()
+    built.run, at_start = _gate_at(docker, tmp_path, lambda argv: argv[1] == "start")
+    reply, code = built.handle(["start-container", '{"verb":"start-container","params":{}}'])
+    _assert_valid(reply, code)
+    assert at_start == ["hold"]
+    _invoke(make, "set-issue", {"issue": 103, "eligible": True})
+    assert _startup_gate(tmp_path) == "hold"
+
+    docker.status_outputs = [_status_document(None, "closed", "idle")]
+    built = make()
+    built.run, at_status = _gate_at(docker, tmp_path, lambda argv: "status" in argv)
+    reply, code = built.handle(["release", '{"verb":"release","params":{}}'])
+    _assert_valid(reply, code)
+    assert reply["result"] == {"released": True}
+    assert at_status == ["proceed"]
+
+
+def test_stop_container_lets_a_held_worker_shut_down(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """A Worker blocked on the held probe cannot act on SIGTERM, so stop opens the gate."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.running = ["false", "true"]
+    _invoke(make, "start-container", {})
+    built = make()
+    built.run, at_stop = _gate_at(docker, tmp_path, lambda argv: argv[1] == "stop")
+    reply, code = built.handle(["stop-container", '{"verb":"stop-container","params":{}}'])
+    _assert_valid(reply, code)
+    assert at_stop == ["proceed"]
+
+
+def test_terminate_signals_a_held_worker_before_letting_it_go(
+    make: Callable[[], Any], docker: FakeDocker, tmp_path: Path
+) -> None:
+    """SIGTERM lands during ``starting``; the exit wait then runs with the gate open."""
+    _invoke(make, "setup", {"repository": "o/r", "started": False})
+    docker.running = ["false", "true"]
+    _invoke(make, "start-container", {})
+    docker.running = ["true", "false"]
+    built = make()
+    built.run, seen = _gate_at(docker, tmp_path, lambda argv: argv[1] in ("kill", "inspect"))
+    reply, code = built.handle(["terminate", '{"verb":"terminate","params":{}}'])
+    _assert_valid(reply, code)
+    assert seen == ["hold", "proceed", "proceed"]

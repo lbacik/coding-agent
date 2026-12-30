@@ -36,20 +36,25 @@ Verbs:
   the host sidecar directory of the last ``setup``.
 - ``start-container`` waits for any old Worker to exit, starts that Worker's
   container and waits for the fresh Worker to settle, so the next read sees
-  ``starting`` rather than the old ``draining`` Worker (#869).
-- ``stop-container`` stops it (``docker stop``).
-- ``terminate`` holds the model gate, sends it ``SIGTERM`` (``docker kill -s TERM``),
-  opens the gate so the blocked model returns promptly with the signal already
-  observed, waits for the old Worker to exit and re-holds the gate, so the next
-  start observes a fresh Worker (#869).
+  ``starting`` rather than the old ``draining`` Worker (#869). It holds the
+  startup gate first, so the Worker stays in ``starting`` until ``release``
+  however fast it starts (#929).
+- ``stop-container`` opens the startup gate, so a Worker still held in
+  ``starting`` can act on the signal, and stops it (``docker stop``).
+- ``terminate`` holds the model gate, sends the Worker ``SIGTERM``
+  (``docker kill -s TERM``), opens the model gate and the startup gate so a
+  blocked model or startup check returns promptly with the signal already
+  observed, waits for the old Worker to exit and re-holds the model gate, so
+  the next start observes a fresh Worker (#869).
 - ``crash`` with ``point: now`` ``SIGKILL``s it; any other point is
   ``unsupported`` (``crash-point``): the engine has no one-shot crash hook.
 - ``set-issue`` plants or drops an issue in the fake tracker's state file.
 - ``set-tracker`` switches the fake tracker between whole (``ok``) and
   failing (``unavailable``) reads; ``partial`` is ``unsupported``
   (``tracker-state``): the engine cannot cut a queue read short.
-- ``release`` answers ``released: true`` and clears any ``during-export``
-  hold so a paused export resumes. It first
+- ``release`` answers ``released: true``, clears any ``during-export``
+  hold so a paused export resumes and opens the startup gate, so a Worker
+  held in ``starting`` finishes its startup (#929). With the gate open it
   restarts a stopped Worker once (``docker start`` plus the start settle, #863)
   so one scenario leaving the container stopped does not fail the next with
   the suite's JSON error, then waits for the Worker to leave ``starting``
@@ -85,8 +90,9 @@ container has exited. A ``release`` first restarts a stopped Worker once and
 then waits for the Worker to leave ``starting``
 (:meth:`Harness._wait_for_ready`), so the suite's readiness checks after a
 restart do not race startup even where Intake is closed or nothing is
-eligible; ``starting`` itself stays observable before ``release``, and
-``recovering`` stays observable after it.
+eligible; after ``start-container`` the startup gate keeps ``starting``
+observable before ``release``, and ``recovering`` stays observable after it.
+A start by ``setup`` or by ``release`` itself is not held.
 
 Configuration comes from the environment, because the suite invokes the
 harness with no extra arguments: ``CONFORMANCE_HARNESS_IMAGE`` (the image tag,
@@ -198,8 +204,8 @@ FAKE_GITHUB_STATE_FILENAME = "fake-github.json"
 """The fake sidecars' DNS names, ports and bind-mount point inside the sidecars."""
 
 MODEL_GATE_FILENAME = "model-gate"
-MODEL_GATE_HOLD = "hold"
-MODEL_GATE_PROCEED = "proceed"
+GATE_HOLD = "hold"
+GATE_PROCEED = "proceed"
 MODEL_GATE_TIMEOUT_S = 25.0
 """The workflow-step hold keeping the Claim observable, and its bound (#867).
 
@@ -210,6 +216,15 @@ gate held; ``release`` re-arms the hold before waiting for the Claim so an
 immediately responding model still leaves the active Attempt observable for
 the suite's read or control operation; ``finish-attempt`` opens the gate to
 let the held Attempt finish and re-arms it afterwards.
+"""
+
+STARTUP_GATE_FILENAME = "startup-gate"
+"""The gate keeping a restarted Worker in ``starting`` until ``release`` (#929).
+
+The model sidecar holds back its answer to the Worker's ``provider-capability``
+probe while this file says ``hold``. ``start-container`` holds it before the
+Worker runs and ``release`` opens it. ``setup`` creates it open: only a start
+through ``start-container`` is held.
 """
 
 FAKE_GITHUB_TOKEN = "github_pat_conformance_fake_000000000000000000000001"
@@ -478,6 +493,8 @@ def sidecar_model_argv(docker: str, image: str, container: str, host_dir: Path) 
         f"{SIDECAR_DIR}/{MODEL_GATE_FILENAME}",
         "--gate-timeout",
         f"{MODEL_GATE_TIMEOUT_S:g}",
+        "--startup-gate-file",
+        f"{SIDECAR_DIR}/{STARTUP_GATE_FILENAME}",
     ]
 
 
@@ -947,12 +964,20 @@ class Harness:
         # Hold the gate across the restart so the next Claim after ``release``
         # stays observable for the suite's read or control operation (#867).
         self._ensure_gate_hold(container)
+        # Hold startup too: the suite reads ``starting`` some time after this
+        # verb returns, and only ``release`` may let the Worker past it (#929).
+        self._set_startup_gate(container, GATE_HOLD)
         self._docker(start_argv(self.docker, container))
         self._settle(container)
         return {"running": True}
 
     def stop_container(self) -> dict[str, Any]:
         instance = self._require_instance("there is no instance to stop; run setup first")
+        # A Worker blocked on the held startup probe cannot act on SIGTERM and
+        # would sit out the whole stop grace period (#929). ``docker stop`` blocks
+        # until the exit, and a separate signal before it would make its own
+        # SIGTERM the second one, so the gate opens just before the stop.
+        self._set_startup_gate(instance.container, GATE_PROCEED)
         self._docker(stop_argv(self.docker, instance.container))
         return {"running": False}
 
@@ -965,8 +990,10 @@ class Harness:
         self._docker(kill_argv(self.docker, container, "TERM"))
         # The signal is now sent, so let the blocked model return promptly: the
         # Worker observes shutdown at the next stop point and finalises the live
-        # Attempt as interrupted instead of waiting out the gate timeout.
+        # Attempt as interrupted instead of waiting out the gate timeout. The
+        # same goes for a Worker still held in ``starting`` (#929).
         self._open_gate(container)
+        self._set_startup_gate(container, GATE_PROCEED)
         self._wait_for_exit(container, context="after SIGTERM")
         # Re-arm the hold so the next Claim after the restart stays observable.
         self._ensure_gate_hold(container)
@@ -1035,6 +1062,7 @@ class Harness:
         with contextlib.suppress(HarnessError):
             self._docker(export_release_argv(self.docker, instance.container))
         self._ensure_gate_hold(instance.container)
+        self._set_startup_gate(instance.container, GATE_PROCEED)
         self._wait_for_claim(instance.container)
         with contextlib.suppress(HarnessError):
             self._docker(export_release_argv(self.docker, instance.container))
@@ -1525,11 +1553,24 @@ class Harness:
 
     def _ensure_gate_hold(self, container: str) -> None:
         """Re-arm the hold so the next Attempt stays observable after ``release``."""
-        self._write_gate(container, MODEL_GATE_HOLD)
+        self._write_gate(container, GATE_HOLD)
 
     def _open_gate(self, container: str) -> None:
         """Let a held Attempt proceed once its scenario is ready."""
-        self._write_gate(container, MODEL_GATE_PROCEED)
+        self._write_gate(container, GATE_PROCEED)
+
+    def _set_startup_gate(self, container: str, value: str) -> None:
+        """Hold or open the startup gate; unlike the model gate a failure is reported.
+
+        A start that silently went unheld would race the suite's read of
+        ``starting`` again, and a gate that silently stayed held would look
+        like a Worker stuck in ``starting`` (#929).
+        """
+        path = self._host_dir(container) / STARTUP_GATE_FILENAME
+        try:
+            path.write_text(value + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise HarnessError("failed", f"cannot set the startup gate to {value}: {exc}") from exc
 
     def _prepare_host_dir(self, host_dir: Path, repository: str, *, base_tip: str) -> None:
         """Bind-mount sources and a fresh fake-tracker state for ``repository``."""
@@ -1562,8 +1603,11 @@ class Harness:
             # active for the suite's read or control operation (#867). The
             # model sidecar only reads it, but leave it world-writable like
             # the tracker state for the same UID-boundary reason.
-            (host_dir / MODEL_GATE_FILENAME).write_text(MODEL_GATE_HOLD + "\n", encoding="utf-8")
+            (host_dir / MODEL_GATE_FILENAME).write_text(GATE_HOLD + "\n", encoding="utf-8")
             os.chmod(host_dir / MODEL_GATE_FILENAME, 0o666)
+            (host_dir / STARTUP_GATE_FILENAME).write_text(GATE_PROCEED + "\n", encoding="utf-8")
+            # Only the harness writes this gate; the sidecar just reads it.
+            os.chmod(host_dir / STARTUP_GATE_FILENAME, 0o644)
         except (OSError, ValueError) as exc:
             raise HarnessError("failed", f"cannot write the fake tracker state: {exc}") from exc
 
