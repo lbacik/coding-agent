@@ -395,9 +395,10 @@ matched case-insensitively and outside fenced code blocks (declared
   each count, and a definition outside a section declares nothing (a shortcut such as `Blocked by: [x]` is not
   resolved through a separate definition); a `[x]:` appearing after other text in a paragraph is not a definition
   and stays ordinary text. HTML comment content (`<!-- ... -->`, single- or multi-line, unclosed to the end of its
-  parsed segment) never declares, in inline text and HTML blocks alike; an opener inside an inline code span, a
-  fence or after a backslash escape starts no comment, and masking a comment never manufactures a `Blocked by:`
-  line prefix.
+  parsed segment; `<!-->` and `<!--->` are complete empty comments, and text following a complete comment is
+  scanned under the existing declaration context) never declares, in inline text and HTML blocks alike; an opener
+  inside an inline code span, a fence or after a backslash escape starts no comment, and masking a comment never
+  manufactures a `Blocked by:` line prefix.
   A reference is `#N` (an issue of the same project), a `group/project#N` path, or a full issue URL; a path or URL
   naming the pinned project (for a URL, on the pinned instance) reads as that local `#N`, one naming another
   project, a single-segment `other#N` path, or any issue URL the Worker cannot place on its instance counts as

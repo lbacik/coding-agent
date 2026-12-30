@@ -770,10 +770,13 @@ input:
   section. Inside a `Blocked by` section, a link reference
   definition declares its destination only (label and title declare
   nothing, duplicate labels each count); outside a section it
-  declares nothing. HTML comment content never declares (an opener
-  in a code span, a fence, or escaped starts no comment, an unclosed
-  comment runs to the end of its segment, and masking a comment
-  never manufactures a `Blocked by:` prefix). A `#N`
+  declares nothing. HTML comment content never declares (the empty
+  forms `<!-->` and `<!--->` are complete comments, and text
+  following a complete comment is scanned under the existing
+  declaration context; an opener in a code span, a fence, or escaped
+  starts no comment, an unclosed comment runs to the end of its
+  segment, and masking a comment never manufactures a
+  `Blocked by:` prefix). A `#N`
   anywhere else means nothing, and a `None` section
   declares nothing. A reference the Worker cannot resolve to this
   project on this instance (`other#12`, another project's

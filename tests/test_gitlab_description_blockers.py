@@ -664,8 +664,15 @@ def test_refdef_destination_declares_through_has_open_blocker(
         ("Blocked by: `<!--` #12", (12,), ()),
         ("Blocked by: \\<!-- #99 --> #12", (99, 12), ()),
         ("<!-- -->Blocked by: #12", (), ()),
+        ("<!--\n-->Blocked by: #12", (), ()),
         ("## Blocked by\n\n<!-- #99 --> #12\n", (12,), ()),
         ("Blocked by: #12 <!-- unclosed #99\n#13\n", (12,), ()),
+        ("Blocked by: <!--> #12", (12,), ()),
+        ("Blocked by: <!---> #12", (12,), ()),
+        ("## Blocked by\n\nsee <!---> #12\n", (12,), ()),
+        ("## Blocked by\n\nsee <!--> x\n#12\n", (12,), ()),
+        ("## Blocked by\n\n<!--> #12\n", (12,), ()),
+        ("Blocked by: <!----> #12", (12,), ()),
     ],
     ids=[
         "setext-dash",
@@ -701,8 +708,15 @@ def test_refdef_destination_declares_through_has_open_blocker(
         "comment-marker-in-code-span",
         "escaped-comment-marker-is-text",
         "closed-comment-before-line-form",
+        "multiline-closed-comment-before-line-form",
         "ref-after-closed-comment-in-section",
         "unclosed-comment-to-segment-end",
+        "empty-comment-gt-after-line-form",
+        "empty-comment-gt-arrow-after-line-form",
+        "empty-comment-gt-arrow-in-section",
+        "empty-comment-gt-then-ref-next-line-in-section",
+        "empty-comment-gt-in-section",
+        "four-dash-comment-after-line-form",
     ],
 )
 def test_981_parser_rows(
@@ -714,6 +728,20 @@ def test_981_parser_rows(
     )
     assert parsed.local == local
     assert parsed.foreign == foreign
+
+
+@pytest.mark.parametrize(
+    ("blocker_state", "expected"),
+    [("opened", True), ("closed", False)],
+    ids=["blocker-open", "blocker-closed"],
+)
+def test_empty_comment_blocker_counts_through_has_open_blocker(
+    blocker_state: str, expected: bool
+) -> None:
+    """#986: a blocker after ``<!-->`` holds only while that blocker is open."""
+    client = _client_with("Blocked by: <!--> #12", blocker_state=blocker_state)
+    tracker = make_gitlab_tracker(client, description_blockers=True)
+    assert tracker.has_open_blocker(NUMBER, "issue") is expected
 
 
 def test_foreign_refdef_warning_leaks_neither_url_nor_description(
