@@ -977,9 +977,12 @@ def _gitlab_record(**overrides: object) -> CiResumeRecord:
     return _record(**fields)
 
 
-def _gitlab_world() -> tuple[FakeGitLabClient, Any]:
+def _gitlab_world(
+    *, mr_blocks_enabled: bool = True
+) -> tuple[FakeGitLabClient, Any]:
     """The seeded project with MR 31 offering a resume on ``HEAD``."""
     client = seeded_gitlab_client()
+    client.mr_blocks_enabled = mr_blocks_enabled
     mr = client.merge_requests[GL_NUMBER]
     mr["sha"] = HEAD
     mr["labels"] = [RESUME_LABEL]
@@ -1114,6 +1117,24 @@ def test_gitlab_settled_ci_claims_with_ci_settled_reason(
         assert claimed.resume_offer == _gitlab_record()
         # The claim note lands on the MR and the MR is assigned to the agent.
         assert len(client.mr_notes[GL_NUMBER]) == 2
+        assert client.merge_requests[GL_NUMBER]["assignees"]
+    finally:
+        ledger.close()
+
+
+def test_gitlab_resume_without_blocks_endpoint_claims_ci_settled(
+    tmp_path: Path,
+) -> None:
+    """#965: a CE-shaped missing /blocks endpoint does not stop CI Resume."""
+    client, host = _gitlab_world(mr_blocks_enabled=False)
+    _gitlab_ci(client, "success")
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "ci-settled"
         assert client.merge_requests[GL_NUMBER]["assignees"]
     finally:
         ledger.close()

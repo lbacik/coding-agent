@@ -922,10 +922,14 @@ def _merge_ci(client: FakeGitLabClient, job_status: str | None) -> None:
 
 
 def _merge_world(
-    tmp_path: Path, *, job_status: str | None = "failed"
+    tmp_path: Path,
+    *,
+    job_status: str | None = "failed",
+    mr_blocks_enabled: bool = True,
 ) -> tuple[FakeGitLabClient, Any, RunLedger]:
     """MR 31 human-labelled ``agent:merge``, unassigned, on ``MR_HEAD``."""
     client = seeded_gitlab_client()
+    client.mr_blocks_enabled = mr_blocks_enabled
     mr = client.merge_requests[MR_NUMBER]
     mr["sha"] = MR_HEAD
     mr["labels"] = [MERGE_LABEL]
@@ -986,6 +990,75 @@ def test_gitlab_only_merge_selection_claims_red_and_none_and_pins_ci(
         assert claimed.pin.ci_status_result == expected
         assert claimed.pin.ci_status_sha == MR_HEAD
         assert client.merge_requests[MR_NUMBER]["assignees"]
+    finally:
+        ledger.close()
+
+
+def test_gitlab_only_merge_selection_claims_when_blocks_endpoint_absent(
+    tmp_path: Path,
+) -> None:
+    """#965: a CE-shaped missing /blocks endpoint does not stop the Claim."""
+    client, host, ledger = _merge_world(
+        tmp_path, job_status="failed", mr_blocks_enabled=False
+    )
+    try:
+        claimed = _merge_sweep(host, ledger, _merge_claim_config())
+        assert isinstance(claimed, ConfirmedClaim)
+        assert claimed.input_number == MR_NUMBER
+        assert claimed.pin.input_type == "pull-request"
+        assert client.merge_requests[MR_NUMBER]["assignees"]
+    finally:
+        ledger.close()
+
+
+def test_gitlab_only_merge_lane_without_blocks_endpoint_reaches_terminal_state(
+    tmp_path: Path,
+) -> None:
+    """#965: without /blocks, Claim proceeds through terminal finalisation."""
+    client, host, ledger = _merge_world(
+        tmp_path, job_status="failed", mr_blocks_enabled=False
+    )
+    try:
+        claimed = _merge_sweep(host, ledger, _merge_claim_config())
+        assert isinstance(claimed, ConfirmedClaim)
+        assert client.merge_requests[MR_NUMBER]["assignees"]
+        if not ledger.has_attempt(claimed.attempt_id):
+            ledger.open_attempt(
+                claimed.attempt_id, effective_configuration={"workflow": "merge"}
+            )
+        body = render_terminal_comment(
+            attempt_id=claimed.attempt_id,
+            outcome="completed",
+            marker_text=host.pull_requests.format_marker(
+                terminal_marker_for(claimed.attempt_id)
+            ),
+            detail="Merged via the merge lane.",
+        )
+        perform_terminal_writes(
+            inputs=host.pull_requests,
+            code_host=host,
+            ledger=ledger,
+            attempt_id=claimed.attempt_id,
+            number=MR_NUMBER,
+            input_type="pull-request",
+            selection_label=MERGE_LABEL,
+            end_labels=("agent:done",),
+            comment_body=body,
+            writes=terminal_writes_for_outcome(),
+        )
+        terminal_notes = [
+            note
+            for note in client.mr_notes[MR_NUMBER]
+            if "kind=terminal" in note["body"]
+        ]
+        assert len(terminal_notes) == 1
+        assert claimed.attempt_id in terminal_notes[0]["body"]
+        labels = client.merge_requests[MR_NUMBER]["labels"]
+        assert MERGE_LABEL not in labels
+        assert "agent:done" in labels
+        assert client.merge_requests[MR_NUMBER]["assignees"] == []
+        assert client.merge_requests[MR_NUMBER]["state"] == "opened"
+        assert ledger.get_attempt_pin(claimed.attempt_id) is not None
     finally:
         ledger.close()
 

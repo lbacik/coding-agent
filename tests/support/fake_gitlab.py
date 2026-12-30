@@ -81,6 +81,8 @@ class FakeGitLabClient:
     links: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     merge_requests: dict[int, dict[str, Any]] = field(default_factory=dict)
     mr_blocks: dict[int, list[Any]] = field(default_factory=dict)
+    mr_blocks_enabled: bool = True
+    """False simulates a CE instance without the Enterprise ``/blocks`` route (#965)."""
     pipelines: list[dict[str, Any]] = field(default_factory=list)
     """Pipeline rows served by the CI list endpoint, mutable per test."""
     pipeline_jobs: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
@@ -474,6 +476,8 @@ class FakeGitLabClient:
         if len(rest) == 2 and method == "PUT":
             return FakeGitLabResponse(200, self._apply_issue_update(existing, body))
         if rest[2] == "blocks" and method == "GET":
+            if not self.mr_blocks_enabled:
+                return FakeGitLabResponse(404, {"error": "404 Not Found"})
             return _page(list(self.mr_blocks.get(iid, [])), query)
         if rest[2] == "notes":
             return self._mr_notes_request(method, iid, rest, query, body)
@@ -633,9 +637,14 @@ def make_gitlab_tracker(
     )
 
 
-def make_gitlab_code_host(client: FakeGitLabClient) -> Any:
+def make_gitlab_code_host(
+    client: FakeGitLabClient, *, mr_dependencies_warning_state: Any = None
+) -> Any:
     """The GitLab code host over ``client`` with no real sleeping."""
-    from coding_agent.inputs.gitlab_host import GitLabCodeHost
+    from coding_agent.inputs.gitlab_host import (
+        GitLabCodeHost,
+        MergeRequestDependenciesWarningState,
+    )
 
     return GitLabCodeHost(
         project_path=PROJECT_PATH,
@@ -647,4 +656,9 @@ def make_gitlab_code_host(client: FakeGitLabClient) -> Any:
         base_branch="main",
         sleep=lambda _seconds: None,
         now=lambda: 0.0,
+        mr_dependencies_warning_state=(
+            mr_dependencies_warning_state
+            if mr_dependencies_warning_state is not None
+            else MergeRequestDependenciesWarningState()
+        ),
     )
