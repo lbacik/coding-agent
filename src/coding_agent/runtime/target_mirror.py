@@ -105,9 +105,13 @@ class TargetMirror:
             except ValueError:
                 host = None
         if host is not None:
-            helper_ctx = temporary_git_credential_helper(self._token, host=host)
+            helper_ctx = temporary_git_credential_helper(
+                self._token, host=host, remote_url=self._canonical_remote
+            )
         else:
-            helper_ctx = temporary_git_credential_helper(self._token)
+            helper_ctx = temporary_git_credential_helper(
+                self._token, remote_url=self._canonical_remote
+            )
         with helper_ctx as helper:
             yield helper
 

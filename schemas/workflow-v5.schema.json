@@ -290,6 +290,10 @@
           "additionalProperties": false,
           "description": "The Code Host binding. See docs/ops/workflow-configuration.md.",
           "properties": {
+            "allow-insecure-http": {
+              "description": "Allow a plain-http GitLab instance URL: the token then travels in clear text, so this is acceptable only on a private network with a bot token limited to one project. GitLab Code Hosts only; off by default.",
+              "type": "boolean"
+            },
             "api-url": {
               "description": "The GitHub REST API base URL (for a fake sidecar). Where both this and 'api-url-env' are absent the public API is used. GitHub Code Hosts only.",
               "minLength": 1,
@@ -301,7 +305,7 @@
               "type": "string"
             },
             "instance-url": {
-              "description": "The GitLab instance root URL (https, no userinfo, query or fragment). GitLab Code Hosts only: exactly one of 'instance-url' or 'instance-url-env' is required.",
+              "description": "The GitLab instance root URL (https, or http only with 'allow-insecure-http'; no userinfo, query or fragment). GitLab Code Hosts only: exactly one of 'instance-url' or 'instance-url-env' is required.",
               "minLength": 1,
               "type": "string"
             },

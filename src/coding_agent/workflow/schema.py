@@ -607,9 +607,10 @@ class TargetCodeHost:
         "custom",
         required=False,
         description=(
-            "The GitLab instance root URL (https, no userinfo, query or "
-            "fragment). GitLab Code Hosts only: exactly one of "
-            "'instance-url' or 'instance-url-env' is required."
+            "The GitLab instance root URL (https, or http only with "
+            "'allow-insecure-http'; no userinfo, query or fragment). "
+            "GitLab Code Hosts only: exactly one of 'instance-url' or "
+            "'instance-url-env' is required."
         ),
         label="'target.code-host.instance-url'",
         schema={"type": "string", "minLength": 1},
@@ -624,6 +625,19 @@ class TargetCodeHost:
             "root URL (resolved at `run` startup). GitLab Code Hosts only."
         ),
         label="'target.code-host.instance-url-env'",
+        default=None,
+    )
+    allow_insecure_http: bool | None = described(
+        "allow-insecure-http",
+        "bool",
+        required=False,
+        description=(
+            "Allow a plain-http GitLab instance URL: the token then "
+            "travels in clear text, so this is acceptable only on a "
+            "private network with a bot token limited to one project. "
+            "GitLab Code Hosts only; off by default."
+        ),
+        label="'target.code-host.allow-insecure-http'",
         default=None,
     )
 

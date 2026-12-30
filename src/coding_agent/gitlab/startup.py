@@ -10,6 +10,7 @@ resolved project before any credential is attached.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 import requests
 
 from coding_agent.gitlab.client import (
+    _redirect_target_shown,
     api_base_for_instance,
     canonical_gitlab_instance_url,
     encode_project_path,
@@ -336,21 +338,34 @@ def check_issue_access(client: GitLabHttp, project_id: int) -> int | None:
 def verify_git_remote_against_instance(
     *, http_url_to_repo: str, instance_url: str, project_path: str
 ) -> str:
-    """Verify the API-returned HTTPS remote before attaching credentials.
+    """Verify the API-returned Git remote before attaching credentials.
 
-    The remote must be ``https`` on the configured instance host (and port
-    and path prefix, where the instance uses a sub-directory), carrying the
-    resolved project path with a ``.git`` suffix. Returns the canonical
-    credential-free remote. Anything else raises :class:`StartupCheckFailed`
-    naming the reason, never the credential.
+    The remote scheme must equal the instance scheme (``https``, or
+    ``http`` where the instance opted in), on the configured instance host
+    (and port and path prefix, where the instance uses a sub-directory),
+    carrying the resolved project path with a ``.git`` suffix. Returns the
+    canonical credential-free remote. Anything else raises
+    :class:`StartupCheckFailed` naming the reason, never the credential.
     """
     try:
         remote_parts = urlsplit(http_url_to_repo)
         instance_parts = urlsplit(instance_url)
     except ValueError as exc:
         raise StartupCheckFailed(f"the Git remote does not parse: {exc}") from exc
-    if remote_parts.scheme.lower() != "https":
-        raise StartupCheckFailed("the Git remote must use 'https'")
+    remote_scheme = remote_parts.scheme.lower()
+    instance_scheme = instance_parts.scheme.lower()
+    if remote_scheme != instance_scheme:
+        raise StartupCheckFailed(
+            f"the Git remote scheme {remote_scheme!r} differs from the "
+            f"instance scheme {instance_scheme!r}: the Git remote scheme "
+            "must equal the instance scheme"
+        )
+    if instance_scheme not in ("http", "https"):
+        raise StartupCheckFailed(
+            f"the Git remote scheme {remote_scheme!r} differs from the "
+            f"instance scheme {instance_scheme!r}: the Git remote scheme "
+            "must equal the instance scheme"
+        )
     if (remote_parts.hostname or "").lower() != (instance_parts.hostname or "").lower():
         raise StartupCheckFailed("the Git remote host differs from the instance host")
     remote_port = remote_parts.port if _port_ok(remote_parts) else None
@@ -368,8 +383,10 @@ def verify_git_remote_against_instance(
             f"the Git remote path {suffix!r} differs from the resolved project {expected!r}"
         )
     host = (remote_parts.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     netloc = host if remote_port is None else f"{host}:{remote_port}"
-    return f"https://{netloc}{prefix}/{project_path}.git" if prefix else f"https://{netloc}/{project_path}.git"
+    return f"{instance_scheme}://{netloc}{prefix}/{project_path}.git" if prefix else f"{instance_scheme}://{netloc}/{project_path}.git"
 
 
 def _port_ok(parts: Any) -> bool:
@@ -378,6 +395,56 @@ def _port_ok(parts: Any) -> bool:
     except ValueError:
         raise StartupCheckFailed("the Git remote has a bad port")
     return True
+
+
+def clear_text_token_notice(instance_url: str) -> str | None:
+    """The one startup notice an http instance requires, or ``None``.
+
+    The notice names the clear-text risk only; it carries no credential.
+    """
+    if urlsplit(instance_url).scheme.lower() != "http":
+        return None
+    return (
+        "the GitLab instance URL uses http: the token travels in clear "
+        "text; use this only on a private network with a bot token "
+        "limited to one project"
+    )
+
+
+class _HttpRedirectRefusingClient:
+    """Refuse redirects from a plain-http instance at startup (#941).
+
+    The real transport already refuses them; this wrapper gives the same
+    refusal (naming only the target scheme and host, never the token)
+    when startup runs against any other ``GitLabHttp`` surface.
+    """
+
+    def __init__(self, inner: GitLabHttp, instance_url: str) -> None:
+        self._inner = inner
+        self._instance_url = instance_url
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        try:
+            response = self._inner.get(path, **kwargs)
+        except ValueError as exc:
+            if "redirect" in str(exc):
+                raise StartupCheckFailed(str(exc)) from exc
+            raise
+        status = getattr(response, "status_code", None)
+        if status in (301, 302, 303, 307, 308):
+            headers = getattr(response, "headers", {}) or {}
+            location = ""
+            if isinstance(headers, dict):
+                location = str(headers.get("Location") or headers.get("location") or "")
+            raise StartupCheckFailed(
+                "the GitLab instance redirected the request to "
+                f"{_redirect_target_shown(location, self._instance_url)}: "
+                "refusing to follow a "
+                "redirect with the token; configure "
+                "'target.code-host.instance-url' to address the instance "
+                "directly"
+            )
+        return response
 
 
 def run_gitlab_startup_checks(
@@ -397,6 +464,10 @@ def run_gitlab_startup_checks(
     leaves those tracker-side gates off: GitLab issues are not its
     tracker.
     """
+    notice = clear_text_token_notice(instance_url)
+    if notice is not None:
+        print(f"run: startup: gitlab-checks notice: {notice}", file=sys.stderr)
+        client = _HttpRedirectRefusingClient(client, instance_url)
     identity = resolve_identity(client)
     project, _body = resolve_project(client, project_path)
     if project.path_with_namespace != project_path:
@@ -439,10 +510,13 @@ def run_gitlab_startup_checks(
 
 def resolve_instance_url(target: Any, env: Any) -> str:
     """Resolve the configured GitLab instance URL (literal or env)."""
+    allow_insecure_http = getattr(target, "allow_insecure_http", None) is True
     instance_url = getattr(target, "instance_url", None)
     instance_url_env = getattr(target, "instance_url_env", None)
     if instance_url is not None:
-        return canonical_gitlab_instance_url(instance_url)
+        return canonical_gitlab_instance_url(
+            instance_url, allow_insecure_http=allow_insecure_http
+        )
     if instance_url_env is not None:
         get = env.get if hasattr(env, "get") else dict(env).get
         raw = get(instance_url_env)
@@ -451,7 +525,12 @@ def resolve_instance_url(target: Any, env: Any) -> str:
         try:
             from coding_agent.gitlab.client import _canonical_instance_url as _canon
 
-            return _canon(raw, str(instance_url_env), include_detail=False)
+            return _canon(
+                raw,
+                str(instance_url_env),
+                include_detail=False,
+                allow_insecure_http=allow_insecure_http,
+            )
         except ValueError as exc:
             raise ValueError(f"{instance_url_env}: {exc}") from exc
     raise ValueError("a 'gitlab' code-host requires 'instance-url' or 'instance-url-env'")
@@ -468,6 +547,7 @@ __all__ = [
     "canonical_gitlab_instance_url",
     "check_issue_access",
     "check_project_role_and_issues",
+    "clear_text_token_notice",
     "merge_close_notices",
     "resolve_gitlab_instance_url",
     "resolve_instance_url",

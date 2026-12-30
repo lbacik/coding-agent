@@ -1915,6 +1915,9 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
     # the write addresses, the base branch and the credential reference
     # names (ADR 0038). ``version: 4`` records pin neither.
     bindings: dict[str, dict[str, object]] | None = None
+    _gitlab_allow_insecure_http = getattr(
+        getattr(state.cfg.target, "code_host", None), "allow_insecure_http", None
+    )
     if state.cfg.version == 5 and _is_jira_gitlab_arrangement(state):
         assert isinstance(state.cfg.target, TargetV5)
         assert state.jira_identity is not None
@@ -1944,6 +1947,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
             code_host_token_env=state.gitlab_token_env,
             code_host_write_address=state.canonical_remote,
             base_branch=state.cfg.target.base_branch,
+            code_host_allow_insecure_http=_gitlab_allow_insecure_http,
         )
     elif state.cfg.version == 5 and _is_gitlab_only_arrangement(state):
         # GitLab-only (#883): both roles pin provider gitlab, the instance
@@ -1972,6 +1976,7 @@ def _startup_phase_run_ledger(state: _StartupState, state_dir: Path, stack: Exit
                 f"{state.gitlab_project.project_id}/issues"
             ),
             code_host_write_address=state.canonical_remote,
+            allow_insecure_http=_gitlab_allow_insecure_http,
         )
     elif state.cfg.version == 5:
         endpoint = state.api_base_url
