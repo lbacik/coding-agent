@@ -44,6 +44,11 @@ from coding_agent.inputs.authorisation import (
     gitlab_label_authorised,
     label_authorised,
 )
+from coding_agent.inputs.errors import (
+    CredentialFailure,
+    HostFailure,
+    PermissionRefusal,
+)
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.numbering import (
     attempt_id,
@@ -1428,9 +1433,14 @@ def _readback_failure(
         return ("merged", None)
     if config.selection_label not in readback.labels:
         return ("selection-label", None)
-    event = inputs.read_labeled_event(
-        readback.number, readback.input_type, config.selection_label
-    )
+    try:
+        event = inputs.read_labeled_event(
+            readback.number, readback.input_type, config.selection_label
+        )
+    except (CredentialFailure, PermissionRefusal):
+        raise
+    except HostFailure:
+        return ("label-authorisation", None)
     if not _selection_authorised(inputs, event, config, identity_mode):
         return ("label-authorisation", event)
     jira_account = getattr(inputs, "account_id", None)
