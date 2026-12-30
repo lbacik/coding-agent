@@ -594,15 +594,16 @@ def test_posted_comment_is_found_and_deleted_idempotently() -> None:
     found = tracker.find_comment_by_marker(30, "issue", marker)
     assert found is not None
     assert found.comment_id == posted.comment_id
-    tracker.delete_comment(posted.comment_id)
-    tracker.delete_comment(posted.comment_id)
+    tracker.delete_comment(30, "issue", posted.comment_id)
+    tracker.delete_comment(30, "issue", posted.comment_id)
     assert tracker.find_comment_by_marker(30, "issue", marker) is None
 
 
-def test_delete_unknown_comment_is_a_provider_failure() -> None:
+def test_delete_absent_comment_is_idempotent() -> None:
+    """§6.2: deleting an absent note on a named issue is a no-op success (#945)."""
     tracker = make_gitlab_tracker(seeded_gitlab_client())
-    with pytest.raises(StepTrackerError):
-        tracker.delete_comment(424242)
+    tracker.delete_comment(30, "issue", 424242)
+    tracker.delete_comment(30, "issue", 424242)
 
 
 def test_notes_follow_pagination_to_the_end() -> None:

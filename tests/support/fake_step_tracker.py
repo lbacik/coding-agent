@@ -283,9 +283,11 @@ class FakeStepTracker:
             return comment
         return None
 
-    def delete_comment(self, comment_id: int) -> None:
+    def delete_comment(
+        self, number: int, input_type: InputType, comment_id: int
+    ) -> None:
         """Delete one of the Worker's own comments; absent is success."""
-        self._record("delete_comment", comment_id)
+        self._record("delete_comment", number, input_type, comment_id)
         self.comments = [
             comment for comment in self.comments if comment.comment_id != comment_id
         ]

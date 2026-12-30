@@ -210,7 +210,7 @@ def test_github_absent_label_and_comment_are_idempotent(requests_mock: Any) -> N
     tracker = _github()
 
     tracker.remove_label(30, "issue", "stale")
-    tracker.delete_comment(5)
+    tracker.delete_comment(30, "issue", 5)
     tracker.add_labels(30, "issue", ())
 
     assert [entry.method for entry in requests_mock.request_history] == [

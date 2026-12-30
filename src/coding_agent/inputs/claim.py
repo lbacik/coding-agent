@@ -48,6 +48,7 @@ from coding_agent.inputs.errors import (
     CredentialFailure,
     HostFailure,
     PermissionRefusal,
+    StepTrackerError,
 )
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.numbering import (
@@ -738,33 +739,88 @@ def _release_tracker_state(
     number: int,
     input_type: InputType,
     own_comment_id: int | None,
+    attempt: str,
 ) -> None:
     """Undo the Claim's tracker writes: delete, unassign where free (§6.2).
 
-    Deletes the Worker's own Claim Comment and removes the assignment only
-    if no other Claim Comment is in force. The ledger write — a plain
-    release or a priority-resolving one — is the caller's.
+    Deletes only the Worker's own verified Claim Comment and removes
+    the assignment only if no other Claim Comment is in force. The
+    ledger write — a plain release or a priority-resolving one — is
+    the caller's, and never runs when this cleanup fails closed: an
+    unreadable comment list, an identity/marker mismatch on the
+    receipted note, or ambiguous ownership raises instead, deleting
+    nothing and unassigning nothing (#945). A receipted note that is
+    reliably absent from this input's list is already deleted (the
+    successful no-op). With no receipt, ownership is settled by the
+    marker lookup scoped to this input before anything is deleted.
     """
+    comments = inputs.list_comments(number, input_type)
+    marker_text = inputs.format_marker(claim_marker_for(attempt))
+
+    def _verify(comment: InputComment) -> None:
+        if not input_author_matches_comment(inputs, comment) or (
+            marker_text not in comment.body
+        ):
+            raise StepTrackerError(
+                f"claim comment {comment.comment_id} on {input_type} "
+                f"{number} is not this Worker's verified Claim Comment",
+                method="DELETE",
+                path=f"{input_type}/{number}/comments/{comment.comment_id}",
+                failure_class="tracker",
+            )
+
+    target_id: int | None = own_comment_id
     if own_comment_id is not None:
-        try:
-            inputs.delete_comment(own_comment_id)
-        except Exception:
-            pass
+        matches = [c for c in comments if c.comment_id == own_comment_id]
+        verified = [
+            c
+            for c in matches
+            if input_author_matches_comment(inputs, c)
+            and marker_text in c.body
+        ]
+        if len(verified) > 1:
+            raise StepTrackerError(
+                f"claim comment {own_comment_id} on {input_type} {number} "
+                "is ambiguous",
+                method="DELETE",
+                path=f"{input_type}/{number}/comments/{own_comment_id}",
+                failure_class="tracker",
+            )
+        if matches and not verified:
+            _verify(matches[0])  # raises the mismatch failure
+        # Reliably absent: already deleted; nothing to delete.
+    else:
+        found = inputs.find_comment_by_marker(
+            number, input_type, claim_marker_for(attempt)
+        )
+        if found is not None:
+            listed = [c for c in comments if c.comment_id == found.comment_id]
+            if len(listed) != 1:
+                raise StepTrackerError(
+                    f"claim comment {found.comment_id} on {input_type} "
+                    f"{number} could not be verified in a fresh read",
+                    method="DELETE",
+                    path=f"{input_type}/{number}/comments/{found.comment_id}",
+                    failure_class="tracker",
+                )
+            _verify(listed[0])
+            target_id = found.comment_id
+    if target_id is not None and any(
+        c.comment_id == target_id for c in comments
+    ):
+        inputs.delete_comment(number, input_type, target_id)
     remaining = [
         comment
         for comment in in_force_claim_comments(
-            inputs.list_comments(number, input_type),
+            comments,
             ledger,
             inputs.agent_id,
             inputs.format_marker,
         )
-        if comment.comment_id != own_comment_id
+        if comment.comment_id != target_id
     ]
     if not remaining:
-        try:
-            inputs.unassign_input(number, input_type)
-        except Exception:
-            pass
+        inputs.unassign_input(number, input_type)
 
 
 def release_claim(
@@ -782,7 +838,7 @@ def release_claim(
     — the same path the Claim read-back failure and restart recovery share.
     There is no Terminal Outcome and no terminal comment.
     """
-    _release_tracker_state(inputs, ledger, number, input_type, own_comment_id)
+    _release_tracker_state(inputs, ledger, number, input_type, own_comment_id, attempt)
     ledger.set_attempt_state(attempt, "released")
 
 
@@ -804,7 +860,7 @@ def release_priority_claim(
     with the reason, in the same write transaction as the release — so
     the Claim boundary settles the command it tried.
     """
-    _release_tracker_state(inputs, ledger, number, input_type, own_comment_id)
+    _release_tracker_state(inputs, ledger, number, input_type, own_comment_id, attempt)
     ledger.release_priority_claim(
         attempt,
         request_id,

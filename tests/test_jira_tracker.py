@@ -685,8 +685,8 @@ def test_delete_claim_comment_is_idempotent(requests_mock: Any) -> None:
     tracker = _make_tracker()
     found = tracker.find_comment_by_marker(42, "issue", marker)
     assert found is not None
-    tracker.delete_comment(found.comment_id)
-    tracker.delete_comment(found.comment_id)
+    tracker.delete_comment(42, "issue", found.comment_id)
+    tracker.delete_comment(42, "issue", found.comment_id)
     assert deletes["count"] == 2
 
 

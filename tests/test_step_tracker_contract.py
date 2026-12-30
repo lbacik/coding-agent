@@ -640,7 +640,7 @@ def _live_harness() -> Iterator[TrackerHarness]:
         for comment in live_tracker.list_comments(number, "issue"):
             if comment.author_login == login or comment.author_id == agent_id:
                 try:
-                    live_tracker.delete_comment(comment.comment_id)
+                    live_tracker.delete_comment(number, "issue", comment.comment_id)
                 except Exception:
                     pass
         try:
@@ -830,8 +830,8 @@ def test_delete_claim_comment_is_idempotent(harness: TrackerHarness) -> None:
         harness.issue_number, "issue", claim_marker_for("implement#30/1")
     )
     assert found is not None
-    harness.tracker.delete_comment(found.comment_id)
-    harness.tracker.delete_comment(found.comment_id)
+    harness.tracker.delete_comment(harness.issue_number, "issue", found.comment_id)
+    harness.tracker.delete_comment(harness.issue_number, "issue", found.comment_id)
     assert (
         harness.tracker.find_comment_by_marker(
             harness.issue_number, "issue", claim_marker_for("implement#30/1")
@@ -1238,5 +1238,5 @@ def test_live_issue_flow(harness: TrackerHarness) -> None:
         assert found is not None
         assert found.comment_id == posted.comment_id
     finally:
-        tracker.delete_comment(posted.comment_id)
+        tracker.delete_comment(harness.issue_number, "issue", posted.comment_id)
         tracker.unassign_input(harness.issue_number, "issue")
