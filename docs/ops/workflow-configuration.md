@@ -757,7 +757,20 @@ input:
   fence recognition, unchanged. The two forms are a
   `Blocked by: #12, #15` line (references on that line only), and a
   `Blocked by` heading of any level with every reference up to the next
-  heading. A `#N` anywhere else means nothing, and a `None` section
+  heading. A heading's own text is read under the context before it
+  and toggles the section only afterwards, so a `Blocked by: #12`
+  line inside setext heading text (above `---`/`===`) declares and
+  heading text ending a section still declares its references;
+  headings in block quotes never toggle. Raw HTML blocks are scanned
+  like inline text under the current context and never toggle a
+  section. Inside a `Blocked by` section, a link reference
+  definition declares its destination only (label and title declare
+  nothing, duplicate labels each count); outside a section it
+  declares nothing. HTML comment content never declares (an opener
+  in a code span, a fence, or escaped starts no comment, an unclosed
+  comment runs to the end of its segment, and masking a comment
+  never manufactures a `Blocked by:` prefix). A `#N`
+  anywhere else means nothing, and a `None` section
   declares nothing. A reference the Worker cannot resolve to this
   project on this instance (`other#12`, another project's
   `group/project#12` path, or a full issue URL on another instance)

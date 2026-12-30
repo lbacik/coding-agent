@@ -501,14 +501,24 @@ def _mask_inline_source(source: str) -> tuple[str, str]:
     each escape pair as one unit. An escaped backtick starts no code
     span. ``code_masked`` keeps escapes intact for spotting the
     ``Blocked by:`` line form itself.
+
+    HTML comments ``<!-- ... -->`` are masked in both results (§5.3,
+    #981): an unclosed comment masks to the end of this segment. An
+    opener inside a code span or after a backslash escape starts no
+    comment (the scan jumps over code spans and escape pairs). In
+    ``code_masked`` a comment becomes ``?`` characters rather than
+    spaces, so masking cannot manufacture a ``Blocked by:`` line
+    prefix out of what followed a comment.
     """
     code_masked = list(source)
     reference_masked = list(source)
 
-    def mask(target: list[str], start: int, end: int) -> None:
+    def mask(
+        target: list[str], start: int, end: int, fill: str = " "
+    ) -> None:
         for position in range(start, end):
             if target[position] != "\n":
-                target[position] = " "
+                target[position] = fill
 
     index = 0
     while index < len(source):
@@ -545,6 +555,13 @@ def _mask_inline_source(source: str) -> tuple[str, str]:
             else:
                 index = run_end
             continue
+        if source.startswith("<!--", index):
+            closing = source.find("-->", index + 4)
+            end = len(source) if closing == -1 else closing + 3
+            mask(reference_masked, index, end)
+            mask(code_masked, index, end, fill="?")
+            index = end
+            continue
         index += 1
     return "".join(code_masked), "".join(reference_masked)
 
@@ -553,6 +570,42 @@ def _is_blocked_by_heading(heading_text: str) -> bool:
     """Whether one heading's text is exactly ``Blocked by`` (colon optional)."""
     text = re.sub(r"[ \t]+#+$", "", heading_text.strip())
     return _BLOCKED_BY_HEADING_RE.match(text) is not None
+
+
+def _link_reference_destinations(env: dict[str, Any]) -> list[tuple[int, str]]:
+    """``(start line, destination)`` for every link reference definition.
+
+    ``markdown-it-py`` records parsed definitions in the parse
+    environment — first definitions under ``references`` and later
+    duplicates of the same label under ``duplicate_refs`` (§5.3, #981).
+    Every textual occurrence counts, so both groups are returned,
+    in document order; labels and titles are not carried here.
+    """
+    events: list[tuple[int, str]] = []
+
+    def collect(record: object) -> None:
+        if not isinstance(record, dict):
+            return
+        href = record.get("href")
+        record_map = record.get("map")
+        if (
+            isinstance(href, str)
+            and isinstance(record_map, list)
+            and record_map
+            and isinstance(record_map[0], int)
+        ):
+            events.append((record_map[0], href))
+
+    references = env.get("references")
+    if isinstance(references, dict):
+        for record in references.values():
+            collect(record)
+    duplicates = env.get("duplicate_refs")
+    if isinstance(duplicates, list):
+        for record in duplicates:
+            collect(record)
+    events.sort(key=lambda event: event[0])
+    return events
 
 
 def declared_blockers_in_description(
@@ -573,9 +626,15 @@ def declared_blockers_in_description(
 
     References are scanned from the original source lines of each
     in-scope inline token (rendered inline children lose backslash
-    escapes), with inline code spans and escaped punctuation masked;
-    a ``Blocked by:`` line inside a block quote declares nothing (the
-    contract allows only indent or list-marker prefixes). A ``#N``
+    escapes) and of each ``html_block`` token, scanned the same way
+    and never toggling a section, with inline code spans, escaped
+    punctuation and HTML comment content masked; a ``Blocked by:``
+    line inside a block quote declares nothing (the contract allows
+    only indent or list-marker prefixes). A heading's own text is
+    scanned under the context in force before that heading, and the
+    heading toggles the section only afterwards (headings inside
+    block quotes never toggle); an in-section link reference
+    definition declares its destination only. A ``#N``
     anywhere else means nothing, and a section without references
     declares no blocker. ``instance_url`` is the pinned GitLab
     instance a full issue URL must sit on to read as a local ``#N``;
@@ -584,14 +643,58 @@ def declared_blockers_in_description(
     only (see :func:`_references_in`).
     """
     lines = split_markdown_lines(description)
-    tokens = MarkdownIt("commonmark").parse(description)
+    env: dict[str, Any] = {}
+    tokens = MarkdownIt("commonmark").parse(description, env)
+    refdefs = _link_reference_destinations(env)
     local: list[int] = []
     seen_local: set[int] = set()
     foreign: list[str] = []
     seen_foreign: set[tuple[str, int]] = set()
     in_section = False
     blockquote_depth = 0
+    pending_section: bool | None = None
+    refdef_index = 0
+
+    def collect_references(fragment: str) -> None:
+        _references_in(
+            fragment,
+            project_path,
+            local,
+            seen_local,
+            foreign,
+            seen_foreign,
+            instance_url=instance_url,
+        )
+
+    def scan_segment(segment: str) -> None:
+        code_masked, reference_masked = _mask_inline_source(segment)
+        for code_line, reference_line in zip(
+            code_masked.split("\n"), reference_masked.split("\n"), strict=True
+        ):
+            if in_section:
+                collect_references(reference_line)
+            elif blockquote_depth == 0:
+                blocked_by_line = _BLOCKED_BY_LINE_RE.match(code_line)
+                if blocked_by_line is not None:
+                    collect_references(
+                        reference_line[
+                            blocked_by_line.start(1) : blocked_by_line.end(1)
+                        ]
+                    )
+
+    def flush_refdefs(before_line: int | None) -> None:
+        nonlocal refdef_index
+        while refdef_index < len(refdefs) and (
+            before_line is None or refdefs[refdef_index][0] < before_line
+        ):
+            _start, destination = refdefs[refdef_index]
+            refdef_index += 1
+            if in_section:
+                collect_references(destination)
+
     for position, token in enumerate(tokens):
+        if token.map is not None:
+            flush_refdefs(token.map[0])
         if token.type == "blockquote_open":
             blockquote_depth += 1
             continue
@@ -603,46 +706,27 @@ def declared_blockers_in_description(
                 heading_text = ""
                 if position + 1 < len(tokens) and tokens[position + 1].type == "inline":
                     heading_text = tokens[position + 1].content
-                in_section = _is_blocked_by_heading(heading_text)
+                # Deferred toggle (#981): this heading's own text is
+                # scanned under the pre-heading context when its inline
+                # token is processed; the section changes at its close.
+                pending_section = _is_blocked_by_heading(heading_text)
+            continue
+        if token.type == "heading_close":
+            if pending_section is not None:
+                in_section = pending_section
+                pending_section = None
+            continue
+        if token.type == "html_block":
+            if token.map is None:
+                continue
+            start, end = token.map
+            scan_segment("\n".join(lines[start:end]))
             continue
         if token.type != "inline" or token.map is None:
             continue
-        if position > 0 and tokens[position - 1].type == "heading_open":
-            # A heading's own line never declares by itself: it only
-            # opens or ends a section (here, or above in a block quote).
-            continue
         start, end = token.map
-        segment = "\n".join(lines[start:end])
-        code_masked, reference_masked = _mask_inline_source(segment)
-        code_lines = code_masked.split("\n")
-        reference_lines = reference_masked.split("\n")
-        for code_line, reference_line in zip(
-            code_lines, reference_lines, strict=True
-        ):
-            if in_section:
-                _references_in(
-                    reference_line,
-                    project_path,
-                    local,
-                    seen_local,
-                    foreign,
-                    seen_foreign,
-                    instance_url=instance_url,
-                )
-            elif blockquote_depth == 0:
-                blocked_by_line = _BLOCKED_BY_LINE_RE.match(code_line)
-                if blocked_by_line is not None:
-                    _references_in(
-                        reference_line[
-                            blocked_by_line.start(1) : blocked_by_line.end(1)
-                        ],
-                        project_path,
-                        local,
-                        seen_local,
-                        foreign,
-                        seen_foreign,
-                        instance_url=instance_url,
-                    )
+        scan_segment("\n".join(lines[start:end]))
+    flush_refdefs(None)
     return _DeclaredBlockers(local=tuple(local), foreign=tuple(foreign))
 
 
