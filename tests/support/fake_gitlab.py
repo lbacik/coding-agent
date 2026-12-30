@@ -61,6 +61,10 @@ def _page(
     return FakeGitLabResponse(200, entries[start : start + per_page])
 
 
+GHOST_ID = 556
+"""GitLab's Ghost User: an internal account that a lookup reports as ``bot: false``."""
+
+
 def user_payload(user_id: int, username: str, *, bot: bool | None = False) -> dict[str, Any]:
     """One GitLab user record; ``bot=None`` omits the ``bot`` field entirely."""
     payload: dict[str, Any] = {"id": user_id, "username": username}
@@ -81,6 +85,7 @@ class FakeGitLabClient:
     project_access_level: int = 40
     auto_close_issues_on_merge: bool = True
     users: dict[int, dict[str, Any]] = field(default_factory=dict)
+    internal_user_ids: set[int] = field(default_factory=set)
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     mr_notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
@@ -161,6 +166,10 @@ class FakeGitLabClient:
                 dict(user)
                 for user in self.users.values()
                 if user.get("username") == username
+                and not (
+                    query.get("exclude_internal") == "true"
+                    and user.get("id") in self.internal_user_ids
+                )
             ]
             return _page(found, query)
         if segments[:1] == ["projects"] and len(segments) == 2 and method == "GET":
@@ -531,7 +540,9 @@ def seeded_gitlab_client() -> FakeGitLabClient:
         HUMAN_ID: user_payload(HUMAN_ID, HUMAN_LOGIN),
         BOT_ID: user_payload(BOT_ID, "some-bot", bot=True),
         555: user_payload(555, "ghosty", bot=None),
+        GHOST_ID: user_payload(GHOST_ID, "ghost"),
     }
+    client.internal_user_ids = {GHOST_ID}
     rendered = format_attempt_marker(
         AttemptMarker(
             attempt="implement#30/1",

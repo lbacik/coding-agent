@@ -37,6 +37,7 @@ from support.fake_gitlab import (
     AGENT_ID,
     AGENT_LOGIN,
     BOT_ID,
+    GHOST_ID,
     HUMAN_ID,
     HUMAN_LOGIN,
     FakeGitLabClient,
@@ -1169,12 +1170,13 @@ def _mr_assignee_ids(client: FakeGitLabClient) -> list[int]:
         [_event(1, "add", BOT_ID, "some-bot", T_ADD_BOT)],
         [_event(1, "add", AGENT_ID, AGENT_LOGIN, T_ADD_BOT)],
         [_event(1, "add", 555, "ghosty", T_ADD_BOT)],
+        [_event(1, "add", GHOST_ID, "ghost", T_ADD_BOT)],
         [
             _event(1, "add", HUMAN_ID, HUMAN_LOGIN, T_ADD_BOT),
             _event(2, "remove", HUMAN_ID, HUMAN_LOGIN, T_REMOVE),
         ],
     ],
-    ids=["bot", "agent", "missing-bot-field", "removed"],
+    ids=["bot", "agent", "missing-bot-field", "deleted-account", "removed"],
 )
 def test_gitlab_mr_selection_unauthorised_causes_zero_writes(
     ledger: RunLedger, events: list[dict[str, Any]]

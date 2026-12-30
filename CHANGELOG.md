@@ -9,6 +9,12 @@
   must report. Rollback caveat: an older Worker refuses recovery of an
   Effective Configuration recorded with `max_rounds` between 33 and 128,
   so roll back only before such a run is recorded (#982).
+- Fixed the GitLab Selection Label accepting an application by a deleted
+  account. GitLab moves the label events of a deleted user or bot to its
+  Ghost User, which `GET /users/:id` reports as `bot: false`, so a label
+  applied by a since-deleted bot counted as a human's. A `bot: false`
+  actor must now also be returned with `exclude_internal=true`; otherwise
+  the candidate is refused with zero writes (#950).
 - Fixed GitLab merge-request selection (and the CI Resume lane) always
   failing on GitLab CE: the native-blocker guard reads the Enterprise-only
   `/blocks` endpoint, which CE answers 404. Where the merge request reads

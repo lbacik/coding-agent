@@ -1115,6 +1115,32 @@ class GitLabTracker:
             )
         return payload
 
+    def _is_internal_account(self, user_id: int, username: str) -> bool:
+        """Whether GitLab counts the account as internal, not a person's (§5.1).
+
+        Deleting a user or a bot moves its label events to the Ghost User,
+        which ``GET /users/:id`` reports as ``bot: false`` like any human.
+        ``exclude_internal`` is GitLab's documented filter for such accounts;
+        an account it leaves out is not verified, whatever the reason.
+        """
+        path = f"/users?username={quote(username, safe='')}&exclude_internal=true"
+        response = self._request("GET", path)
+        if response.status_code != 200:
+            raise _read_error("GET", path, response)
+        payload = self._json_body(response, "GET", path)
+        if not isinstance(payload, list):
+            raise StepTrackerError(
+                f"GET {path} returned an unexpected body",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        return not any(
+            isinstance(entry, dict) and _user_id(entry) == user_id
+            for entry in payload
+        )
+
     def read_labeled_event(
         self, number: int, input_type: InputType, label: str
     ) -> LabeledEvent | None:
@@ -1125,9 +1151,11 @@ class GitLabTracker:
         removal is a new effective addition with its own actor and time.
         ``None`` where the last matching event is a removal or there is
         none, where the actor carries no numeric id, where the user
-        lookup by that id reports no user or no ``bot`` field — without
-        verifiable direct evidence there is no authorisation to test, so
-        the Claim is refused. The actor type is ``Bot`` only when the
+        lookup by that id reports no user or no ``bot`` field, or where
+        a ``bot: false`` account is internal (the Ghost User that takes
+        over a deleted account's events) — without verifiable direct
+        evidence there is no authorisation to test, so the Claim is
+        refused. The actor type is ``Bot`` only when the
         lookup reports ``bot: true`` and ``User`` only when it reports
         ``bot: false``; a failed lookup raises a provider failure.
         An event whose label was deleted (an explicit ``label: null``
@@ -1293,6 +1321,9 @@ class GitLabTracker:
         if bot is True:
             actor_type = "Bot"
         elif bot is False:
+            username = _user_login(looked_up)
+            if not username or self._is_internal_account(actor_id, username):
+                return None
             actor_type = "User"
         else:
             return None
