@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased (next patch after v0.5.3)
+Versions without an entry here are listed on the repository's GitHub
+Releases page.
+
+## Unreleased
+
+## v0.5.18 (2026-12-30)
 
 - Raised the maximum Pinned Model `max-rounds` from 32 to 128 (the
   default stays 8, so a configuration that omits `max-rounds` keeps the
@@ -35,6 +40,39 @@
   request itself) still stops selection. Authenticated CE and unlicensed
   Enterprise shapes are unverified and fail closed unless recognised
   (#965).
+- Fixed Claim release and recovery on every tracker when two Workers share
+  one Agent Identity. Recovery of a Claim without a recorded receipt could
+  delete the other Worker's Claim Comment; each Claim Comment now carries
+  its own token, and only a matching one is deleted. The assignment is now
+  kept when another Claim appears just before the release. Upgrade caveat:
+  if an older Worker stopped after recording a Claim intent but before
+  recording its receipt, recovery now fails closed and asks for manual
+  cleanup by an operator (#966).
+- Fixed `max-parallel-subagents` having no effect: a spawn group ran its
+  Sub-agents one at a time. Up to that many (default 2) now run at once
+  (#964).
+- Fixed GitLab CI Status reading `none` or `green` for a head whose CI
+  failed: a failed pipeline without jobs and a failed bridge hidden by an
+  external status of the same name now read `red`. The `canceling` and
+  `waiting_for_callback` states read `pending` instead of failing the
+  read, and job logs without a declared charset are decoded as UTF-8
+  (#968).
+- Fixed `description-blockers` silently dropping declared blockers, so
+  that a blocked issue could be claimed. Descriptions are now parsed as
+  CommonMark, and an issue URL on another instance or a `project#12`
+  reference counts as an open blocker. References in code or in HTML
+  comments declare nothing (#967, #981).
+- Fixed three GitLab adapter defects: an event of a deleted label no longer
+  blocks a valid Selection Label, every GitLab request now has a
+  10-second connect and read timeout, and a closing reference to another
+  project no longer names an issue of the Target Repository (#970).
+- Fixed the GitLab-only `merge` example in
+  `docs/ops/workflow-configuration.md`: it passed validation but could not
+  repair a merge request, and it ended `completed` on red CI. Replace a
+  Workflow copied from the earlier example (#969).
+
+## v0.5.15 (2026-12-29)
+
 - Fixed LangSmith tracing exporting unredacted Attempt content when
   `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` and an API key were
   present in the environment: LangChain/LangGraph traced runs on their
@@ -68,6 +106,9 @@
   structure only, no Attempt content. The operator guide warns that
   redacted mode sends Target Project source code to the configured
   service and that redaction removes registered secrets only.
+
+## v0.5.11 (2026-12-10)
+
 - Added fake GitHub and LiteLLM sidecars plus the remaining harness verbs
   to the verb-protocol Conformance Harness, and emptied
   `conformance/expect-fail.txt`. `setup` now creates a per-instance docker
@@ -85,6 +126,9 @@
   suite scenario passes, or its verb is unsupported and the suite reports
   it as not run. `producer-suite.sh` builds `coding-agent:deployment`
   for the suite (#816).
+
+## v0.5.10 (2026-12-06)
+
 - Added `conformance/harness`, a Conformance Harness that speaks harness
   protocol 1.3, and CI now runs the pinned operator-contract producer
   suite (`agent_operator_contract.producer_suite`) through it against the
@@ -113,6 +157,18 @@
   `max-executions: 3`), `hard-handoff` and `blocked` are unchanged, and
   nothing is merged. `prompts/implement-policy.md` now leaves validation
   and publication to the Workflow (#811).
+
+## v0.5.9 (2026-12-05)
+
+- Fixed Probe mode on a never-started Worker: `--probe queue list` with no
+  Run Ledger file in the state directory now answers the queue a Worker
+  started on that volume would answer, instead of `internal`. The missing
+  ledger is read as empty (a Claim Comment with no record stays in force)
+  and nothing is created on the state volume. A ledger file that exists
+  but cannot be read still answers `internal` (#808).
+
+## v0.5.8 (2026-12-04)
+
 - Added operator contract 1.3 (agent-operator-contract `v1.3.0`):
   `agentctl --contract 1 queue list [--limit N]` reports a running
   Worker's Eligible Inputs as `{repository, kind, number, lane}` items,
@@ -136,18 +192,18 @@
   `details.reason: "instance_running"`, and `--probe` together with
   `--offline` is `usage`. The Offline Read identity now advertises
   `queue` (#800).
-- Fixed Probe mode on a never-started Worker: `--probe queue list` with no
-  Run Ledger file in the state directory now answers the queue a Worker
-  started on that volume would answer, instead of `internal`. The missing
-  ledger is read as empty (a Claim Comment with no record stays in force)
-  and nothing is created on the state volume. A ledger file that exists
-  but cannot be read still answers `internal` (#808).
+
+## v0.5.7 (2026-12-02)
+
 - Added `agent config graph --config <file>`: a static, offline Mermaid
   renderer next to `config validate`/`config schema`. The default Route
   view shows every effective Route with distinct edge styles for own,
   inherited and conversation-inheriting Routes; `--source langgraph`
   prints the compiled `StateGraph` topology. See
   `docs/ops/workflow-configuration.md`.
+
+## v0.5.5 (2026-11-30)
+
 - Trimmed the reusable base image: a plain default build no longer ships
   the `curl`, `gpg` or `unzip` executables. The NodeSource repository key
   is fingerprint-verified in a transient build-only stage that exposes
@@ -157,6 +213,9 @@
   base image — per-binary absence probes plus a real pinned-commit skill
   install as the agent user with networking disabled — without building
   the deployment target or fetching Composer.
+
+## v0.5.4 (2026-11-28)
+
 - Fixed a Continuation's Round Handoff losing its published ref: a
   Continuation ending on a publishing `no-changes` Route reuses the
   incoming trusted offer's named ref where the remote still serves it at
