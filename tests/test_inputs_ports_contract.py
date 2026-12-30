@@ -23,7 +23,9 @@ port each call site needs, and one production object serves them all.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,7 +57,10 @@ from coding_agent.inputs.errors import (
     StepTrackerError,
 )
 from coding_agent.inputs.github import GitHubStepTracker
-from coding_agent.inputs.gitlab_host import GitLabCodeHost
+from coding_agent.inputs.gitlab_host import (
+    GitLabCodeHost,
+    MergeRequestDependenciesWarningState,
+)
 from coding_agent.inputs.gitlab_tracker import GitLabTracker
 from coding_agent.inputs.jira import JiraTracker
 from coding_agent.inputs.port import (
@@ -1133,6 +1138,82 @@ class _OnePerPageGitLabClient(FakeGitLabClient):
         return super().request(method, path, **kwargs)
 
 
+@dataclass
+class _ScriptedBlocksClient(FakeGitLabClient):
+    """Fake with scripted ``/blocks`` pages and scripted single-MR GETs (#965)."""
+
+    blocks_response: FakeGitLabResponse | BaseException | None = None
+    blocks_page_responses: dict[int, FakeGitLabResponse | BaseException] = field(
+        default_factory=dict
+    )
+    mr_get_responses: list[FakeGitLabResponse | BaseException] = field(
+        default_factory=list
+    )
+
+    def request(self, method: str, path: str, **kwargs: Any) -> FakeGitLabResponse:
+        _ = kwargs
+        if method == "GET" and "/merge_requests/31/blocks" in path:
+            self.calls.append(f"{method} {path}")
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query))
+            page = int(query.get("page", "1"))
+            chosen: FakeGitLabResponse | BaseException | None = (
+                self.blocks_page_responses.get(page)
+                if page in self.blocks_page_responses
+                else (self.blocks_response if page == 1 else None)
+            )
+            if isinstance(chosen, BaseException):
+                raise chosen
+            if chosen is not None:
+                return chosen
+            return super().request(method, path, **kwargs)
+        if (
+            method == "GET"
+            and path == f"/projects/{PROJECT_ID}/merge_requests/31"
+            and self.mr_get_responses
+        ):
+            self.calls.append(f"{method} {path}")
+            chosen_mr = self.mr_get_responses.pop(0)
+            if isinstance(chosen_mr, BaseException):
+                raise chosen_mr
+            return chosen_mr
+        return super().request(method, path, **kwargs)
+
+
+def _seeded_scripted_blocks_client() -> _ScriptedBlocksClient:
+    """A scripted client seeded like ``seeded_gitlab_client`` (MR 31 present)."""
+    seeded = seeded_gitlab_client()
+    client = _ScriptedBlocksClient(
+        project_id=seeded.project_id,
+        project_path=seeded.project_path,
+        instance_url=seeded.instance_url,
+        users=seeded.users,
+        issues=seeded.issues,
+        notes=seeded.notes,
+        mr_notes=seeded.mr_notes,
+        label_events=seeded.label_events,
+        mr_label_events=seeded.mr_label_events,
+        links=seeded.links,
+        merge_requests=seeded.merge_requests,
+        mr_blocks=seeded.mr_blocks,
+        pipelines=seeded.pipelines,
+        pipeline_jobs=seeded.pipeline_jobs,
+        commit_statuses=seeded.commit_statuses,
+        branches=seeded.branches,
+    )
+    return client
+
+
+def _missing_endpoint_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == "coding_agent.inputs.gitlab_host"
+        and "merge request dependencies" in record.getMessage()
+    ]
+
+
 def _gitlab_mr_exclusion(
     candidate: TrackedInput, *, drafts: str = "exclude", blocker_open: bool = False
 ) -> str | None:
@@ -1495,3 +1576,211 @@ def test_gitlab_issue_open_blocker_behaviour_unchanged() -> None:
     host = make_gitlab_code_host(seeded_gitlab_client())
 
     assert host.has_open_blocker(30, "issue") is False
+
+
+# --- #965: missing /blocks endpoint on GitLab CE -------------------------------
+
+
+def test_gitlab_mr_missing_blocks_endpoint_is_no_blocker_and_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#965: CE-shaped 404 after successful MR reads passes, warning once."""
+    client = seeded_gitlab_client()
+    client.mr_blocks_enabled = False
+    host = make_gitlab_code_host(client)
+
+    with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_host"):
+        assert host.has_open_blocker(31, "pull-request") is False
+        assert host.has_open_blocker(31, "pull-request") is False
+
+    warnings = _missing_endpoint_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "merge request dependencies" in message
+    assert "blocks" in message
+    assert "no native blockers" in message
+
+
+def test_gitlab_mr_missing_blocks_endpoint_recognised_with_extra_keys() -> None:
+    """#965: a recognised 404 body with extra keys still passes."""
+    client = _seeded_scripted_blocks_client()
+    client.blocks_response = FakeGitLabResponse(
+        404, {"error": "404 Not Found", "extra": "ignored"}
+    )
+    host = make_gitlab_code_host(client)
+
+    assert host.has_open_blocker(31, "pull-request") is False
+
+
+def test_gitlab_mr_missing_blocks_warning_dedup_across_hosts_and_threads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#965: one shared state warns once across hosts/threads; fresh warns again."""
+    client = seeded_gitlab_client()
+    client.mr_blocks_enabled = False
+    state = MergeRequestDependenciesWarningState()
+    host_a = make_gitlab_code_host(client, mr_dependencies_warning_state=state)
+    host_b = make_gitlab_code_host(client, mr_dependencies_warning_state=state)
+    barrier = threading.Barrier(2)
+    results: list[bool] = []
+
+    def probe(host: Any) -> None:
+        barrier.wait(timeout=10)
+        results.append(host.has_open_blocker(31, "pull-request"))
+
+    threads = [
+        threading.Thread(target=probe, args=(host_a,)),
+        threading.Thread(target=probe, args=(host_b,)),
+    ]
+    with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_host"):
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert sorted(results) == [False, False]
+        assert len(_missing_endpoint_warnings(caplog)) == 1
+        # A fresh state (a new Worker start) warns again.
+        caplog.clear()
+        fresh = make_gitlab_code_host(client)
+        assert fresh.has_open_blocker(31, "pull-request") is False
+        assert len(_missing_endpoint_warnings(caplog)) == 1
+
+
+def test_gitlab_mr_missing_blocks_mr_404_on_pre_read_raises_input_not_found() -> None:
+    """#965: a 404 for the merge request itself still stops selection."""
+    client = seeded_gitlab_client()
+    client.mr_blocks_enabled = False
+    client.merge_requests = {}
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(InputNotFound):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_missing_blocks_deleted_between_reads_no_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#965: MR gone at the second read propagates InputNotFound, zero warnings."""
+    client = _seeded_scripted_blocks_client()
+    payload = dict(client.merge_requests[31])
+    client.mr_get_responses = [
+        FakeGitLabResponse(200, payload),
+        FakeGitLabResponse(404, {"message": "404 MR Not Found"}),
+    ]
+    client.blocks_response = FakeGitLabResponse(404, {"error": "404 Not Found"})
+    host = make_gitlab_code_host(client)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_host"),
+        pytest.raises(InputNotFound),
+    ):
+        host.has_open_blocker(31, "pull-request")
+    assert _missing_endpoint_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "blocks_response",
+    [
+        FakeGitLabResponse(404, {"message": "forced"}),
+        FakeGitLabResponse(404, {"error": "something else"}),
+        FakeGitLabResponse(404, ["not-a-mapping"]),
+        FakeGitLabResponse(404, "not-a-mapping"),
+        _MalformedJsonResponse(404, {"ignored": True}),
+    ],
+)
+def test_gitlab_mr_unrecognised_blocks_404_raises(
+    blocks_response: FakeGitLabResponse,
+) -> None:
+    """#965: an unrecognised 404 body fails closed as today."""
+    client = _seeded_scripted_blocks_client()
+    client.blocks_response = blocks_response
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError) as exc_info:
+        host.has_open_blocker(31, "pull-request")
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.failure_class == "gitlab"
+
+
+@pytest.mark.parametrize(
+    "blocks_response",
+    [
+        FakeGitLabResponse(422, {"message": "unprocessable"}),
+        FakeGitLabResponse(500, {"message": "boom"}),
+        requests.Timeout("slow blocks"),
+    ],
+)
+def test_gitlab_mr_blocks_other_failures_raise(
+    blocks_response: FakeGitLabResponse | BaseException,
+) -> None:
+    """#965: 422/5xx/timeout on /blocks raise, never count as no blocker."""
+    client = _seeded_scripted_blocks_client()
+    client.blocks_response = blocks_response
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(InputError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_blocks_403_raises_permission_refusal() -> None:
+    """#965: a 403 on /blocks is never converted to no-blocker."""
+    client = seeded_gitlab_client()
+    client.forced[("GET", f"/projects/{PROJECT_ID}/merge_requests/31/blocks")] = (
+        403,
+        {},
+    )
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(InputError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_blocks_malformed_body_raises() -> None:
+    """#965: a malformed (non-list) /blocks body raises via pagination validation."""
+    client = seeded_gitlab_client()
+    client.malformed_prefixes.add(
+        f"/projects/{PROJECT_ID}/merge_requests/31/blocks"
+    )
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_blocks_later_page_404_raises() -> None:
+    """#965: a page-2 404 raises; only a page-1 recognised 404 passes."""
+    client = _seeded_scripted_blocks_client()
+    page_one = [{"blocking_merge_request": {"iid": 12, "state": "closed"}}] * 100
+    client.mr_blocks = {31: list(page_one)}
+    client.blocks_page_responses = {
+        2: FakeGitLabResponse(404, {"error": "404 Not Found"})
+    }
+    host = make_gitlab_code_host(client)
+
+    with pytest.raises(StepTrackerError):
+        host.has_open_blocker(31, "pull-request")
+
+
+def test_gitlab_mr_blocks_absence_is_reprobed_every_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#965: no caching — re-enabled blockers and later 403s are seen at once."""
+    client = seeded_gitlab_client()
+    client.mr_blocks_enabled = False
+    host = make_gitlab_code_host(client)
+
+    with caplog.at_level(logging.WARNING, logger="coding_agent.inputs.gitlab_host"):
+        assert host.has_open_blocker(31, "pull-request") is False
+        assert len(_missing_endpoint_warnings(caplog)) == 1
+        client.mr_blocks_enabled = True
+        client.mr_blocks = {
+            31: [{"blocking_merge_request": {"iid": 12, "state": "opened"}}]
+        }
+        assert host.has_open_blocker(31, "pull-request") is True
+        assert len(_missing_endpoint_warnings(caplog)) == 1
+        client.forced[("GET", f"/projects/{PROJECT_ID}/merge_requests/31/blocks")] = (
+            403,
+            {},
+        )
+        with pytest.raises(InputError):
+            host.has_open_blocker(31, "pull-request")

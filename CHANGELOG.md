@@ -2,6 +2,17 @@
 
 ## Unreleased (next patch after v0.5.3)
 
+- Fixed GitLab merge-request selection (and the CI Resume lane) always
+  failing on GitLab CE: the native-blocker guard reads the Enterprise-only
+  `/blocks` endpoint, which CE answers 404. Where the merge request reads
+  successfully on both sides of a page-1 404 with body
+  `{"error": "404 Not Found"}`, the merge request is now treated as having
+  no native blockers and the Worker warns once per start; absence is
+  re-probed on every evaluation, and every other failure (an unrecognised
+  404 body, 403, 5xx, a timeout, a malformed body, or a 404 for the merge
+  request itself) still stops selection. Authenticated CE and unlicensed
+  Enterprise shapes are unverified and fail closed unless recognised
+  (#965).
 - Fixed LangSmith tracing exporting unredacted Attempt content when
   `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` and an API key were
   present in the environment: LangChain/LangGraph traced runs on their

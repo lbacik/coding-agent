@@ -2311,8 +2311,14 @@ def _listener_queue_inputs_for(state: _StartupState, ports: WorkerPorts) -> Any:
         assert state.gitlab_token is not None
         assert state.gitlab_identity is not None
         assert state.gitlab_project is not None
-        from coding_agent.inputs.gitlab_host import make_gitlab_code_host
+        from coding_agent.inputs.gitlab_host import (
+            MergeRequestDependenciesWarningState,
+            make_gitlab_code_host,
+        )
 
+        shared_warning_state = getattr(
+            state.code_host, "mr_dependencies_warning_state", None
+        )
         return make_gitlab_code_host(
             project_path=state.gitlab_project.path_with_namespace,
             project_id=state.gitlab_project.project_id,
@@ -2322,6 +2328,11 @@ def _listener_queue_inputs_for(state: _StartupState, ports: WorkerPorts) -> Any:
             agent_id=state.gitlab_identity.account_id,
             base_branch=state.cfg.target.base_branch,
             canonical_remote=state.canonical_remote,
+            mr_dependencies_warning_state=(
+                shared_warning_state
+                if isinstance(shared_warning_state, MergeRequestDependenciesWarningState)
+                else None
+            ),
         ).pull_requests
     return _listener_tracker_for(state, ports)
 

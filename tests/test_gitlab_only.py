@@ -34,6 +34,7 @@ from support.fake_gitlab import (
     HUMAN_ID,
     HUMAN_LOGIN,
     FakeGitLabClient,
+    make_gitlab_code_host,
     make_gitlab_tracker,
     seeded_gitlab_client,
     user_payload,
@@ -1512,6 +1513,18 @@ def test_gitlab_only_pull_request_queue_builds_a_fresh_mr_port_per_read(
         assert first is not second
         assert first is not state.code_host
         assert first.pull_requests is first
+        # #965: the fresh queue host shares the Worker's /blocks warning
+        # state, so the missing-endpoint warning fires once per start total.
+        from coding_agent.inputs.gitlab_host import (
+            MergeRequestDependenciesWarningState,
+        )
+
+        shared_state = MergeRequestDependenciesWarningState()
+        state.code_host = make_gitlab_code_host(
+            seeded_gitlab_client(), mr_dependencies_warning_state=shared_state
+        )
+        queued = _listener_queue_inputs_for(state, fakes.ports)
+        assert queued.mr_dependencies_warning_state is shared_state
 
 
 def test_gitlab_only_target_object_shape() -> None:

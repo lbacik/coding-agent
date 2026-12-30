@@ -16,7 +16,9 @@ an exception: only status codes, paths and header values travel outward.
 """
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -53,6 +55,8 @@ from coding_agent.inputs.tracker_common import (
 if TYPE_CHECKING:
     from coding_agent.inputs.gitlab_tracker import GitLabTracker
 
+_logger = logging.getLogger(__name__)
+
 _DETAILED_MERGE_STATUS_RE = re.compile(r"[a-z][a-z0-9_]*")
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
@@ -82,6 +86,21 @@ def _header_value(headers: Mapping[str, Any] | None, name: str) -> str | None:
         if str(key).lower() == name.lower():
             return str(candidate)
     return None
+
+
+def _is_missing_blocks_endpoint_body(response: requests.Response) -> bool:
+    """Whether a ``/blocks`` 404 body is the recognised missing-endpoint shape (#965).
+
+    Recognised iff the JSON body is a mapping whose ``error`` is exactly
+    ``"404 Not Found"`` (extra keys allowed) — the body an instance
+    without the Enterprise-only route gives for a nonexistent path.
+    Invalid JSON and non-mapping bodies are unrecognised.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, Mapping) and body.get("error") == "404 Not Found"
 
 
 def _next_page_after(
@@ -277,6 +296,33 @@ def _gitlab_commit_status_state(raw_status: str, allow_failure: bool) -> str:
 
 
 @dataclass
+class MergeRequestDependenciesWarningState:
+    """Warn-once-per-Worker-start state for a missing ``/blocks`` endpoint (#965).
+
+    One instance is shared by every host belonging to a single Worker
+    start (see :func:`make_gitlab_code_host` and the operator-listener
+    queue binding in ``worker/startup.py``); a fresh state warns again.
+    Presence is never cached for behaviour — only the log line is.
+    """
+
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _warned: bool = field(default=False, repr=False, compare=False)
+
+    def warn_missing_endpoint(self, path: str) -> None:
+        """Log the missing-endpoint warning once, thread-safely."""
+        with self._lock:
+            if self._warned:
+                return
+            self._warned = True
+        _logger.warning(
+            "GitLab instance does not offer the merge request dependencies "
+            "endpoint (GET %s returned 404); treating merge requests as "
+            "having no native blockers",
+            path,
+        )
+
+
+@dataclass
 class GitLabCodeHost:
     """A ``CodeHostPort`` over the GitLab Self-Managed REST API."""
 
@@ -301,6 +347,9 @@ class GitLabCodeHost:
     sleep: Callable[[float], None] = field(default_factory=lambda: __import__("time").sleep)
     now: Callable[[], float] = field(default_factory=lambda: __import__("time").time)
     profile: CodeHostProfile = GITHUB_PROFILE
+    mr_dependencies_warning_state: MergeRequestDependenciesWarningState = field(
+        default_factory=MergeRequestDependenciesWarningState, repr=False, compare=False
+    )
     _issue_tracker: GitLabTracker | None = field(default=None, repr=False, compare=False)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
@@ -559,7 +608,11 @@ class GitLabCodeHost:
         return self._issues().list_issue_candidates(selection_label)
 
     def _paged_list_entries(
-        self, path: str, params: dict[str, Any] | None = None
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        first_response: requests.Response | None = None,
     ) -> list[dict[str, Any]]:
         """Every entry of a paginated GitLab list, in list order (#943).
 
@@ -576,10 +629,13 @@ class GitLabCodeHost:
         collected: list[dict[str, Any]] = []
         page = 1
         while True:
-            query = urlencode(
-                {**(params or {}), "per_page": _MR_PAGE_SIZE, "page": page}
-            )
-            response = self._get(f"{path}?{query}")
+            if page == 1 and first_response is not None:
+                response = first_response
+            else:
+                query = urlencode(
+                    {**(params or {}), "per_page": _MR_PAGE_SIZE, "page": page}
+                )
+                response = self._get(f"{path}?{query}")
             if response.status_code != 200:
                 raise StepTrackerError(
                     f"GET {path} returned {response.status_code}",
@@ -977,9 +1033,17 @@ class GitLabCodeHost:
         raises. An entry counts as open when its blocker's ``state`` is
         not ``closed`` or ``merged``, and an entry without a
         ``blocking_merge_request`` (a blocker the user cannot access)
-        counts as open. Any failed read raises and fails closed, so
-        tiers/instances without the endpoint cannot select MR inputs
-        until it is available there — there is no silent pass.
+        counts as open. Any failed read raises and fails closed, with
+        one exception (#965): where the merge request itself was read
+        successfully on both sides of a page-1 404 whose JSON body is a
+        mapping with ``error == "404 Not Found"`` — the shape an
+        instance without the Enterprise-only endpoint gives for a
+        nonexistent path — the instance does not offer the endpoint, so
+        the merge request is treated as having no native blockers and a
+        warning is logged once per Worker start. Absence is re-probed
+        on every call (never cached): a later licence, 403, 5xx,
+        timeout, malformed body, unrecognised 404 or a 404 for the
+        merge request itself still fails closed exactly as before.
         """
         if input_type == "issue":
             return self._issues().has_open_blocker(
@@ -987,7 +1051,22 @@ class GitLabCodeHost:
             )
         _ = description_blockers
         path = f"/projects/{self.project_id}/merge_requests/{number}/blocks"
-        entries = self._paged_list_entries(path)
+        self._read_mr_payload(number)
+        query = urlencode({"per_page": _MR_PAGE_SIZE, "page": 1})
+        first_response = self._get(f"{path}?{query}")
+        if first_response.status_code == 404:
+            if not _is_missing_blocks_endpoint_body(first_response):
+                raise StepTrackerError(
+                    f"GET {path} returned 404",
+                    method="GET",
+                    path=path,
+                    status_code=404,
+                    failure_class="gitlab",
+                )
+            self._read_mr_payload(number)
+            self.mr_dependencies_warning_state.warn_missing_endpoint(path)
+            return False
+        entries = self._paged_list_entries(path, first_response=first_response)
         blocker_open = False
         for entry in entries:
             blocking = entry.get("blocking_merge_request")
@@ -2064,6 +2143,7 @@ def make_gitlab_code_host(
     agent_id: int | None,
     base_branch: str,
     canonical_remote: str,
+    mr_dependencies_warning_state: MergeRequestDependenciesWarningState | None = None,
 ) -> GitLabCodeHost:
     """Build the production GitLab Code Host for the Agent Identity."""
     api_base = api_base_for_instance(instance_url)
@@ -2077,11 +2157,17 @@ def make_gitlab_code_host(
         base_branch=base_branch,
         canonical_remote=canonical_remote,
         profile=gitlab_profile_for_instance(instance_url),
+        mr_dependencies_warning_state=(
+            mr_dependencies_warning_state
+            if mr_dependencies_warning_state is not None
+            else MergeRequestDependenciesWarningState()
+        ),
     )
 
 
 __all__ = [
     "GitLabCodeHost",
+    "MergeRequestDependenciesWarningState",
     "fetch_code_host_profile_text",
     "gitlab_profile_for_instance",
     "make_gitlab_code_host",

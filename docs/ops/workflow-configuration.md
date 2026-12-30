@@ -595,7 +595,18 @@ first version with the commit-status parameters the CI reader uses), for
 CI reads only: there is no version probe, and the conditional startup
 probe — pipelines list plus base-tip commit statuses, read only where a
 Workflow uses `read-ci-status` or the `ci-status` filter — fails closed.
-The Worker imposes no Premium-tier gate for this lane.
+The Worker imposes no Premium-tier gate for this lane: the lane runs on
+GitLab CE, where the Enterprise-only merge-request dependencies endpoint
+(`GET .../merge_requests/:iid/blocks`, Premium/Ultimate) is absent. On a
+recognised absence — the merge request reads successfully on both sides of
+a page-1 404 whose body is `{"error": "404 Not Found"}` — the merge
+request is treated as having no native blockers and the Worker warns once
+per start; absence is re-probed on every guard evaluation, never cached.
+Every other failure (an unrecognised 404 body, 403, 5xx, a timeout, a
+malformed body, or a 404 for the merge request itself) still stops
+selection. Behaviour on an authenticated CE or an unlicensed Enterprise
+instance is unverified and fails closed unless the body matches that
+recognised shape. See contract §5.2.
 
 The mirror rule: `description-blockers` (see [Input
 selection](#input-selection)) is honoured only by the GitLab tracker,
@@ -731,7 +742,13 @@ input:
   `ci-status` filter and the `read-ci-status` operation.
 - **Mandatory guards** apply whatever the filters say: the input is open,
   the Selection Label is present and authorised, the input has no assignee
-  and no open native blocker. A pull request must have its head branch in
+  and no open native blocker. On GitLab CE, where the merge-request
+  dependencies (`/blocks`) endpoint does not exist, that one guard is
+  degraded on a recognised absence only (see the GitLab-only lane
+  above and contract §5.2): the merge
+  request is treated as having no native blockers, with one warning per
+  Worker start, re-probed on every evaluation; every other failure still
+  stops selection. A pull request must have its head branch in
   the Target Repository; fork pull requests are never eligible.
 - **Ordering:** oldest first, by creation time then number.
 - **Exclusivity is global per input:** at most one open Attempt per issue or
