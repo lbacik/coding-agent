@@ -1010,13 +1010,26 @@ def _parse_handoff_block_v2(body: str) -> RoundHandoffOffer | None:
 def parse_handoff_block(body: str) -> RoundHandoffOffer | None:
     """Parse the terminal record block, or ``None`` where absent (§8).
 
-    A v2 body parses strictly through the v2 codec (exactly one record
-    block of either version — a second fence of either version reads as
-    absent); a v1 body keeps the v1 reader's behaviour bit-unchanged.
+    A v2 body parses strictly through the v2 codec: exactly one v2
+    block, and any v1 fence alongside a parseable v2 block reads as
+    absent. A v1 body keeps the v1 reader's behaviour bit-unchanged,
+    including a note that merely quotes a v2 fence string: the v1
+    writer never escaped its notes, so a quoted fragment that does not
+    itself parse as a v2 block is note content, not a second record.
     """
     v2_count = body.count(ROUND_HANDOFF_FENCE_V2)
     if v2_count:
-        if v2_count != 1 or body.count(ROUND_HANDOFF_FENCE_V1):
+        if body.count(ROUND_HANDOFF_FENCE_V1):
+            search_from = 0
+            while True:
+                at = body.find(ROUND_HANDOFF_FENCE_V2, search_from)
+                if at < 0:
+                    break
+                if _parse_handoff_block_v2(body[at:]) is not None:
+                    return None
+                search_from = at + len(ROUND_HANDOFF_FENCE_V2)
+            return _parse_handoff_block_v1(body)
+        if v2_count != 1:
             return None
         return _parse_handoff_block_v2(body)
     return _parse_handoff_block_v1(body)
@@ -1139,22 +1152,18 @@ def render_handoff_section(
             f"Round Handoff: {offer.attempt} offers pickup under "
             f"{offer.pickup_label} ({offer.used}/{offer.limit})"
         )
-    visible_note = (
-        escape_handoff_fences(offer.note)
-        if version == ROUND_HANDOFF_RECORD_VERSION_V2
-        else offer.note
+    visible = "\n".join(
+        [
+            status,
+            f"Work commit: {offer.work_commit} (ref {offer.ref})",
+            f"Base Revision: {offer.base_revision}",
+            f"Note ({offer.note_kind}, {len(offer.note)} chars):",
+            offer.note,
+        ]
     )
-    lines = [
-        escape_handoff_fences(status)
-        if version == ROUND_HANDOFF_RECORD_VERSION_V2
-        else status,
-        f"Work commit: {offer.work_commit} (ref {offer.ref})",
-        f"Base Revision: {offer.base_revision}",
-        f"Note ({offer.note_kind}, {len(offer.note)} chars):",
-        visible_note,
-        render_handoff_block(offer, version),
-    ]
-    return "\n".join(lines)
+    if version == ROUND_HANDOFF_RECORD_VERSION_V2:
+        visible = escape_handoff_fences(visible)
+    return visible + "\n" + render_handoff_block(offer, version)
 
 
 def render_diagnostic_section(diagnostic: HandoffDiagnostic) -> str:

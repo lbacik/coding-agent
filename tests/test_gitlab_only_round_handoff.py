@@ -61,6 +61,7 @@ from coding_agent.inputs.claim import (
 )
 from coding_agent.inputs.errors import StepTrackerError
 from coding_agent.inputs.gates import GateResult
+from coding_agent.inputs.gitlab_tracker import escape_gitlab_quick_actions
 from coding_agent.inputs.pickup import (
     PickupConfig,
     attempt_pickup_claim,
@@ -72,6 +73,7 @@ from coding_agent.inputs.port import InputComment, TrackedInput
 from coding_agent.inputs.queue import EligibleInput, list_eligible_inputs
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.round_handoff import (
+    ROUND_HANDOFF_RECORD_VERSION_V2,
     RoundHandoffOffer,
     escape_reserved_fences_outside_v2_record,
     parse_handoff_block,
@@ -856,14 +858,12 @@ def test_v2_bodies_at_and_beyond_truncation_round_trip() -> None:
     qa_text, cut = truncate_note("/close the issue\n" * 600)
     assert cut is True
     qa_offer = _offer(note=qa_text)
-    qa_body = render_handoff_section(qa_offer, 2)
+    qa_body = render_handoff_section(qa_offer, ROUND_HANDOFF_RECORD_VERSION_V2)
     assert len(qa_body) > 8_000
-    from coding_agent.inputs.gitlab_tracker import escape_gitlab_quick_actions
-
     assert parse_handoff_block(escape_gitlab_quick_actions(qa_body)) == qa_offer
 
     unicode_offer = _offer(note="🌍" * 7_990)
-    unicode_body = render_handoff_section(unicode_offer, 2)
+    unicode_body = render_handoff_section(unicode_offer, ROUND_HANDOFF_RECORD_VERSION_V2)
     assert len(unicode_body) > 40_000
     assert parse_handoff_block(escape_gitlab_quick_actions(unicode_body)) == unicode_offer
 
@@ -901,3 +901,51 @@ def test_simulated_host_size_rejection_fails_closed(tmp_path: Path) -> None:
         )
         is None
     )
+
+    # Through the terminal-write path: the recorded outcome's comment is
+    # rejected, so no note lands, the Pickup Label is never applied, and
+    # a restart replay of the recorded outcome repeats no stored write.
+    client, tracker, host = _world()
+    client.max_note_body_chars = 1_000
+    ledger = _ledger(tmp_path, "oversized-ledger")
+    big_offer = _offer(note="x" * 7_990)
+    notes_before = len(client.notes[NUMBER])
+    with pytest.raises(StepTrackerError):
+        _publish_offer(client, tracker, host, ledger, big_offer)
+    assert len(client.notes[NUMBER]) == notes_before
+    assert PICKUP_LABEL not in client.issues[NUMBER]["labels"]
+    with pytest.raises(StepTrackerError):
+        finish_attempt(
+            inputs=tracker,
+            code_host=host,
+            ledger=ledger,
+            attempt_id=big_offer.attempt,
+            target=FinalisationTarget(
+                number=NUMBER, input_type="issue", selection_label=SELECTION_LABEL
+            ),
+            decision=WorkflowEnded(
+                category="unfinished",
+                reason="ended at end unfinished after result pushed of step publish",
+                ending_step="publish",
+                step_result="pushed",
+                workflow_end="unfinished",
+            ),
+            end_labels_for={"unfinished": (END_LABEL,)},
+            handoff=big_offer,
+            uncommitted_count=0,
+        )
+    assert len(client.notes[NUMBER]) == notes_before
+    client.issues[NUMBER]["labels"] = [PICKUP_LABEL]
+    _clear_assignees(client)
+    assert (
+        sweep_pickup(
+            tracker,
+            host,
+            ledger,
+            _claim_config(tracker),
+            _pickup_config(tracker),
+            identity_mode="dedicated",
+        )
+        is None
+    )
+    assert len(client.notes[NUMBER]) == notes_before

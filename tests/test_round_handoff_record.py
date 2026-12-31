@@ -18,12 +18,16 @@ import pytest
 from coding_agent.inputs.gitlab_tracker import escape_gitlab_quick_actions
 from coding_agent.runtime.round_handoff import (
     ROUND_HANDOFF_DIAGNOSTICS,
+    ROUND_HANDOFF_FENCE_V1,
+    ROUND_HANDOFF_FENCE_V2,
     ROUND_HANDOFF_NOTE_MAX_CHARS,
+    ROUND_HANDOFF_RECORD_VERSION_V2,
     HandoffDiagnostic,
     HandoffPreparation,
     RoundHandoffOffer,
     SummaryInput,
     decide_handoff,
+    escape_reserved_fences_outside_v2_record,
     hard_handoff_note,
     parse_handoff_block,
     render_diagnostic_section,
@@ -237,7 +241,7 @@ def test_v2_block_round_trips_exactly() -> None:
         identity_mode="org-member",
     )
     assert parse_handoff_block(render_handoff_block_v2(offer)) == offer
-    assert parse_handoff_block(render_handoff_section(offer, 2)) == offer
+    assert parse_handoff_block(render_handoff_section(offer, ROUND_HANDOFF_RECORD_VERSION_V2)) == offer
 
 
 def test_v2_note_survives_gitlab_quick_action_escaping() -> None:
@@ -251,13 +255,13 @@ def test_v2_note_survives_gitlab_quick_action_escaping() -> None:
             "héllo 🌍\r\nsecond line\n\n"
         )
     )
-    body = escape_gitlab_quick_actions(render_handoff_section(offer, 2))
+    body = escape_gitlab_quick_actions(render_handoff_section(offer, ROUND_HANDOFF_RECORD_VERSION_V2))
     assert parse_handoff_block(body) == offer
 
 
 def test_v2_section_carries_no_v1_fence_and_exactly_one_v2_fence() -> None:
     """An old v1-only reader finds no record in a v2 comment (#995)."""
-    section = render_handoff_section(_offer(), 2)
+    section = render_handoff_section(_offer(), ROUND_HANDOFF_RECORD_VERSION_V2)
     assert "<!-- round-handoff-record v1" not in section
     assert section.count("<!-- round-handoff-record v2") == 1
 
@@ -283,6 +287,23 @@ def test_v1_block_is_byte_unchanged() -> None:
         "did the thing\n"
         "-->"
     )
+
+
+def test_v1_note_quoting_a_v2_fence_still_round_trips() -> None:
+    """A quoted v2 fence fragment is v1 note content, not a second record (#995).
+
+    The v1 writer never escaped its notes, so the pre-v2 reader accepted
+    these bodies; only a v2 fence that itself parses as a block (a real
+    second record) makes the body ambiguous.
+    """
+    offer = _offer(
+        note=(
+            "quoted <!-- round-handoff-record v2 mention\n"
+            "<!-- round-handoff-record v2\nstill just prose\nsecond line"
+        )
+    )
+    assert parse_handoff_block(render_handoff_block(offer)) == offer
+    assert parse_handoff_block(render_handoff_section(offer)) == offer
 
 
 @pytest.mark.parametrize(
@@ -316,6 +337,57 @@ def test_malformed_v2_encoding_reads_as_absent() -> None:
     v1_and_v2 = render_handoff_block(_offer()) + "\n" + block
     for body in (bad_char, short_line, second_block, v1_and_v2):
         assert parse_handoff_block(body) is None, body[:60]
+
+
+def test_noncanonical_pad_bits_read_as_absent() -> None:
+    """Only ignored pad bits flipped: decoded bytes are equal, yet absent (#995).
+
+    The canonical re-encode check rejects a payload whose last data
+    character carries non-zero bits the padding discards, so an altered
+    encoding never verifies even though it decodes to the same JSON.
+    """
+    note = "did the thing"
+    while len(json.dumps(_v2_payload(note=note)).encode()) % 3 == 0:
+        note += "x"
+    raw = json.dumps(_v2_payload(note=note)).encode()
+    assert len(raw) % 3 != 0
+    body = _v2_body(raw)
+    assert parse_handoff_block(body) is not None
+    encoded = "".join(body.splitlines()[1:-1])
+    pad = len(encoded) - len(encoded.rstrip("="))
+    assert pad in (1, 2)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    last_data = len(encoded) - pad - 1
+    flipped = alphabet[alphabet.index(encoded[last_data]) ^ 1]
+    mutated_encoded = encoded[:last_data] + flipped + encoded[last_data + 1 :]
+    # The flip touches only bits the padding discards.
+    assert base64.urlsafe_b64decode(mutated_encoded.encode("ascii")) == raw
+    lines = [
+        mutated_encoded[index : index + 76]
+        for index in range(0, len(mutated_encoded), 76)
+    ]
+    mutated_body = (
+        "<!-- round-handoff-record v2\n" + "\n".join(lines) + "\n-->"
+    )
+    assert parse_handoff_block(mutated_body) is None
+
+
+def test_fake_fence_before_the_real_record_is_escaped() -> None:
+    """A fragment and a malformed fake block before the record cannot shadow it (#995)."""
+    offer = _offer()
+    real = render_handoff_block_v2(offer)
+    body = (
+        "detail quotes a fragment: <!-- round-handoff-record v2 quoted here\n"
+        "and a fake block:\n"
+        "<!-- round-handoff-record v2\nnot-a-record\n-->\n"
+        "<!-- round-handoff-record v1 fake\n"
+        f"real offer:\n{real}\n"
+        "after: <!-- round-handoff-record v2 fragment"
+    )
+    escaped = escape_reserved_fences_outside_v2_record(body)
+    assert parse_handoff_block(escaped) == offer
+    assert escaped.count(ROUND_HANDOFF_FENCE_V2) == 1
+    assert ROUND_HANDOFF_FENCE_V1 not in escaped
 
 
 # --- the bound --------------------------------------------------------------------------
