@@ -172,13 +172,24 @@ the same files, this race is routine.
 The decision above was written for GitHub: any other known state is
 `clear`. For GitLab that rule is overridden. The GitLab Code Host
 (`fetch_base_conflict`) maps only an exact `detailed_merge_status` of
-`mergeable` to `clear` and an exact `conflict` to `conflicting`; every
-other valid `detailed_merge_status` (`checking`, `unchecked`,
-`blocked`, `behind`, `unstable`, and so on) is `unknown`. Neither
-`has_conflicts` nor the legacy `merge_status` supplements or overrides
-`detailed_merge_status`, malformed data is an error rather than
-`unknown`, and GitLab supplies no `base_sha` (always `None`). A merge
-request with a conflict and another failing check can therefore read
-`unknown`, so a Base Conflict resume does not start from that read
-(CI may still independently resume it). The GitHub rule above stands
-for GitHub.
+`mergeable` to `clear`; every other valid `detailed_merge_status`
+(`checking`, `unchecked`, `blocked`, `behind`, `unstable`, and so on)
+is `unknown` regardless of `has_conflicts`. GitLab supplies no
+`base_sha` (always `None`). A merge request with a conflict and
+another failing check can therefore read `unknown`, so a Base
+Conflict resume does not start from that read (CI may still
+independently resume it). The GitHub rule above stands for GitHub.
+
+Amended for the unfinished conflict check (#988): GitLab can report
+`detailed_merge_status: conflict` while its conflict check is still
+running — `CheckConflictStatusService` answers "checking" and the
+detailed status names the first check that has not succeeded, which
+is `conflict`. So `conflict` reads `conflicting` only when
+`has_conflicts` is exactly `true`; with `has_conflicts` false,
+absent, null or non-boolean it reads `unknown`, never `clear`. For
+this field only, that is an explicit exception to the malformed-data
+rule (status/SHA/`diff_refs` validation still errors): `has_conflicts`
+was previously ignored and is often absent, and an error read would
+exclude the offer for that poll even when CI has settled, whereas
+`unknown` still allows an independent CI-settled claim. The legacy
+`merge_status` (deprecated) is still never read.

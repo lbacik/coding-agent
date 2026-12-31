@@ -324,18 +324,74 @@ def test_gitlab_adapter_mergeable_is_clear_with_judged_head(requests_mock: Any) 
     assert outcome.facts["base_tip"] == TIP
 
 
-def test_gitlab_adapter_conflict_is_conflicting_even_when_has_conflicts_false(
+def test_gitlab_adapter_conflict_is_conflicting_when_has_conflicts_true(
     requests_mock: Any,
 ) -> None:
     host = _gitlab_host(
         requests_mock,
-        _gitlab_payload(detailed_merge_status="conflict", has_conflicts=False),
+        _gitlab_payload(detailed_merge_status="conflict", has_conflicts=True),
     )
     state = host.fetch_base_conflict(NUMBER)
     assert state == BaseConflictState(
         mergeable=False, mergeable_state="dirty", head_sha=HEAD, base_sha=None
     )
     assert classify_base_conflict(state.mergeable, state.mergeable_state) == "conflicting"
+
+
+def test_gitlab_adapter_conflict_is_unknown_when_has_conflicts_false(
+    requests_mock: Any,
+) -> None:
+    """#988: an unfinished check reads ``conflict`` with ``has_conflicts`` false."""
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(
+            detailed_merge_status="conflict",
+            has_conflicts=False,
+            merge_status="cannot_be_merged_recheck",
+        ),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=None, mergeable_state="unknown", head_sha=HEAD, base_sha=None
+    )
+    assert classify_base_conflict(state.mergeable, state.mergeable_state) == "unknown"
+    outcome = run_read_base_conflict(
+        host=host, number=NUMBER, expected_head=HEAD, pinned_base_tip=TIP
+    )
+    assert outcome.result == "unknown"
+
+
+@pytest.mark.parametrize(
+    "has_conflicts",
+    [None, "true", 1, 0],
+    ids=["null", "string-true", "int-one", "int-zero"],
+)
+def test_gitlab_adapter_conflict_is_unknown_when_has_conflicts_not_true(
+    requests_mock: Any, has_conflicts: Any
+) -> None:
+    """#988: absent/malformed ``has_conflicts`` is ``unknown``, never an error."""
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(detailed_merge_status="conflict", has_conflicts=has_conflicts),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=None, mergeable_state="unknown", head_sha=HEAD, base_sha=None
+    )
+    assert classify_base_conflict(state.mergeable, state.mergeable_state) == "unknown"
+
+
+def test_gitlab_adapter_conflict_is_unknown_when_has_conflicts_absent(
+    requests_mock: Any,
+) -> None:
+    host = _gitlab_host(
+        requests_mock,
+        _gitlab_payload(detailed_merge_status="conflict"),
+    )
+    state = host.fetch_base_conflict(NUMBER)
+    assert state == BaseConflictState(
+        mergeable=None, mergeable_state="unknown", head_sha=HEAD, base_sha=None
+    )
 
 
 @pytest.mark.parametrize(
@@ -372,7 +428,7 @@ def test_gitlab_adapter_other_valid_statuses_are_unknown(
     assert (conflicting, unavailable, judged) == (False, False, HEAD)
 
 
-def test_gitlab_adapter_ignores_has_conflicts_for_a_present_status(
+def test_gitlab_adapter_mergeable_is_clear_even_when_has_conflicts_true(
     requests_mock: Any,
 ) -> None:
     host = _gitlab_host(
