@@ -406,7 +406,17 @@ class TraceSpan:
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
     ) -> None:
-        """Record one model call's token counts -- counts only, no content."""
+        """Record one model call's token counts -- counts only, no content.
+
+        Alongside the flat keys, ``outputs`` carries the nested
+        ``usage_metadata`` object LangSmith reads the prompt/completion
+        split from (#1006): ``input_tokens`` / ``output_tokens`` /
+        ``total_tokens`` plus ``input_token_details`` with ``cache_read``
+        and ``cache_creation`` (the LangChain name for cache writes).
+        The nested object is built only from these five counts and goes
+        in ``outputs`` only, so ``extra.metadata`` stays scalar-only
+        (ADR 0047) with no allowlist exception.
+        """
         counts = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -415,6 +425,15 @@ class TraceSpan:
             "cache_write_tokens": cache_write_tokens,
         }
         self.outputs.update(counts)
+        self.outputs["usage_metadata"] = {
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "input_token_details": {
+                "cache_read": cache_read_tokens,
+                "cache_creation": cache_write_tokens,
+            },
+        }
         self.metadata.update(counts)
 
 
