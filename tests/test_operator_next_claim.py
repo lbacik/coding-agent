@@ -17,6 +17,7 @@ read-back. These tests assert the command acknowledgement and the
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -373,6 +374,64 @@ def test_priority_readback_race_releases_resolves_and_claims_normal(
     assert "assigned" in stored.detail
     assert _intake_priority(ledger) is None
     assert len(_resolved_events(ledger, "req-race")) == 1
+
+
+def _released_event(ledger: RunLedger, attempt_id: str) -> tuple[str, str | None]:
+    """The newest ``attempt_released`` operator event text and reason."""
+    connection = sqlite3.connect(str(ledger.path))
+    try:
+        row = connection.execute(
+            "SELECT text, reason FROM operator_events"
+            " WHERE type = 'attempt_released' AND attempt_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (attempt_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return str(row[0]), (str(row[1]) if row[1] is not None else None)
+
+
+def test_priority_release_event_carries_reason_and_detail_unchanged(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: a priority release records its reason; the detail is unchanged."""
+    tracker.inputs[7] = _issue_input(number=7, created_at="2026-08-01T00:00:00Z")
+    tracker.labeled_events[(7, LABEL)] = _human_event(7)
+
+    def _intrude(number: int) -> None:
+        if number != 41:
+            return
+        held = tracker.inputs[number]
+        tracker.inputs[number] = TrackedInput(
+            number=held.number,
+            input_type=held.input_type,
+            title=held.title,
+            body=held.body,
+            is_open=held.is_open,
+            labels=held.labels,
+            assignees=(*held.assignees, "intruder"),
+            created_at=held.created_at,
+            author_login=held.author_login,
+            author_id=held.author_id,
+        )
+
+    tracker.on_assign = _intrude
+    _commit(ledger, request_id="req-race-reason", issue=41)
+    pending = ledger.pending_next_command()
+    assert pending is not None
+
+    claimed = sweep_and_claim(tracker, tracker, ledger, _config(tracker), priority=pending)
+
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.input_number == 7
+    stored = _read_command(ledger, "req-race-reason")
+    assert stored is not None
+    assert stored.acknowledgement == "not_fulfilled"
+    assert stored.detail == "priority for #41 not fulfilled: assigned"
+    text, reason = _released_event(ledger, "implement#41/1")
+    assert reason == "assigned"
+    assert text == "attempt released implement#41/1: assigned"
 
 
 def test_priority_head_missing_releases_resolves_and_claims_normal(

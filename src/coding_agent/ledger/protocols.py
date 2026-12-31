@@ -71,7 +71,9 @@ class ClaimLedger(Protocol):
     ) -> None:
         ...
 
-    def set_attempt_state(self, attempt_id: str, state: AttemptState) -> None:
+    def set_attempt_state(
+        self, attempt_id: str, state: AttemptState, *, reason: str | None = None
+    ) -> None:
         ...
 
     def archive_dir_for(self, attempt_id: str) -> Path | None:
@@ -114,7 +116,7 @@ class ClaimLedger(Protocol):
         ...
 
     def release_priority_claim(
-        self, attempt_id: str, request_id: str, *, detail: str
+        self, attempt_id: str, request_id: str, *, detail: str, reason: str | None = None
     ) -> None:
         ...
 

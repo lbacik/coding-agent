@@ -478,6 +478,13 @@ def _relay_guard_reason(
     receiver additionally gates on its ``input.ci-status`` allow-list, so
     a freshly relayed delivery pull request waits until CI settles on a
     listed result.
+
+    ``exclude_comment_id`` is not ``None`` only at the Claim read-back
+    (``lane_readback_failure`` passes the Worker's own comment id there):
+    the winner check has already disposed of the Claim race, so any other
+    in-force comment is a higher-id loser and must not trip ``claim``
+    here. At intake (``exclude_comment_id is None``) an in-force comment
+    still excludes.
     """
     comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
@@ -521,7 +528,7 @@ def _relay_guard_reason(
             readback.input_type,
             description_blockers=claim_config.description_blockers,
         ),
-        claim_in_force=bool(in_force),
+        claim_in_force=bool(in_force) and exclude_comment_id is None,
         agent_pr_open=agent_pr_open,
         require_all=claim_config.require_all,
         require_any=claim_config.require_any,
@@ -611,7 +618,6 @@ def _relay_readback_failure(
         guard_reason=guard_reason,
         allowed_guard_reasons=(
             "blocker",
-            "claim",
             "agent-pr",
             "require-all",
             "require-any",

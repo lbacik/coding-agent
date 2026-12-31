@@ -32,16 +32,20 @@ from coding_agent.inputs.claim import (
     ClaimConfig,
     ConfirmedClaim,
     ReleasedClaim,
+    claim_comment_body,
+    claim_marker_for,
     sweep_and_claim,
 )
+from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     BaseConflictState,
     CiActionsJob,
     InputComment,
+    InputType,
     LabeledEvent,
     TrackedInput,
 )
-from coding_agent.inputs.resume import ResumeConfig
+from coding_agent.inputs.resume import ResumeConfig, attempt_resume_claim
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.ci_resume import (
     CiResumeRecord,
@@ -1385,3 +1389,172 @@ def test_gitlab_resume_queue_lists_the_mr_the_sweep_claims(tmp_path: Path) -> No
         assert diagnostics == []
     finally:
         ledger.close()
+
+
+# --- Claim race (#1005): a later contender must not release the winner ---
+
+
+def _seed_resume_contender(
+    tracker: FakeStepTracker, attempt: str, token: str
+) -> InputComment:
+    body = claim_comment_body(
+        attempt,
+        f"contender-{token}",
+        tracker.format_marker(claim_marker_for(attempt)),
+        claim_token=token,
+    )
+    comment = InputComment(
+        comment_id=tracker._next_comment_id,
+        body=body,
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
+        marker_present=True,
+    )
+    tracker._next_comment_id += 1
+    tracker.comments.append(comment)
+    tracker.comments_by_input.setdefault((NUMBER, "pull-request"), []).append(comment)
+    return comment
+
+
+def _install_later_resume_contender(
+    tracker: FakeStepTracker,
+) -> list[InputComment]:
+    planted: list[InputComment] = []
+    real_post = tracker.post_claim_comment
+
+    def _post_then_plant(
+        number: int, input_type: InputType, body: str, marker: AttemptMarker
+    ) -> InputComment:
+        posted = real_post(number, input_type, body, marker)
+        planted.append(
+            _seed_resume_contender(tracker, marker.attempt, "latercontender")
+        )
+        return posted
+
+    tracker.post_claim_comment = _post_then_plant  # type: ignore[method-assign]
+    return planted
+
+
+def _resume_claim_comment_ids(tracker: FakeStepTracker) -> list[int]:
+    return [
+        comment.comment_id
+        for comment in tracker.comments
+        if "kind=claim" in comment.body
+    ]
+
+
+def _attempt_resume(
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    source: InputComment,
+    listed: TrackedInput,
+    *,
+    require_all: tuple[str, ...] = (),
+) -> ConfirmedClaim | ReleasedClaim | None:
+    claim_config = ClaimConfig(
+        skip_open_agent_pr=False,
+        workflow_id=WORKFLOW,
+        input_type="pull-request",
+        selection_label=SELECTION_LABEL,
+        require_all=require_all,
+        base_branch="main",
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        effective_configuration=dict(EFFECTIVE),
+    )
+    return attempt_resume_claim(
+        tracker,
+        tracker,
+        ledger,
+        claim_config,
+        _resume_config(tracker),
+        listed,
+        identity_mode="dedicated",
+        record=_record(),
+        source_comment=source,
+        merge_base_resolver=lambda _head, _tip: TIP,
+    )
+
+
+def test_resume_winner_keeps_claim_despite_later_contender(
+    tmp_path: Path,
+) -> None:
+    """#1005: the lowest Resume Claim Comment wins over a later contender."""
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    source = _post(tracker, SOURCE_ATTEMPT, _record())
+    planted = _install_later_resume_contender(tracker)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed = _attempt_resume(
+        tracker, ledger, source, _pull_request(RESUME_LABEL)
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert tracker.inputs[NUMBER].assignees == (tracker.agent_login,)
+    assert planted[0].comment_id in _resume_claim_comment_ids(tracker)
+    assert len(_resume_claim_comment_ids(tracker)) == 2
+    ledger.close()
+
+
+def test_resume_later_guard_releases_winner_despite_later_contender(
+    tmp_path: Path,
+) -> None:
+    """#1005: a lost required label releases with ``require-all``, not ``claim``."""
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    source = _post(tracker, SOURCE_ATTEMPT, _record())
+    planted = _install_later_resume_contender(tracker)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed = _attempt_resume(
+        tracker,
+        ledger,
+        source,
+        _pull_request(RESUME_LABEL, "must-have"),
+        require_all=("must-have",),
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "require-all"
+    assert _resume_claim_comment_ids(tracker) == [planted[0].comment_id]
+    assert tracker.inputs[NUMBER].assignees == (tracker.agent_login,)
+    ledger.close()
+
+
+def test_resume_earlier_contender_wins_and_own_claim_releases(
+    tmp_path: Path,
+) -> None:
+    """#1005: a lower-id Resume contender wins; only the loser's is deleted."""
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    winner = _seed_resume_contender(tracker, f"{WORKFLOW}#{NUMBER}/99", "earlier")
+    source = _post(tracker, SOURCE_ATTEMPT, _record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed = _attempt_resume(
+        tracker, ledger, source, _pull_request(RESUME_LABEL)
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "claim-lost"
+    assert _resume_claim_comment_ids(tracker) == [winner.comment_id]
+    assert tracker.inputs[NUMBER].assignees == (tracker.agent_login,)
+    ledger.close()
+
+
+def test_resume_intake_skips_input_with_claim_in_force(tmp_path: Path) -> None:
+    """#1005: Resume intake still skips another Worker's Claim in force."""
+    tracker = FakeStepTracker()
+    tracker.base_tip = TIP
+    tracker.inputs[NUMBER] = _pull_request(RESUME_LABEL)
+    tracker.ci_jobs = [_green_job()]
+    _post(tracker, SOURCE_ATTEMPT, _record())
+    _seed_resume_contender(tracker, f"{WORKFLOW}#{NUMBER}/99", "intake")
+    ledger = RunLedger(tmp_path / "ledger.db")
+    claimed, _diagnostics = _sweep(tracker, ledger)
+    assert claimed is None
+    assert "assign_input" not in tracker.call_names()
+    assert "post_claim_comment" not in tracker.call_names()
+    assert tracker.inputs[NUMBER].assignees == ()
+    ledger.close()

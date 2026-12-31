@@ -390,9 +390,11 @@ class RunLedger:
         """Delegate to :class:`AttemptStore`."""
         return self._attempts.record_usage(attempt_id, snapshot, detail=detail)
 
-    def set_attempt_state(self, attempt_id: str, state: AttemptState) -> None:
+    def set_attempt_state(
+        self, attempt_id: str, state: AttemptState, *, reason: str | None = None
+    ) -> None:
         """Delegate to :class:`AttemptStore`."""
-        return self._attempts.set_attempt_state(attempt_id, state)
+        return self._attempts.set_attempt_state(attempt_id, state, reason=reason)
 
     def has_unfinished_attempt(self) -> bool:
         """Delegate to :class:`AttemptStore`."""
@@ -436,10 +438,10 @@ class RunLedger:
         return self._intake.confirm_priority_claim(attempt_id, request_id, detail=detail)
 
     def release_priority_claim(
-        self, attempt_id: str, request_id: str, *, detail: str
+        self, attempt_id: str, request_id: str, *, detail: str, reason: str | None = None
     ) -> None:
         """Delegate to :class:`IntakeStore`."""
-        return self._intake.release_priority_claim(attempt_id, request_id, detail=detail)
+        return self._intake.release_priority_claim(attempt_id, request_id, detail=detail, reason=reason)
 
     def set_assigned_by_us(self, attempt_id: str, assigned: bool) -> None:
         """Delegate to :class:`IntakeStore`."""

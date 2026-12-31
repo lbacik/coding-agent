@@ -762,6 +762,13 @@ def lane_readback_failure(
     Fingerprint never describes a different observation. The numeric
     identity resolves with the explicit ``is not None`` fallback, so a
     ``0`` id is never mistaken for unknown.
+
+    The guard receives the Worker's own comment id as its exclusion
+    (``exclude_comment_id`` is not ``None`` only here, at the read-back):
+    each lane's guard treats that as read-back context — the winner
+    check above has already disposed of the Claim race, so other
+    in-force comments are higher-id losers and never trip ``claim``.
+    Intake callers pass no exclusion and still exclude on ``claim``.
     """
     if not readback.is_open:
         return "closed"
@@ -1086,16 +1093,20 @@ def release_claim(
     number: int,
     input_type: InputType,
     own_comment_id: int | None,
+    *,
+    reason: str | None = None,
 ) -> None:
     """Release an unconfirmed Claim: delete, unassign, record (REC-10) (§16.2).
 
     Deletes the Worker's own Claim Comment, removes the assignment only if
     no other Claim Comment is in force, and marks the Attempt ``released``
     — the same path the Claim read-back failure and restart recovery share.
-    There is no Terminal Outcome and no terminal comment.
+    There is no Terminal Outcome and no terminal comment. ``reason``, where
+    the caller knows why the Claim failed, rides the ``attempt_released``
+    operator event; recovery callers pass none.
     """
     _release_tracker_state(inputs, ledger, number, input_type, own_comment_id, attempt)
-    ledger.set_attempt_state(attempt, "released")
+    ledger.set_attempt_state(attempt, "released", reason=reason)
 
 
 def release_priority_claim(
@@ -1121,6 +1132,7 @@ def release_priority_claim(
         attempt,
         request_id,
         detail=f"priority for #{number} not fulfilled: {reason}",
+        reason=reason,
     )
 
 
@@ -1159,6 +1171,7 @@ def _settle_failed_claim(
             candidate.number,
             candidate.input_type,
             own_comment_id,
+            reason=reason,
         )
     return ReleasedClaim(input_number=candidate.number, reason=reason)
 
