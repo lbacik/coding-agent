@@ -5,6 +5,26 @@ Releases page.
 
 ## Unreleased
 
+## v0.5.19 (2026-12-31)
+
+- Fixed recovery after an interrupted push reporting the Worker's own
+  commit as `drift`, on GitHub and GitLab alike. When a source-branch push
+  had landed but the Worker stopped before recording it, the restart
+  compared the head with the one pinned at Claim. The Attempt now ends
+  `interrupted`, with the end labels of that outcome and
+  `attention_required: true`; a SIGTERM after a landed push gives the same
+  result. A head pushed by someone else still ends `drift`, also on top of
+  the Attempt's own commit, and no push is repeated (#987).
+- Fixed GitLab Base Conflict reading an unfinished conflict check as a
+  conflict. Shortly after a push GitLab can still report
+  `detailed_merge_status: conflict`, so a CI Resume could start on a
+  conflict that no longer existed and use up one of its resumes.
+  `conflict` now reads `conflicting` only when `has_conflicts` is `true`,
+  and `unknown` otherwise (#988).
+- Fixed `description-blockers` dropping a blocker declared after an empty
+  HTML comment (`<!-->` or `<!--->`), so that a blocked issue could be
+  claimed (#986).
+
 ## v0.5.18 (2026-12-30)
 
 - Raised the maximum Pinned Model `max-rounds` from 32 to 128 (the
