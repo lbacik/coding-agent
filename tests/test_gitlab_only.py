@@ -700,27 +700,68 @@ def test_ops_guide_gitlab_only_merge_example_validates(
     assert confirm.routes["none"].end == "unfinished"
 
 
-def test_gitlab_only_refuses_relay_on_a_pull_request_workflow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+_ISSUE_TO_PR_RELAY_WORKFLOWS = """\
+workflows:
+  implement:
+    model: sonnet
+    input: {type: issue, label: ready-for-agent}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    outcomes:
+      completed: {labels: [agent-pr-open], relay: merge}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: failed}}
+    steps:
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: open-pr}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: {end: completed}, already-open: {end: completed}, unavailable-revision: {end: failed}}
+  merge:
+    model: sonnet
+    input: {type: pull-request, label: agent:merge, relay-label: relay:merge, ci-status: [red, none]}
+    limits: {cost-usd: 6, effective-tokens: 1500000, tool-calls: 300, wall-clock-minutes: 30}
+    start: work
+    defaults:
+      max-executions: 1
+      routes: {error: {end: failed}, limit-exceeded: {end: failed}}
+    steps:
+      work:
+        operation: read-ci-status
+        routes: {red: {end: completed}, green: {end: completed}, pending: {end: unfinished}, none: {end: completed}}
+"""
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_accepts_issue_to_pull_request_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
 ) -> None:
-    """#948: relay-label and outcome relay refuse on a PR Workflow, named."""
+    """#997: relay-label on a PR Workflow and an issue sender relay validate."""
     _without_jira_env(monkeypatch)
     cfg, faults = load_config(
         _write(
             tmp_path,
-            _gitlab_only_target(),
-            workflows=_one_workflow(
-                input_line=(
-                    "{type: pull-request, label: agent:review,"
-                    " relay-label: relay:review}"
-                ),
-                steps=_PULL_REQUEST_AGENT_WORK,
-            ),
+            _gitlab_only_target(tracker=tracker),
+            workflows=_ISSUE_TO_PR_RELAY_WORKFLOWS,
         )
     )
-    assert cfg is None
-    assert "workflows.implement.input.relay-label" in [fault.path for fault in faults]
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].relays == {"completed": "merge"}
+    assert cfg.workflows["merge"].input.relay_label == "relay:merge"
 
+
+def test_gitlab_only_still_refuses_pull_request_sender_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#997: pull-request -> pull-request Relay stays refused, by YAML path."""
+    _without_jira_env(monkeypatch)
     cfg, faults = load_config(
         _write(
             tmp_path,
@@ -739,6 +780,25 @@ def test_gitlab_only_refuses_relay_on_a_pull_request_workflow(
     assert "workflows.implement.outcomes.completed.relay" in [
         fault.path for fault in faults
     ]
+
+
+def test_jira_gitlab_issue_to_pull_request_relay_faults_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#997: the Jira/GitLab pairing keeps its refusals, with no relay paths."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="jira"),
+            workflows=_ISSUE_TO_PR_RELAY_WORKFLOWS,
+        )
+    )
+    assert cfg is None
+    paths = [fault.path for fault in faults]
+    assert "workflows.merge.input.type" in paths
+    assert "workflows.merge.input.relay-label" not in paths
+    assert "workflows.implement.outcomes.completed.relay" not in paths
 
 
 def test_gitlab_only_issue_to_issue_relay_still_validates(

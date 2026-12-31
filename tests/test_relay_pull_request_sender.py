@@ -254,6 +254,98 @@ def test_untrusted_or_superseded_pr_sender_records_read_as_absent() -> None:
     assert found([relayed, superseding]) is None
 
 
+def test_marker_number_must_match_the_sender_shape_by_version() -> None:
+    """#997: v1 markers name the issue; v2 markers name the pull request."""
+    tracker = FakeStepTracker()
+
+    def found(
+        comments: list[InputComment], pull_number: int = PULL
+    ) -> object:
+        return newest_terminal_pr_relay(
+            comments,
+            agent_id=tracker.agent_id,
+            workflow_id="merge",
+            relay_label=RELAY_LABEL,
+            pull_number=pull_number,
+            format_marker=tracker.format_marker,
+        )
+
+    # A v1 (issue-sender) record whose marker names the delivery pull
+    # request instead of its source issue is mismatched.
+    v1 = _record(
+        source_attempt="implement#7/1",
+        source_workflow="implement",
+        issue=ISSUE,
+        pull_request=PULL,
+        head_sha=None,
+        version=1,
+    )
+    assert found([_terminal("implement#7/1", v1)]) is not None
+    v1_wrong_number = _record(
+        source_attempt="implement#101/1",
+        source_workflow="implement",
+        issue=ISSUE,
+        pull_request=PULL,
+        head_sha=None,
+        version=1,
+    )
+    assert found([_terminal("implement#101/1", v1_wrong_number)]) is None
+    # A v2 (pull-request-sender) record whose marker names the source
+    # issue instead of the handed-over pull request is mismatched.
+    v2 = _record(issue=ISSUE, version=2)
+    assert found([_terminal(SENDER, v2)]) is not None
+    v2_wrong_number = _record(
+        source_attempt="review#7/1", issue=ISSUE, version=2
+    )
+    assert found([_terminal("review#7/1", v2_wrong_number)]) is None
+
+
+def test_same_number_issue_and_pull_request_are_not_confused() -> None:
+    """#997: issue #12 and merge request !12 are different objects."""
+    tracker = FakeStepTracker()
+    same = 12
+    # An issue sender handing over delivery MR !12: marker names issue #12.
+    v1 = _record(
+        source_attempt="implement#12/1",
+        source_workflow="implement",
+        issue=same,
+        pull_request=same,
+        head_sha=None,
+        version=1,
+    )
+    found_v1 = newest_terminal_pr_relay(
+        [_terminal("implement#12/1", v1)],
+        agent_id=tracker.agent_id,
+        workflow_id="merge",
+        relay_label=RELAY_LABEL,
+        pull_number=same,
+        format_marker=tracker.format_marker,
+    )
+    assert found_v1 is not None
+    assert found_v1[0].issue == same and found_v1[0].pull_request == same
+    # A forged v1 record naming a different source issue is absent.
+    forged = _record(
+        source_attempt="implement#99/1",
+        source_workflow="implement",
+        issue=99,
+        pull_request=same,
+        head_sha=None,
+        version=1,
+    )
+    assert (
+        newest_terminal_pr_relay(
+            [_terminal("implement#99/1", forged)],
+            agent_id=tracker.agent_id,
+            workflow_id="merge",
+            relay_label=RELAY_LABEL,
+            pull_number=same,
+            source_issue=same,
+            format_marker=tracker.format_marker,
+        )
+        is None
+    )
+
+
 # --- Exclusion reasons: head replaced, drafts, filters ------------------------
 
 

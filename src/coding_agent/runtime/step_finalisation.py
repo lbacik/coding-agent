@@ -36,7 +36,7 @@ from coding_agent.inputs.claim import (
     in_force_claim_comments,
     terminal_marker_for,
 )
-from coding_agent.inputs.numbering import attempt_markers, parse_attempt_marker
+from coding_agent.inputs.numbering import parse_attempt_marker
 from coding_agent.inputs.port import (
     CodeHostPort,
     InputComment,
@@ -692,6 +692,7 @@ def _prepare_relay(
                 if ledger is not None and entry.note
                 else None
             ),
+            version=2,
         )
         return render_relay_section(relay), relay_label, None
     if target_is_pr and delivery_pull is None:
@@ -720,30 +721,26 @@ def _prepare_relay(
         identity_mode=pin.identity_mode or "",
         pull_request=delivery_pull if target_is_pr else None,
         rounds=outgoing_rounds,
+        version=1,
     )
     if target_is_pr:
         return render_relay_section(relay), None, relay
     return render_relay_section(relay), relay_label, None
 
 
-def _relay_from_pull_request_sender(
-    stored_comment: str, record: RelayRecord
-) -> bool:
+def _relay_from_pull_request_sender(record: RelayRecord) -> bool:
     """Whether a stored record was sent by a `pull-request` Attempt (§22).
 
-    The terminal marker in the recorded comment names the sender's own
-    input: the handed-over pull request itself for a `pull-request`
-    sender, the source issue for an `issue` sender handing over its
-    delivery pull request. Only an exact source Attempt whose input
-    number is the record's pull request reads as a pull-request sender.
+    The sender shape is the record's fence version (#997): v2 is a
+    `pull-request` sender, v1 an `issue` sender. It is never inferred
+    from the marker's input number equalling the record's pull
+    request, because GitLab issue and merge-request numbers are
+    separate sequences — issue ``#N`` with delivery merge request
+    ``!N`` would otherwise read as a pull-request sender.
     """
     if record.pull_request is None:
         return False
-    return any(
-        str(parsed) == record.source_attempt
-        and parsed.input_number == record.pull_request
-        for parsed in attempt_markers(stored_comment)
-    )
+    return record.version == 2
 
 
 def _replay_relay_label(stored_comment: str) -> str | None:
@@ -762,7 +759,7 @@ def _replay_relay_label(stored_comment: str) -> str | None:
     if record is None:
         return None
     if record.pull_request is not None and not _relay_from_pull_request_sender(
-        stored_comment, record
+        record
     ):
         return None
     return record.relay_label
@@ -782,7 +779,7 @@ def _stored_pr_relay(stored_comment: str) -> RelayRecord | None:
     record = parse_relay_block(stored_comment)
     if record is None or record.pull_request is None:
         return None
-    if _relay_from_pull_request_sender(stored_comment, record):
+    if _relay_from_pull_request_sender(record):
         return None
     return record
 
@@ -836,14 +833,25 @@ def ensure_pr_relay_writes(
     inputs: InputPort,
     attempt_id: str,
     record: RelayRecord,
+    strict: bool = False,
 ) -> None:
     """Apply a pull-request Relay to its delivery pull request, once (§22).
 
-    Idempotent: the Relay Label is added only where absent, and the Relay
-    comment is posted only where no trusted Relay comment for this source
-    Attempt already names this pull request. Recovery replays through the
-    same entry point, so a crash between the issue writes and the
-    pull-request writes still hands over exactly once.
+    Settlement order (#997): the existing comments are read first. An
+    equal trusted record already there returns with no writes at all —
+    even where the Relay Label was since consumed by a Claim — so
+    recovery repeats no external write. A newest trusted terminal
+    carrying a different or no record supersedes this Relay, and
+    nothing is written. Otherwise the Relay Label is added only where
+    absent (a delta, so other labels survive) and then the Relay
+    comment is posted, exactly once. Recovery replays through the same
+    entry point, so a crash between the issue writes and the
+    pull-request writes still hands over exactly once. ``strict``
+    (the GitLab host, #997) lets a failed settlement read propagate
+    instead of reading as empty/absent: a blind settlement could
+    duplicate the record, resurrect a superseded Relay or lose the
+    label, so the Attempt stays unfinished for recovery. Otherwise
+    the historical swallow is unchanged.
     """
     from coding_agent.inputs.claim import terminal_marker_for
     from coding_agent.inputs.relay import newest_terminal_pr_relay
@@ -852,22 +860,22 @@ def ensure_pr_relay_writes(
     if pull is None:
         return
     try:
-        readback = inputs.fetch_input(pull, "pull-request")
-    except Exception:
-        readback = None
-    if readback is not None and record.relay_label not in readback.labels:
-        inputs.add_labels(pull, "pull-request", (record.relay_label,))
-    try:
         agent_id = inputs.agent_id
     except Exception:
+        if strict:
+            raise
         agent_id = None
     try:
         comments = inputs.list_comments(pull, "pull-request")
     except Exception:
+        if strict:
+            raise
         comments = []
     try:
         marker_text = inputs.format_marker(terminal_marker_for(attempt_id))
     except Exception:
+        if strict:
+            raise
         from coding_agent.inputs.marker import format_attempt_marker as _fmt
 
         marker_text = _fmt(terminal_marker_for(attempt_id))
@@ -881,11 +889,98 @@ def ensure_pr_relay_writes(
     )
     if found is not None and found[0] == record:
         return
+    if found is not None or _has_trusted_terminal(
+        comments, agent_id, inputs, strict=strict
+    ):
+        # Superseded: the newest trusted terminal on this pull request
+        # is a different record, or a terminal carrying no valid record
+        # for this receiver. Writing would resurrect a spent Relay.
+        return
+    try:
+        readback = inputs.fetch_input(pull, "pull-request")
+    except Exception:
+        if strict:
+            raise
+        readback = None
+    if readback is not None and record.relay_label not in readback.labels:
+        inputs.add_labels(pull, "pull-request", (record.relay_label,))
     try:
         marker = terminal_marker_for(attempt_id)
     except Exception:
+        if strict:
+            raise
         return
     inputs.post_comment(pull, "pull-request", _pr_relay_comment_body(record, marker_text), marker)
+
+
+def _has_trusted_terminal(
+    comments: Sequence[Any],
+    agent_id: int | None,
+    inputs: InputPort,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Whether any comment is a trusted terminal comment (§22).
+
+    Authored by the Agent Identity's numeric id and carrying the
+    canonical terminal marker for its exact Attempt — the same trust
+    the receiver's newest-terminal scan applies, without requiring the
+    comment to name this receiver.
+    """
+    if agent_id is None:
+        return False
+    from coding_agent.inputs.claim import terminal_marker_for
+
+    for comment in comments:
+        if comment.author_id != agent_id:
+            continue
+        parsed = parse_attempt_marker(comment.body)
+        if parsed is None:
+            continue
+        try:
+            marker_text = inputs.format_marker(
+                terminal_marker_for(str(parsed))
+            )
+        except Exception:
+            if strict:
+                raise
+            from coding_agent.inputs.marker import (
+                format_attempt_marker as _fmt,
+            )
+
+            marker_text = _fmt(terminal_marker_for(str(parsed)))
+        if marker_text in comment.body:
+            return True
+    return False
+
+
+def _ensure_pr_relay_writes_guarded(
+    *, code_host: CodeHostPort, attempt_id: str, record: RelayRecord
+) -> None:
+    """Run the pull-request Relay writes against the Code Host facet (§22).
+
+    The writes always go to ``code_host.pull_requests``, never the
+    tracker port: on the GitLab-only pairing the tracker is issue-only,
+    so writing through it would land the record and label on the
+    like-numbered issue instead of the merge request (#997). On a
+    GitLab host an exception propagates and leaves the Attempt
+    unfinished, so restart recovery replays the recorded terminal row;
+    elsewhere the historical swallow at the call site is unchanged.
+    """
+    is_gitlab = (
+        getattr(getattr(code_host, "profile", None), "host_label", None)
+        == "GitLab"
+    )
+    try:
+        ensure_pr_relay_writes(
+            inputs=code_host.pull_requests,
+            attempt_id=attempt_id,
+            record=record,
+            strict=is_gitlab,
+        )
+    except Exception:
+        if is_gitlab:
+            raise
 
 
 def _replay_resume_label(stored_comment: str) -> str | None:
@@ -1791,12 +1886,9 @@ def finish_attempt(
         )
         pr_relay = _stored_pr_relay(stored.terminal_comment_body)
         if pr_relay is not None:
-            try:
-                ensure_pr_relay_writes(
-                    inputs=inputs, attempt_id=attempt_id, record=pr_relay
-                )
-            except Exception:
-                pass
+            _ensure_pr_relay_writes_guarded(
+                code_host=code_host, attempt_id=attempt_id, record=pr_relay
+            )
         ledger.set_attempt_state(attempt_id, "finished")
         return FinalisedAttempt(
             attempt_id=attempt_id,
@@ -1930,12 +2022,9 @@ def finish_attempt(
         also_remove_labels=live_consumed,
     )
     if live_pr_relay is not None:
-        try:
-            ensure_pr_relay_writes(
-                inputs=inputs, attempt_id=attempt_id, record=live_pr_relay
-            )
-        except Exception:
-            pass
+        _ensure_pr_relay_writes_guarded(
+            code_host=code_host, attempt_id=attempt_id, record=live_pr_relay
+        )
     ledger.set_attempt_state(attempt_id, "finished")
     return FinalisedAttempt(
         attempt_id=attempt_id,

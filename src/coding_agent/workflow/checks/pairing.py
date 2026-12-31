@@ -18,13 +18,16 @@ per-option lifting for GitLab-only follows below.
 #948 lifts part of that refusal for the GitLab-only pairing only: its
 merge-request facet now honours ``pull-request`` inputs, ``ci-resume``
 and the ``read-ci-status`` / ``read-base-conflict`` operations through
-the shared CI Resume lane, so those options validate there (Relays on a
-pull-request Workflow stay refused — they are outside this work). #949
+the shared CI Resume lane, so those options validate there. #949
 completes the merge Workflow there: the ``drafts`` input and the
 ``ci-status`` filter also validate on GitLab-only, through the same
 generic Selection-lane guards, so a ``merge`` Workflow can select on
 its human Selection Label with ``drafts: exclude`` and
-``ci-status: [red, none]``. The Jira/GitLab pairing keeps refusing
+``ci-status: [red, none]``. #997 lifts the receiving side of an
+``issue`` -> ``pull-request`` Relay there (``input.relay-label`` on a
+pull-request Workflow), while a pull-request Workflow declaring its
+own outgoing ``outcomes.<x>.relay`` stays refused. The Jira/GitLab
+pairing keeps refusing
 everything above.
 """
 
@@ -106,9 +109,11 @@ def check_jira_gitlab_unsupported(
     Per-option on GitLab-only (#948/#949): ``pull-request`` inputs,
     ``ci-resume``, the ``read-ci-status`` / ``read-base-conflict``
     operations, the ``drafts`` input and the ``ci-status`` filter
-    validate there, while a pull-request Workflow's Relay
-    declarations (``input.relay-label``, ``outcomes.<x>.relay``) refuse.
-    Every other refusal below applies to both GitLab pairings.
+    validate there, and #997 lifts the receiving side of an
+    ``issue`` -> ``pull-request`` Relay there: ``input.relay-label``
+    on a pull-request Workflow validates, while its own outgoing
+    ``outcomes.<x>.relay`` still refuses. Every other refusal below
+    applies to both GitLab pairings.
 
     Every fault names its YAML path. Only the ``true`` spellings of
     ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
@@ -141,15 +146,14 @@ def check_jira_gitlab_unsupported(
             f"`pull-request` inputs {suffix}",
         )
     if gitlab_only and workflow.input.type == "pull-request":
-        # Relays stay outside the GitLab-only pull-request lane (#948):
-        # a pull-request Workflow neither receives a Relay
-        # (``input.relay-label``) nor sends one (``outcomes.<x>.relay``).
-        # Issue-to-issue Relay on this pairing is unchanged.
-        if workflow.input.relay_label is not None:
-            problems.add(
-                f"{input_where}.relay-label",
-                f"`relay-label` on a pull-request Workflow {suffix}",
-            )
+        # #997 lifts the receiving side for an `issue` sender on the
+        # GitLab-only pairing: a pull-request Workflow may declare
+        # ``input.relay-label`` and receive its delivery merge request.
+        # A pull-request Workflow still may not send a Relay
+        # (``outcomes.<x>.relay``) here; pull-request -> pull-request
+        # Relay (ADR 0045) stays deferred. Issue-to-issue Relay on this
+        # pairing is unchanged, and the Jira/GitLab pairing below keeps
+        # refusing `pull-request` inputs.
         for outcome in sorted(workflow.relays):
             problems.add(
                 f"{workflow_where}.outcomes.{outcome}.relay",
