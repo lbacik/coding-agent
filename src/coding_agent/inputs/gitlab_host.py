@@ -455,6 +455,11 @@ class GitLabCodeHost:
 
         return format_attempt_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """GitLab writes the v2 Round Handoff record (#995, §8)."""
+        return 2
+
     def fetch_agent_identity(self) -> AgentFacts:
         """The Agent Identity facts."""
         return AgentFacts(login=self.agent_login, account_id=self.agent_id or 0)

@@ -189,6 +189,11 @@ class _FakeGitLabHost:
     def format_marker(self, marker: AttemptMarker) -> str:
         return format_attempt_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The GitLab fake writes the v2 record (#995)."""
+        return 2
+
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
         _ = draft
         return ref
