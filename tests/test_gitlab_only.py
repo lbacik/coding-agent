@@ -70,6 +70,7 @@ from coding_agent.worker.startup import (
     SkillDeploymentCheck,
     StartupRefused,
     _is_gitlab_only_arrangement,
+    _listener_code_host_for,
     _listener_queue_inputs_for,
     _listener_tracker_for,
     _startup_phase_archive_repair,
@@ -354,17 +355,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
             "workflows.implement.steps.push.with.report-inherited-work",
         ),
         (
-            "skip-open-agent-pr",
-            _one_workflow(
-                input_line=(
-                    "{type: issue, label: agent:implement,"
-                    " skip-open-agent-pr: true}"
-                ),
-                steps=_AGENT_WORK,
-            ),
-            "workflows.implement.input.skip-open-agent-pr",
-        ),
-        (
             "enabled round handoff",
             _one_workflow(
                 input_line="{type: issue, label: agent:implement}",
@@ -424,6 +414,29 @@ def test_gitlab_only_refuses_each_excluded_option(
             name,
             [(fault.path, fault.detail) for fault in faults],
         )
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_accepts_skip_open_agent_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """#996: ``skip-open-agent-pr: true`` validates on GitLab-only (both spellings)."""
+    _without_jira_env(monkeypatch)
+    config = _write(
+        tmp_path,
+        _gitlab_only_target(tracker=tracker),
+        workflows=_one_workflow(
+            input_line=(
+                "{type: issue, label: agent:implement,"
+                " skip-open-agent-pr: true}"
+            ),
+            steps=_AGENT_WORK,
+        ),
+    )
+    cfg, faults = load_config(config)
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].input.skip_open_agent_pr is True
 
 
 def _resume_workflow_yaml() -> str:
@@ -1579,6 +1592,17 @@ def test_gitlab_only_pull_request_queue_builds_a_fresh_mr_port_per_read(
         )
         queued = _listener_queue_inputs_for(state, fakes.ports)
         assert queued.mr_dependencies_warning_state is shared_state
+        # #996: the listener's separate code-host factory is a fresh GitLab
+        # host per read (issue guards keep the tracker above), sharing the
+        # same /blocks warning state and never the Worker's instance.
+        first_host = _listener_code_host_for(state, fakes.ports)
+        second_host = _listener_code_host_for(state, fakes.ports)
+        assert isinstance(first_host, GitLabCodeHost)
+        assert isinstance(second_host, GitLabCodeHost)
+        assert first_host is not second_host
+        assert first_host is not state.code_host
+        assert first_host.mr_dependencies_warning_state is shared_state
+        assert first_host.pull_requests is first_host
 
 
 def test_gitlab_only_target_object_shape() -> None:

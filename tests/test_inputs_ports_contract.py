@@ -34,6 +34,8 @@ from typing import Any
 import pytest
 import requests
 from support.fake_gitlab import (
+    AGENT_ID,
+    AGENT_LOGIN,
     PROJECT_ID,
     PROJECT_PATH,
     FakeGitLabClient,
@@ -1403,6 +1405,155 @@ def test_gitlab_mr_list_failed_later_page_raises_without_partial_result(
         host.list_pull_request_candidates("agent:review")
     with pytest.raises(StepTrackerError):
         host.list_open_pull_requests()
+
+
+def _open_mr_host_with(payload: dict[str, Any]) -> Any:
+    """A host whose MR list page is exactly ``payload`` (no state filtering)."""
+    client = _OnePerPageGitLabClient()
+    client.merge_requests = {41: payload}
+    client.page_overrides = {1: FakeGitLabResponse(200, [dict(payload)])}
+    return make_gitlab_code_host(client)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "bool-iid",
+        "string-iid",
+        "missing-state",
+        "non-string-state",
+        "unknown-state",
+        "missing-description",
+        "non-string-description",
+        "missing-author",
+        "non-dict-author",
+        "missing-author-id",
+        "bool-author-id",
+        "string-author-id",
+        "missing-username",
+        "non-string-username",
+        "missing-source-project",
+        "bool-source-project",
+        "string-target-project",
+        "missing-target-project",
+    ],
+)
+def test_gitlab_open_mr_list_malformed_entry_raises_whole_read(
+    mutate: str,
+) -> None:
+    """#996: a malformed open-MR entry fails the whole read, never a partial list."""
+    payload = _gitlab_mr_payload(41)
+    if mutate == "bool-iid":
+        payload["iid"] = True
+    elif mutate == "string-iid":
+        payload["iid"] = "41"
+    elif mutate == "missing-state":
+        del payload["state"]
+    elif mutate == "non-string-state":
+        payload["state"] = 42
+    elif mutate == "unknown-state":
+        payload["state"] = "reopened"
+    elif mutate == "missing-description":
+        del payload["description"]
+    elif mutate == "non-string-description":
+        payload["description"] = 42
+    elif mutate == "missing-author":
+        del payload["author"]
+    elif mutate == "non-dict-author":
+        payload["author"] = "human"
+    elif mutate == "missing-author-id":
+        payload["author"] = {"username": "human"}
+    elif mutate == "bool-author-id":
+        payload["author"] = {"id": True, "username": "human"}
+    elif mutate == "string-author-id":
+        payload["author"] = {"id": "7", "username": "human"}
+    elif mutate == "missing-username":
+        payload["author"] = {"id": 7}
+    elif mutate == "non-string-username":
+        payload["author"] = {"id": 7, "username": 7}
+    elif mutate == "missing-source-project":
+        del payload["source_project_id"]
+    elif mutate == "bool-source-project":
+        payload["source_project_id"] = True
+    elif mutate == "string-target-project":
+        payload["target_project_id"] = "77"
+    elif mutate == "missing-target-project":
+        del payload["target_project_id"]
+    host = _open_mr_host_with(payload)
+
+    with pytest.raises(StepTrackerError) as exc_info:
+        host.list_open_pull_requests()
+
+    assert exc_info.value.failure_class == "gitlab"
+
+
+@pytest.mark.parametrize("state", ["opened", "closed", "merged"])
+def test_gitlab_open_mr_list_accepts_valid_states_and_null_description(
+    state: str,
+) -> None:
+    """#996: explicit null description normalises; closed/merged are valid."""
+    payload = _gitlab_mr_payload(41)
+    payload["state"] = state
+    payload["description"] = None
+    host = _open_mr_host_with(payload)
+
+    (tracked,) = host.list_open_pull_requests()
+
+    assert tracked.body == ""
+    assert tracked.is_open is (state == "opened")
+    assert tracked.merged is (state == "merged")
+
+
+def test_gitlab_open_mr_lookup_matches_on_the_second_page() -> None:
+    """#996: a matching MR beyond a 100-entry first page still skips."""
+    from coding_agent.inputs.selection import open_agent_pr_for_issue
+
+    client = seeded_gitlab_client()
+    client.merge_requests = {
+        iid: _gitlab_mr_payload(iid, labels=()) for iid in range(1, 101)
+    }
+    matching = _gitlab_mr_payload(101, labels=())
+    matching["author"] = {"id": AGENT_ID, "username": AGENT_LOGIN}
+    matching["description"] = "<!-- coding-agent attempt=implement#30/1 -->"
+    client.merge_requests[101] = matching
+    host = make_gitlab_code_host(client)
+
+    found = open_agent_pr_for_issue(
+        host.list_open_pull_requests(),
+        30,
+        workflow_id="implement",
+        agent_login=AGENT_LOGIN,
+        agent_id=AGENT_ID,
+        target_repo=PROJECT_PATH,
+    )
+
+    assert found is not None
+    assert found.number == 101
+
+
+def test_gitlab_open_mr_list_proven_fork_is_not_an_error() -> None:
+    """#996: a proven fork converts with the foreign head marker, not an error."""
+    payload = _gitlab_mr_payload(41)
+    payload["source_project_id"] = 9
+    host = _open_mr_host_with(payload)
+
+    (tracked,) = host.list_open_pull_requests()
+
+    assert tracked.head_repo == _GITLAB_FOREIGN_MARKER
+
+
+def test_gitlab_open_mr_list_candidates_stay_permissive_for_fork_fields() -> None:
+    """#996/#943: candidate reads keep the permissive fork-marker behaviour."""
+    client = seeded_gitlab_client()
+    payload = _gitlab_mr_payload(41)
+    del payload["source_project_id"]
+    client.merge_requests = {41: payload}
+    host = make_gitlab_code_host(client)
+
+    (candidate,) = host.list_pull_request_candidates("agent:review")
+
+    assert candidate.head_repo == _GITLAB_FOREIGN_MARKER
+    assert _gitlab_mr_exclusion(candidate) == "fork"
 
 
 @pytest.mark.parametrize(

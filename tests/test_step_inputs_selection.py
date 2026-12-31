@@ -399,3 +399,66 @@ def test_open_agent_pr_lookup_ignores_draft_state_of_another_workflow() -> None:
     marker = "<!-- coding-agent attempt=triage#42/1 -->"
     assert _lookup([_agent_pr(marker, draft=True)]) is None
     assert _lookup([_agent_pr(marker, draft=False)]) is None
+
+
+def _lookup_in_repo(
+    pull_requests: list[TrackedInput], target_repo: str | None
+) -> TrackedInput | None:
+    return open_agent_pr_for_issue(
+        pull_requests,
+        42,
+        workflow_id="implement",
+        agent_login="coding-agent",
+        agent_id=1001,
+        target_repo=target_repo,
+    )
+
+
+def test_open_agent_pr_lookup_excludes_a_proven_fork_head() -> None:
+    """#996: a fork head never matches, even with our author and marker."""
+    marker = "<!-- coding-agent attempt=implement#42/1 -->"
+    fork = _candidate(
+        number=11,
+        input_type="pull-request",
+        body=marker,
+        author_login="coding-agent",
+        author_id=1001,
+        head_repo="someone/fork",
+    )
+    assert _lookup_in_repo([fork], "octocat/sandbox") is None
+
+
+def test_open_agent_pr_lookup_matches_a_same_project_head() -> None:
+    """#996: a same-project head (GitLab) matches when target_repo is given."""
+    marker = "<!-- coding-agent attempt=implement#42/1 -->"
+    own = _candidate(
+        number=11,
+        input_type="pull-request",
+        body=marker,
+        author_login="coding-agent",
+        author_id=1001,
+        head_repo="octocat/sandbox",
+    )
+    assert _lookup_in_repo([own], "octocat/sandbox") is own
+
+
+def test_open_agent_pr_lookup_matches_a_headless_github_entry() -> None:
+    """#996: GitHub's open list leaves head_repo unset, so it still matches."""
+    marker = "<!-- coding-agent attempt=implement#42/1 -->"
+    own = _agent_pr(marker)
+    assert own.head_repo is None
+    assert _lookup_in_repo([own], "octocat/sandbox") is own
+
+
+def test_open_agent_pr_lookup_never_falls_back_to_login_when_id_known() -> None:
+    """#996: same username with a different id never matches on the id path."""
+    marker = "<!-- coding-agent attempt=implement#42/1 -->"
+    copied = _candidate(
+        number=11,
+        input_type="pull-request",
+        body=marker,
+        author_login="coding-agent",
+        author_id=424242,
+        head_repo="group/project",
+    )
+    assert _lookup_in_repo([copied], "group/project") is None
