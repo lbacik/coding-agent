@@ -41,7 +41,7 @@ from coding_agent.runtime.graph.subagent import (
     SUBAGENT_QUEUED_KIND,
     SUBAGENT_STARTED_KIND,
 )
-from coding_agent.runtime.graph.workflow_graph import run_workflow
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult, run_workflow
 from coding_agent.runtime.step_limits import build_budgets
 from coding_agent.worker.attempt_run import _finalise_live_attempt
 from coding_agent.workflow.schema import (
@@ -194,6 +194,8 @@ def _finalise(
     *,
     gate: Any = None,
     shutdown_grace_seconds: float | None = None,
+    push_remote_sha: Any = None,
+    push_ref: Any = None,
 ) -> FakeStepTracker:
     """Finalise a ``run_workflow`` result the way the live Attempt run does."""
     _finalise_live_attempt(
@@ -210,6 +212,8 @@ def _finalise(
         canonical_remote="file:///dev/null/remote.git",
         gate=gate if gate is not None else (lambda: GateResult(status="ok")),
         shutdown_grace_seconds=shutdown_grace_seconds,
+        push_remote_sha=push_remote_sha,
+        push_ref=push_ref,
     )
     return tracker
 
@@ -618,3 +622,120 @@ def test_run_subagent_takes_no_legacy_callbacks() -> None:
     for name in ("task", "resources", "limits", "callbacks", "base"):
         assert name in parameters
     assert "is_stopped" in inspect.signature(SubagentCallbacks).parameters
+
+
+# --- #994: ``_finalise_live_attempt`` forwards the push probes ----------------
+
+_PUSH_BRANCH = "feature-branch"
+_PUSH_CLAIMED = "a" * 40
+_PUSH_REVISION = "b" * 40
+
+
+def _open_push_intent(ledger: RunLedger, workflow: Workflow) -> None:
+    _open_attempt(ledger, workflow)
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        "push",
+        1,
+        0,
+        rendered_payload=(
+            f"commit-and-push {ATTEMPT}: push {_PUSH_REVISION} "
+            f"to {_PUSH_BRANCH}"
+        ),
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": _PUSH_BRANCH,
+            "revision": _PUSH_REVISION,
+            "expected_head": _PUSH_CLAIMED,
+            "remote_ref": f"refs/heads/{_PUSH_BRANCH}",
+        },
+    )
+
+
+def _shutdown_result() -> WorkflowResult:
+    return WorkflowResult(
+        attempt_id=ATTEMPT,
+        outcome="interrupted",
+        reason="shutdown",
+        ending_step="process",
+        ended=False,
+    )
+
+
+def _push_probes(
+    remote_heads: dict[str, str], pushes: list[tuple[str, str]]
+) -> tuple[Any, Any]:
+    def remote_sha(
+        branch: str, *, timeout: float | None = None
+    ) -> str | None:
+        _ = timeout
+        return remote_heads.get(branch)
+
+    def push_ref(
+        revision: str, branch: str, *, timeout: float | None = None
+    ) -> None:
+        _ = timeout
+        pushes.append((revision, branch))
+        remote_heads[branch] = revision
+
+    return remote_sha, push_ref
+
+
+def test_finalise_live_attempt_settles_landed_push_without_repushing(
+    ledger: RunLedger, workspace: Path
+) -> None:
+    """#994: a landed push through ``_finalise_live_attempt`` records its receipt."""
+    workflow = _workflow({"process": _agent_step("process", {"done": {}})}, "process")
+    _open_push_intent(ledger, workflow)
+    remote_heads = {_PUSH_BRANCH: _PUSH_REVISION}
+    pushes: list[tuple[str, str]] = []
+    remote_sha, push_ref = _push_probes(remote_heads, pushes)
+    tracker = FakeStepTracker()
+    tracker.inputs[NUMBER] = _issue()
+    _finalise(
+        ledger,
+        workflow,
+        workspace,
+        tracker,
+        _shutdown_result(),
+        shutdown_grace_seconds=30.0,
+        push_remote_sha=remote_sha,
+        push_ref=push_ref,
+    )
+    assert pushes == []
+    settled = ledger.get_step_effect(ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "receipt"
+    assert settled.remote_id == _PUSH_REVISION
+    stored = ledger.get_outcome(ATTEMPT)
+    assert stored is not None
+    assert (stored.outcome, stored.reason) == ("interrupted", "shutdown")
+
+
+def test_finalise_live_attempt_performs_absent_push_once(
+    ledger: RunLedger, workspace: Path
+) -> None:
+    """#994: an absent push through ``_finalise_live_attempt`` is performed once."""
+    workflow = _workflow({"process": _agent_step("process", {"done": {}})}, "process")
+    _open_push_intent(ledger, workflow)
+    remote_heads = {_PUSH_BRANCH: _PUSH_CLAIMED}
+    pushes: list[tuple[str, str]] = []
+    remote_sha, push_ref = _push_probes(remote_heads, pushes)
+    tracker = FakeStepTracker()
+    tracker.inputs[NUMBER] = _issue()
+    _finalise(
+        ledger,
+        workflow,
+        workspace,
+        tracker,
+        _shutdown_result(),
+        shutdown_grace_seconds=30.0,
+        push_remote_sha=remote_sha,
+        push_ref=push_ref,
+    )
+    assert pushes == [(_PUSH_REVISION, _PUSH_BRANCH)]
+    assert remote_heads[_PUSH_BRANCH] == _PUSH_REVISION
+    settled = ledger.get_step_effect(ATTEMPT, "push", 1, 0)
+    assert settled is not None
+    assert settled.status == "receipt"
+    assert settled.remote_id == _PUSH_REVISION

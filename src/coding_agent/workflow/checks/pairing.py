@@ -29,6 +29,13 @@ pull-request Workflow), while a pull-request Workflow declaring its
 own outgoing ``outcomes.<x>.relay`` stays refused. The Jira/GitLab
 pairing keeps refusing
 everything above.
+
+#996 lifts ``skip-open-agent-pr: true`` for GitLab-only too: its open
+merge-request read now proves the Attempt Marker in the description,
+the Agent Identity's numeric id and a same-project head fail-closed,
+so the shared §5.3 filter can run there. The Jira/GitLab pairing keeps
+refusing it (its issue identity carries no numeric id, so the numeric
+proof does not hold there).
 """
 
 from __future__ import annotations
@@ -106,18 +113,19 @@ def check_jira_gitlab_unsupported(
 ) -> None:
     """Refuse each pilot-unsupported option on the GitLab pairings.
 
-    Per-option on GitLab-only (#948/#949): ``pull-request`` inputs,
+    Per-option on GitLab-only (#948/#949/#996): ``pull-request`` inputs,
     ``ci-resume``, the ``read-ci-status`` / ``read-base-conflict``
-    operations, the ``drafts`` input and the ``ci-status`` filter
-    validate there, and #997 lifts the receiving side of an
-    ``issue`` -> ``pull-request`` Relay there: ``input.relay-label``
-    on a pull-request Workflow validates, while its own outgoing
-    ``outcomes.<x>.relay`` still refuses. Every other refusal below
-    applies to both GitLab pairings.
+    operations, the ``drafts`` input, the ``ci-status`` filter and
+    ``skip-open-agent-pr: true`` validate there, and #997 lifts the
+    receiving side of an ``issue`` -> ``pull-request`` Relay there:
+    ``input.relay-label`` on a pull-request Workflow validates, while
+    its own outgoing ``outcomes.<x>.relay`` still refuses. Every other
+    refusal below applies to both GitLab pairings.
 
     Every fault names its YAML path. Only the ``true`` spellings of
     ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
-    (``draft: true``) are refused; the ready (non-draft) delivery an
+    (``draft: true``) are refused (``skip-open-agent-pr`` only off the
+    GitLab-only pairing); the ready (non-draft) delivery an
     issue Workflow uses on GitLab stays valid, as does every option on
     GitHub.
 
@@ -165,7 +173,7 @@ def check_jira_gitlab_unsupported(
             f"{input_where}.drafts",
             f"`drafts` {suffix}",
         )
-    if workflow.input.skip_open_agent_pr is True:
+    if workflow.input.skip_open_agent_pr is True and not gitlab_only:
         problems.add(
             f"{input_where}.skip-open-agent-pr",
             f"`skip-open-agent-pr: true` {suffix}",

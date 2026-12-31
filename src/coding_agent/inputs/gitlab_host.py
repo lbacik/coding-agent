@@ -615,17 +615,18 @@ class GitLabCodeHost:
         )
         author = mr.get("author") if isinstance(mr.get("author"), dict) else {}
         raw_author_id = author.get("id") if isinstance(author, dict) else None
+        raw_description = mr.get("description", "")
         return TrackedInput(
             number=int(iid),
             input_type="pull-request",
             title=str(mr.get("title", "")),
-            body=str(mr.get("description", "")),
+            body="" if raw_description is None else str(raw_description),
             is_open=str(mr.get("state", "")) == "opened",
             labels=tuple(str(label) for label in labels),
             assignees=tuple(str(a) for a in assignees if a),
             created_at=str(mr.get("created_at", "")),
             author_login=str(author.get("username", "")) if isinstance(author, dict) else "",
-            author_id=raw_author_id if isinstance(raw_author_id, int) else None,
+            author_id=raw_author_id if type(raw_author_id) is int else None,
             draft=bool(mr.get("draft", False) or mr.get("work_in_progress", False)),
             merged=str(mr.get("state", "")) == "merged",
             head_sha=str(mr.get("sha", "") or "") or None,
@@ -737,11 +738,55 @@ class GitLabCodeHost:
                 out.append(self._mr_to_tracked(entry))
         return sorted(out, key=lambda item: (item.created_at, item.number))
 
+    def _validate_open_mr_entry(self, entry: dict[str, Any]) -> None:
+        """Fail the whole open-MR read on a malformed entry (#996).
+
+        The ``skip-open-agent-pr`` filter proves its match from these
+        fields (marker in the description, numeric author id, proven
+        same-project head), so a read that cannot prove them must fail
+        closed rather than silently read as "no open merge request".
+        A proven fork (both project ids genuine ints, either different
+        from the pinned project) is not malformed: it converts with the
+        foreign-head marker and the shared fork guard excludes it.
+        Candidate and single-fetch reads stay permissive (#943).
+        """
+        detail: str | None = None
+        if type(entry.get("iid")) is not int:
+            detail = "merge request carried no genuine iid"
+        elif entry.get("state") not in ("opened", "closed", "merged"):
+            detail = "merge request carried no recognised state"
+        elif "description" not in entry or (
+            entry["description"] is not None
+            and not isinstance(entry["description"], str)
+        ):
+            detail = "merge request carried no readable description"
+        elif not isinstance(entry.get("author"), dict):
+            detail = "merge request carried no readable author"
+        else:
+            author = entry["author"]
+            if type(author.get("id")) is not int:
+                detail = "merge request author carried no genuine id"
+            elif not isinstance(author.get("username"), str):
+                detail = "merge request author carried no username"
+            elif type(entry.get("source_project_id")) is not int or type(
+                entry.get("target_project_id")
+            ) is not int:
+                detail = "merge request carried no genuine project ids"
+        if detail is not None:
+            raise StepTrackerError(detail, failure_class="gitlab")
+
     def list_open_pull_requests(self) -> list[TrackedInput]:
-        """All open merge requests, across all pages, in list order."""
+        """All open merge requests, across all pages, in list order.
+
+        Every entry is validated first (#996): a malformed entry fails
+        the whole read with no partial list, so a failed read never
+        reads as zero open merge requests.
+        """
         entries = self._paged_list_entries(
             f"/projects/{self.project_id}/merge_requests", {"state": "opened"}
         )
+        for entry in entries:
+            self._validate_open_mr_entry(entry)
         return [self._mr_to_tracked(entry) for entry in entries]
 
     # --- Claim and lifecycle writes (minimal GitLab mappings) ---

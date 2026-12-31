@@ -213,16 +213,21 @@ class TargetMirror:
         fast-forward only: no force flag is ever passed.
         """
 
-        def remote_sha(branch: str) -> str | None:
+        def remote_sha(
+            branch: str, *, timeout: float | None = None
+        ) -> str | None:
             with self._helper() as helper:
                 return remote_ref_sha(
                     self._canonical_remote,
                     branch,
                     redact=self._registry,
                     helper=helper,
+                    timeout=timeout,
                 )
 
-        def push_ref(revision: str, branch: str) -> None:
+        def push_ref(
+            revision: str, branch: str, *, timeout: float | None = None
+        ) -> None:
             with self._fresh() as helper:
                 _push_ref(
                     self._mirror_dir,
@@ -231,6 +236,7 @@ class TargetMirror:
                     branch,
                     redact=self._registry,
                     helper=helper,
+                    timeout=timeout,
                 )
 
         return remote_sha, push_ref

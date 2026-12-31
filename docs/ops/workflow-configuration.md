@@ -515,9 +515,10 @@ its own state volume — drain the proven binding first (contract §16.4).
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
 draft delivery (`draft: true`), `publish-review`, `enable-auto-merge`,
-`report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
+`report-inherited-work: true`, and enabled
 Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`,
-`read-base-conflict`, the `drafts` input, and the `ci-status` filter are
+`read-base-conflict`, the `drafts` input, the `ci-status` filter, and
+`skip-open-agent-pr: true` are
 refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
 a pull-request Workflow resumes on the
 same merge request and exact published head when CI settles or a Base
@@ -752,7 +753,11 @@ input:
   has an open pull request authored by the Agent Identity bearing an
   Attempt Marker of this Workflow for that issue. A pull request from
   another Workflow's Attempt (for example a `triage` draft) does not
-  skip the issue.
+  skip the issue. On GitLab-only this validates too (#996): the marker
+  is read from the open merge request's description, the author must
+  match by numeric id, a merge request from a fork never skips, and a
+  failed or malformed merge-request read stops selection rather than
+  reading as "no open merge request". Jira/GitLab refuses the option.
 - **`description-blockers`** (issues only, GitLab tracker only): when
   `true`, a blocker declared in the issue description counts like a
   native blocking link: the issue waits while any declared blocker is

@@ -2292,6 +2292,63 @@ def _listener_tracker_for(state: _StartupState, ports: WorkerPorts) -> Any:
     )
 
 
+def _fresh_gitlab_code_host_for(state: _StartupState) -> Any:
+    """A fresh GitLab Code Host per listener read (#996).
+
+    Never the Worker's instance, so even the transport stays separate;
+    the Worker's ``/blocks`` warning state is shared, so the
+    missing-endpoint warning fires once per start total (#965).
+    """
+    assert state.instance_url is not None
+    assert state.gitlab_token is not None
+    assert state.gitlab_identity is not None
+    assert state.gitlab_project is not None
+    from coding_agent.inputs.gitlab_host import (
+        MergeRequestDependenciesWarningState,
+        make_gitlab_code_host,
+    )
+
+    shared_warning_state = getattr(
+        state.code_host, "mr_dependencies_warning_state", None
+    )
+    return make_gitlab_code_host(
+        project_path=state.gitlab_project.path_with_namespace,
+        project_id=state.gitlab_project.project_id,
+        instance_url=state.instance_url,
+        token=state.gitlab_token,
+        agent_login=state.gitlab_identity.username,
+        agent_id=state.gitlab_identity.account_id,
+        base_branch=state.cfg.target.base_branch,
+        canonical_remote=state.canonical_remote,
+        mr_dependencies_warning_state=(
+            shared_warning_state
+            if isinstance(shared_warning_state, MergeRequestDependenciesWarningState)
+            else None
+        ),
+    )
+
+
+def _listener_code_host_for(state: _StartupState, ports: WorkerPorts) -> Any:
+    """The code-host binding operator diagnostics scan pull requests through.
+
+    On a GitLab arrangement the issue tracker cannot list open merge
+    requests (GitLab-only's is the issue facet; Jira/GitLab's is Jira),
+    so queue and next-eligibility reads get a fresh GitLab Code Host
+    per read — the host is its own ``pull_requests`` facet, serving
+    both the merge-request queue lane and the open-MR scan (#996).
+    Issue guards keep the tracker factory. Everywhere else the
+    tracker doubles as its own code host, as before.
+    """
+    if _is_gitlab_code_host_arrangement(state) and (
+        state.instance_url is not None
+        and state.gitlab_token is not None
+        and state.gitlab_identity is not None
+        and state.gitlab_project is not None
+    ):
+        return _fresh_gitlab_code_host_for(state).pull_requests
+    return _listener_tracker_for(state, ports)
+
+
 def _listener_queue_inputs_for(state: _StartupState, ports: WorkerPorts) -> Any:
     """The binding a queue read enumerates candidates through.
 
@@ -2307,33 +2364,7 @@ def _listener_queue_inputs_for(state: _StartupState, ports: WorkerPorts) -> Any:
         and state.selected is not None
         and state.selected.input.type == "pull-request"
     ):
-        assert state.instance_url is not None
-        assert state.gitlab_token is not None
-        assert state.gitlab_identity is not None
-        assert state.gitlab_project is not None
-        from coding_agent.inputs.gitlab_host import (
-            MergeRequestDependenciesWarningState,
-            make_gitlab_code_host,
-        )
-
-        shared_warning_state = getattr(
-            state.code_host, "mr_dependencies_warning_state", None
-        )
-        return make_gitlab_code_host(
-            project_path=state.gitlab_project.path_with_namespace,
-            project_id=state.gitlab_project.project_id,
-            instance_url=state.instance_url,
-            token=state.gitlab_token,
-            agent_login=state.gitlab_identity.username,
-            agent_id=state.gitlab_identity.account_id,
-            base_branch=state.cfg.target.base_branch,
-            canonical_remote=state.canonical_remote,
-            mr_dependencies_warning_state=(
-                shared_warning_state
-                if isinstance(shared_warning_state, MergeRequestDependenciesWarningState)
-                else None
-            ),
-        ).pull_requests
+        return _fresh_gitlab_code_host_for(state).pull_requests
     return _listener_tracker_for(state, ports)
 
 
@@ -2358,8 +2389,18 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         # keeps the tracker above.
         return _listener_queue_inputs_for(state, ports)
 
+    def _listener_code_host() -> Any:
+        # The open-merge-request scan (skip-open-agent-pr, #996) reads
+        # through a fresh code host per read on GitLab arrangements:
+        # the GitLab-only issue tracker cannot list merge requests.
+        return _listener_code_host_for(state, ports)
+
     state.operator_listener.configure_next_issue(
-        state.claim_config, _listener_tracker, state.ledger, state.identity_mode
+        state.claim_config,
+        _listener_tracker,
+        state.ledger,
+        state.identity_mode,
+        code_host_factory=_listener_code_host,
     )
     state.operator_listener.configure_queue(
         state.claim_config,
@@ -2369,6 +2410,7 @@ def _startup_phase_finalize_ready(state: _StartupState, state_dir: Path, ports: 
         pickup=state.pickup_config,
         relay=state.relay_config,
         resume=state.resume_config,
+        code_host_factory=_listener_code_host,
     )
     state.operator_listener.configure_input_type(state.selected.input.type)
     state.startup_elapsed = time.monotonic() - state.startup_started
