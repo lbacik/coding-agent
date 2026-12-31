@@ -86,8 +86,10 @@ from coding_agent.runtime.relay import (
     render_relay_section,
 )
 from coding_agent.runtime.round_handoff import (
+    ROUND_HANDOFF_RECORD_VERSION_V2,
     HandoffDiagnostic,
     RoundHandoffOffer,
+    escape_handoff_fences,
     parse_handoff_block,
     render_diagnostic_section,
     render_handoff_section,
@@ -1805,9 +1807,12 @@ def finish_attempt(
             finished=True,
         )
     handoff_section = ""
+    # The tracker's record format (§8, #995): rendered here, before the
+    # terminal outcome is recorded, so restart replays the stored body.
+    handoff_version = inputs.handoff_record_version
     if resolved.outcome == "unfinished":
         if isinstance(handoff, RoundHandoffOffer):
-            handoff_section = render_handoff_section(handoff)
+            handoff_section = render_handoff_section(handoff, handoff_version)
         elif isinstance(handoff, HandoffDiagnostic):
             handoff_section = render_diagnostic_section(handoff)
         elif handoff is None:
@@ -1879,20 +1884,48 @@ def finish_attempt(
         late = None
     if late is not None:
         comments_section = render_comments_disclosure(late)
+    if handoff_version == ROUND_HANDOFF_RECORD_VERSION_V2:
+        # No non-record terminal text may carry a reserved fence string
+        # on the v2 path, or an embedded fake could shadow the record:
+        # escape every component except the handoff section itself
+        # (whose visible note is already escaped at render) before the
+        # comment is assembled and recorded.
+        ending_step_text = escape_handoff_fences(resolved.ending_step)
+        step_result_text = escape_handoff_fences(resolved.step_result)
+        workflow_end_text = escape_handoff_fences(resolved.workflow_end)
+        limit_fact_text = escape_handoff_fences(resolved.limit_fact)
+        detail_text = escape_handoff_fences(resolved.detail)
+        comments_text = escape_handoff_fences(comments_section)
+        landed_texts = [
+            escape_handoff_fences(text) for text in _landed_summaries(ledger, attempt_id)
+        ]
+        not_performed_texts = [
+            escape_handoff_fences(text)
+            for text in _not_performed_summaries(ledger, attempt_id)
+        ]
+    else:
+        ending_step_text = resolved.ending_step
+        step_result_text = resolved.step_result
+        workflow_end_text = resolved.workflow_end
+        limit_fact_text = resolved.limit_fact
+        detail_text = resolved.detail
+        comments_text = comments_section
+        landed_texts = _landed_summaries(ledger, attempt_id)
+        not_performed_texts = _not_performed_summaries(ledger, attempt_id)
     comment = render_terminal_comment(
         attempt_id=attempt_id,
         outcome=resolved.outcome,
         marker_text=inputs.format_marker(terminal_marker_for(attempt_id)),
-        ending_step=resolved.ending_step,
-        step_result=resolved.step_result,
-        workflow_end=resolved.workflow_end,
-        limit_fact=resolved.limit_fact,
-        landed=_landed_summaries(ledger, attempt_id),
-        not_performed=_not_performed_summaries(ledger, attempt_id),
+        ending_step=ending_step_text,
+        step_result=step_result_text,
+        workflow_end=workflow_end_text,
+        limit_fact=limit_fact_text,
+        landed=landed_texts,
+        not_performed=not_performed_texts,
         uncommitted_count=uncommitted_count,
-        detail=resolved.detail,
+        detail=detail_text,
         handoff_section=handoff_section,
-        comments_section=comments_section,
+        comments_section=comments_text,
     )
     writes = terminal_writes_for_outcome()
     recorded = ledger.record_terminal_outcome(

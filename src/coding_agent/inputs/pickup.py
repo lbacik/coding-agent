@@ -417,7 +417,7 @@ def _pickup_readback_failure(
         )
         if (
             current is None
-            or current[0].attempt != offer.attempt
+            or current[0] != offer
             or current[1].comment_id != source_comment_id
         ):
             return "pickup-replaced"

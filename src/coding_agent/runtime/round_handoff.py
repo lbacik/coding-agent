@@ -24,16 +24,41 @@ module never touches the network or the git checkout itself.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 ROUND_HANDOFF_RECORD_VERSION = 1
-"""The version of the terminal record this build writes and reads (§8).
+"""The default (v1) version of the terminal record this build writes (§8).
 
-Intake accepts only this version: a newer writer's record reads as
-absent, never as a guess.
+A tracker whose ``InputPort.handoff_record_version`` is 2 (GitLab, #995)
+writes the v2 record instead; intake accepts v1 and v2, strictly, and a
+newer writer's record reads as absent to a reader that does not know it.
 """
+
+ROUND_HANDOFF_RECORD_VERSION_V2 = 2
+"""The GitLab Round Handoff record version (#995, §8).
+
+The v2 payload is padded base64url of strict UTF-8 JSON, so GitLab
+Quick-Action escaping on note lines cannot alter the record: no
+base64url line is Quick-Action-shaped, and the note rides as an exact
+JSON string (trailing newlines preserved)."""
+
+ROUND_HANDOFF_V2_LINE_CHARS = 76
+"""The fixed width of every v2 payload line but the last (#995)."""
+
+ROUND_HANDOFF_V2_MAX_ENCODED_CHARS = 131_072
+"""The bound on a v2 payload's encoded size; larger reads as absent."""
+
+ROUND_HANDOFF_V2_MAX_DECODED_BYTES = 98_304
+"""The bound on a v2 payload's decoded size; larger reads as absent."""
+
+_ZERO_WIDTH_SPACE = "\u200b"
+"""Breaks a reserved fence string in visible text without hiding it (#995)."""
 
 ROUND_HANDOFF_NOTE_MAX_CHARS = 8_000
 """The bound on the published handoff note (§8).
@@ -45,7 +70,13 @@ the Continuation's opening request stays bounded.
 """
 
 ROUND_HANDOFF_FENCE = "<!-- round-handoff-record v1"
-"""The opening line of the machine-readable record block (§8)."""
+"""The opening line of the v1 machine-readable record block (§8)."""
+
+ROUND_HANDOFF_FENCE_V1 = ROUND_HANDOFF_FENCE
+"""The v1 opening fence; an old v1-only reader finds no record in a v2 comment."""
+
+ROUND_HANDOFF_FENCE_V2 = "<!-- round-handoff-record v2"
+"""The opening line of the v2 machine-readable record block (#995, §8)."""
 
 ROUND_HANDOFF_FENCE_CLOSE = "-->"
 """The closing line of the machine-readable record block (§8)."""
@@ -650,14 +681,128 @@ def _failed_push_detail(preparation: HandoffPreparation) -> str:
     )
 
 
-def render_handoff_block(offer: RoundHandoffOffer) -> str:
+def escape_handoff_fences(text: str) -> str:
+    """Break every reserved v1/v2 opening-fence string in ``text`` (#995).
+
+    Applied to all non-record terminal text on the v2 path (including the
+    visible note), so an embedded fake record cannot fabricate or shadow
+    the real one: a zero-width space inside the fence name keeps the text
+    readable while the exact fence strings no longer occur.
+    """
+    escaped = text.replace(
+        ROUND_HANDOFF_FENCE_V1,
+        f"<!-- round-handoff-record{_ZERO_WIDTH_SPACE} v1",
+    )
+    return escaped.replace(
+        ROUND_HANDOFF_FENCE_V2,
+        f"<!-- round-handoff-record{_ZERO_WIDTH_SPACE} v2",
+    )
+
+
+def escape_reserved_fences_outside_v2_record(body: str) -> str:
+    """Escape reserved fences everywhere except the v2 record block (#995).
+
+    The record block itself (its opening fence through the closing line)
+    is untouched; text before and after it has its reserved fence strings
+    broken. The record is the first fenced block that strictly parses —
+    a fragment or malformed fake fence earlier in the body never poses
+    as the record and never causes the real one to be escaped. A body
+    with no parseable v2 block has every fence string broken.
+    """
+    search_from = 0
+    while True:
+        start = body.find(ROUND_HANDOFF_FENCE_V2, search_from)
+        if start < 0:
+            return escape_handoff_fences(body)
+        close = body.find(f"\n{ROUND_HANDOFF_FENCE_CLOSE}", start)
+        if close < 0:
+            return escape_handoff_fences(body)
+        close_end = close + 1 + len(ROUND_HANDOFF_FENCE_CLOSE)
+        if parse_handoff_block(body[start:close_end]) is not None:
+            return (
+                escape_handoff_fences(body[:start])
+                + body[start:close_end]
+                + escape_handoff_fences(body[close_end:])
+            )
+        search_from = close_end
+
+
+def _v2_payload(offer: RoundHandoffOffer) -> dict[str, Any]:
+    """The exact v2 JSON fields: the v1 fields, optionals only when set."""
+    payload: dict[str, Any] = {
+        "workflow": offer.workflow_id,
+        "issue": offer.issue,
+        "attempt": offer.attempt,
+        "work_commit": offer.work_commit,
+        "ref": offer.ref,
+        "base_revision": offer.base_revision,
+        "note_kind": offer.note_kind,
+        "pickup_label": offer.pickup_label,
+        "used": offer.used,
+        "limit": offer.limit,
+        "exhausted": offer.exhausted,
+    }
+    if offer.exhaustion_reason:
+        payload["exhaustion_reason"] = offer.exhaustion_reason
+    payload["selection_actor"] = offer.selection_actor
+    payload["selection_actor_id"] = offer.selection_actor_id
+    if offer.selection_actor_type:
+        payload["selection_actor_type"] = offer.selection_actor_type
+    if offer.selection_actor_at:
+        payload["selection_actor_at"] = offer.selection_actor_at
+    if offer.identity_mode:
+        payload["identity_mode"] = offer.identity_mode
+    payload["note"] = offer.note
+    return payload
+
+
+def render_handoff_block_v2(offer: RoundHandoffOffer) -> str:
+    """Render the v2 record: strict JSON under padded base64url (§8, #995).
+
+    Fixed-width lines of the base64url alphabet never match GitLab's
+    Quick-Action shape and cannot be altered by its escaping, so the
+    record survives a GitLab note round trip byte-exact — including a
+    note holding Quick-Action lines, ``-->``/``-- >`` lines, literal
+    ``\\/`` lines, embedded fence strings and trailing newlines (the
+    note is an exact JSON string, never line-normalised).
+    """
+    raw = json.dumps(
+        _v2_payload(offer),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+    lines = [
+        encoded[index : index + ROUND_HANDOFF_V2_LINE_CHARS]
+        for index in range(0, len(encoded), ROUND_HANDOFF_V2_LINE_CHARS)
+    ]
+    return (
+        ROUND_HANDOFF_FENCE_V2
+        + "\n"
+        + "\n".join(lines)
+        + "\n"
+        + ROUND_HANDOFF_FENCE_CLOSE
+    )
+
+
+def render_handoff_block(
+    offer: RoundHandoffOffer, version: int = ROUND_HANDOFF_RECORD_VERSION
+) -> str:
     """Render the machine-readable terminal record block (§8).
 
     The single fenced block the terminal comment carries: every field the
     next Worker verifies before model work. The note rides inside the
     block so machines never parse prose; note lines that would close the
-    fence early are escaped on render and restored on parse.
+    fence early are escaped on render and restored on parse. ``version``
+    is the tracker's record format (``InputPort.handoff_record_version``):
+    1 renders the line-based v1 block bit-unchanged, 2 the GitLab v2
+    block; anything else raises ``ValueError``.
     """
+    if version == ROUND_HANDOFF_RECORD_VERSION_V2:
+        return render_handoff_block_v2(offer)
+    if version != ROUND_HANDOFF_RECORD_VERSION:
+        raise ValueError(f"unknown Round Handoff record version: {version!r}")
     fields = [
         f"workflow: {offer.workflow_id}",
         f"issue: {offer.issue}",
@@ -702,8 +847,183 @@ def render_handoff_block(offer: RoundHandoffOffer) -> str:
     )
 
 
+_V2_REQUIRED_FIELDS = frozenset(
+    {
+        "workflow",
+        "issue",
+        "attempt",
+        "work_commit",
+        "ref",
+        "base_revision",
+        "note_kind",
+        "pickup_label",
+        "used",
+        "limit",
+        "exhausted",
+        "selection_actor",
+        "selection_actor_id",
+        "note",
+    }
+)
+"""The fields every v2 record carries (#995)."""
+
+_V2_OPTIONAL_FIELDS = frozenset(
+    {"exhaustion_reason", "selection_actor_type", "selection_actor_at", "identity_mode"}
+)
+"""The v2 fields present only when set, mirroring the v1 rendering (#995)."""
+
+_V2_ENCODED_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+
+
+def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One JSON object, rejecting duplicate keys outright (#995)."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _parse_handoff_block_v2(body: str) -> RoundHandoffOffer | None:
+    """Parse the single v2 record block, or ``None`` on any defect (§8, #995).
+
+    Strict: exactly one block (the caller counts fences), fixed-width
+    padded base64url within the size bound, strict UTF-8 JSON with no
+    duplicate or unknown keys, exact types (booleans are not integers),
+    every required field present and every SHA/counter in range. Any
+    defect reads as absent — a malformed, truncated or altered record
+    never verifies.
+    """
+    start = body.find(ROUND_HANDOFF_FENCE_V2)
+    rest = body[start + len(ROUND_HANDOFF_FENCE_V2) :]
+    if rest.startswith("\r\n"):
+        rest = rest[2:]
+    elif rest.startswith(("\n", "\r")):
+        rest = rest[1:]
+    else:
+        return None
+    lines = rest.splitlines()
+    try:
+        close_at = lines.index(ROUND_HANDOFF_FENCE_CLOSE)
+    except ValueError:
+        return None
+    payload_lines = lines[:close_at]
+    if not payload_lines:
+        return None
+    if any(
+        len(line) != ROUND_HANDOFF_V2_LINE_CHARS for line in payload_lines[:-1]
+    ) or not 1 <= len(payload_lines[-1]) <= ROUND_HANDOFF_V2_LINE_CHARS:
+        return None
+    encoded = "".join(payload_lines)
+    if (
+        len(encoded) > ROUND_HANDOFF_V2_MAX_ENCODED_CHARS
+        or len(encoded) % 4 != 0
+        or _V2_ENCODED_RE.fullmatch(encoded) is None
+    ):
+        return None
+    try:
+        decoded = base64.urlsafe_b64decode(encoded.encode("ascii"))
+    except (binascii.Error, ValueError):
+        return None
+    if len(decoded) > ROUND_HANDOFF_V2_MAX_DECODED_BYTES:
+        return None
+    # Canonical padded encoding only: a re-encoding must reproduce the
+    # payload exactly, so non-zero pad bits never verify (#995).
+    if base64.urlsafe_b64encode(decoded).decode("ascii") != encoded:
+        return None
+    try:
+        text = decoded.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    try:
+        parsed = json.loads(text, object_pairs_hook=_strict_json_object)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    keys = set(parsed)
+    if not _V2_REQUIRED_FIELDS <= keys or keys - _V2_REQUIRED_FIELDS - _V2_OPTIONAL_FIELDS:
+        return None
+    int_fields = ("issue", "used", "limit", "selection_actor_id")
+    str_fields = (
+        "workflow",
+        "attempt",
+        "work_commit",
+        "ref",
+        "base_revision",
+        "note_kind",
+        "pickup_label",
+        "selection_actor",
+        "note",
+        "exhaustion_reason",
+        "selection_actor_type",
+        "selection_actor_at",
+        "identity_mode",
+    )
+    if any(type(parsed[name]) is not int for name in int_fields if name in parsed):
+        return None
+    if any(type(parsed[name]) is not str for name in str_fields if name in parsed):
+        return None
+    if type(parsed["exhausted"]) is not bool:
+        return None
+    issue: int = parsed["issue"]
+    used: int = parsed["used"]
+    limit: int = parsed["limit"]
+    selection_actor_id: int = parsed["selection_actor_id"]
+    if (
+        not parsed["workflow"]
+        or issue < 1
+        or not parsed["attempt"]
+        or not _is_full_sha(parsed["work_commit"])
+        or not parsed["ref"]
+        or not _is_full_sha(parsed["base_revision"])
+        or parsed["note_kind"] not in ("ai-assisted", "hard")
+        or not parsed["pickup_label"]
+        or used < 0
+        or limit < 1
+        or selection_actor_id < 0
+    ):
+        return None
+    return RoundHandoffOffer(
+        workflow_id=parsed["workflow"],
+        issue=issue,
+        attempt=parsed["attempt"],
+        work_commit=parsed["work_commit"],
+        ref=parsed["ref"],
+        base_revision=parsed["base_revision"],
+        note_kind=parsed["note_kind"],
+        note=parsed["note"],
+        pickup_label=parsed["pickup_label"],
+        used=used,
+        limit=limit,
+        exhausted=parsed["exhausted"],
+        exhaustion_reason=parsed.get("exhaustion_reason", ""),
+        selection_actor=parsed["selection_actor"],
+        selection_actor_id=selection_actor_id,
+        selection_actor_type=parsed.get("selection_actor_type", ""),
+        selection_actor_at=parsed.get("selection_actor_at", ""),
+        identity_mode=parsed.get("identity_mode", ""),
+    )
+
+
 def parse_handoff_block(body: str) -> RoundHandoffOffer | None:
     """Parse the terminal record block, or ``None`` where absent (§8).
+
+    A v2 body parses strictly through the v2 codec (exactly one record
+    block of either version — a second fence of either version reads as
+    absent); a v1 body keeps the v1 reader's behaviour bit-unchanged.
+    """
+    v2_count = body.count(ROUND_HANDOFF_FENCE_V2)
+    if v2_count:
+        if v2_count != 1 or body.count(ROUND_HANDOFF_FENCE_V1):
+            return None
+        return _parse_handoff_block_v2(body)
+    return _parse_handoff_block_v1(body)
+
+
+def _parse_handoff_block_v1(body: str) -> RoundHandoffOffer | None:
+    """Parse the v1 terminal record block, or ``None`` where absent (§8).
 
     Strict: the fence, every required field and every SHA must be exactly
     right, or the block reads as absent and the round stays ineligible —
@@ -795,13 +1115,18 @@ def parse_handoff_block(body: str) -> RoundHandoffOffer | None:
     )
 
 
-def render_handoff_section(offer: RoundHandoffOffer) -> str:
+def render_handoff_section(
+    offer: RoundHandoffOffer, version: int = ROUND_HANDOFF_RECORD_VERSION
+) -> str:
     """Render the operator-visible section plus the machine record (§8).
 
     The visible lines name the round, the revisions, the note kind and
     the pickup count; the fenced block below carries the exact verified
     fields the next Worker parses. An exhausted round says so plainly:
-    the note and revisions publish, but no pickup is offered.
+    the note and revisions publish, but no pickup is offered. On the v2
+    path (``version=2``) the visible text has its reserved fence strings
+    escaped so an embedded fake record cannot shadow the real one; the
+    machine note itself rides exact inside the v2 payload.
     """
     if offer.exhausted:
         status = (
@@ -814,13 +1139,20 @@ def render_handoff_section(offer: RoundHandoffOffer) -> str:
             f"Round Handoff: {offer.attempt} offers pickup under "
             f"{offer.pickup_label} ({offer.used}/{offer.limit})"
         )
+    visible_note = (
+        escape_handoff_fences(offer.note)
+        if version == ROUND_HANDOFF_RECORD_VERSION_V2
+        else offer.note
+    )
     lines = [
-        status,
+        escape_handoff_fences(status)
+        if version == ROUND_HANDOFF_RECORD_VERSION_V2
+        else status,
         f"Work commit: {offer.work_commit} (ref {offer.ref})",
         f"Base Revision: {offer.base_revision}",
         f"Note ({offer.note_kind}, {len(offer.note)} chars):",
-        offer.note,
-        render_handoff_block(offer),
+        visible_note,
+        render_handoff_block(offer, version),
     ]
     return "\n".join(lines)
 

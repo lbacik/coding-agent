@@ -514,9 +514,13 @@ its own state volume — drain the proven binding first (contract §16.4).
 
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
-draft delivery (`draft: true`), `publish-review`, `enable-auto-merge`,
-`report-inherited-work: true`, `skip-open-agent-pr: true`, and enabled
-Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`,
+draft delivery (`draft: true`), `publish-review`, `enable-auto-merge`, and
+`skip-open-agent-pr: true`. Enabled Round Handoff and
+`report-inherited-work: true` are likewise refused on the Jira/GitLab pairing
+only: on GitLab-only they validate (#995), the handoff record is written in
+the v2 format there (contract §17), and a clean Continuation opens or finds
+its merge request from the verified inherited head. `pull-request` inputs,
+`read-ci-status`, `ci-resume`,
 `read-base-conflict`, the `drafts` input, and the `ci-status` filter are
 refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
 a pull-request Workflow resumes on the

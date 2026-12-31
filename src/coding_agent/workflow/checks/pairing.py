@@ -26,6 +26,12 @@ generic Selection-lane guards, so a ``merge`` Workflow can select on
 its human Selection Label with ``drafts: exclude`` and
 ``ci-status: [red, none]``. The Jira/GitLab pairing keeps refusing
 everything above.
+
+#995 lifts the Round Handoff pair for the GitLab-only pairing only:
+enabled ``round-handoff`` and ``commit-and-push``'s
+``with.report-inherited-work: true`` validate there, through the shared
+pickup lane and the GitLab v2 terminal record (§8, §10.4, §10.5, §17).
+The Jira/GitLab pairing keeps refusing both, by YAML path.
 """
 
 from __future__ import annotations
@@ -103,10 +109,11 @@ def check_jira_gitlab_unsupported(
 ) -> None:
     """Refuse each pilot-unsupported option on the GitLab pairings.
 
-    Per-option on GitLab-only (#948/#949): ``pull-request`` inputs,
+    Per-option on GitLab-only (#948/#949/#995): ``pull-request`` inputs,
     ``ci-resume``, the ``read-ci-status`` / ``read-base-conflict``
-    operations, the ``drafts`` input and the ``ci-status`` filter
-    validate there, while a pull-request Workflow's Relay
+    operations, the ``drafts`` input, the ``ci-status`` filter, enabled
+    Round Handoff and ``report-inherited-work: true`` validate there,
+    while a pull-request Workflow's Relay
     declarations (``input.relay-label``, ``outcomes.<x>.relay``) refuse.
     Every other refusal below applies to both GitLab pairings.
 
@@ -176,7 +183,7 @@ def check_jira_gitlab_unsupported(
             f"{workflow_where}.ci-resume",
             f"`ci-resume` {suffix}",
         )
-    if workflow.round_handoff is not None:
+    if workflow.round_handoff is not None and not gitlab_only:
         problems.add(
             f"{workflow_where}.round-handoff",
             f"enabled Round Handoff {suffix}",
@@ -196,7 +203,7 @@ def check_jira_gitlab_unsupported(
                 f"{step_where}.with.draft",
                 f"draft delivery (`draft: true`) {suffix}",
             )
-        if step.with_report_inherited_work is True:
+        if step.with_report_inherited_work is True and not gitlab_only:
             problems.add(
                 f"{step_where}.with.report-inherited-work",
                 f"`report-inherited-work: true` {suffix}",

@@ -116,8 +116,24 @@ class FakeGitLabClient:
     _next_note_id: int = 510
     _next_mr_iid: int = 102
     mr_sha: str = "f" * 40
+    max_note_body_chars: int | None = None
+    """Optional simulated note-body size limit (#995).
+
+    ``None`` imposes no limit (the fake's default, as before). When set,
+    a note POST whose body is longer is rejected with a 400 and stores
+    nothing — the host size-rejection case the v2 record's fail-closed
+    behaviour is tested against; the real GitLab limit is unverified."""
 
     # -- transport -----------------------------------------------------
+
+    def _oversized_note(self, body: dict[str, Any]) -> FakeGitLabResponse | None:
+        """The simulated size-limit rejection for a note POST, if any (#995)."""
+        if (
+            self.max_note_body_chars is not None
+            and len(str(body.get("body", ""))) > self.max_note_body_chars
+        ):
+            return FakeGitLabResponse(400, {"message": "body too large"})
+        return None
 
     def _forced_response(
         self, method: str, path: str
@@ -374,6 +390,9 @@ class FakeGitLabClient:
                 )
                 return _page(ordered, query)
             if method == "POST":
+                too_large = self._oversized_note(body)
+                if too_large is not None:
+                    return too_large
                 note = {
                     "id": self._next_note_id,
                     "body": body.get("body", ""),
@@ -422,6 +441,9 @@ class FakeGitLabClient:
                 )
                 return _page(ordered, query)
             if method == "POST":
+                too_large = self._oversized_note(body)
+                if too_large is not None:
+                    return too_large
                 note = {
                     "id": self._next_note_id,
                     "body": body.get("body", ""),
@@ -517,6 +539,9 @@ class FakeGitLabClient:
             if method == "GET":
                 return _page(list(self.notes.get(iid, [])), query)
             if method == "POST":
+                too_large = self._oversized_note(body)
+                if too_large is not None:
+                    return too_large
                 note = {
                     "id": self._next_note_id,
                     "body": body.get("body", ""),

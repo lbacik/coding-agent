@@ -148,6 +148,11 @@ class _FakeJiraInputs:
 
         return format_jira_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The fake writes the v1 record (#995)."""
+        return 1
+
     def fetch_agent_identity(self) -> AgentFacts:
         return AgentFacts(login=self.agent_login, account_id=0)
 

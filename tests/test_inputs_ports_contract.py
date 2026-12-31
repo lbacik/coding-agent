@@ -110,6 +110,7 @@ INPUT_PORT_OPS = frozenset(
         "assign_input",
         "unassign_input",
         "format_marker",
+        "handoff_record_version",
         "post_claim_comment",
         "list_comments",
         "find_comment_by_marker",
@@ -189,7 +190,7 @@ def test_agent_identity_port_exposes_only_the_agent_identity() -> None:
 
 
 def test_input_port_exposes_exactly_the_claimable_input_operations() -> None:
-    """INP-1 … INP-13, INP-19, INP-20: ``InputPort`` is exactly its 21 operations."""
+    """INP-1 … INP-13, INP-19, INP-20: ``InputPort`` is exactly its 22 operations."""
     assert _port_ops(InputPort) == INPUT_PORT_OPS
     assert AgentIdentityPort in InputPort.__mro__
 
@@ -213,7 +214,14 @@ def test_no_port_can_apply_a_selection_label_or_edit_title_or_body() -> None:
 
 
 PORT_PROPERTIES = frozenset(
-    {"target_repo", "agent_login", "agent_id", "profile", "pull_requests"}
+    {
+        "target_repo",
+        "agent_login",
+        "agent_id",
+        "profile",
+        "pull_requests",
+        "handoff_record_version",
+    }
 )
 """Port members exposed as properties rather than methods."""
 

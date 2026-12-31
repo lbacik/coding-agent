@@ -341,19 +341,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
             "workflows.implement.steps.open-pr.with.draft",
         ),
         (
-            "report-inherited-work",
-            _one_workflow(
-                input_line="{type: issue, label: agent:implement}",
-                steps=_OPEN_PR_STEPS.replace(
-                    "routes: {pushed: open-pr,",
-                    "with: {report-inherited-work: true}\n"
-                    "        routes: {pushed: open-pr,"
-                    " no-changes-with-handoff: open-pr,",
-                ),
-            ),
-            "workflows.implement.steps.push.with.report-inherited-work",
-        ),
-        (
             "skip-open-agent-pr",
             _one_workflow(
                 input_line=(
@@ -363,44 +350,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
                 steps=_AGENT_WORK,
             ),
             "workflows.implement.input.skip-open-agent-pr",
-        ),
-        (
-            "enabled round handoff",
-            _one_workflow(
-                input_line="{type: issue, label: agent:implement}",
-                extra=(
-                    "    round-handoff: {max-automatic-pickups: 2}\n"
-                    "    outcomes:\n"
-                    "      unfinished: {labels: [needs-followup]}\n"
-                ),
-                start="preflight",
-                steps="""\
-      preflight:
-        operation: check-readiness
-        routes: {ready: process, not-ready: {end: blocked}}
-      process:
-        agent:
-          tools: [workspace-read]
-          inputs: [{optional: round-handoff.note}]
-          results:
-            done: {summary: document}
-        routes: {done: ai-note}
-      ai-note:
-        agent:
-          tools: [workspace-read]
-          inputs: [process.facts]
-          results:
-            handoff: {note: document}
-        routes: {handoff: handoff-push}
-      handoff-push:
-        operation: commit-and-push
-        routes:
-          pushed: {end: unfinished,
-            round-handoff: {kind: ai-assisted, note: ai-note.handoff.note}}
-          no-changes: {end: unfinished, round-handoff: {kind: hard}}
-""",
-            ),
-            "workflows.implement.round-handoff",
         ),
     ]
 
@@ -424,6 +373,70 @@ def test_gitlab_only_refuses_each_excluded_option(
             name,
             [(fault.path, fault.detail) for fault in faults],
         )
+
+
+def _round_handoff_and_inherited_work_yaml() -> str:
+    """Enabled Round Handoff plus ``report-inherited-work: true`` (#995)."""
+    return _one_workflow(
+        input_line="{type: issue, label: agent:implement}",
+        extra=(
+            "    round-handoff: {max-automatic-pickups: 2}\n"
+            "    outcomes:\n"
+            "      unfinished: {labels: [needs-followup]}\n"
+        ),
+        start="preflight",
+        steps="""\
+      preflight:
+        operation: check-readiness
+        routes: {ready: process, not-ready: {end: blocked}}
+      process:
+        agent:
+          tools: [workspace-read]
+          inputs: [{optional: round-handoff.note}]
+          results:
+            done: {summary: document}
+        routes: {done: ai-note}
+      ai-note:
+        agent:
+          tools: [workspace-read]
+          inputs: [process.facts]
+          results:
+            handoff: {note: document}
+        routes: {handoff: handoff-push}
+      handoff-push:
+        operation: commit-and-push
+        with: {report-inherited-work: true}
+        routes:
+          pushed: {end: unfinished,
+            round-handoff: {kind: ai-assisted, note: ai-note.handoff.note}}
+          no-changes-with-handoff: open-pr
+          no-changes: {end: unfinished, round-handoff: {kind: hard}}
+          unavailable-revision: {end: blocked}
+      open-pr:
+        operation: open-pull-request
+        with: {body: process.done.summary, draft: false}
+        routes:
+          opened: {end: completed}
+          already-open: {end: completed}
+          unavailable-revision: {end: blocked}
+""",
+    )
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+def test_gitlab_only_accepts_round_handoff_and_inherited_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """#995: both options validate on GitLab-only, omitted or explicit."""
+    _without_jira_env(monkeypatch)
+    config = _write(
+        tmp_path,
+        _gitlab_only_target(tracker=tracker),
+        workflows=_round_handoff_and_inherited_work_yaml(),
+    )
+    cfg, faults = load_config(config)
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
 
 
 def _resume_workflow_yaml() -> str:

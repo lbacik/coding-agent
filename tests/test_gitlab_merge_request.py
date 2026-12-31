@@ -222,6 +222,11 @@ class _FakeGitLabHost:
     def format_marker(self, marker: AttemptMarker) -> str:
         return format_attempt_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The GitLab fake writes the v2 record (#995)."""
+        return 2
+
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
         _ = draft
         return ref
@@ -376,6 +381,11 @@ class _FakeJiraTracker:
     def format_marker(self, marker: AttemptMarker) -> str:
         return format_jira_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The fake writes the v1 record (#995)."""
+        return 1
+
 
 class _FakeGitLabTracker:
     """A GitLab issue tracker: no Jira ``project``/``site_url`` at all.
@@ -398,6 +408,11 @@ class _FakeGitLabTracker:
 
     def format_marker(self, marker: AttemptMarker) -> str:
         return format_attempt_marker(marker)
+
+    @property
+    def handoff_record_version(self) -> int:
+        """The GitLab fake writes the v2 record (#995)."""
+        return 2
 
 
 def _open_kwargs(
