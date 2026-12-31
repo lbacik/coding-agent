@@ -31,9 +31,28 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
+from coding_agent.inputs.errors import StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
-from coding_agent.runtime.effects.driver import EffectContext
+from coding_agent.runtime.effects.driver import EffectContext, PerformAlreadyLanded
+
+__all__ = [
+    "PerformAlreadyLanded",
+]
+
+
+def _is_gitlab_code_host(code_host: CodeHostPort) -> bool:
+    """Whether ``code_host`` is the GitLab adapter (or a GitLab fake).
+
+    Local to this module: the canonical helper lives in
+    ``step_publication``, which imports this module (a cycle). The real
+    adapter carries the marker; the name/module sniff only recognises
+    GitLab test doubles that lack it.
+    """
+    if getattr(code_host, "is_gitlab_code_host", False) is True:
+        return True
+    cls = type(code_host)
+    return "gitlab" in cls.__name__.lower() or "gitlab" in cls.__module__.lower()
 
 
 @dataclass(frozen=True)
@@ -652,7 +671,14 @@ class AutoMergeEffect:
             return None
         if not (state.enabled or state.merged):
             return None
-        return code_host.fetch_pull_request(target.pull_number)
+        pull = code_host.fetch_pull_request(target.pull_number)
+        if pull is None and _is_gitlab_code_host(code_host):
+            raise StepTrackerError(
+                f"merge request #{target.pull_number} reports auto-merge "
+                "enabled or merged but its receipt read failed",
+                failure_class="gitlab",
+            )
+        return pull
 
     def check(
         self,
@@ -713,16 +739,45 @@ class AutoMergeEffect:
         found at write time is returned without a second write.
         """
         _ = (inputs, body, marker)
+        is_gitlab = _is_gitlab_code_host(code_host)
         state = code_host.fetch_auto_merge(target.pull_number)
         if state is not None and (state.enabled or state.merged):
             pull = code_host.fetch_pull_request(target.pull_number)
             if pull is not None:
-                return pull
+                return PerformAlreadyLanded(pull) if is_gitlab else pull
+            if is_gitlab:
+                raise StepTrackerError(
+                    f"merge request #{target.pull_number} reports auto-merge "
+                    "enabled or merged but its receipt read failed",
+                    failure_class="gitlab",
+                )
             return state
-        code_host.enable_auto_merge(target.pull_number, target.merge_method)
+        result = code_host.enable_auto_merge(
+            target.pull_number,
+            target.merge_method,
+            sha=target.revision or None,
+        )
+        if getattr(result, "already_enabled", False):
+            pull = code_host.fetch_pull_request(target.pull_number)
+            if pull is not None:
+                return PerformAlreadyLanded(pull)
+            if is_gitlab:
+                raise StepTrackerError(
+                    f"merge request #{target.pull_number} reports auto-merge "
+                    "enabled or merged but its receipt read failed",
+                    failure_class="gitlab",
+                )
+            return PerformAlreadyLanded(result)
         pull = code_host.fetch_pull_request(target.pull_number)
         if pull is not None:
             return pull
+        if is_gitlab:
+            raise StepTrackerError(
+                f"merge request #{target.pull_number} reports auto-merge "
+                "enabled but its receipt read failed",
+                failure_class="gitlab",
+                ambiguous_write=True,
+            )
         return state
 
     def remote_id(self, result: Any) -> str | None:

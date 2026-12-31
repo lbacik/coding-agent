@@ -550,8 +550,11 @@ class FakeStepTracker:
             return AutoMergeState(enabled=False, merge_method=None, merged=True)
         return None
 
-    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+    def enable_auto_merge(
+        self, number: int, merge_method: str, *, sha: str | None = None
+    ) -> AutoMergeState:
         """Turn on fake auto-merge for the pull request."""
+        _ = sha
         self._record("enable_auto_merge", number, merge_method)
         if merge_method not in ("merge", "squash", "rebase"):
             raise AutoMergeUnavailable(

@@ -916,6 +916,35 @@ def run_enable_auto_merge(
             detail=f"unavailable: pull request #{pull_number} head "
             f"{delivery.head_sha!r} is not the pushed revision {revision!r}",
         )
+    if _is_gitlab_code_host(code_host):
+        # GitLab-only (§10.9, #998): a human cancellation found before the
+        # Intent is recorded ends already-enabled with no Intent and no
+        # write. Errors are operational errors, also with no Intent.
+        try:
+            cancelled = _auto_merge_disabled_by_other(
+                code_host=code_host, number=pull_number
+            )
+        except CredentialFailure:
+            raise
+        except Exception as exc:
+            return EnableAutoMergeOutcome(
+                result="error",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision},
+                detail=f"error: could not read auto-merge cancellation "
+                f"state for pull request #{pull_number}: {exc!r}",
+            )
+        if cancelled:
+            return EnableAutoMergeOutcome(
+                result="already-enabled",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision, "reversal": True},
+                detail="already-enabled: auto-merge was disabled by "
+                "someone else; a human cancellation is a reversal and "
+                "is never re-created",
+            )
     def _recheck() -> str | None:
         """Re-verify the delivery pull request immediately before each write (§10.9)."""
         if with_requires and not registry.holds(with_requires, tree):
@@ -994,6 +1023,19 @@ def run_enable_auto_merge(
             detail=f"enabled: auto-merge ({method}) on pull request #{number}",
         )
     if isinstance(outcome, Failed):
+        if outcome.ambiguous_write or getattr(
+            outcome.error, "ambiguous_write", False
+        ):
+            # Ambiguous write (#998, ADR 0028): the write may have
+            # landed. Leave the Intent open for step_recovery settlement;
+            # record no not-performed row and invent no receipt.
+            return EnableAutoMergeOutcome(
+                result="error",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision},
+                detail=f"error: {outcome.error}",
+            )
         if isinstance(outcome.error, AutoMergeUnavailable):
             reason = f"unavailable: {outcome.error}"
             ledger.record_step_effect_not_performed(
@@ -1255,6 +1297,19 @@ def _run_enable_auto_merge_on_input(
             detail=f"enabled: auto-merge ({method}) on pull request #{number}",
         )
     if isinstance(outcome, Failed):
+        if outcome.ambiguous_write or getattr(
+            outcome.error, "ambiguous_write", False
+        ):
+            # Ambiguous write (#998, ADR 0028): the write may have
+            # landed. Leave the Intent open for step_recovery settlement;
+            # record no not-performed row and invent no receipt.
+            return EnableAutoMergeOutcome(
+                result="error",
+                pull_number=pull_number,
+                merge_method=method,
+                facts={"tree_id": tree, "revision": revision},
+                detail=f"error: {outcome.error}",
+            )
         if isinstance(outcome.error, AutoMergeUnavailable):
             reason = f"unavailable: {outcome.error}"
             ledger.record_step_effect_not_performed(

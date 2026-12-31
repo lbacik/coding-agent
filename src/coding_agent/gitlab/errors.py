@@ -37,6 +37,7 @@ which raises the neutral objects directly.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
@@ -74,6 +75,8 @@ The neutral class object the GitLab adapter raises for its
 infrastructure-class failures (``failure_class="gitlab"``); new code imports
 ``HostFailure`` from ``coding_agent.inputs.errors`` instead.
 """
+
+_MERGE_REQUEST_MERGE_RE = re.compile(r"/merge_requests/[^/]+/merge$")
 
 Classification = Literal[
     "credential-failure",
@@ -223,7 +226,13 @@ def _is_idempotent_request(method: str, path: str) -> bool:
     the effect driver may repeat it, after re-looking it up by Attempt
     Marker.
     """
-    _ = path
+    if method == "PUT" and _MERGE_REQUEST_MERGE_RE.search(
+        path.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    ):
+        # The merge-request merge endpoint (§10.9): a transient failure
+        # here may have merged, so a repeat is never blind — the effect
+        # driver re-reads the merge request before any repeat.
+        return False
     return method in ("GET", "DELETE", "PUT")
 
 

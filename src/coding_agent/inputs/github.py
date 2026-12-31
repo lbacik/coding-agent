@@ -1092,14 +1092,18 @@ class GitHubStepTracker:
             merged=merged,
         )
 
-    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
+    def enable_auto_merge(
+        self, number: int, merge_method: str, *, sha: str | None = None
+    ) -> AutoMergeState:
         """Turn on GitHub native auto-merge for the pull request (§10.9).
 
-        ``merge_method`` is `merge` / `squash` / `rebase`. Raises
-        :class:`AutoMergeUnavailable` where the repository has
-        "Allow auto-merge" off or the pull request is not eligible;
-        any other failure is an operational error.
+        ``merge_method`` is `merge` / `squash` / `rebase`. ``sha`` is
+        accepted for the shared port and ignored (GitHub's mutation has
+        no head pin). Raises :class:`AutoMergeUnavailable` where the
+        repository has "Allow auto-merge" off or the pull request is not
+        eligible; any other failure is an operational error.
         """
+        _ = sha
         graphql_method = self._AUTO_MERGE_METHODS.get(merge_method)
         if graphql_method is None:
             raise AutoMergeUnavailable(

@@ -138,10 +138,27 @@ class NotPerformed:
 
 
 @dataclass(frozen=True)
+class PerformAlreadyLanded:
+    """A ``perform`` that found its write already landed and wrote nothing.
+
+    Carries the receipt object (pull request or state); the driver unwraps
+    it into :class:`Landed` with the ordinary receipt (§10.9, #998).
+    """
+
+    pull: Any
+
+
+@dataclass(frozen=True)
 class Failed:
-    """The lookup or the write raised: the driver recorded nothing."""
+    """The lookup or the write raised: the driver recorded nothing.
+
+    ``ambiguous_write`` is sticky: once a write in this execution may have
+    landed, a later failed lookup/recheck/perform keeps it set so the
+    caller leaves the Intent open instead of recording not-performed.
+    """
 
     error: Exception
+    ambiguous_write: bool = False
 
 
 EffectOutcome = Landed | Performed | NotPerformed | Failed
@@ -174,6 +191,11 @@ def _is_transient_perform_error(exc: BaseException) -> bool:
     return False
 
 
+def _error_is_ambiguous(exc: BaseException) -> bool:
+    """Whether ``exc`` marks a write that may have landed (§14.2, #998)."""
+    return bool(getattr(exc, "ambiguous_write", False))
+
+
 def _transient_exhaustion_error(
     operation: str, ctx: EffectContext, last: BaseException
 ) -> HostFailure:
@@ -186,7 +208,7 @@ def _transient_exhaustion_error(
     stand in for the method and path.
     """
     if isinstance(last, HostFailure):
-        return HostFailure(
+        exhausted = HostFailure(
             last.method,
             last.path,
             last.status_code,
@@ -197,16 +219,20 @@ def _transient_exhaustion_error(
                 else "github"
             ),
         )
+        exhausted.ambiguous_write = _error_is_ambiguous(last)
+        return exhausted
     method = getattr(last, "method", None)
     path = getattr(last, "path", None)
     status_code = getattr(last, "status_code", None)
-    return HostFailure(
+    exhausted = HostFailure(
         method if isinstance(method, str) else operation,
         path if isinstance(path, str) else f"{ctx.input_type} {ctx.number}",
         status_code if isinstance(status_code, int) else 0,
         reason="infrastructure-failure",
         failure_class="github",
     )
+    exhausted.ambiguous_write = _error_is_ambiguous(last)
+    return exhausted
 
 
 def drive_effect(
@@ -287,7 +313,7 @@ def drive_effect(
     except CredentialFailure:
         raise
     except Exception as exc:
-        return Failed(exc)
+        return Failed(exc, ambiguous_write=_error_is_ambiguous(exc))
     if existing is not None:
         remote = module.remote_id(existing)
         ledger.record_step_effect_receipt(
@@ -299,7 +325,7 @@ def drive_effect(
     except CredentialFailure:
         raise
     except Exception as exc:
-        return Failed(exc)
+        return Failed(exc, ambiguous_write=_error_is_ambiguous(exc))
     if precondition is not None:
         ledger.record_step_effect_not_performed(
             attempt_id, step_id, seq, ordinal, reason=precondition
@@ -322,6 +348,7 @@ def drive_effect(
                 return NotPerformed(reason)
     performs = 0
     waited_seconds = 0.0
+    ambiguous_write = False
     while True:
         if recheck is not None:
             try:
@@ -329,8 +356,24 @@ def drive_effect(
             except CredentialFailure:
                 raise
             except Exception as exc:
-                return Failed(exc)
+                return Failed(
+                    exc,
+                    ambiguous_write=ambiguous_write or _error_is_ambiguous(exc),
+                )
             if refused is not None:
+                if ambiguous_write:
+                    # Sticky ambiguous write (#998): never record the
+                    # earlier write as not performed; leave Intent open.
+                    return Failed(
+                        HostFailure(
+                            module.operation,
+                            refused,
+                            0,
+                            reason="refused-after-ambiguous-write",
+                            failure_class="gitlab",
+                        ),
+                        ambiguous_write=True,
+                    )
                 ledger.record_step_effect_not_performed(
                     attempt_id, step_id, seq, ordinal, reason=refused
                 )
@@ -340,17 +383,21 @@ def drive_effect(
         except CredentialFailure:
             raise
         except Exception as exc:
+            if _error_is_ambiguous(exc):
+                ambiguous_write = True
             if not _is_transient_perform_error(exc):
-                return Failed(exc)
+                return Failed(exc, ambiguous_write=ambiguous_write)
             performs += 1
             if performs >= max_attempts:
                 return Failed(
-                    _transient_exhaustion_error(module.operation, ctx, exc)
+                    _transient_exhaustion_error(module.operation, ctx, exc),
+                    ambiguous_write=ambiguous_write,
                 )
             delay = initial_backoff_seconds * (2.0 ** (performs - 1))
             if waited_seconds + delay > max_wait_seconds:
                 return Failed(
-                    _transient_exhaustion_error(module.operation, ctx, exc)
+                    _transient_exhaustion_error(module.operation, ctx, exc),
+                    ambiguous_write=ambiguous_write,
                 )
             sleep(delay)
             waited_seconds += delay
@@ -359,7 +406,10 @@ def drive_effect(
             except CredentialFailure:
                 raise
             except Exception as find_exc:
-                return Failed(find_exc)
+                return Failed(
+                    find_exc,
+                    ambiguous_write=ambiguous_write or _error_is_ambiguous(find_exc),
+                )
             if existing is not None:
                 remote = module.remote_id(existing)
                 ledger.record_step_effect_receipt(
@@ -367,6 +417,13 @@ def drive_effect(
                 )
                 return Landed(remote_id=remote, effect=existing)
             continue
+        if isinstance(written, PerformAlreadyLanded):
+            effect = written.pull
+            remote = module.remote_id(effect)
+            ledger.record_step_effect_receipt(
+                attempt_id, step_id, seq, ordinal, remote_id=remote
+            )
+            return Landed(remote_id=remote, effect=effect)
         remote = module.remote_id(written)
         ledger.record_step_effect_receipt(
             attempt_id, step_id, seq, ordinal, remote_id=remote
