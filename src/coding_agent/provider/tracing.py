@@ -143,6 +143,10 @@ class ResolvedTracing:
     default) or `redacted` (ADR 0048, content after whole-record
     redaction)."""
 
+    project: str = "coding-agent"
+    """The LangSmith project name exported runs are posted under
+    (`tracing.project`, #1009)."""
+
 
 def canonical_tracing_url(raw: str) -> str:
     """Canonicalise a LangSmith address (ADR 0047).
@@ -229,7 +233,10 @@ def resolve_tracing(
         except ValueError as exc:
             raise TracingRefused(f"tracing.url-env: {url_env}: {exc}") from None
     return ResolvedTracing(
-        api_key=api_key, api_url=api_url, content=settings.content
+        api_key=api_key,
+        api_url=api_url,
+        content=settings.content,
+        project=settings.project,
     )
 
 
@@ -479,6 +486,7 @@ class AttemptTraceRecorder:
         pinned_provider: str | None = None,
         pinned_endpoint: str | None = None,
         content: str = "metadata",
+        project: str = "coding-agent",
     ) -> None:
         self._root_id = str(uuid4())
         self._root_start = datetime.now(UTC)
@@ -499,6 +507,7 @@ class AttemptTraceRecorder:
         self.workflow = workflow
         self.pinned_model = pinned_model
         self.content = content
+        self.project = project
         self._spans: list[TraceSpan] = []
         self._root_end: datetime | None = None
         self._root_error_type: str | None = None
@@ -606,7 +615,7 @@ class AttemptTraceRecorder:
             outputs={},
             error_type=self._root_error_type,
             error_text=self._root_error_text,
-            session_name="coding-agent",
+            session_name=self.project,
         )
         by_id: dict[str, dict[str, Any]] = {self._root_id: root}
         runs: list[dict[str, Any]] = [root]
@@ -631,7 +640,7 @@ class AttemptTraceRecorder:
                 ),
                 error_type=record.error_type,
                 error_text=record.error_text if self.exports_content else None,
-                session_name="coding-agent",
+                session_name=self.project,
             )
             runs.append(run)
             by_id[record.id] = run

@@ -211,7 +211,7 @@ def test_custom_leaves_are_pinned() -> None:
 
 
 def test_custom_total_is_reported() -> None:
-    """Running custom total: 19 of the file's 59 leaves.
+    """Running custom total: 19 of the file's 60 leaves.
 
     The #466 tripwire fires past about a quarter; byte-identity (the
     committed schema must stay byte-identical) and the bespoke contract
@@ -247,11 +247,13 @@ def test_custom_total_is_reported() -> None:
     custom count stays 19. #962 adds the 58th and 59th leaves — the
     ``worker.trusted-comment-max-chars`` and
     ``worker.trusted-comments-max-chars`` caps (ADR 0051), both generic
-    ``positive_int`` leaves: the custom count stays 19.
+    ``positive_int`` leaves: the custom count stays 19. #1009 adds the
+    60th leaf, ``tracing.project`` (``nonempty_str``, default
+    ``coding-agent``): the custom count stays 19.
     """
     found = _custom_leaves()
     assert len(found) == 19, f"custom set changed: {sorted(found)}"
-    assert _leaf_total() == 59, f"leaf total changed: {_leaf_total()}"
+    assert _leaf_total() == 60, f"leaf total changed: {_leaf_total()}"
 
 
 def test_containers_are_pinned() -> None:
@@ -311,7 +313,7 @@ def test_custom_share_stays_small() -> None:
     ``ci-status`` CI Status filter, the ``target.api-url`` pair and the
     ``tracing`` section), not a slice
     subtotal. Byte-identity and the bespoke contract fault texts force
-    19/59 — past a strict quarter, so this bound documents the deliberate
+    19/60 — past a strict quarter, so this bound documents the deliberate
     exception rather than the original tripwire: any growth past it fails
     here and in the pinned set above. If that happens, stop and report back
     on #466 instead of adding more customs: the descriptor language may
@@ -319,7 +321,7 @@ def test_custom_share_stays_small() -> None:
     """
     customs = len(_custom_leaves())
     total = _leaf_total()
-    assert total == 59, f"leaf total changed: {total}"
+    assert total == 60, f"leaf total changed: {total}"
     assert customs / total <= 0.35, (
         f"{customs}/{total} leaves are custom: report back on #466"
     )

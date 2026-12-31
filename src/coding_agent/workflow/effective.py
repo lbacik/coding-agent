@@ -490,6 +490,7 @@ def _file_record(config: WorkflowConfiguration, workflow: Workflow) -> dict[str,
             "kind": config.tracing.kind,
             "content": config.tracing.content,
             "api_key_env": config.tracing.api_key_env,
+            "project": config.tracing.project,
         }
         if config.tracing.url is not None:
             tracing_record["url"] = config.tracing.url

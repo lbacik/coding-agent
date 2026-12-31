@@ -84,6 +84,10 @@ def validate_tracing(
         problems, "tracing.api-key-env", _leaf("api-key-env")
     )
 
+    project: str | None = (
+        _leaf("project") if "project" in mapping else "coding-agent"
+    )
+
     has_url = "url" in mapping
     has_url_env = "url-env" in mapping
     url: str | None = None
@@ -110,7 +114,7 @@ def validate_tracing(
             problems, "tracing.url-env", _leaf("url-env")
         )
 
-    if kind is None or content is None or api_key_env is None:
+    if kind is None or content is None or api_key_env is None or project is None:
         return None
     if url is None and url_env is None:
         return None
@@ -120,4 +124,5 @@ def validate_tracing(
         api_key_env=api_key_env,
         url=url,
         url_env=url_env,
+        project=project,
     )

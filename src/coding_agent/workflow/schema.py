@@ -946,6 +946,19 @@ class TracingSettings:
         label="'tracing.url-env'",
         default=None,
     )
+    project: str = described(
+        "project",
+        "nonempty_str",
+        required=False,
+        description=(
+            "The LangSmith project name every exported run is posted "
+            "under. Defaults to `coding-agent`; set a distinct value "
+            "to keep several deployments apart in one LangSmith "
+            "workspace."
+        ),
+        label="'tracing.project'",
+        default="coding-agent",
+    )
 
 
 @dataclass(frozen=True)

@@ -684,6 +684,7 @@ def run_attempt(
                 pinned_provider=ready.pin.provider,
                 pinned_endpoint=ready.pin.endpoint,
                 content=ready.tracing.content,
+                project=ready.tracing.project,
             )
         try:
             with recorder.activate() if recorder is not None else nullcontext():
