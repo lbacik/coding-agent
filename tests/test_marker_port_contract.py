@@ -44,6 +44,11 @@ class _PropertyBagTracker:
             f"ordinal={marker.ordinal}]"
         )
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The fake writes the v1 record (#995)."""
+        return 1
+
     def delivery_reference(self, ref: str, *, draft: bool = False) -> str:
         """A non-GitHub link line: core never formats vendor text itself."""
         return f"Refs issue {ref}" if draft else f"Fixes issue {ref}"

@@ -1050,6 +1050,11 @@ class _GitLabMRClaimDouble:
     def format_marker(self, marker: AttemptMarker) -> str:
         return str(self.host.format_marker(marker))
 
+    @property
+    def handoff_record_version(self) -> int:
+        """Delegates to the wrapped GitLab host (#995)."""
+        return int(self.host.handoff_record_version)
+
     def fetch_input(self, number: int, input_type: InputType) -> TrackedInput:
         return _as_tracked(self.host.fetch_input(number, input_type))
 

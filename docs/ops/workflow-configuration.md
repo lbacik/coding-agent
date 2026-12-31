@@ -514,9 +514,12 @@ its own state volume — drain the proven binding first (contract §16.4).
 
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
-draft delivery (`draft: true`), `publish-review`,
-`report-inherited-work: true`, and enabled
-Round Handoff. `enable-auto-merge` validates on the **GitLab-only** pairing for an
+draft delivery (`draft: true`) and `publish-review`. Enabled Round Handoff and
+`report-inherited-work: true` are likewise refused on the Jira/GitLab
+pairing only: on GitLab-only they validate (#995), the handoff record
+is written in the v2 format there (contract §17), and a clean
+Continuation opens or finds its merge request from the verified
+inherited head. `enable-auto-merge` validates on the **GitLab-only** pairing for an
 `issue` Workflow's delivery merge request (#998, §10.9): `method: squash` and
 `method: merge` are accepted, `method: rebase` is refused at `.with.method`
 (GitLab has no per-merge-request rebase choice), and on a `pull-request`
@@ -529,10 +532,9 @@ permission (or adjust the protected-branch rule) or the step ends
 the auto-merge request only while the project requires pipeline success and
 a pipeline of the pushed head is pending or running (§10.9). `pull-request` inputs, `read-ci-status`, `ci-resume`,
 `read-base-conflict`, the `drafts` input, the `ci-status` filter, and
-`skip-open-agent-pr: true` are
-refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
-a pull-request Workflow resumes on the
-same merge request and exact published head when CI settles or a Base
+`skip-open-agent-pr: true` are refused on the Jira/GitLab pairing only: on
+GitLab-only they validate, and a pull-request Workflow resumes on the same
+merge request and exact published head when CI settles or a Base
 Conflict appears. On GitLab-only, an `issue` Workflow may relay its
 delivery merge request to a `pull-request` Workflow exactly as on GitHub:
 the `pull-request` Workflow declares `input.relay-label` and the `issue`

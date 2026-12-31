@@ -473,6 +473,53 @@ def test_readback_replacement_releases_the_claim(
     assert claimed.reason == "pickup-replaced"
 
 
+def test_readback_edited_note_releases_the_claim(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#995: an in-place edited note (same id/marker) releases at read-back.
+
+    The Claim read-back revalidates the full parsed offer, not only its
+    attempt and source comment id, so tampering with the recorded note
+    between listing and read-back is ``pickup-replaced`` and no model
+    work starts on the edited offer.
+    """
+    source = _seed_offer(tracker, _offer())
+    calls = 0
+    real_list = tracker.list_comments
+
+    def _editing_list(
+        number: int, input_type: InputType
+    ) -> list[InputComment]:
+        nonlocal calls
+        calls += 1
+        comments = real_list(number, input_type)
+        if calls == 2:
+            comments = [
+                replace(comment, body=comment.body.replace("did the thing", "tampered"))
+                if comment.comment_id == source.comment_id
+                else comment
+                for comment in comments
+            ]
+        return comments
+
+    tracker.list_comments = _editing_list  # type: ignore[method-assign]
+    try:
+        claimed = attempt_pickup_claim(
+            tracker, tracker,
+            ledger,
+            _claim_config(tracker),
+            _pickup_config(tracker),
+            _issue(),
+            identity_mode="dedicated",
+            offer=_offer(),
+            source_comment=source,
+        )
+    finally:
+        tracker.list_comments = real_list  # type: ignore[method-assign]
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "pickup-replaced"
+
+
 def test_pickup_ignored_for_pull_request_inputs(
     tracker: FakeStepTracker, ledger: RunLedger
 ) -> None:

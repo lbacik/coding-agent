@@ -412,6 +412,11 @@ class JiraTracker:
         """Render an Attempt Marker to its short human-readable line (§14.1)."""
         return format_jira_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """Jira writes the v1 Round Handoff record (§8, #995)."""
+        return 1
+
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         """One §14.4-classified call; statuses outside 401/403/429 are returned."""
         return request_with_retry(

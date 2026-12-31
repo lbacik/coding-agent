@@ -132,6 +132,11 @@ class FakeStepTracker:
         """Render an Attempt Marker the GitHub way (byte-identical)."""
         return format_attempt_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The fake tracker writes the v1 Round Handoff record (§8, #995)."""
+        return 1
+
     def _record(self, name: str, *args: object) -> None:
         self.calls.append((name, args))
         if self.fail_on == name:

@@ -396,6 +396,19 @@ class InputPort(AgentIdentityPort, Protocol):
         """
         ...
 
+    @property
+    def handoff_record_version(self) -> int:
+        """The Round Handoff terminal-record version this tracker writes (§8).
+
+        1 is the line-based v1 record (GitHub and Jira trackers, and test
+        fakes); 2 is the GitLab v2 record — padded base64url of strict
+        UTF-8 JSON — whose lines GitLab's Quick-Action escaping cannot
+        alter (#995). Intake accepts both versions strictly; core renders
+        the handoff section through this capability and never branches on
+        the provider itself (ADR 0038).
+        """
+        ...
+
     def post_claim_comment(
         self, number: int, input_type: InputType, body: str, marker: AttemptMarker
     ) -> InputComment:

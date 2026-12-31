@@ -30,6 +30,12 @@ own outgoing ``outcomes.<x>.relay`` stays refused. The Jira/GitLab
 pairing keeps refusing
 everything above.
 
+#995 lifts the Round Handoff pair for the GitLab-only pairing only:
+enabled ``round-handoff`` and ``commit-and-push``'s
+``with.report-inherited-work: true`` validate there, through the shared
+pickup lane and the GitLab v2 terminal record (§8, §10.4, §10.5, §17).
+The Jira/GitLab pairing keeps refusing both, by YAML path.
+
 #996 lifts ``skip-open-agent-pr: true`` for GitLab-only too: its open
 merge-request read now proves the Attempt Marker in the description,
 the Agent Identity's numeric id and a same-project head fail-closed,
@@ -123,19 +129,21 @@ def check_jira_gitlab_unsupported(
 ) -> None:
     """Refuse each pilot-unsupported option on the GitLab pairings.
 
-    Per-option on GitLab-only (#948/#949/#996): ``pull-request`` inputs,
-    ``ci-resume``, the ``read-ci-status`` / ``read-base-conflict``
-    operations, the ``drafts`` input, the ``ci-status`` filter and
-    ``skip-open-agent-pr: true`` validate there, and #997 lifts the
-    receiving side of an ``issue`` -> ``pull-request`` Relay there:
-    ``input.relay-label`` on a pull-request Workflow validates, while
-    its own outgoing ``outcomes.<x>.relay`` still refuses. Every other
+    Per-option on GitLab-only (#948/#949/#995/#996): ``pull-request``
+    inputs, ``ci-resume``, the ``read-ci-status`` /
+    ``read-base-conflict`` operations, the ``drafts`` input, the
+    ``ci-status`` filter, enabled Round Handoff,
+    ``report-inherited-work: true`` and ``skip-open-agent-pr: true``
+    validate there, and #997 lifts the receiving side of an ``issue`` ->
+    ``pull-request`` Relay there: ``input.relay-label`` on a pull-request
+    Workflow validates, while its own outgoing ``outcomes.<x>.relay``
+    still refuses. Every other
     refusal below applies to both GitLab pairings.
 
     Every fault names its YAML path. Only the ``true`` spellings of
     ``report-inherited-work`` / ``skip-open-agent-pr`` and draft delivery
-    (``draft: true``) are refused (``skip-open-agent-pr`` only off the
-    GitLab-only pairing); the ready (non-draft) delivery an
+    (``draft: true``) are refused (the first two only off the GitLab-only
+    pairing); the ready (non-draft) delivery an
     issue Workflow uses on GitLab stays valid, as does every option on
     GitHub.
 
@@ -198,7 +206,7 @@ def check_jira_gitlab_unsupported(
             f"{workflow_where}.ci-resume",
             f"`ci-resume` {suffix}",
         )
-    if workflow.round_handoff is not None:
+    if workflow.round_handoff is not None and not gitlab_only:
         problems.add(
             f"{workflow_where}.round-handoff",
             f"enabled Round Handoff {suffix}",
@@ -243,7 +251,7 @@ def check_jira_gitlab_unsupported(
                 f"{step_where}.with.draft",
                 f"draft delivery (`draft: true`) {suffix}",
             )
-        if step.with_report_inherited_work is True:
+        if step.with_report_inherited_work is True and not gitlab_only:
             problems.add(
                 f"{step_where}.with.report-inherited-work",
                 f"`report-inherited-work: true` {suffix}",

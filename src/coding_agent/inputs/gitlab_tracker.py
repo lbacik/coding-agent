@@ -867,6 +867,11 @@ class GitLabTracker:
         """Render an Attempt Marker to its embedded text form (§14.1)."""
         return format_attempt_marker(marker)
 
+    @property
+    def handoff_record_version(self) -> int:
+        """GitLab writes the v2 Round Handoff record (#995, §8)."""
+        return 2
+
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         """One §14.4-classified call; statuses outside 401/403/429 are returned."""
         return request_with_retry(
