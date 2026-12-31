@@ -24,10 +24,12 @@ unconfirmed-Claim path. Never calls the model.
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from coding_agent.inputs.claim import recover_unconfirmed_claim
 from coding_agent.inputs.errors import CredentialFailure
@@ -49,6 +51,7 @@ from coding_agent.runtime.effects.driver import (
     drive_effect,
 )
 from coding_agent.runtime.effects.registry import module_for_intent
+from coding_agent.runtime.git import GitTimeout
 from coding_agent.runtime.step_finalisation import (
     FINALISATION_EXECUTION,
     FINALISATION_STEP,
@@ -461,6 +464,27 @@ def recover_attempt(
     )
 
 
+def _probe_accepts_timeout(probe: Callable[..., object]) -> bool:
+    """Whether ``probe`` accepts the shutdown ``timeout`` keyword (#994).
+
+    Production probes (``AttemptWorkspaceGit``/``TargetMirror``) do; a
+    plain ``remote_sha``/``push_ref`` callable satisfying the declared
+    settlement probe types may not. The bounded wrapper only passes
+    ``timeout`` where this holds, so the cast at the call site is backed
+    by this runtime check rather than suppressing a type mismatch.
+    """
+    try:
+        parameters = inspect.signature(probe).parameters
+    except (TypeError, ValueError):
+        return False
+    if "timeout" in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 def finalise_shutdown(
     *,
     inputs: InputPort,
@@ -500,13 +524,17 @@ def finalise_shutdown(
     its receipt and is never pushed twice.
     """
     _ = workspace
-    if deadline is not None and time.monotonic() >= deadline:
+
+    def unfinished() -> RecoveredAttempt:
         return RecoveredAttempt(
             attempt_id=attempt_id,
             outcome="interrupted",
             reason=SHUTDOWN_REASON,
             finished=False,
         )
+
+    if deadline is not None and time.monotonic() >= deadline:
+        return unfinished()
     gate_result: GateResult | None = None
     if gate is not None:
         try:
@@ -531,12 +559,50 @@ def finalise_shutdown(
     if deadline is not None and time.monotonic() >= deadline:
         # The grace ran out before settlement: leave every intent open
         # for restart settlement (§16.1, #987).
-        return RecoveredAttempt(
-            attempt_id=attempt_id,
-            outcome="interrupted",
-            reason=SHUTDOWN_REASON,
-            finished=False,
-        )
+        return unfinished()
+    bounded_remote_sha = push_remote_sha
+    bounded_push_ref = push_ref
+    if deadline is not None:
+        # One shared budget (#994): every probe call in this shutdown is
+        # bounded by the time left until the deadline, recomputed per
+        # call, never a fresh grace per call.
+        deadline_at = deadline
+
+        def remaining_or_raise() -> float:
+            remaining = deadline_at - time.monotonic()
+            if remaining <= 0:
+                raise GitTimeout(
+                    "shutdown grace expired during git push settlement"
+                )
+            return remaining
+
+        if push_remote_sha is not None:
+            remote_probe = push_remote_sha
+            remote_bounded = _probe_accepts_timeout(remote_probe)
+
+            def _bounded_remote_sha(branch: str) -> str | None:
+                remaining = remaining_or_raise()
+                if remote_bounded:
+                    return cast(
+                        Callable[..., str | None], remote_probe
+                    )(branch, timeout=remaining)
+                return remote_probe(branch)
+
+            bounded_remote_sha = _bounded_remote_sha
+        if push_ref is not None:
+            push_probe = push_ref
+            push_bounded = _probe_accepts_timeout(push_probe)
+
+            def _bounded_push_ref(revision: str, branch: str) -> None:
+                remaining = remaining_or_raise()
+                if push_bounded:
+                    cast(Callable[..., None], push_probe)(
+                        revision, branch, timeout=remaining
+                    )
+                else:
+                    push_probe(revision, branch)
+
+            bounded_push_ref = _bounded_push_ref
     try:
         settle_open_step_effects(
             inputs=inputs, code_host=code_host,
@@ -546,8 +612,8 @@ def finalise_shutdown(
             input_type=input_type,
             gate=gate,
             claim_active=True,
-            push_remote_sha=push_remote_sha,
-            push_ref=push_ref,
+            push_remote_sha=bounded_remote_sha,
+            push_ref=bounded_push_ref,
         )
     except CredentialFailure:
         finish_attempt(
@@ -560,15 +626,17 @@ def finalise_shutdown(
             uncommitted_count=uncommitted_count,
         )
         raise
+    except GitTimeout:
+        # The grace ran out inside a bounded git probe (#994): stop
+        # settling here. Effects already settled stay settled; the
+        # timed-out intent stays open (not ``not-performed``) for the
+        # next start, which determines whether the write landed. No
+        # terminal outcome is recorded by this path (§16.1).
+        return unfinished()
     if deadline is not None and time.monotonic() >= deadline:
         # The grace ran out settling the in-flight write: the settled write
         # stays landed and the next start finishes the Attempt (§16.1).
-        return RecoveredAttempt(
-            attempt_id=attempt_id,
-            outcome="interrupted",
-            reason=SHUTDOWN_REASON,
-            finished=False,
-        )
+        return unfinished()
     finalised = _finish_after_settling(
         inputs=inputs, code_host=code_host,
         ledger=ledger,

@@ -27,6 +27,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -54,6 +55,18 @@ class GitFailure(Exception):
     """A git operation exited non-zero. The message has every registered
     secret replaced through the redaction registry, so it is safe to print
     or log."""
+
+
+class GitTimeout(GitFailure):
+    """A git operation exceeded the caller's time bound (§12 shutdown grace).
+
+    Instances raised in this module pass through the redaction registry;
+    callers raising it themselves (the shutdown wrappers in
+    ``step_recovery``) use fixed messages carrying no secret. Callers
+    settling a push during shutdown treat this apart from an ordinary
+    failure: the write's outcome is unknown, so the intent stays open
+    for the next start to determine whether it landed.
+    """
 
 
 def _command_args(args: Sequence[str], helper: GitCredentialHelper | None) -> list[str]:
@@ -103,6 +116,7 @@ def _run(
     cwd: Path | None = None,
     redact: Redactable = None,
     helper: GitCredentialHelper | None = None,
+    timeout: float | None = None,
 ) -> str:
     command = _command_args(args, helper)
     registry = registry_from(redact)
@@ -124,31 +138,79 @@ def _run(
         env[f"GIT_CONFIG_KEY_{config_index}"] = f"http.{http_remote}.followRedirects"
         env[f"GIT_CONFIG_VALUE_{config_index}"] = "false"
         env["GIT_CONFIG_COUNT"] = str(config_index + 1)
-    try:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-            errors="replace" if http_remote is not None else None,
-        )
-    except OSError as exc:
-        message = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
-        raise GitFailure(message) from exc
-    stderr = result.stderr
+    errors = "replace" if http_remote is not None else None
+    if timeout is None:
+        try:
+            result = subprocess.run(
+                command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+                errors=errors,
+            )
+        except OSError as exc:
+            message = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
+            raise GitFailure(message) from exc
+        stdout = result.stdout
+        stderr = result.stderr
+        returncode = result.returncode
+    else:
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                errors=errors,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            message = registry.redact(f"{' '.join(command)!r} could not be executed: {exc}")
+            raise GitFailure(message) from exc
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Kill the whole process group (git plus any transport child
+            # holding the pipes), then reap only the leader: a second
+            # ``communicate`` could re-block until every pipe writer
+            # exits, which is exactly the hang the bound exists to cut.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            message = registry.redact(
+                f"{' '.join(command)!r} timed out after {timeout} seconds"
+            )
+            raise GitTimeout(message) from None
+        returncode = process.returncode
     if http_remote is not None:
         destination, stderr = _http_git_diagnostic(stderr, http_remote)
         if destination is not None:
             raise GitFailure(
                 registry.redact(f"Git remote redirected to {destination}; redirect refused")
             )
-    if result.returncode != 0:
-        detail = (stderr or result.stdout).strip()
+    if returncode != 0:
+        detail = (stderr or stdout).strip()
         message = registry.redact(f"{' '.join(command)!r} failed: {detail}")
         raise GitFailure(message)
-    return result.stdout.strip()
+    return stdout.strip()
 
 
 def _upstream_default_branch(
@@ -611,6 +673,7 @@ def remote_ref_sha(
     *,
     redact: Redactable = None,
     helper: GitCredentialHelper | None = None,
+    timeout: float | None = None,
 ) -> str | None:
     """Return the remote sha of ``branch_name``, or ``None`` where absent (§13).
 
@@ -629,6 +692,7 @@ def remote_ref_sha(
         ],
         redact=redact,
         helper=helper,
+        timeout=timeout,
     )
     if not output:
         return None
@@ -683,6 +747,7 @@ def push_ref(
     *,
     redact: Redactable = None,
     helper: GitCredentialHelper | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Push one local sha to the Attempt branch without touching the checkout.
 
@@ -700,6 +765,7 @@ def push_ref(
         cwd=workspace_path,
         redact=redact,
         helper=helper,
+        timeout=timeout,
     )
 
 

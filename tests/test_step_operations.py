@@ -279,13 +279,19 @@ class _FailingPushRemote(GitRemote):
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
+        _ = timeout
         return None
 
     def fetch_revision(self, revision: str) -> None:
         return None
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
+        _ = timeout
         raise self._exc
 
 
@@ -296,13 +302,19 @@ class _RaceRemote(GitRemote):
         self._current: str | None = expected
         self._race_to = race_to
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
+        _ = timeout
         return self._current
 
     def fetch_revision(self, revision: str) -> None:
         return None
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
+        _ = timeout
         self._current = self._race_to
         raise GitFailure("'git push' failed: non-fast-forward")
 

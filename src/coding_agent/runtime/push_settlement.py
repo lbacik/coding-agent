@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from coding_agent.inputs.gates import GateResult
 from coding_agent.ledger.store import RunLedger, StepEffectRecord
+from coding_agent.runtime.git import GitTimeout
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,11 @@ def settle_push_intent(
         return "not-performed"
     try:
         push_ref(target.revision, target.branch)
+    except GitTimeout:
+        # Bounded during shutdown (#994): the push may or may not have
+        # landed, so neither a receipt nor ``not-performed`` is recorded
+        # and no recheck lookup runs; the intent stays open for restart.
+        raise
     except Exception:
         moved = remote_sha(target.branch)
         if moved == target.revision:

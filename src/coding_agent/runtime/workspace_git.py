@@ -73,7 +73,9 @@ class GitRemote(Protocol):
     :meth:`AttemptWorkspaceGit.push_issue_branch` method.
     """
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
         """The remote sha of ``branch``, or ``None`` where absent."""
         ...
 
@@ -81,7 +83,9 @@ class GitRemote(Protocol):
         """Fetch one revision from the remote into the bound workspace."""
         ...
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
         """Push one local sha to one branch, fast-forward only."""
         ...
 
@@ -119,10 +123,16 @@ class GitHubRemote:
         """The canonical credential-free remote URL."""
         return self._remote_url
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
         """Look the remote ``branch`` up with ``ls-remote`` (§13)."""
         return remote_ref_sha(
-            self._remote_url, branch, redact=self._redact, helper=self._helper
+            self._remote_url,
+            branch,
+            redact=self._redact,
+            helper=self._helper,
+            timeout=timeout,
         )
 
     def fetch_revision(self, revision: str) -> None:
@@ -135,7 +145,9 @@ class GitHubRemote:
             helper=self._helper,
         )
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
         """Push one local sha to one branch, fast-forward only (§13)."""
         _push_ref(
             self._workspace,
@@ -144,6 +156,7 @@ class GitHubRemote:
             branch,
             redact=self._redact,
             helper=self._helper,
+            timeout=timeout,
         )
 
 
@@ -170,17 +183,23 @@ class BareRepoRemote:
         """The bare repository serving as the remote."""
         return self._bare_repo
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
         """Look ``branch`` up in the bare repository (§13)."""
-        return remote_ref_sha(self._bare_repo, branch)
+        return remote_ref_sha(self._bare_repo, branch, timeout=timeout)
 
     def fetch_revision(self, revision: str) -> None:
         """Fetch one revision from the bare repository (§8)."""
         _fetch_revision(self._workspace, self._bare_repo, revision)
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
         """Push one local sha to one branch, fast-forward only (§13)."""
-        _push_ref(self._workspace, self._bare_repo, local_sha, branch)
+        _push_ref(
+            self._workspace, self._bare_repo, local_sha, branch, timeout=timeout
+        )
 
 
 class AttemptWorkspaceGit:
@@ -343,17 +362,21 @@ class AttemptWorkspaceGit:
         """Repository-relative paths with unmerged index entries (§10.8)."""
         return _unmerged_paths(self._workspace)
 
-    def remote_sha(self, branch: str) -> str | None:
+    def remote_sha(
+        self, branch: str, *, timeout: float | None = None
+    ) -> str | None:
         """The remote sha of ``branch``, or ``None`` where absent (§13)."""
-        return self._remote.remote_sha(branch)
+        return self._remote.remote_sha(branch, timeout=timeout)
 
     def fetch_revision(self, revision: str) -> None:
         """Fetch one revision from the remote into the workspace (§8)."""
         self._remote.fetch_revision(revision)
 
-    def push_ref(self, local_sha: str, branch: str) -> None:
+    def push_ref(
+        self, local_sha: str, branch: str, *, timeout: float | None = None
+    ) -> None:
         """Push one local sha to one branch, fast-forward only (§13)."""
-        self._remote.push_ref(local_sha, branch)
+        self._remote.push_ref(local_sha, branch, timeout=timeout)
 
     def push_issue_branch(self, branch: str) -> None:
         """Push the local ``branch`` ref, falling back to ``HEAD`` (§13).
