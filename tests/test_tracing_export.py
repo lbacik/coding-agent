@@ -667,6 +667,132 @@ def test_export_posts_one_trace_with_allowlisted_runs(
         assert "should-not-export" not in json.dumps(run)
 
 
+def test_export_llm_run_carries_langsmith_usage_metadata(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """LangSmith reads the split from ``outputs.usage_metadata`` (#1006).
+
+    The flat keys stay, but they alone display as 0/0 in LangSmith; the
+    nested object is the shape LangSmith and LangChain use, with
+    ``cache_creation`` as the cache-write name. ``extra.metadata`` stays
+    scalar-only: no ``usage_metadata`` key there.
+    """
+    recorder = _recorder()
+    with recorder.activate(), recorder.span(
+        "step:work", "chain", {"step_id": "work", "seq": 1}
+    ), recorder.span("llm:claude-sonnet-5", "llm") as llm:
+        llm.set_token_counts(
+            prompt_tokens=100,
+            completion_tokens=7,
+            total_tokens=107,
+            cache_read_tokens=40,
+            cache_write_tokens=5,
+        )
+        llm.set_metadata("future_field", "should-not-export")
+    recorder.finish_root(outcome="completed")
+
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+    )
+
+    llm_runs = [r for r in fake_langsmith.posts() if r["run_type"] == "llm"]
+    assert len(llm_runs) == 1
+    llm_run = llm_runs[0]
+    assert llm_run["outputs"]["usage_metadata"] == {
+        "input_tokens": 100,
+        "output_tokens": 7,
+        "total_tokens": 107,
+        "input_token_details": {"cache_read": 40, "cache_creation": 5},
+    }
+    # The flat keys are retained unchanged in outputs and metadata.
+    assert llm_run["outputs"]["prompt_tokens"] == 100
+    assert llm_run["outputs"]["completion_tokens"] == 7
+    assert llm_run["outputs"]["total_tokens"] == 107
+    assert llm_run["outputs"]["cache_read_tokens"] == 40
+    assert llm_run["outputs"]["cache_write_tokens"] == 5
+    metadata = llm_run["extra"]["metadata"]
+    assert metadata["prompt_tokens"] == 100
+    assert metadata["completion_tokens"] == 7
+    assert metadata["total_tokens"] == 107
+    assert metadata["cache_read_tokens"] == 40
+    assert metadata["cache_write_tokens"] == 5
+    assert "usage_metadata" not in metadata
+    assert "should-not-export" not in json.dumps(llm_run)
+
+
+def test_export_llm_run_carries_langsmith_usage_metadata_in_redacted_mode(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """Redacted mode keeps the same ``usage_metadata`` beside the response."""
+    secret = REDACTED_SECRET
+    recorder = _recorder(content="redacted")
+    with recorder.activate(), recorder.span(
+        "step:work", "chain", {"step_id": "work", "seq": 1}
+    ), recorder.span("llm:claude-sonnet-5", "llm") as llm:
+        llm.set_token_counts(
+            prompt_tokens=100,
+            completion_tokens=7,
+            total_tokens=107,
+            cache_read_tokens=40,
+            cache_write_tokens=5,
+        )
+        llm.set_content_output("response", f"response {secret} end")
+    recorder.finish_root(outcome="completed")
+
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, content="redacted"
+        ),
+        redactions=SecretRegistry({"MY_SECRET": secret}),
+    )
+
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    assert secret not in body
+    llm_runs = [r for r in fake_langsmith.posts() if r["run_type"] == "llm"]
+    assert len(llm_runs) == 1
+    llm_run = llm_runs[0]
+    assert llm_run["outputs"]["usage_metadata"] == {
+        "input_tokens": 100,
+        "output_tokens": 7,
+        "total_tokens": 107,
+        "input_token_details": {"cache_read": 40, "cache_creation": 5},
+    }
+    assert llm_run["outputs"]["prompt_tokens"] == 100
+    assert llm_run["outputs"]["cache_read_tokens"] == 40
+    assert REDACTED_MARKER in json.dumps(
+        llm_run["outputs"]["response"], ensure_ascii=False
+    )
+    assert "usage_metadata" not in llm_run["extra"]["metadata"]
+
+
+def test_export_llm_run_carries_zero_usage_metadata(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """No reported usage still exports an all-zero ``usage_metadata``."""
+    recorder = _recorder()
+    with recorder.activate(), recorder.span(
+        "step:work", "chain", {"step_id": "work", "seq": 1}
+    ), recorder.span("llm:claude-sonnet-5", "llm") as llm:
+        llm.set_token_counts(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    recorder.finish_root(outcome="completed")
+
+    assert export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+    )
+
+    llm_runs = [r for r in fake_langsmith.posts() if r["run_type"] == "llm"]
+    assert len(llm_runs) == 1
+    assert llm_runs[0]["outputs"]["usage_metadata"] == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "input_token_details": {"cache_read": 0, "cache_creation": 0},
+    }
+
+
 def test_export_dotted_order_matches_langsmith_format(
     fake_langsmith: _FakeLangSmithServer,
 ) -> None:
@@ -1106,6 +1232,12 @@ def test_step_execution_trace_hierarchy_and_no_attempt_content(
     for llm_run in llm_runs:
         assert llm_run["outputs"]["prompt_tokens"] == 10
         assert llm_run["outputs"]["completion_tokens"] == 5
+        assert llm_run["outputs"]["usage_metadata"] == {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+            "input_token_details": {"cache_read": 0, "cache_creation": 0},
+        }
     main_llm = llm_runs[0]
     assert main_llm["parent_run_id"] == step_run["id"]
 
@@ -1343,6 +1475,12 @@ def test_redacted_step_execution_exports_content_with_only_the_marker(
     assert "response-start" in first_outputs
     assert "response-end" in first_outputs
     assert first_llm["outputs"]["prompt_tokens"] == 10
+    assert first_llm["outputs"]["usage_metadata"] == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "input_token_details": {"cache_read": 0, "cache_creation": 0},
+    }
 
     tool_runs = {r["name"]: r for r in runs if r["run_type"] == "tool"}
     write_run = tool_runs["tool:write_file"]
