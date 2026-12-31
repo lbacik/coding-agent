@@ -5,6 +5,14 @@ Releases page.
 
 ## Unreleased
 
+- Added the spec'd `tracing.project` key (#1009): exported Attempt Trace
+  runs now go to the configured LangSmith project instead of always
+  `coding-agent`, so several deployments sharing one workspace can be
+  kept apart. The key is optional in `version: 4` and `version: 5`,
+  defaults to `coding-agent` (existing configurations are unchanged in
+  effect), must be a non-empty string, and is pinned in the Effective
+  Configuration.
+
 ## v0.5.19 (2026-12-31)
 
 - Fixed recovery after an interrupted push reporting the Worker's own

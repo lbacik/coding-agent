@@ -35,7 +35,7 @@ from coding_agent.inputs.claim import ConfirmedClaim, sweep_and_claim
 from coding_agent.ledger.store import RunLedger
 from coding_agent.operator import listener as operator_listener
 from coding_agent.operator.live import LiveView
-from coding_agent.provider.tracing import ResolvedTracing
+from coding_agent.provider.tracing import AttemptTraceRecorder, ResolvedTracing
 from coding_agent.runtime.graph.agent_step import (
     REPORT_TOOL_NAME,
     AgentStepDeps,
@@ -617,6 +617,8 @@ def _run_attempt_with_tracing_recorders(
     events: list[str],
     *,
     finalise_error: BaseException | None = None,
+    tracing_project: str = "coding-agent",
+    captured_recorders: list[AttemptTraceRecorder] | None = None,
 ) -> WorkflowResult:
     """Run one stubbed Attempt with tracing on and order recorders in place.
 
@@ -671,7 +673,11 @@ def _run_attempt_with_tracing_recorders(
             raise finalise_error
 
     def _fake_export(*args: Any, **kwargs: Any) -> bool:
-        _ = (args, kwargs)
+        _ = kwargs
+        if captured_recorders is not None and args:
+            recorder = args[0]
+            assert isinstance(recorder, AttemptTraceRecorder)
+            captured_recorders.append(recorder)
         events.append("export")
         return True
 
@@ -682,7 +688,9 @@ def _run_attempt_with_tracing_recorders(
 
     with started as ready:
         ready.tracing = ResolvedTracing(
-            api_key="lsapi-test-key", api_url="http://127.0.0.1:9"
+            api_key="lsapi-test-key",
+            api_url="http://127.0.0.1:9",
+            project=tracing_project,
         )
         claimed = sweep_and_claim(tracker, tracker, ready.ledger, ready.claim_config)
         assert isinstance(claimed, ConfirmedClaim)
@@ -702,6 +710,26 @@ def test_finalisation_precedes_trace_export(
     result = _run_attempt_with_tracing_recorders(tmp_path, monkeypatch, events)
     assert result.outcome == "completed"
     assert events == ["finalise", "export"]
+
+
+def test_attempt_runner_passes_configured_tracing_project_to_recorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorder built by ``run_attempt`` exports under ``ready.tracing``'s project."""
+    events: list[str] = []
+    captured: list[AttemptTraceRecorder] = []
+    result = _run_attempt_with_tracing_recorders(
+        tmp_path,
+        monkeypatch,
+        events,
+        tracing_project="deploy-a",
+        captured_recorders=captured,
+    )
+    assert result.outcome == "completed"
+    assert len(captured) == 1
+    runs = captured[0].run_dicts()
+    assert runs
+    assert [run["session_name"] for run in runs] == ["deploy-a"] * len(runs)
 
 
 def test_trace_exported_once_when_finalisation_raises(

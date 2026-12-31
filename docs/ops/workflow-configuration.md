@@ -147,6 +147,7 @@ tracing:
   content: metadata   # the default; `redacted` is the explicit opt-in below
   api-key-env: LANGSMITH_API_KEY
   url: https://api.smith.langchain.com   # or: url-env: LANGSMITH_ENDPOINT
+  project: coding-agent   # the default; set a distinct name per deployment
 ```
 
 - `kind` admits only `langsmith`. `content` defaults to `metadata`
@@ -166,7 +167,11 @@ tracing:
 - `api-key-env` names the environment variable holding the LangSmith API
   key; an inline key in the file is refused. Exactly one of `url` (a
   literal `http`/`https` address) and `url-env` (the variable holding the
-  address) is required.
+  address) is required. `project` names the LangSmith project every run
+  is posted under and defaults to `coding-agent`; set a distinct value
+  for each deployment to keep several deployments apart in one LangSmith
+  workspace. It must be a non-empty string and is never read from the
+  environment.
 - At `run` startup the named variables are read before the environment is
   cleared, the key joins the redaction registry, and the variables are
   removed from the Worker process and from child processes. A missing key
@@ -179,8 +184,8 @@ tracing:
   Id, Workflow, Target Repository, input and Pinned Model. The Provider
   Capability Assertion and finalisation after a restart are not exported.
 - The section is pinned in the Effective Configuration by its variable
-  names and literal address, never by the key. Without the section,
-  existing digests are unchanged. With the Compose deployment, pass the
+  names, literal address and `project`, never by the key. Without the
+  section, existing digests are unchanged. With the Compose deployment, pass the
   key through as `LANGSMITH_API_KEY` (see `compose.yaml`).
 - Environment variables alone never enable an export: without a `tracing`
   section LangSmith tracing stays off however the environment is set

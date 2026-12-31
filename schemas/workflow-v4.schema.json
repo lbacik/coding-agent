@@ -350,6 +350,12 @@
             "langsmith"
           ]
         },
+        "project": {
+          "default": "coding-agent",
+          "description": "The LangSmith project name every exported run is posted under. Defaults to `coding-agent`; set a distinct value to keep several deployments apart in one LangSmith workspace.",
+          "minLength": 1,
+          "type": "string"
+        },
         "url": {
           "description": "The LangSmith API base URL (http or https, with a host; no userinfo, query or fragment). Exactly one of `url` and `url-env` is required.",
           "minLength": 1,

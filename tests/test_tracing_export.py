@@ -198,6 +198,7 @@ def test_config_validate_accepts_tracing_in_v4_and_v5(tmp_path: Path) -> None:
     # The literal is canonicalised (trailing slash dropped).
     assert config4.tracing.url == "https://api.smith.langchain.com"
     assert config4.tracing.url_env is None
+    assert config4.tracing.project == "coding-agent"
 
     config5, faults5 = _validate(_v5(_TRACING_ENV), tmp_path)
     assert faults5 == []
@@ -264,6 +265,40 @@ def test_config_validate_defaults_tracing_content_to_metadata(
     assert config.tracing.content == "metadata"
 
 
+def test_config_validate_tracing_project_in_v4_and_v5_and_default(
+    tmp_path: Path,
+) -> None:
+    for make, tracing in (
+        (_v4, _TRACING_LITERAL),
+        (_v5, _TRACING_LITERAL),
+    ):
+        custom, faults = _validate(
+            make(tracing + "  project: deploy-a\n"), tmp_path
+        )
+        assert faults == []
+        assert custom is not None
+        assert custom.tracing is not None
+        assert custom.tracing.project == "deploy-a"
+
+        defaulted, default_faults = _validate(make(tracing), tmp_path)
+        assert default_faults == []
+        assert defaulted is not None
+        assert defaulted.tracing is not None
+        assert defaulted.tracing.project == "coding-agent"
+
+
+def test_config_validate_refuses_empty_and_nonstring_tracing_project(
+    tmp_path: Path,
+) -> None:
+    for make in (_v4, _v5):
+        for value in ("''", "42"):
+            config, faults = _validate(
+                make(_TRACING_LITERAL + f"  project: {value}\n"), tmp_path
+            )
+            assert config is None
+            assert _faults_at(faults, "tracing.project"), value
+
+
 def test_config_validate_refuses_an_inline_key(tmp_path: Path) -> None:
     text = _v4(_TRACING_LITERAL.replace("api-key-env: LANGSMITH_API_KEY", "api-key: ls-inline-secret"))
     config, faults = _validate(text, tmp_path)
@@ -317,12 +352,34 @@ def test_effective_configuration_pins_tracing_without_the_key(
         "content": "none",
         "api_key_env": "MY_TRACING_KEY",
         "url_env": "LANGSMITH_ENDPOINT",
+        "project": "coding-agent",
     }
 
     plain, plain_faults = _validate(_v4(), tmp_path)
     assert plain_faults == []
     assert plain is not None
     assert "tracing" not in _file_record(plain, plain.workflows["implement"])
+
+
+def test_effective_configuration_pins_tracing_project(tmp_path: Path) -> None:
+    """Omitted and explicit default pin alike; a custom project differs."""
+    omitted, omitted_faults = _validate(_v4(_TRACING_LITERAL), tmp_path)
+    explicit, explicit_faults = _validate(
+        _v4(_TRACING_LITERAL + "  project: coding-agent\n"), tmp_path
+    )
+    custom, custom_faults = _validate(
+        _v4(_TRACING_LITERAL + "  project: deploy-a\n"), tmp_path
+    )
+    assert omitted_faults == explicit_faults == custom_faults == []
+    assert omitted is not None and explicit is not None and custom is not None
+    omitted_record = _file_record(omitted, omitted.workflows["implement"])
+    explicit_record = _file_record(explicit, explicit.workflows["implement"])
+    custom_record = _file_record(custom, custom.workflows["implement"])
+    assert omitted_record == explicit_record
+    assert custom_record != omitted_record
+    tracing_record = custom_record["tracing"]
+    assert isinstance(tracing_record, dict)
+    assert tracing_record["project"] == "deploy-a"
 
 
 def test_config_validate_without_tracing_is_unchanged(tmp_path: Path) -> None:
@@ -350,6 +407,18 @@ def test_resolve_tracing_reads_the_named_variables(
     resolved = resolve_tracing(settings, os.environ)
     assert resolved.api_key == KEY
     assert resolved.api_url == "http://127.0.0.1:9"
+    assert resolved.project == "coding-agent"
+
+    custom = TracingSettings(
+        kind="langsmith",
+        content="none",
+        api_key_env="LANGSMITH_API_KEY",
+        url=None,
+        url_env="LANGSMITH_ENDPOINT",
+        project="deploy-a",
+    )
+    resolved_custom = resolve_tracing(custom, os.environ)
+    assert resolved_custom.project == "deploy-a"
 
 
 def test_resolve_tracing_refuses_missing_key_and_bad_address_without_values(
@@ -576,7 +645,9 @@ class _SlowDripServer:
         self._thread.join(timeout=5)
 
 
-def _recorder(content: str = "metadata") -> AttemptTraceRecorder:
+def _recorder(
+    content: str = "metadata", project: str = "coding-agent"
+) -> AttemptTraceRecorder:
     return AttemptTraceRecorder(
         attempt_id="implement#7/1",
         workflow="implement",
@@ -587,6 +658,7 @@ def _recorder(content: str = "metadata") -> AttemptTraceRecorder:
         pinned_provider="anthropic",
         pinned_endpoint="messages",
         content=content,
+        project=project,
     )
 
 
@@ -664,7 +736,65 @@ def test_export_posts_one_trace_with_allowlisted_runs(
     assert llm_run["outputs"]["completion_tokens"] == 4
     for run in runs:
         assert run["inputs"] == {}
+        assert run["session_name"] == "coding-agent"
         assert "should-not-export" not in json.dumps(run)
+
+
+def test_export_uses_configured_project_for_root_and_child_runs(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    recorder = _recorder(project="deploy-a")
+    with (
+        recorder.activate(),
+        recorder.span("step:work", "chain"),
+        recorder.span("llm:claude-sonnet-5", "llm"),
+    ):
+        pass
+    recorder.finish_root(outcome="completed")
+
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, project="deploy-a"
+        ),
+    )
+    assert ok is True
+    runs = fake_langsmith.posts()
+    assert len(runs) == 3
+    assert [run["session_name"] for run in runs] == ["deploy-a"] * 3
+
+
+def test_redacted_export_redacts_project_name_containing_a_secret(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    """``session_name`` passes through whole-record redaction (ADR 0048)."""
+    registry = SecretRegistry({"MY_SECRET": REDACTED_SECRET})
+    recorder = _recorder(
+        content="redacted", project=f"deploy-{REDACTED_SECRET}"
+    )
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        pass
+    recorder.finish_root(outcome="completed")
+
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY,
+            api_url=fake_langsmith.endpoint,
+            content="redacted",
+            project=f"deploy-{REDACTED_SECRET}",
+        ),
+        redactions=registry,
+    )
+    assert ok is True
+    body = fake_langsmith.requests[0][3].decode("utf-8")
+    assert REDACTED_SECRET not in body
+    assert json.dumps(REDACTED_SECRET)[1:-1] not in body
+    assert json.dumps(REDACTED_SECRET, ensure_ascii=False)[1:-1] not in body
+    runs = fake_langsmith.posts()
+    _assert_secret_absent_everywhere(runs)
+    assert runs
+    assert all(REDACTED_MARKER in run["session_name"] for run in runs)
 
 
 def test_export_dotted_order_matches_langsmith_format(

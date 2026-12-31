@@ -99,3 +99,10 @@ section nothing changes.
 - The export is best-effort by design: LangSmith being down, slow or
   refusing the key never changes an Attempt's outcome, and no Attempt waits
   on it beyond the single bounded attempt.
+- *(Later addition, #1009: the section gained an optional `project` key
+  naming the LangSmith project every exported run is posted under. It
+  defaults to `coding-agent` — the fixed name every export used before —
+  so several deployments can be kept apart in one workspace, an omitted
+  key and an explicit `project: coding-agent` pin identically in the
+  Effective Configuration, and configurations without the section keep
+  their existing digests. The historical decision above is unchanged.)*
