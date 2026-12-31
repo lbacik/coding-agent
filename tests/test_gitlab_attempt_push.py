@@ -24,6 +24,7 @@ import pytest
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.inputs.claim import ClaimConfig, sweep_and_claim
+from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import (
@@ -34,7 +35,7 @@ from coding_agent.inputs.port import (
     TrackedInput,
 )
 from coding_agent.ledger.store import RunLedger
-from coding_agent.runtime.git import GitFailure
+from coding_agent.runtime.git import GitFailure, GitTimeout
 from coding_agent.runtime.push_settlement import (
     PushTarget,
     push_target_from_intent,
@@ -1263,9 +1264,11 @@ def _sigterm_finalise(
             time.sleep(0.05)
         return result
 
-    def counting_push_ref(revision: str, branch: str) -> None:
+    def counting_push_ref(
+        revision: str, branch: str, *, timeout: float | None = None
+    ) -> None:
         pushes.append((revision, branch))
-        workspace_git.push_ref(revision, branch)
+        workspace_git.push_ref(revision, branch, timeout=timeout)
 
     return finalise_shutdown(
         inputs=tracker,
@@ -1365,5 +1368,462 @@ def test_sigterm_deadline_before_settlement_leaves_intent_open(
         assert pushes == []
         assert workspace_git.remote_sha(branch) == first
         assert workspace_git.remote_sha(branch) != second
+    finally:
+        ledger.close()
+
+
+# --- #994: the SIGTERM Gate (``_live_gate``) over the own-push chain ---------
+
+_CLAIMED = "a" * 40
+_R1 = "b" * 40
+_R2 = "c" * 40
+_R3 = "d" * 40
+_BASE = "e" * 40
+
+
+def _record_sigterm_push(
+    ledger: RunLedger,
+    ordinal: int,
+    *,
+    revision: str,
+    expected: str,
+    status: str = "intent",
+) -> None:
+    ledger.record_step_effect_intent(
+        _SIGTERM_ATTEMPT,
+        "push",
+        1,
+        ordinal,
+        rendered_payload=(
+            f"commit-and-push {_SIGTERM_ATTEMPT}: push {revision} "
+            f"to {_SIGTERM_BRANCH}"
+        ),
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": _SIGTERM_BRANCH,
+            "revision": revision,
+            "expected_head": expected,
+            "remote_ref": f"refs/heads/{_SIGTERM_BRANCH}",
+        },
+    )
+    if status == "receipt":
+        ledger.record_step_effect_receipt(
+            _SIGTERM_ATTEMPT,
+            "push",
+            1,
+            ordinal,
+            remote_id=revision,
+        )
+
+
+def _live_gate_world(
+    tmp_path: Path, *, live_head: str
+) -> tuple[RunLedger, FakeStepTracker, PinnedInput]:
+    from support.effective_config import full_effective_configuration
+
+    ledger = RunLedger(tmp_path / "ledger.db")
+    ledger.open_attempt(
+        _SIGTERM_ATTEMPT,
+        effective_configuration=full_effective_configuration(_workflow_for_recovery()),
+    )
+    tracker = FakeStepTracker(agent_login="coding-agent", agent_id=1001)
+    tracker.base_tip = _BASE
+    tracker.inputs[_SIGTERM_NUMBER] = TrackedInput(
+        number=_SIGTERM_NUMBER,
+        input_type="pull-request",
+        title="PR title",
+        body="PR body",
+        is_open=True,
+        labels=(_SIGTERM_LABEL,),
+        assignees=("coding-agent",),
+        created_at="2026-10-01T00:00:00+0000",
+        author_login="human",
+        author_id=7,
+        head_sha=live_head,
+        head_branch=_SIGTERM_BRANCH,
+        base_branch="main",
+    )
+    pin = PinnedInput(
+        workflow_id="implement",
+        input_type="pull-request",
+        input_number=_SIGTERM_NUMBER,
+        title="PR title",
+        body="PR body",
+        fingerprint="fp",
+        base_revision=_BASE,
+        base_tip=_BASE,
+        input_head=_CLAIMED,
+        head_branch=_SIGTERM_BRANCH,
+        base_branch="main",
+    )
+    return ledger, tracker, pin
+
+
+def _live_gate_for(
+    ledger: RunLedger, tracker: FakeStepTracker, pin: PinnedInput
+) -> Any:
+    from coding_agent.worker.attempt_run import _live_gate
+
+    return _live_gate(
+        tracker,
+        tracker,
+        pin,
+        selection_label=_SIGTERM_LABEL,
+        base_branch="main",
+        ledger=ledger,
+        attempt_id=_SIGTERM_ATTEMPT,
+    )
+
+
+def test_live_gate_receipted_push_then_absent_push_is_performed_once(
+    tmp_path: Path,
+) -> None:
+    """#994: live head R1 (receipted) passes the Gate; the absent R1->R2 push runs once.
+
+    Mutating ``_live_gate`` to pass ``expected_head=None`` makes the Gate
+    compare the live R1 against the Claim head, Drift, and the absent
+    push is recorded ``not-performed`` instead of performed.
+    """
+    ledger, tracker, pin = _live_gate_world(tmp_path, live_head=_R1)
+    try:
+        _record_sigterm_push(
+            ledger, 0, revision=_R1, expected=_CLAIMED, status="receipt"
+        )
+        _record_sigterm_push(ledger, 1, revision=_R2, expected=_R1)
+        gate = _live_gate_for(ledger, tracker, pin)
+        verdict = gate()
+        assert verdict.status == "ok"
+        pushes: list[tuple[str, str]] = []
+
+        def remote_sha(
+            branch: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = (branch, timeout)
+            return _R1
+
+        def push_ref(
+            revision: str, branch: str, *, timeout: float | None = None
+        ) -> None:
+            _ = timeout
+            pushes.append((revision, branch))
+
+        settled = settle_open_push_effects(
+            ledger=ledger,
+            attempt_id=_SIGTERM_ATTEMPT,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            gate=gate,
+        )
+        assert settled == {"receipt": 0, "performed": 1, "not-performed": 0}
+        assert pushes == [(_R2, _SIGTERM_BRANCH)]
+        intent = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 1)
+        assert intent is not None
+        assert intent.status == "receipt"
+    finally:
+        ledger.close()
+
+
+def test_live_gate_inconsistent_chain_leaves_absent_push_not_performed(
+    tmp_path: Path,
+) -> None:
+    """#994: a forked receipt chain fails closed; no push is attempted.
+
+    The live head is the Claim head, so the Gate would pass were the
+    inconsistency ignored — that mutation would let the absent push run.
+    """
+    ledger, tracker, pin = _live_gate_world(tmp_path, live_head=_CLAIMED)
+    try:
+        _record_sigterm_push(
+            ledger, 0, revision=_R1, expected=_CLAIMED, status="receipt"
+        )
+        _record_sigterm_push(
+            ledger, 1, revision=_R2, expected=_CLAIMED, status="receipt"
+        )
+        _record_sigterm_push(ledger, 2, revision=_R3, expected=_CLAIMED)
+        gate = _live_gate_for(ledger, tracker, pin)
+        verdict = gate()
+        assert verdict.status == "drift"
+        assert verdict.reason == "head-changed"
+        pushes: list[tuple[str, str]] = []
+
+        def remote_sha(
+            branch: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = (branch, timeout)
+            return _CLAIMED
+
+        def push_ref(
+            revision: str, branch: str, *, timeout: float | None = None
+        ) -> None:
+            _ = timeout
+            pushes.append((revision, branch))
+
+        settle_open_push_effects(
+            ledger=ledger,
+            attempt_id=_SIGTERM_ATTEMPT,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            gate=gate,
+        )
+        assert pushes == []
+        intent = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 2)
+        assert intent is not None
+        assert intent.status == "not-performed"
+    finally:
+        ledger.close()
+
+
+# --- #994: shutdown Git calls bounded by the remaining grace -----------------
+
+
+def _finalise_with_probes(
+    *,
+    ledger: RunLedger,
+    tracker: FakeStepTracker,
+    remote_sha: Any,
+    push_ref: Any,
+    deadline: float | None,
+) -> Any:
+    from coding_agent.runtime.step_recovery import finalise_shutdown
+
+    return finalise_shutdown(
+        inputs=tracker,
+        code_host=tracker,
+        ledger=ledger,
+        attempt_id=_SIGTERM_ATTEMPT,
+        number=_SIGTERM_NUMBER,
+        input_type="pull-request",
+        selection_label=_SIGTERM_LABEL,
+        end_labels_for={"interrupted": ()},
+        gate=lambda: GateResult(status="ok"),
+        deadline=deadline,
+        push_remote_sha=remote_sha,
+        push_ref=push_ref,
+    )
+
+
+def test_shutdown_lookup_timeout_leaves_intent_open(tmp_path: Path) -> None:
+    """#994: the initial lookup timing out leaves the intent ``intent``."""
+    ledger, _wg, _up, branch, _first, _second, tracker, _pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        seen_timeouts: list[float | None] = []
+        pushes: list[tuple[str, str]] = []
+
+        def remote_sha(
+            branch_name: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = branch_name
+            seen_timeouts.append(timeout)
+            if timeout is not None:
+                time.sleep(timeout)
+            raise GitTimeout("test lookup timeout")
+
+        def push_ref(
+            revision: str, branch_name: str, *, timeout: float | None = None
+        ) -> None:
+            _ = timeout
+            pushes.append((revision, branch_name))
+
+        started = time.monotonic()
+        recovered = _finalise_with_probes(
+            ledger=ledger,
+            tracker=tracker,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            deadline=time.monotonic() + 1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.5
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert recovered.finished is False
+        assert pushes == []
+        assert len(seen_timeouts) == 1
+        seen = seen_timeouts[0]
+        assert seen is not None and 0 < seen <= 1.0
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "intent"
+        _ = branch
+    finally:
+        ledger.close()
+
+
+def test_shutdown_push_timeout_leaves_intent_open_without_recheck(
+    tmp_path: Path,
+) -> None:
+    """#994: a push timing out records neither receipt nor not-performed.
+
+    No post-push recheck lookup runs after the timeout: restart will
+    determine whether the push landed.
+    """
+    ledger, _wg, _up, _branch, first, _second, tracker, _pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        lookups: list[float | None] = []
+        pushes: list[tuple[str, str]] = []
+
+        def remote_sha(
+            branch_name: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = branch_name
+            lookups.append(timeout)
+            time.sleep(0.05)
+            return first
+
+        def push_ref(
+            revision: str, branch_name: str, *, timeout: float | None = None
+        ) -> None:
+            pushes.append((revision, branch_name))
+            if timeout is not None:
+                time.sleep(timeout)
+            raise GitTimeout("test push timeout")
+
+        started = time.monotonic()
+        recovered = _finalise_with_probes(
+            ledger=ledger,
+            tracker=tracker,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            deadline=time.monotonic() + 1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.5
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert recovered.finished is False
+        assert len(pushes) == 1
+        assert len(lookups) == 1
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "intent"
+    finally:
+        ledger.close()
+
+
+def test_shutdown_probes_share_one_deadline_budget(tmp_path: Path) -> None:
+    """#994: successive probes get decreasing timeouts from one deadline."""
+    ledger, _wg, _up, _branch, first, second, tracker, _pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        seen: list[tuple[str, float | None]] = []
+
+        def remote_sha(
+            branch_name: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = branch_name
+            seen.append(("remote_sha", timeout))
+            time.sleep(0.2)
+            return first
+
+        def push_ref(
+            revision: str, branch_name: str, *, timeout: float | None = None
+        ) -> None:
+            _ = (revision, branch_name)
+            seen.append(("push_ref", timeout))
+
+        recovered = _finalise_with_probes(
+            ledger=ledger,
+            tracker=tracker,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            deadline=time.monotonic() + 5.0,
+        )
+        assert recovered.finished is True
+        assert len(seen) == 2
+        first_timeout = seen[0][1]
+        push_timeout = seen[1][1]
+        assert first_timeout is not None and 0 < first_timeout <= 5.0
+        assert push_timeout is not None and 0 < push_timeout < first_timeout
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == second
+    finally:
+        ledger.close()
+
+
+def test_shutdown_without_deadline_passes_probes_unbounded(
+    tmp_path: Path,
+) -> None:
+    """#994: with no deadline the probes are passed through unwrapped."""
+    ledger, _wg, _up, _branch, first, _second, tracker, _pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        seen: list[float | None] = []
+
+        def remote_sha(
+            branch_name: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = (branch_name, timeout)
+            seen.append(timeout)
+            return first
+
+        def push_ref(
+            revision: str, branch_name: str, *, timeout: float | None = None
+        ) -> None:
+            _ = (revision, branch_name)
+            seen.append(timeout)
+
+        recovered = _finalise_with_probes(
+            ledger=ledger,
+            tracker=tracker,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            deadline=None,
+        )
+        assert recovered.finished is True
+        assert seen == [None, None]
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+    finally:
+        ledger.close()
+
+
+def test_shutdown_expired_budget_skips_remaining_probe_calls(
+    tmp_path: Path,
+) -> None:
+    """#994: once the budget is spent no further probe is called."""
+    ledger, _wg, _up, _branch, first, _second, tracker, _pin = _sigterm_world(
+        tmp_path, landed=False
+    )
+    try:
+        pushes: list[tuple[str, str]] = []
+
+        def remote_sha(
+            branch_name: str, *, timeout: float | None = None
+        ) -> str | None:
+            _ = (branch_name, timeout)
+            # A misbehaving lookup that returns after the deadline; the
+            # next probe must not be called at all.
+            time.sleep(0.3)
+            return first
+
+        def push_ref(
+            revision: str, branch_name: str, *, timeout: float | None = None
+        ) -> None:
+            _ = timeout
+            pushes.append((revision, branch_name))
+
+        recovered = _finalise_with_probes(
+            ledger=ledger,
+            tracker=tracker,
+            remote_sha=remote_sha,
+            push_ref=push_ref,
+            deadline=time.monotonic() + 0.15,
+        )
+        assert recovered.outcome == "interrupted"
+        assert recovered.reason == "shutdown"
+        assert recovered.finished is False
+        assert pushes == []
+        settled = ledger.get_step_effect(_SIGTERM_ATTEMPT, "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "intent"
     finally:
         ledger.close()

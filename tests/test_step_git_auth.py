@@ -11,14 +11,21 @@ the Attempt's redaction registry.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from coding_agent.profile.toolchain import load_toolchain_matrix
-from coding_agent.runtime.git import GitFailure
+from coding_agent.runtime.git import (
+    GitFailure,
+    GitTimeout,
+    remote_ref_sha,
+)
+from coding_agent.runtime.git import push_ref as git_push_ref
 from coding_agent.runtime.redaction import (
     GitCredentialHelper,
     SecretRegistry,
@@ -343,3 +350,39 @@ def test_commits_carry_the_construction_bound_identity(tmp_path: Path) -> None:
         "1+agent@users.noreply.github.com",
     ]
     assert git.workspace is repo
+
+
+@pytest.mark.parametrize("operation", ["remote_ref_sha", "push_ref"])
+def test_bounded_git_call_times_out_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """#994: a sleeping git transport is cut at the bound, pipes and all.
+
+    The fake ``git`` spawns a ``sleep`` child that inherits the captured
+    pipes; the timeout must still return promptly (well under the
+    child's 5s), not block in cleanup waiting for the pipe to close.
+    """
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    script = fakebin / "git"
+    script.write_text("#!/bin/sh\nsleep 5 &\nwait\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{fakebin}:{os.environ.get('PATH', '')}"
+    )
+    started = time.monotonic()
+    with pytest.raises(GitTimeout):
+        if operation == "remote_ref_sha":
+            remote_ref_sha(
+                "https://example.invalid/repo.git", "main", timeout=0.5
+            )
+        else:
+            git_push_ref(
+                tmp_path,
+                "https://example.invalid/repo.git",
+                "a" * 40,
+                "main",
+                timeout=0.5,
+            )
+    assert time.monotonic() - started < 2
+    assert issubclass(GitTimeout, GitFailure)

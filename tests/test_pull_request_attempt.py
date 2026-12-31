@@ -554,3 +554,106 @@ def test_checkout_pull_request_refuses_a_missing_head(
         )
 
     assert _git(workspace, "rev-parse", "HEAD") == before
+
+
+def test_run_attempt_sigterm_settles_landed_push_with_production_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#994: SIGTERM through ``run_attempt`` settles a landed push via its probes.
+
+    The stub runner leaves one open push intent whose push has already
+    landed on the remote and returns ``interrupted``/``shutdown``. The
+    only probes that can settle it are the ones ``run_attempt`` passes
+    (``workspace_git.remote_sha``/``push_ref``): dropping them at that
+    call site leaves the intent ``intent`` with no receipt.
+    """
+    seeded = _seed_remote(tmp_path)
+    _seed_mirror(tmp_path, seeded["remote"])
+    tracker = _pr_tracker(seeded["head"], seeded["tip"])
+    fakes = _fakes(monkeypatch, tracker, seeded["remote"])
+    config = tmp_path / "workflow.yml"
+    config.write_text(_PR_CONFIG, encoding="utf-8")
+    seen: dict[str, str] = {}
+
+    def _stub_workflow(**kwargs: Any) -> WorkflowResult:
+        from coding_agent.runtime.graph.step_executor import ProductionStepExecutor
+
+        executor: ProductionStepExecutor = kwargs["step_executor"]
+        attempt_id: str = str(kwargs["attempt_id"])
+        ledger: RunLedger = kwargs["ledger"]
+        assert executor.agent_deps is not None
+        workspace = executor.agent_deps.workspace
+        _git(workspace, "config", "user.email", "agent@example.com")
+        _git(workspace, "config", "user.name", "agent")
+        (workspace / "sigterm.txt").write_text("landed\n", encoding="utf-8")
+        _git(workspace, "add", "-A")
+        _git(workspace, "commit", "-qm", "sigterm push")
+        revision = _git(workspace, "rev-parse", "HEAD")
+        _git(
+            workspace,
+            "push",
+            "-q",
+            seeded["remote"],
+            f"{revision}:refs/heads/{HEAD_BRANCH}",
+        )
+        ledger.record_step_effect_intent(
+            attempt_id,
+            "push",
+            1,
+            0,
+            rendered_payload=(
+                f"commit-and-push {attempt_id}: push {revision} "
+                f"to {HEAD_BRANCH}"
+            ),
+            expected_target={
+                "operation": "commit-and-push",
+                "branch": HEAD_BRANCH,
+                "revision": revision,
+                "expected_head": seeded["head"],
+                "remote_ref": f"refs/heads/{HEAD_BRANCH}",
+            },
+        )
+        tracker.inputs[7] = _pr_input(revision)
+        seen["attempt_id"] = attempt_id
+        seen["revision"] = revision
+        return WorkflowResult(
+            attempt_id=attempt_id,
+            outcome="interrupted",
+            reason="shutdown",
+            ending_step="work",
+            ended=False,
+        )
+
+    exit_code = supervisor.run_worker(
+        config=config,
+        workflow="fix",
+        state_dir=tmp_path / "state",
+        skill_deployment=supervisor.SkillDeploymentCheck(
+            policy=tmp_path / "skill-policy.json",
+            bundle_dir=tmp_path / "bundle",
+            home=tmp_path / "home",
+        ),
+        toolchain_matrix_path=_write_run_matrix(tmp_path),
+        ports=fakes.ports,
+        sleep=lambda seconds: None,
+        max_attempts=1,
+        workflow_runner=_stub_workflow,
+    )
+
+    assert exit_code == 0
+    revision = seen["revision"]
+    assert (
+        _git(tmp_path, "ls-remote", seeded["remote"], f"refs/heads/{HEAD_BRANCH}").split()[0]
+        == revision
+    )
+    ledger = RunLedger(tmp_path / "state" / "run-ledger.sqlite3")
+    try:
+        settled = ledger.get_step_effect(seen["attempt_id"], "push", 1, 0)
+        assert settled is not None
+        assert settled.status == "receipt"
+        assert settled.remote_id == revision
+        outcome = ledger.get_outcome(seen["attempt_id"])
+        assert outcome is not None
+        assert (outcome.outcome, outcome.reason) == ("interrupted", "shutdown")
+    finally:
+        ledger.close()

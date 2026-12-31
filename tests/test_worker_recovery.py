@@ -32,10 +32,12 @@ from coding_agent.github.errors import CredentialFailure, GitHubFailure
 from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim, sweep_and_claim
 from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.marker import AttemptMarker
+from coding_agent.inputs.pinning import PinnedInput
 from coding_agent.inputs.port import InputComment, InputType, LabeledEvent, TrackedInput
 from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.runtime import step_recovery
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
+from coding_agent.runtime.push_settlement import own_head_for_gate
 from coding_agent.runtime.step_recovery import (
     decide_restart_outcome,
     recover_attempt,
@@ -47,6 +49,7 @@ from coding_agent.worker import supervisor
 from coding_agent.worker.run import (
     LegacyAttemptRefused,
     WorkerLoopConfig,
+    _recovery_gate,
     recover_unfinished_step_attempts,
     run_worker_loop,
 )
@@ -1233,7 +1236,14 @@ def test_restart_no_exemption_case_ends_drift_head_changed(
 
 @pytest.mark.parametrize(
     "case",
-    ["fork", "loop", "disconnected", "conflicting_remote_id", "two_open_matches"],
+    [
+        "fork_own",
+        "fork_second",
+        "loop",
+        "disconnected",
+        "conflicting_remote_id",
+        "two_open_matches",
+    ],
 )
 def test_restart_inconsistent_chain_fails_closed_as_drift(
     ledger: RunLedger, case: str
@@ -1241,7 +1251,9 @@ def test_restart_inconsistent_chain_fails_closed_as_drift(
     """#987: an inconsistent own-head chain fails closed as Drift."""
     _open_pr_attempt(ledger)
     remote_heads: dict[str, str] = {_PR_BRANCH: _PR_CLAIMED}
-    if case == "fork":
+    if case in ("fork_own", "fork_second"):
+        # #994: the live head is a receipted revision, so without the fork
+        # check the walk ends at that head and the Gate would pass.
         _record_push(
             ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
         )
@@ -1252,7 +1264,9 @@ def test_restart_inconsistent_chain_fails_closed_as_drift(
             expected_head=_PR_CLAIMED,
             status="receipt",
         )
-        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+        tracker = _pr_tracker(
+            live_head=_PR_OWN if case == "fork_own" else _PR_SECOND
+        )
     elif case == "loop":
         _record_push(
             ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED, status="receipt"
@@ -1275,7 +1289,9 @@ def test_restart_inconsistent_chain_fails_closed_as_drift(
             status="receipt",
             remote_id=_PR_FOREIGN,
         )
-        tracker = _pr_tracker(live_head=_PR_CLAIMED)
+        # #994: live head is the receipted revision, so without the
+        # ``remote_id`` check the walk ends there and the Gate would pass.
+        tracker = _pr_tracker(live_head=_PR_OWN)
     else:
         _record_push(ledger, 0, revision=_PR_OWN, expected_head=_PR_CLAIMED)
         _record_push(ledger, 1, revision=_PR_OWN, expected_head=_PR_CLAIMED)
@@ -1341,3 +1357,90 @@ def test_restart_inconsistent_chain_base_branch_change_keeps_its_reason(
     )
     outcome, reason = _pr_outcome(ledger)
     assert (outcome, reason) == ("drift", "drift: base-branch-changed")
+
+
+@pytest.mark.parametrize("live_head", [_PR_OWN, _PR_SECOND])
+def test_own_head_for_gate_fork_is_inconsistent_for_each_receipted_head(
+    ledger: RunLedger, live_head: str
+) -> None:
+    """#994: a forked chain is inconsistent whichever branch the live head names.
+
+    Removing the fork check makes the walk end at one receipted head;
+    this pins ``inconsistent`` for both, so either pick fails the check.
+    """
+    _open_pr_attempt(ledger)
+    _fork_receipts(ledger)
+    own = own_head_for_gate(
+        ledger,
+        _PR_ATTEMPT,
+        claimed_head=_PR_CLAIMED,
+        head_branch=_PR_BRANCH,
+        live_head=live_head,
+        live_branch=_PR_BRANCH,
+    )
+    assert own.inconsistent is True
+
+
+def test_own_head_for_gate_conflicting_remote_id_is_inconsistent(
+    ledger: RunLedger,
+) -> None:
+    """#994: a receipt whose ``remote_id`` conflicts with its revision is inconsistent."""
+    _open_pr_attempt(ledger)
+    _record_push(
+        ledger,
+        0,
+        revision=_PR_OWN,
+        expected_head=_PR_CLAIMED,
+        status="receipt",
+        remote_id=_PR_FOREIGN,
+    )
+    own = own_head_for_gate(
+        ledger,
+        _PR_ATTEMPT,
+        claimed_head=_PR_CLAIMED,
+        head_branch=_PR_BRANCH,
+        live_head=_PR_OWN,
+        live_branch=_PR_BRANCH,
+    )
+    assert own.inconsistent is True
+
+
+def test_recovery_gate_inconsistent_chain_preserves_base_moved(
+    ledger: RunLedger,
+) -> None:
+    """#994: ``_recovery_gate`` keeps ``base_moved`` on the inconsistent branch.
+
+    The live head is the Claim head, so ``check_gate`` passes with the
+    base tip moved; the inconsistency turns it into Drift and must
+    preserve ``base_moved=True`` (returning ``False`` here fails).
+    """
+    _open_pr_attempt(ledger)
+    _fork_receipts(ledger)
+    tracker = _pr_tracker(live_head=_PR_CLAIMED)
+    tracker.base_tip = "f" * 40
+    pin = PinnedInput(
+        workflow_id="implement",
+        input_type="pull-request",
+        input_number=_PR_NUMBER,
+        title="PR title",
+        body="PR body",
+        fingerprint="fp",
+        base_revision=_PR_BASE,
+        base_tip=_PR_BASE,
+        input_head=_PR_CLAIMED,
+        head_branch=_PR_BRANCH,
+        base_branch="main",
+    )
+    gate = _recovery_gate(
+        tracker,
+        tracker,
+        pin,
+        selection_label=LABEL,
+        base_branch="main",
+        ledger=ledger,
+        attempt_id=_PR_ATTEMPT,
+    )
+    result = gate()
+    assert result.status == "drift"
+    assert result.reason == "head-changed"
+    assert result.base_moved is True
