@@ -40,6 +40,7 @@ from support.fake_gitlab import (
     GHOST_ID,
     HUMAN_ID,
     HUMAN_LOGIN,
+    PROJECT_ID,
     FakeGitLabClient,
     make_gitlab_code_host,
     seeded_gitlab_client,
@@ -139,7 +140,12 @@ def _tracker(client: FakeGitLabClient) -> Any:
     return make_gitlab_tracker(client)
 
 
-def _config(tracker: Any, *, comments_declared: bool = False) -> ClaimConfig:
+def _config(
+    tracker: Any,
+    *,
+    comments_declared: bool = False,
+    skip_open_agent_pr: bool = False,
+) -> ClaimConfig:
     effective: Mapping[str, object] = {"workflow": "implement"}
     return ClaimConfig(
         workflow_id="implement",
@@ -150,6 +156,7 @@ def _config(tracker: Any, *, comments_declared: bool = False) -> ClaimConfig:
         agent_id=tracker.agent_id,
         effective_configuration=effective,
         comments_declared=comments_declared,
+        skip_open_agent_pr=skip_open_agent_pr,
     )
 
 
@@ -2083,3 +2090,144 @@ def test_gitlab_mr_lost_response_after_finalisation_writes_repeats_nothing(
     assert _mr_assignee_ids(client) == []
     posts = [call for call in client.calls if call.startswith("POST ")]
     assert len(posts) == 2
+
+
+# --- skip-open-agent-pr on GitLab-only (#996) --------------------------------
+
+
+def _agent_mr_payload(
+    host: Any,
+    *,
+    workflow: str = "implement",
+    issue: int = NUMBER,
+    author_id: int = AGENT_ID,
+    author_login: str = AGENT_LOGIN,
+    source_project_id: int = PROJECT_ID,
+    state: str = "opened",
+) -> dict[str, Any]:
+    """One opened MR whose description carries a Worker-formatted marker."""
+    marker = host.format_marker(claim_marker_for(f"{workflow}#{issue}/1"))
+    return {
+        "iid": 99,
+        "id": 3099,
+        "project_id": PROJECT_ID,
+        "source_project_id": source_project_id,
+        "target_project_id": PROJECT_ID,
+        "source_branch": "agent/implement-30",
+        "target_branch": "main",
+        "title": "Implement #30",
+        "description": f"Work on #{issue}\n\n{marker}",
+        "state": state,
+        "author": {"id": author_id, "username": author_login},
+        "sha": "h" * 40,
+        "created_at": "2026-10-02T00:00:00Z",
+        "labels": [],
+        "assignees": [],
+        "draft": False,
+        "work_in_progress": False,
+    }
+
+
+def test_gitlab_skip_open_agent_pr_sweep_skips_then_claims_after_close(
+    ledger: RunLedger,
+) -> None:
+    """#996: an own open MR skips the issue with no write; closing it frees it."""
+    client = _claimable_client()
+    tracker = _tracker(client)
+    host = make_gitlab_code_host(client)
+    client.merge_requests = {99: _agent_mr_payload(host)}
+    client.calls.clear()
+
+    result = sweep_and_claim(
+        tracker,
+        host,
+        ledger,
+        _config(tracker, skip_open_agent_pr=True),
+    )
+
+    assert result is None
+    assert _writes(client) == []
+    client.merge_requests[99]["state"] = "closed"
+    claimed = sweep_and_claim(
+        tracker,
+        host,
+        ledger,
+        _config(tracker, skip_open_agent_pr=True),
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert claimed.input_number == NUMBER
+
+
+@pytest.mark.parametrize(
+    "payload_kwargs",
+    [
+        {"workflow": "triage"},
+        {"author_id": HUMAN_ID, "author_login": AGENT_LOGIN},
+        {"source_project_id": 9},
+        {"issue": 31},
+    ],
+)
+def test_gitlab_skip_open_agent_pr_ignores_non_matching_mrs(
+    ledger: RunLedger, payload_kwargs: dict[str, Any]
+) -> None:
+    """#996: another Workflow, another author, a fork, another issue: no skip."""
+    client = _claimable_client()
+    tracker = _tracker(client)
+    host = make_gitlab_code_host(client)
+    client.merge_requests = {99: _agent_mr_payload(host, **payload_kwargs)}
+
+    claimed = sweep_and_claim(
+        tracker,
+        host,
+        ledger,
+        _config(tracker, skip_open_agent_pr=True),
+    )
+
+    assert isinstance(claimed, ConfirmedClaim)
+
+
+def test_gitlab_skip_open_agent_pr_readback_releases(ledger: RunLedger) -> None:
+    """#996: an own MR present at read-back releases the Claim as agent-pr."""
+    client = _claimable_client()
+    tracker = _tracker(client)
+    host = make_gitlab_code_host(client)
+    client.merge_requests = {99: _agent_mr_payload(host)}
+    candidate = tracker.fetch_input(NUMBER, "issue")
+
+    result = attempt_claim(
+        tracker,
+        host,
+        ledger,
+        _config(tracker, skip_open_agent_pr=True),
+        candidate,
+        identity_mode="dedicated",
+    )
+
+    assert isinstance(result, ReleasedClaim)
+    assert result.reason == "agent-pr"
+
+
+def test_gitlab_skip_open_agent_pr_queue_excludes_and_malformed_is_unavailable(
+    ledger: RunLedger,
+) -> None:
+    """#996: queue excludes on an own MR; a malformed MR read is unavailable."""
+    from coding_agent.inputs.queue import TrackerUnavailable, list_eligible_inputs
+
+    client = _claimable_client()
+    tracker = _tracker(client)
+    host = make_gitlab_code_host(client)
+    client.merge_requests = {99: _agent_mr_payload(host)}
+    config = _config(tracker, skip_open_agent_pr=True)
+
+    enumeration = list_eligible_inputs(
+        tracker, host, ledger, config, identity_mode="dedicated"
+    )
+    assert enumeration.count == 0
+
+    client.merge_requests[99]["description"] = 42
+    client.calls.clear()
+    with pytest.raises(StepTrackerError):
+        sweep_and_claim(tracker, host, ledger, config)
+    assert _writes(client) == []
+    with pytest.raises(TrackerUnavailable):
+        list_eligible_inputs(tracker, host, ledger, config, identity_mode="dedicated")

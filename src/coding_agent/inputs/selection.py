@@ -106,6 +106,7 @@ def open_agent_pr_for_issue(
     workflow_id: str,
     agent_login: str,
     agent_id: int | None,
+    target_repo: str | None = None,
 ) -> TrackedInput | None:
     """The Agent Identity's open pull request bearing this Workflow's marker (§5.3).
 
@@ -120,11 +121,22 @@ def open_agent_pr_for_issue(
     (INP-11); a pull-request Workflow inherits no such exclusion, so a pull
     request an implementation Attempt opened stays eligible for review
     (INP-4).
+
+    A pull request whose head repository is known and differs from
+    ``target_repo`` never matches (#996): a fork head carrying a copied
+    marker is not this Workflow's delivery. GitHub's open list leaves
+    ``head_repo`` unset (``None``), so GitHub matching is unchanged there.
     """
     for pull_request in pull_requests:
         if pull_request.input_type != "pull-request":
             continue
         if not pull_request.is_open:
+            continue
+        if (
+            target_repo is not None
+            and pull_request.head_repo is not None
+            and pull_request.head_repo != target_repo
+        ):
             continue
         if not any(
             marker.workflow == workflow_id and marker.input_number == issue_number

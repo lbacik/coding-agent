@@ -902,6 +902,51 @@ def test_next_issue_rejects_unreadable_commit_time_read(tmp_path: Path) -> None:
         ledger.close()
 
 
+def test_next_issue_rejects_when_code_host_shows_open_agent_pr(tmp_path: Path) -> None:
+    """#996: next-eligibility reads the separate code host for the MR scan."""
+    import dataclasses
+
+    ledger, store = _ledger_with_instance(tmp_path)
+    try:
+        tracker = _tracker_with_two_inputs()
+        host = FakeStepTracker(
+            agent_login=IDENTITY.login, agent_id=IDENTITY.account_id
+        )
+        host.open_pull_requests.append(
+            TrackedInput(
+                number=21,
+                input_type="pull-request",
+                title="Part of #41",
+                body="<!-- coding-agent attempt=implement#41/1 -->",
+                is_open=True,
+                labels=(),
+                assignees=(),
+                created_at="2026-10-02T00:00:00Z",
+                author_login=IDENTITY.login,
+                author_id=IDENTITY.account_id,
+            )
+        )
+        live = LiveView(process_started_at=_started_at())
+        live.set_ready()
+        config = dataclasses.replace(_claim_config(), skip_open_agent_pr=True)
+        reply = operator_listener._handle_one(
+            _next_request("req-next-skip-open-pr", 41),
+            ledger_path=ledger.path,
+            live=live,
+            claim_config=config,
+            tracker_factory=_tracker_factory_for(tracker),
+            code_host_factory=_tracker_factory_for(host),
+            ledger=ledger,
+            identity_mode="shared-identity",
+        )
+        assert reply is not None
+        assert reply["error_code"] == "rejected"
+        assert reply["details"] == {"issue": 41, "reason": "agent-pr"}
+    finally:
+        store.close()
+        ledger.close()
+
+
 # --- queue list (contract 1.3 §7.7) -------------------------------------------
 #
 # The running Worker answers ``queue list`` from the same enumeration the
@@ -1034,6 +1079,41 @@ def test_queue_list_unavailable_maps_tracker_reasons(tmp_path: Path) -> None:
         assert reply is not None
         assert reply.get("error_code") == "unavailable"
         assert reply.get("reason") == reason
+
+
+def test_queue_list_applies_skip_open_agent_pr_from_code_host_factory(
+    tmp_path: Path,
+) -> None:
+    """#996: queue reads the open-MR scan through the separate code host."""
+    import dataclasses
+
+    tracker = _tracker_with_two_inputs()
+    host = FakeStepTracker(agent_login=IDENTITY.login, agent_id=IDENTITY.account_id)
+    host.open_pull_requests.append(
+        TrackedInput(
+            number=21,
+            input_type="pull-request",
+            title="Part of #40",
+            body="<!-- coding-agent attempt=implement#40/1 -->",
+            is_open=True,
+            labels=(),
+            assignees=(),
+            created_at="2026-10-02T00:00:00Z",
+            author_login=IDENTITY.login,
+            author_id=IDENTITY.account_id,
+        )
+    )
+    config = dataclasses.replace(_claim_config(), skip_open_agent_pr=True)
+    reply = _queue_handle(
+        tmp_path,
+        tracker,
+        _queue_request(),
+        claim_config=config,
+        code_host_factory=_tracker_factory_for(host),
+    )
+    assert reply is not None and "queue" in reply
+    assert [item["number"] for item in reply["queue"]["items"]] == [41]
+    assert reply["queue"]["count"]["value"] == 1
 
 
 def test_queue_list_incomplete_on_truncated_pagination(tmp_path: Path) -> None:

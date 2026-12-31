@@ -323,6 +323,19 @@ def _validate_next_issue(value: Any) -> int | None:
     return value
 
 
+def _code_host_for_read(
+    tracker: CodeHostPort,
+    code_host_factory: Callable[[], CodeHostPort] | None,
+) -> CodeHostPort:
+    """The code host for one listener read (#996).
+
+    A separate fresh code host where a factory is configured (the
+    GitLab-only issue tracker cannot list open merge requests);
+    otherwise the tracker doubles as its own code host (GitHub).
+    """
+    return code_host_factory() if code_host_factory is not None else tracker
+
+
 def _bounded_next_eligibility(
     tracker_factory: Callable[[], CodeHostPort] | None,
     claim_config: ClaimConfig | None,
@@ -330,6 +343,8 @@ def _bounded_next_eligibility(
     identity_mode: IdentityMode | None,
     issue_number: int,
     timeout_seconds: float,
+    *,
+    code_host_factory: Callable[[], CodeHostPort] | None = None,
 ) -> tuple[bool, str | None]:
     """The commit-time eligibility read: ``(read_ok, reason)`` (#252, S10).
 
@@ -356,9 +371,10 @@ def _bounded_next_eligibility(
     def _run() -> None:
         try:
             tracker = tracker_factory()
+            code_host = _code_host_for_read(tracker, code_host_factory)
             box["reason"] = check_eligibility(
                 tracker,
-                tracker,
+                code_host,
                 ledger,
                 claim_config,
                 issue_number,
@@ -387,6 +403,7 @@ def _serve_next_issue(
     eligibility_timeout_seconds: float = _NEXT_ELIGIBILITY_TIMEOUT_SECONDS,
     registry: Redactable = None,
     input_type: str = "issue",
+    code_host_factory: Callable[[], CodeHostPort] | None = None,
 ) -> dict[str, Any] | None:
     """Commit a ``next issue N`` priority; ``None`` where malformed.
 
@@ -446,6 +463,7 @@ def _serve_next_issue(
             identity_mode,
             issue_number,
             eligibility_timeout_seconds,
+            code_host_factory=code_host_factory,
         )
         if read_ok and reason is not None:
             return {
@@ -573,6 +591,7 @@ def _serve_queue_list(
     ledger: RunLedger | None = None,
     identity_mode: IdentityMode | None = None,
     queue_timeout_seconds: float = _QUEUE_READ_TIMEOUT_SECONDS,
+    code_host_factory: Callable[[], CodeHostPort] | None = None,
 ) -> dict[str, Any] | None:
     """Answer ``queue list``: the Queue Count and the items behind it (#799).
 
@@ -634,9 +653,10 @@ def _serve_queue_list(
     def _run() -> None:
         try:
             tracker = tracker_factory()
+            code_host = _code_host_for_read(tracker, code_host_factory)
             box["enumeration"] = list_eligible_inputs(
                 tracker,
-                tracker,
+                code_host,
                 ledger,
                 claim_config,
                 pickup=pickup,
@@ -706,6 +726,7 @@ def _handle_one(
     relay: RelayConfig | None = None,
     resume: ResumeConfig | None = None,
     queue_timeout_seconds: float = _QUEUE_READ_TIMEOUT_SECONDS,
+    code_host_factory: Callable[[], CodeHostPort] | None = None,
 ) -> dict[str, Any] | None:
     """Answer one request line; ``None`` where the line itself is malformed."""
     try:
@@ -745,6 +766,7 @@ def _handle_one(
             eligibility_timeout_seconds=eligibility_timeout_seconds,
             registry=registry,
             input_type=input_type,
+            code_host_factory=code_host_factory,
         )
     if op == "command":
         return _serve_command_lookup(ledger_path=ledger_path, request=request)
@@ -760,6 +782,7 @@ def _handle_one(
             ledger=ledger,
             identity_mode=identity_mode,
             queue_timeout_seconds=queue_timeout_seconds,
+            code_host_factory=code_host_factory,
         )
     return None
 
@@ -780,6 +803,7 @@ class OperatorListener:
         identity_mode: IdentityMode | None = None,
         eligibility_timeout_seconds: float = _NEXT_ELIGIBILITY_TIMEOUT_SECONDS,
         input_type: str = "issue",
+        code_host_factory: Callable[[], CodeHostPort] | None = None,
     ) -> None:
         """Bind nothing yet; :meth:`start` creates the directory and socket.
 
@@ -808,10 +832,11 @@ class OperatorListener:
                 Callable[[], CodeHostPort],
                 RunLedger,
                 IdentityMode,
+                Callable[[], CodeHostPort] | None,
             ]
             | None
         ) = (
-            (claim_config, tracker_factory, ledger, identity_mode)
+            (claim_config, tracker_factory, ledger, identity_mode, code_host_factory)
             if claim_config is not None
             and tracker_factory is not None
             and ledger is not None
@@ -829,6 +854,7 @@ class OperatorListener:
                 Callable[[], CodeHostPort],
                 RunLedger,
                 IdentityMode,
+                Callable[[], CodeHostPort] | None,
             ]
             | None
         ) = None
@@ -848,19 +874,25 @@ class OperatorListener:
         tracker_factory: Callable[[], CodeHostPort],
         ledger: RunLedger,
         identity_mode: IdentityMode,
+        *,
+        code_host_factory: Callable[[], CodeHostPort] | None = None,
     ) -> None:
         """Provide the priority eligibility source once startup knows it.
 
         The factory builds a fresh tracker per commit — never the
-        Worker's instance. One atomic attribute store publishes all four,
-        so connections served mid-startup see either the full tuple or no
-        tuple (and commit for the Claim boundary to decide).
+        Worker's instance. ``code_host_factory`` optionally builds a
+        fresh, separate code host per read (#996); without it the
+        tracker doubles as its own code host. One atomic attribute
+        store publishes all of them, so connections served mid-startup
+        see either the full tuple or no tuple (and commit for the Claim
+        boundary to decide).
         """
         self._next_issue_source = (
             claim_config,
             tracker_factory,
             ledger,
             identity_mode,
+            code_host_factory,
         )
 
     def configure_queue(
@@ -872,14 +904,19 @@ class OperatorListener:
         pickup: PickupConfig | None = None,
         relay: RelayConfig | None = None,
         resume: ResumeConfig | None = None,
+        *,
+        code_host_factory: Callable[[], CodeHostPort] | None = None,
     ) -> None:
         """Provide the Queue Read source once startup knows the Workflow.
 
         The factory builds a fresh tracker per read — never the Worker's
         instance — and the lane configs select which lanes the read
-        enumerates. One atomic attribute store publishes the whole tuple,
-        so connections served mid-startup see either the full source or
-        no source (and answer ``unsupported`` for the capability).
+        enumerates. ``code_host_factory`` optionally builds a fresh,
+        separate code host per read (#996); without it the tracker
+        doubles as its own code host. One atomic attribute store
+        publishes the whole tuple, so connections served mid-startup
+        see either the full source or no source (and answer
+        ``unsupported`` for the capability).
         """
         self._queue_source = (
             claim_config,
@@ -889,6 +926,7 @@ class OperatorListener:
             tracker_factory,
             ledger,
             identity_mode,
+            code_host_factory,
         )
 
     def configure_input_type(self, input_type: str) -> None:
@@ -1043,6 +1081,15 @@ class OperatorListener:
                 relay=queue_source[2] if queue_source is not None else None,
                 resume=queue_source[3] if queue_source is not None else None,
                 queue_timeout_seconds=self._queue_timeout_seconds,
+                code_host_factory=(
+                    source[4]
+                    if source is not None and source[4] is not None
+                    else (
+                        queue_source[7]
+                        if queue_source is not None
+                        else None
+                    )
+                ),
             )
             if answer is None:
                 # Malformed op: still answer with JSON so the client can

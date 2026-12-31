@@ -879,6 +879,7 @@ def _guard_reason(
                 workflow_id=config.workflow_id,
                 agent_login=config.agent_login,
                 agent_id=config.agent_id,
+                target_repo=code_host.target_repo,
             )
             is not None
         )
@@ -1988,6 +1989,7 @@ def _readback_failure(
                 workflow_id=config.workflow_id,
                 agent_login=config.agent_login,
                 agent_id=config.agent_id,
+                target_repo=code_host.target_repo,
             )
             is not None
         )

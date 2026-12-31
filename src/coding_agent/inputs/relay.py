@@ -494,6 +494,7 @@ def _relay_guard_reason(
                 workflow_id=claim_config.workflow_id,
                 agent_login=claim_config.agent_login,
                 agent_id=claim_config.agent_id,
+                target_repo=code_host.target_repo,
             )
             is not None
         )
