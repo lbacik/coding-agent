@@ -342,7 +342,17 @@ def _resume_guard_reason(
     exclude_comment_id: int | None = None,
     open_pull_requests: Sequence[TrackedInput] | None = None,
 ) -> str | None:
-    """The Resume-lane guard reason for ``readback``, read fresh (§23, ADR 0043)."""
+    """The Resume-lane guard reason for ``readback``, read fresh (§23, ADR 0043).
+
+    ``exclude_comment_id`` is not ``None`` only at the Claim read-back
+    (``lane_readback_failure`` passes the Worker's own comment id there):
+    the winner check has already disposed of the Claim race, so any other
+    in-force comment is a higher-id loser and must not trip ``claim``
+    here, and the Worker's own assignment is stripped (as Pickup/Relay
+    strip theirs) so it cannot mask later guards as ``assigned``. At
+    intake (``exclude_comment_id is None``) an in-force comment and any
+    assignee still exclude.
+    """
     comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
         comment
@@ -362,8 +372,16 @@ def _resume_guard_reason(
         base_conflict, base_unavailable = _resume_base_conflict(
             code_host, readback.number, readback.head_sha
         )
+    effective = readback
+    if exclude_comment_id is not None:
+        effective = replace(
+            readback,
+            assignees=tuple(
+                login for login in readback.assignees if login != resume.agent_login
+            ),
+        )
     return resume_exclusion_reason(
-        readback,
+        effective,
         record=record,
         declared=_declared(resume, record),
         resume_label=resume.resume_label,
@@ -372,7 +390,7 @@ def _resume_guard_reason(
             readback.input_type,
             description_blockers=claim_config.description_blockers,
         ),
-        claim_in_force=bool(in_force),
+        claim_in_force=bool(in_force) and exclude_comment_id is None,
         ci_result=ci_result,
         ci_unavailable=ci_unavailable,
         base_conflict=base_conflict,
@@ -442,7 +460,6 @@ def _resume_readback_failure(
         guard_reason=guard_reason,
         allowed_guard_reasons=(
             "blocker",
-            "claim",
             "require-all",
             "require-any",
             "exclude",

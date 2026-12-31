@@ -226,7 +226,9 @@ class AttemptStore:
             payload=payload,
         )
 
-    def set_attempt_state(self, attempt_id: str, state: AttemptState) -> None:
+    def set_attempt_state(
+        self, attempt_id: str, state: AttemptState, *, reason: str | None = None
+    ) -> None:
         """Mark an Attempt's lifecycle state, completing a pending stop.
 
         The transition to ``finished`` or ``released`` completes a pending
@@ -238,7 +240,9 @@ class AttemptStore:
         issue: a priority resolved by a failed Claim read-back is
         resolved here (#252). A ``finished`` with a recorded Terminal
         Outcome also counts toward a ``stop --after`` plan in the same
-        transaction; a ``released`` Claim never counts.
+        transaction; a ``released`` Claim never counts. ``reason`` is
+        carried only on a ``released`` transition's ``attempt_released``
+        event; other states ignore it.
 
         A repeated terminal transition is a no-op: moving an Attempt to
         ``finished`` or ``released`` when it already holds that state
@@ -301,7 +305,10 @@ class AttemptStore:
                     self._ctx.emit_lifecycle_event(
                         attempt_id,
                         attempt_archives.EVENT_ATTEMPT_RELEASED,
-                        f"attempt released {attempt_id}",
+                        f"attempt released {attempt_id}: {reason}"
+                        if reason
+                        else f"attempt released {attempt_id}",
+                        reason=reason,
                     )
                 else:
                     self._ctx.emit_lifecycle_event(

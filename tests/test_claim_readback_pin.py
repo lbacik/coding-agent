@@ -12,6 +12,7 @@ Row ids: INP-14, INP-15.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -25,9 +26,19 @@ from coding_agent.inputs.claim import (
     ConfirmedClaim,
     ReleasedClaim,
     attempt_claim,
+    claim_comment_body,
+    claim_marker_for,
+    recover_unconfirmed_claim,
+    sweep_and_claim,
 )
+from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.pickup import PickupConfig, attempt_pickup_claim
-from coding_agent.inputs.port import InputComment, LabeledEvent, TrackedInput
+from coding_agent.inputs.port import (
+    InputComment,
+    InputType,
+    LabeledEvent,
+    TrackedInput,
+)
 from coding_agent.inputs.relay import RelayConfig, attempt_relay_claim
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.fingerprint import compute_fingerprint
@@ -457,3 +468,337 @@ def test_relay_pins_readback_fingerprint_and_source(
     assert stored is not None
     assert stored.fingerprint == expected
     assert stored.relay_source_attempt == record.source_attempt
+
+
+# --- Claim race (#1005): a later contender must not release the winner ---
+
+
+def _seed_contender(
+    tracker: FakeStepTracker, attempt: str, token: str
+) -> InputComment:
+    """Plant another Worker's in-force Claim Comment for ``attempt``."""
+    body = claim_comment_body(
+        attempt,
+        f"contender-{token}",
+        tracker.format_marker(claim_marker_for(attempt)),
+        claim_token=token,
+    )
+    comment = InputComment(
+        comment_id=tracker._next_comment_id,
+        body=body,
+        author_login=tracker.agent_login,
+        author_id=tracker.agent_id,
+        marker_present=True,
+    )
+    tracker._next_comment_id += 1
+    tracker.comments.append(comment)
+    return comment
+
+
+def _install_later_contender(tracker: FakeStepTracker) -> list[InputComment]:
+    """Plant a contender Claim Comment after the Worker's own post (§6.2)."""
+    planted: list[InputComment] = []
+    real_post = tracker.post_claim_comment
+
+    def _post_then_plant(
+        number: int, input_type: InputType, body: str, marker: AttemptMarker
+    ) -> InputComment:
+        posted = real_post(number, input_type, body, marker)
+        planted.append(_seed_contender(tracker, marker.attempt, "latercontender"))
+        return posted
+
+    tracker.post_claim_comment = _post_then_plant  # type: ignore[method-assign]
+    return planted
+
+
+def _released_event(ledger: RunLedger, attempt_id: str) -> tuple[str, str | None]:
+    """The newest ``attempt_released`` operator event text and reason."""
+    connection = sqlite3.connect(str(ledger.path))
+    try:
+        row = connection.execute(
+            "SELECT text, reason FROM operator_events"
+            " WHERE type = 'attempt_released' AND attempt_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (attempt_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None
+    return str(row[0]), (str(row[1]) if row[1] is not None else None)
+
+
+def _relay_effective() -> Mapping[str, object]:
+    return {
+        "workflow": {
+            "id": WORKFLOW,
+            "input": {"relay_label": RELAY_LABEL},
+            "relay_sources": {"triage": ["completed"]},
+        }
+    }
+
+
+def _claim_comment_ids(tracker: FakeStepTracker) -> list[int]:
+    return [
+        comment.comment_id
+        for comment in tracker.comments
+        if "kind=claim" in comment.body
+    ]
+
+
+def test_relay_winner_keeps_claim_despite_later_contender(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: the lowest Claim Comment wins even while a loser's remains."""
+    record = _relay_record()
+    source = _trusted_relay_comment(tracker, record)
+    tracker.inputs[42] = _issue(body="read-back body", labels=(RELAY_LABEL,))
+    planted = _install_later_contender(tracker)
+    listed = _issue(body="listed body", labels=(RELAY_LABEL,))
+    claimed = attempt_relay_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        _relay_config(tracker, _relay_effective()),
+        listed,
+        identity_mode="dedicated",
+        record=record,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+    assert planted[0].comment_id in _claim_comment_ids(tracker)
+    assert len(_claim_comment_ids(tracker)) == 2
+
+
+def test_relay_later_guard_releases_winner_despite_later_contender(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: a lost required label still releases, with its own reason."""
+    record = _relay_record()
+    source = _trusted_relay_comment(tracker, record)
+    tracker.inputs[42] = _issue(body="read-back body", labels=(RELAY_LABEL,))
+    planted = _install_later_contender(tracker)
+    claim_config = ClaimConfig(
+        workflow_id=WORKFLOW,
+        input_type="issue",
+        selection_label=SELECTION_LABEL,
+        require_all=("must-have",),
+        base_branch="main",
+        agent_login=tracker.agent_login,
+        agent_id=tracker.agent_id,
+        effective_configuration={"workflow": WORKFLOW},
+    )
+    listed = _issue(body="listed body", labels=(RELAY_LABEL, "must-have"))
+    claimed = attempt_relay_claim(
+        tracker,
+        tracker,
+        ledger,
+        claim_config,
+        _relay_config(tracker, _relay_effective()),
+        listed,
+        identity_mode="dedicated",
+        record=record,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "require-all"
+    assert planted[0].comment_id in _claim_comment_ids(tracker)
+    assert len(_claim_comment_ids(tracker)) == 1
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+    assert ledger.get_attempt(f"{WORKFLOW}#42/1").state == "released"
+    text, reason = _released_event(ledger, f"{WORKFLOW}#42/1")
+    assert reason == "require-all"
+    assert text == f"attempt released {WORKFLOW}#42/1: require-all"
+
+
+def test_relay_earlier_contender_wins_and_own_claim_releases(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: a lower-id contender wins; only the loser's comment is deleted."""
+    winner = _seed_contender(tracker, f"{WORKFLOW}#42/1", "earliercontender")
+    record = _relay_record()
+    source = _trusted_relay_comment(tracker, record)
+    tracker.inputs[42] = _issue(body="read-back body", labels=(RELAY_LABEL,))
+    listed = _issue(body="listed body", labels=(RELAY_LABEL,))
+    claimed = attempt_relay_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        _relay_config(tracker, _relay_effective()),
+        listed,
+        identity_mode="dedicated",
+        record=record,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "claim-lost"
+    assert _claim_comment_ids(tracker) == [winner.comment_id]
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+    text, reason = _released_event(ledger, f"{WORKFLOW}#42/1")
+    assert reason == "claim-lost"
+    assert text == f"attempt released {WORKFLOW}#42/1: claim-lost"
+
+
+def test_relay_intake_skips_input_with_claim_in_force(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: intake still skips another Worker's Claim in force."""
+    record = _relay_record()
+    _trusted_relay_comment(tracker, record)
+    _seed_contender(tracker, f"{WORKFLOW}#42/1", "intakecontender")
+    tracker.inputs[42] = _issue(labels=(RELAY_LABEL,))
+    claimed = sweep_and_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        relay=_relay_config(tracker, _relay_effective()),
+    )
+    assert claimed is None
+    assert "assign_input" not in tracker.call_names()
+    assert "post_claim_comment" not in tracker.call_names()
+    assert tracker.inputs[42].assignees == ()
+
+
+def test_pickup_winner_keeps_claim_despite_later_contender(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: the lowest pickup Claim Comment wins over a later contender."""
+    tracker.inputs[42] = _issue(
+        body="read-back body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    offer = _offer()
+    source = _trusted_pickup_comment(tracker, offer)
+    planted = _install_later_contender(tracker)
+    listed = _issue(
+        body="listed body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    claimed = attempt_pickup_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        _pickup_config(tracker),
+        listed,
+        identity_mode="dedicated",
+        offer=offer,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ConfirmedClaim)
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+    assert planted[0].comment_id in _claim_comment_ids(tracker)
+    assert len(_claim_comment_ids(tracker)) == 2
+
+
+def test_pickup_later_guard_releases_winner_despite_later_contender(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: an open agent PR still releases, with ``agent-pr``."""
+    tracker.inputs[42] = _issue(
+        body="read-back body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    tracker.open_pull_requests.append(
+        TrackedInput(
+            number=99,
+            input_type="pull-request",
+            title="Part of #42",
+            body=f"Part of #42 <!-- coding-agent attempt={WORKFLOW}#42/1 -->",
+            is_open=True,
+            labels=(),
+            assignees=(),
+            created_at="2026-10-02T00:00:00Z",
+            author_login=tracker.agent_login,
+            author_id=tracker.agent_id,
+        )
+    )
+    offer = _offer()
+    source = _trusted_pickup_comment(tracker, offer)
+    planted = _install_later_contender(tracker)
+    listed = _issue(
+        body="listed body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    claimed = attempt_pickup_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker, skip_open_agent_pr=True),
+        _pickup_config(tracker),
+        listed,
+        identity_mode="dedicated",
+        offer=offer,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "agent-pr"
+    assert _claim_comment_ids(tracker) == [planted[0].comment_id]
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+
+
+def test_pickup_earlier_contender_wins_and_own_claim_releases(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: a lower-id pickup contender wins; only the loser's is deleted."""
+    winner = _seed_contender(tracker, f"{WORKFLOW}#42/99", "earliercontender")
+    tracker.inputs[42] = _issue(
+        body="read-back body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    offer = _offer()
+    source = _trusted_pickup_comment(tracker, offer)
+    listed = _issue(
+        body="listed body", labels=(SELECTION_LABEL, "round-finished")
+    )
+    claimed = attempt_pickup_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        _pickup_config(tracker),
+        listed,
+        identity_mode="dedicated",
+        offer=offer,
+        source_comment=source,
+    )
+    assert isinstance(claimed, ReleasedClaim)
+    assert claimed.reason == "claim-lost"
+    assert _claim_comment_ids(tracker) == [winner.comment_id]
+    assert tracker.inputs[42].assignees == (tracker.agent_login,)
+
+
+def test_pickup_intake_skips_input_with_claim_in_force(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: pickup intake still skips another Worker's Claim in force."""
+    tracker.inputs[42] = _issue(labels=("round-finished",))
+    _trusted_pickup_comment(tracker, _offer())
+    _seed_contender(tracker, f"{WORKFLOW}#42/99", "intakecontender")
+    claimed = sweep_and_claim(
+        tracker,
+        tracker,
+        ledger,
+        _claim_config(tracker),
+        pickup=_pickup_config(tracker),
+    )
+    assert claimed is None
+    assert "assign_input" not in tracker.call_names()
+    assert "post_claim_comment" not in tracker.call_names()
+    assert tracker.inputs[42].assignees == ()
+
+
+def test_recovery_release_carries_no_reason(
+    tracker: FakeStepTracker, ledger: RunLedger
+) -> None:
+    """#1005: a reason-less recovery release keeps today's event text."""
+    tracker.inputs[42] = replace(_issue(), assignees=(tracker.agent_login,))
+    ledger.open_attempt(
+        f"{WORKFLOW}#42/1",
+        effective_configuration={"workflow": WORKFLOW},
+    )
+    recover_unconfirmed_claim(
+        tracker, ledger, f"{WORKFLOW}#42/1", 42, "issue"
+    )
+    assert ledger.get_attempt(f"{WORKFLOW}#42/1").state == "released"
+    text, reason = _released_event(ledger, f"{WORKFLOW}#42/1")
+    assert text == f"attempt released {WORKFLOW}#42/1"
+    assert reason is None

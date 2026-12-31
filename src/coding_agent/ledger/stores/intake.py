@@ -263,7 +263,7 @@ class IntakeStore:
                 raise
 
     def release_priority_claim(
-        self, attempt_id: str, request_id: str, *, detail: str
+        self, attempt_id: str, request_id: str, *, detail: str, reason: str | None = None
     ) -> None:
         """Release a priority Claim and resolve it ``not_fulfilled`` (#252).
 
@@ -299,7 +299,10 @@ class IntakeStore:
                 self._ctx.emit_lifecycle_event(
                     attempt_id,
                     attempt_archives.EVENT_ATTEMPT_RELEASED,
-                    f"attempt released {attempt_id}",
+                    f"attempt released {attempt_id}: {reason}"
+                    if reason
+                    else f"attempt released {attempt_id}",
+                    reason=reason,
                 )
             except Exception:
                 try:

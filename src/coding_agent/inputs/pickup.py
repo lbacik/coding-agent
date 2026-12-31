@@ -320,6 +320,13 @@ def _pickup_guard_reason(
     different observation from the pin. The ``skip-open-agent-pr`` scan
     is explicit orchestration across both ports: ``code_host`` lists the
     open pull requests while ``inputs`` checks the per-input blocker.
+
+    ``exclude_comment_id`` is not ``None`` only at the Claim read-back
+    (``lane_readback_failure`` passes the Worker's own comment id there):
+    the winner check has already disposed of the Claim race, so any other
+    in-force comment is a higher-id loser and must not trip ``claim``
+    here. At intake (``exclude_comment_id is None``) an in-force comment
+    still excludes.
     """
     comments = inputs.list_comments(readback.number, readback.input_type)
     in_force = [
@@ -359,7 +366,7 @@ def _pickup_guard_reason(
             readback.input_type,
             description_blockers=claim_config.description_blockers,
         ),
-        claim_in_force=bool(in_force),
+        claim_in_force=bool(in_force) and exclude_comment_id is None,
         agent_pr_open=agent_pr_open,
     )
 
@@ -455,7 +462,7 @@ def _pickup_readback_failure(
         own_comment_id=own_comment_id,
         validate_source=validate_source,
         guard_reason=guard_reason,
-        allowed_guard_reasons=("blocker", "claim", "agent-pr"),
+        allowed_guard_reasons=("blocker", "agent-pr"),
     )
     return (failure, None)
 
