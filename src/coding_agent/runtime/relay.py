@@ -202,6 +202,22 @@ class RelayRecord:
     is an `issue` Workflow, which carries none). Rendered last in the
     block, below a ``note:`` line, with any line that would close the
     block escaped — a note can never close or forge the record."""
+    version: int | None = None
+    """The fence version this record was written under (§22, #997).
+
+    ``1`` is an `issue` sender's record; ``2`` is a `pull-request`
+    sender's. The sender shape is read from this version, never inferred
+    from number equality: GitLab issue and merge-request numbers are
+    separate sequences, so issue ``#N`` and merge request ``!N`` must
+    never be confused. Retained on parse so the version round-trips.
+    ``None`` (only at construction) infers from the v2-only fields —
+    a head SHA, or no source issue; after construction it is always
+    ``1`` or ``2``, and an explicit version is never rewritten."""
+
+    def __post_init__(self) -> None:
+        if self.version is None:
+            inferred = 2 if (self.head_sha or self.issue is None) else 1
+            object.__setattr__(self, "version", inferred)
 
 
 def render_relay_block(record: RelayRecord) -> str:
@@ -238,11 +254,7 @@ def render_relay_block(record: RelayRecord) -> str:
         fields.append(f"origin_actor_at: {record.origin.actor_at}")
     if record.identity_mode:
         fields.append(f"identity_mode: {record.identity_mode}")
-    fence = (
-        RELAY_FENCE_V2
-        if record.head_sha or record.issue is None
-        else RELAY_FENCE
-    )
+    fence = RELAY_FENCE_V2 if record.version == 2 else RELAY_FENCE
     body = fence + "\n" + "\n".join(fields)
     if record.note:
         # The note rides last, below its own line, mirroring the Round
@@ -403,4 +415,5 @@ def parse_relay_block(body: str) -> RelayRecord | None:
         head_sha=head_sha,
         rounds=rounds,
         note="\n".join(note_lines) if note_lines is not None else None,
+        version=version,
     )

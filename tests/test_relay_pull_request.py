@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from support.workflow_config import load_config
 
 from coding_agent.runtime.relay import (
@@ -288,19 +289,20 @@ def _open_sender(
     receiver: Workflow,
     *,
     delivery_pull: int | None = PULL,
+    issue_number: int = ISSUE,
 ) -> None:
     ledger.open_attempt(
-        "implement#7/1",
+        f"implement#{issue_number}/1",
         effective_configuration=full_effective_configuration(
             sender, other_workflows=(receiver,)
         ),
     )
     ledger.record_attempt_pin(
         AttemptPin(
-            attempt_id="implement#7/1",
+            attempt_id=f"implement#{issue_number}/1",
             workflow_id="implement",
             input_type="issue",
-            input_number=ISSUE,
+            input_number=issue_number,
             title="t",
             body="b",
             fingerprint="f",
@@ -314,15 +316,15 @@ def _open_sender(
     )
     if delivery_pull is not None:
         ledger.record_step_effect_intent(
-            "implement#7/1",
+            f"implement#{issue_number}/1",
             "open-pr",
             1,
             0,
-            rendered_payload="open-pull-request implement#7/1",
+            rendered_payload=f"open-pull-request implement#{issue_number}/1",
             expected_target={"operation": "open-pull-request"},
         )
         ledger.record_step_effect_receipt(
-            "implement#7/1",
+            f"implement#{issue_number}/1",
             "open-pr",
             1,
             0,
@@ -331,15 +333,20 @@ def _open_sender(
 
 
 def _finish_sender(
-    tracker: FakeStepTracker, ledger: RunLedger, sender: Workflow
+    tracker: FakeStepTracker,
+    ledger: RunLedger,
+    sender: Workflow,
+    *,
+    code_host: FakeStepTracker | None = None,
+    issue_number: int = ISSUE,
 ) -> None:
     finish_attempt(
         inputs=tracker,
-        code_host=tracker,
+        code_host=code_host or tracker,
         ledger=ledger,
-        attempt_id="implement#7/1",
+        attempt_id=f"implement#{issue_number}/1",
         target=FinalisationTarget(
-            number=ISSUE,
+            number=issue_number,
             input_type="issue",
             selection_label="ready-for-agent",
         ),
@@ -372,19 +379,20 @@ def test_pr_target_writes_label_and_record_to_delivery_pr(tmp_path: Path) -> Non
 
     sender, receiver = _sender_workflow(), _merge_workflow()
     tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
     tracker.inputs[ISSUE] = _issue(ISSUE, "ready-for-agent")
-    tracker.inputs[PULL] = _pr()
+    pr_tracker.inputs[PULL] = _pr()
     ledger = RunLedger(tmp_path / "ledger.db")
     _open_sender(ledger, sender, receiver)
 
-    _finish_sender(tracker, ledger, sender)
+    _finish_sender(tracker, ledger, sender, code_host=pr_tracker)
 
     # The Relay Label rides the delivery pull request, never the issue.
-    assert RELAY_LABEL in tracker.inputs[PULL].labels
+    assert RELAY_LABEL in pr_tracker.inputs[PULL].labels
     assert RELAY_LABEL not in tracker.inputs[ISSUE].labels
     assert "ready-for-agent" not in tracker.inputs[ISSUE].labels
     # The delivery PR carries the trusted record plus the source marker.
-    pr_bodies = [c.body for c in tracker.comments]
+    pr_bodies = [c.body for c in pr_tracker.comments]
     record = next(
         (_parse_relay_block(body) for body in pr_bodies if _parse_relay_block(body)),
         None,
@@ -398,13 +406,14 @@ def test_pr_target_writes_label_and_record_to_delivery_pr(tmp_path: Path) -> Non
     assert (record.target_workflow, record.relay_label) == ("merge", RELAY_LABEL)
     assert (record.origin.actor, record.origin.actor_id) == ("alice", 42)
     assert (
-        tracker.format_marker(terminal_marker_for("implement#7/1"))
+        pr_tracker.format_marker(terminal_marker_for("implement#7/1"))
         in next(b for b in pr_bodies if _parse_relay_block(b))
     )
     # The issue terminal comment carries the audit copy of the same record.
+    issue_bodies = [c.body for c in tracker.comments]
     issue_records = [
         _parse_relay_block(body)
-        for body in pr_bodies
+        for body in issue_bodies
         if "passes pull request" in body and _parse_relay_block(body) is not None
     ]
     assert any(r == record for r in issue_records)
@@ -434,17 +443,18 @@ def test_pr_terminal_replay_never_duplicates_the_pr_writes(
     """§16/§22: recovery replays the delivery-PR writes exactly once."""
     sender, receiver = _sender_workflow(), _merge_workflow()
     tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
     tracker.inputs[ISSUE] = _issue(ISSUE, "ready-for-agent")
-    tracker.inputs[PULL] = _pr()
+    pr_tracker.inputs[PULL] = _pr()
     ledger = RunLedger(tmp_path / "ledger.db")
     _open_sender(ledger, sender, receiver)
 
-    _finish_sender(tracker, ledger, sender)
-    _finish_sender(tracker, ledger, sender)
+    _finish_sender(tracker, ledger, sender, code_host=pr_tracker)
+    _finish_sender(tracker, ledger, sender, code_host=pr_tracker)
 
-    assert tracker.inputs[PULL].labels.count(RELAY_LABEL) == 1
+    assert pr_tracker.inputs[PULL].labels.count(RELAY_LABEL) == 1
     relay_comments = [
-        c.body for c in tracker.comments if _parse_relay_block(c.body) is not None
+        c.body for c in pr_tracker.comments if _parse_relay_block(c.body) is not None
     ]
     pr_relays = [
         body
@@ -453,6 +463,141 @@ def test_pr_terminal_replay_never_duplicates_the_pr_writes(
         and _parse_relay_block(body).pull_request == PULL  # type: ignore[union-attr]
     ]
     assert len(pr_relays) == 1
+
+
+def test_same_number_sender_writes_only_to_mr_facet_and_replays_once(
+    tmp_path: Path,
+) -> None:
+    """#997: issue #12 handing over MR !12 writes to the MR facet only."""
+    from dataclasses import replace as dataclass_replace
+
+    sender, receiver = _sender_workflow(), _merge_workflow()
+    issue_tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
+    same = 12
+    issue_tracker.inputs[same] = _issue(same, "ready-for-agent")
+    pr_tracker.inputs[same] = dataclass_replace(_pr("keep-me"), number=same)
+    ledger = RunLedger(tmp_path / "ledger.db")
+    _open_sender(
+        ledger, sender, receiver, delivery_pull=same, issue_number=same
+    )
+
+    _finish_sender(
+        issue_tracker, ledger, sender, code_host=pr_tracker, issue_number=same
+    )
+    # Recovery replay (stored outcome) repeats no external PR-relay write.
+    _finish_sender(
+        issue_tracker, ledger, sender, code_host=pr_tracker, issue_number=same
+    )
+
+    assert RELAY_LABEL in pr_tracker.inputs[same].labels
+    assert "keep-me" in pr_tracker.inputs[same].labels
+    assert RELAY_LABEL not in issue_tracker.inputs[same].labels
+    pr_records = [
+        _parse_relay_block(c.body) for c in pr_tracker.comments
+    ]
+    pr_records = [r for r in pr_records if r is not None]
+    assert len(pr_records) == 1
+    only_record = pr_records[0]
+    assert only_record is not None
+    assert (only_record.issue, only_record.pull_request) == (same, same)
+    assert only_record.version == 1
+    # No pull-request-typed write ever reached the issue tracker port.
+    assert not any(
+        name in {"post_comment", "add_labels"}
+        and args[0] == same
+        and args[1] == "pull-request"
+        for name, args in issue_tracker.calls
+    )
+    assert any(
+        name == "post_comment" and args[1] == "pull-request"
+        for name, args in pr_tracker.calls
+    )
+
+
+def test_consumed_relay_label_is_not_reapplied_on_recovery(
+    tmp_path: Path,
+) -> None:
+    """#997: an already-recorded Relay returns with no writes on replay."""
+    from dataclasses import replace as dataclass_replace
+
+    sender, receiver = _sender_workflow(), _merge_workflow()
+    issue_tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
+    issue_tracker.inputs[ISSUE] = _issue(ISSUE, "ready-for-agent")
+    pr_tracker.inputs[PULL] = _pr()
+    ledger = RunLedger(tmp_path / "ledger.db")
+    _open_sender(ledger, sender, receiver)
+    _finish_sender(issue_tracker, ledger, sender, code_host=pr_tracker)
+    # The receiver's Claim consumed the Relay Label.
+    held = pr_tracker.inputs[PULL]
+    pr_tracker.inputs[PULL] = dataclass_replace(
+        held, labels=tuple(l for l in held.labels if l != RELAY_LABEL)
+    )
+
+    _finish_sender(issue_tracker, ledger, sender, code_host=pr_tracker)
+
+    assert RELAY_LABEL not in pr_tracker.inputs[PULL].labels
+    records = [
+        r
+        for r in (_parse_relay_block(c.body) for c in pr_tracker.comments)
+        if r is not None
+    ]
+    assert len(records) == 1
+
+
+def test_superseded_relay_writes_nothing_on_the_mr(tmp_path: Path) -> None:
+    """#997: a newer trusted terminal on the MR supersedes the Relay."""
+    sender, receiver = _sender_workflow(), _merge_workflow()
+    issue_tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
+    issue_tracker.inputs[ISSUE] = _issue(ISSUE, "ready-for-agent")
+    pr_tracker.inputs[PULL] = _pr()
+    _post_pr_comment(pr_tracker, _pr_terminal(None))
+    ledger = RunLedger(tmp_path / "ledger.db")
+    _open_sender(ledger, sender, receiver)
+
+    _finish_sender(issue_tracker, ledger, sender, code_host=pr_tracker)
+
+    assert RELAY_LABEL not in pr_tracker.inputs[PULL].labels
+    assert len(pr_tracker.comments) == 1
+
+
+@pytest.mark.parametrize(
+    "fail_on", ["post_comment", "list_comments", "fetch_input"]
+)
+def test_gitlab_ensure_failure_propagates_for_recovery(
+    tmp_path: Path, fail_on: str
+) -> None:
+    """#997: on a GitLab host a failed MR relay read/write leaves replay."""
+    from dataclasses import replace as dataclass_replace
+
+    from coding_agent.inputs.profile import GITHUB_PROFILE
+
+    sender, receiver = _sender_workflow(), _merge_workflow()
+    issue_tracker = FakeStepTracker()
+    pr_tracker = FakeStepTracker()
+    pr_tracker.profile = dataclass_replace(GITHUB_PROFILE, host_label="GitLab")
+    pr_tracker.fail_on = fail_on
+    issue_tracker.inputs[ISSUE] = _issue(ISSUE, "ready-for-agent")
+    pr_tracker.inputs[PULL] = _pr()
+    ledger = RunLedger(tmp_path / "ledger.db")
+    _open_sender(ledger, sender, receiver)
+
+    with pytest.raises(RuntimeError):
+        _finish_sender(issue_tracker, ledger, sender, code_host=pr_tracker)
+    # The outcome row is recorded, so restart recovery replays it once
+    # the port is healthy, with no duplicate MR comment.
+    assert ledger.get_outcome("implement#7/1") is not None
+    pr_tracker.fail_on = None
+    _finish_sender(issue_tracker, ledger, sender, code_host=pr_tracker)
+    records = [
+        r
+        for r in (_parse_relay_block(c.body) for c in pr_tracker.comments)
+        if r is not None
+    ]
+    assert len(records) == 1
+    assert pr_tracker.inputs[PULL].labels.count(RELAY_LABEL) == 1
 
 
 # --- Intake: the Relay lane claims the delivery pull request -------------------

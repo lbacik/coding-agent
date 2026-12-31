@@ -522,9 +522,15 @@ Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`,
 refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
 a pull-request Workflow resumes on the
 same merge request and exact published head when CI settles or a Base
-Conflict appears. Relays on a GitLab-only pull-request Workflow stay
-refused (`input.relay-label` and each `outcomes.<x>.relay`); issue-to-issue
-Relay there is unchanged. Use an `issue` input with ready (non-draft) merge
+Conflict appears. On GitLab-only, an `issue` Workflow may relay its
+delivery merge request to a `pull-request` Workflow exactly as on GitHub:
+the `pull-request` Workflow declares `input.relay-label` and the `issue`
+sender declares `outcomes.<outcome>.relay` naming it. A Relay declared
+**on** a `pull-request` Workflow (`outcomes.<x>.relay`) stays refused
+there, naming its YAML path, so pull-request-to-pull-request Relay
+remains unavailable on that pairing; issue-to-issue Relay there is
+unchanged, and the Jira/GitLab pairing keeps refusing `pull-request`
+inputs. Use an `issue` input with ready (non-draft) merge
 request delivery for the remaining refused options on these pairings.
 GitHub configurations keep every option, on `version: 4` and `version: 5` alike.
 
@@ -952,6 +958,19 @@ carries the human authorisation that started the chain; it never creates
 one, and the Worker still never applies a Selection Label (contract
 [§22](../contract/step-workflow-runtime-contract.md#22-relay)).
 
+On the GitLab-only pairing, the `issue` -> `pull-request` Relay above
+(`implement` handing its delivery merge request to `merge`) validates
+and runs the same way: the sender writes the record and Relay Label to
+the merge request through the Code Host's merge-request facet — never
+through the issue tracker — and the receiver claims the merge request
+once its `input.ci-status` admits the head. GitLab issue and
+merge-request numbers are separate sequences, so issue `#12` and merge
+request `!12` are never confused: every number is read with its type,
+and the sender shape comes from the record's fence version, not from
+the numbers matching. A `pull-request` Workflow declaring its own
+outgoing Relay stays refused on that pairing, as does every Relay on
+the Jira/GitLab pairing (which refuses `pull-request` inputs).
+
 Two keys configure it:
 
 ```yaml
@@ -1100,7 +1119,9 @@ human removes it, or applies the Selection Label for an ordinary Attempt.
 **Validation** refuses, naming the key: a `relay` on a runtime-only outcome;
 a target that does not exist, is the sender itself or declares no
 `input.relay-label`; a `pull-request` Workflow relaying to an `issue`
-Workflow; a Relay cycle with no bounded edge (the message names the cycle
+Workflow; on the GitLab-only pairing, `outcomes.<x>.relay` declared on a
+`pull-request` Workflow (an `issue` sender relaying **to** that Workflow
+is accepted there); a Relay cycle with no bounded edge (the message names the cycle
 and the missing `max-rounds` key), a cycle through an `issue` Workflow, a
 self-Relay, and a non-positive or non-integer `max-rounds` or an unknown
 key in the `relay` mapping; a Relay Label

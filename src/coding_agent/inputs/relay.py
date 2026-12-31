@@ -296,14 +296,18 @@ def newest_terminal_pr_relay(
             or record.relay_label != relay_label
             or record.pull_request != pull_number
             or record.pull_request is None
-            # The sender shape: an `issue` sender's marker names the
-            # source issue the record carries; a `pull-request`
-            # sender's marker names the handed-over pull request
-            # itself (its record's `issue`, where present, is the
-            # issue the chain started from, not the sender's input).
-            or not (
-                parsed.input_number == record.issue
-                or parsed.input_number == record.pull_request
+            # The sender shape, by record version (#997): a v1
+            # `issue` sender's marker names the source issue the record
+            # carries; a v2 `pull-request` sender's marker names the
+            # handed-over pull request itself (its record's `issue`,
+            # where present, is the issue the chain started from, not
+            # the sender's input). Never inferred from number equality:
+            # GitLab issue and merge-request numbers are separate
+            # sequences, so ``#N`` and ``!N`` must not be confused.
+            or (
+                parsed.input_number != record.issue
+                if record.version == 1
+                else parsed.input_number != record.pull_request
             )
             or (source_issue is not None and record.issue != source_issue)
         ):

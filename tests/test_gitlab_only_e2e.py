@@ -100,6 +100,7 @@ from coding_agent.runtime.step_recovery import settle_step_effect
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
 from coding_agent.worker.attempt_run import _decide_live_ci_resume
 from coding_agent.workflow.schema import (
+    Agent,
     AttemptCeiling,
     CiResumeConfig,
     InputDecl,
@@ -1195,6 +1196,238 @@ def test_gitlab_only_merge_readback_ci_failure_releases_claim(
         assert isinstance(claimed, ReleasedClaim)
         assert claimed.reason == "ci-status-unavailable"
         assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
+    finally:
+        ledger.close()
+
+
+# --- GitLab-only issue -> merge Relay (#997) -----------------------------------
+
+RELAY_MERGE_LABEL = "relay:merge"
+RELAY_SENDER_ATTEMPT = "implement#31/1"
+
+
+def _relay_sender_workflow() -> Workflow:
+    return Workflow(
+        id="implement",
+        model="sonnet",
+        input=InputDecl(type="issue", label="ready-for-agent"),
+        ceiling=AttemptCeiling(
+            cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+        ),
+        outcomes={"completed": ("agent-pr-open",)},
+        relays={"completed": "merge"},
+        start="work",
+        defaults_routes={
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+        steps={
+            "work": WorkflowStep(
+                id="work",
+                agent=Agent(results={"done": {}}),
+                max_executions=1,
+                routes={"done": RouteTarget(end="completed")},
+            ),
+        },
+    )
+
+
+def _relay_merge_workflow() -> Workflow:
+    return Workflow(
+        id="merge",
+        model="sonnet",
+        input=InputDecl(
+            type="pull-request",
+            label=MERGE_LABEL,
+            relay_label=RELAY_MERGE_LABEL,
+            ci_status=("red", "none"),
+        ),
+        ceiling=AttemptCeiling(
+            cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+        ),
+        start="work",
+        defaults_routes={
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+        steps={
+            "work": WorkflowStep(
+                id="work",
+                operation="read-ci-status",
+                max_executions=1,
+                routes={
+                    "red": RouteTarget(end="completed"),
+                    "green": RouteTarget(end="completed"),
+                    "pending": RouteTarget(end="unfinished"),
+                    "none": RouteTarget(end="completed"),
+                },
+            ),
+        },
+    )
+
+
+def _relay_finish_sender(ledger: RunLedger, tracker: Any, host: Any) -> None:
+    finish_attempt(
+        inputs=tracker,
+        code_host=host,
+        ledger=ledger,
+        attempt_id=RELAY_SENDER_ATTEMPT,
+        target=FinalisationTarget(
+            number=MR_NUMBER, input_type="issue", selection_label="ready-for-agent"
+        ),
+        decision=WorkflowEnded(
+            category="completed",
+            reason="ended at end completed after result done of step work",
+            ending_step="work",
+            step_result="done",
+            workflow_end="completed",
+        ),
+        end_labels_for={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("job_status", "expected_claim"),
+    [("failed", True), (None, True), ("success", False), ("running", False)],
+)
+def test_gitlab_only_issue_to_merge_relay_same_number(
+    tmp_path: Path, job_status: str | None, expected_claim: bool
+) -> None:
+    """#997: implement#31 hands MR !31 (not issue #31) to merge, CI-gated."""
+    from coding_agent.inputs.queue import list_eligible_inputs
+    from coding_agent.inputs.relay import RelayConfig
+    from coding_agent.runtime.relay import parse_relay_block
+
+    client, host, ledger = _merge_world(tmp_path, job_status=job_status)
+    try:
+        # Issue #31 and merge request !31 share a number on GitLab; they
+        # are different objects with separate note collections.
+        issue31 = dict(client.issues[30])
+        issue31.update(
+            {
+                "iid": MR_NUMBER,
+                "id": 3031,
+                "labels": ["ready-for-agent"],
+                "assignees": [{"id": AGENT_ID, "username": AGENT_LOGIN}],
+            }
+        )
+        client.issues[MR_NUMBER] = issue31
+        client.notes[MR_NUMBER] = []
+        client.merge_requests[MR_NUMBER]["labels"] = ["keep-me"]
+        client.mr_notes[MR_NUMBER] = []
+        sender, receiver = _relay_sender_workflow(), _relay_merge_workflow()
+        tracker = make_gitlab_tracker(client)
+        ledger.open_attempt(
+            RELAY_SENDER_ATTEMPT,
+            effective_configuration=full_effective_configuration(
+                sender, other_workflows=(receiver,)
+            ),
+        )
+        ledger.record_attempt_pin(
+            AttemptPin(
+                attempt_id=RELAY_SENDER_ATTEMPT,
+                workflow_id="implement",
+                input_type="issue",
+                input_number=MR_NUMBER,
+                title="t",
+                body="b",
+                fingerprint="f",
+                base_revision="a" * 40,
+                selection_actor="alice",
+                selection_actor_id=42,
+                selection_actor_type="User",
+                selection_actor_at="2026-11-01T00:00:00Z",
+                identity_mode="dedicated",
+            )
+        )
+        ledger.record_step_effect_intent(
+            RELAY_SENDER_ATTEMPT,
+            "open-pr",
+            1,
+            0,
+            rendered_payload="open-pull-request implement#31/1",
+            expected_target={"operation": "open-pull-request"},
+        )
+        ledger.record_step_effect_receipt(
+            RELAY_SENDER_ATTEMPT, "open-pr", 1, 0, remote_id=str(MR_NUMBER)
+        )
+
+        _relay_finish_sender(ledger, tracker, host)
+        _relay_finish_sender(ledger, tracker, host)  # recovery replay
+
+        mr = client.merge_requests[MR_NUMBER]
+        assert mr["labels"] == ["keep-me", RELAY_MERGE_LABEL]
+        issue_labels = client.issues[MR_NUMBER]["labels"]
+        assert RELAY_MERGE_LABEL not in issue_labels
+        assert "ready-for-agent" not in issue_labels
+        assert len(client.mr_notes[MR_NUMBER]) == 1
+        assert len(client.notes[MR_NUMBER]) == 1
+        record = parse_relay_block(client.mr_notes[MR_NUMBER][0]["body"])
+        assert record is not None
+        assert (record.issue, record.pull_request, record.version) == (
+            MR_NUMBER,
+            MR_NUMBER,
+            1,
+        )
+        assert record.origin.actor == "alice"
+        assert (
+            host.pull_requests.format_marker(
+                terminal_marker_for(RELAY_SENDER_ATTEMPT)
+            )
+            in client.mr_notes[MR_NUMBER][0]["body"]
+        )
+
+        relay_config = RelayConfig(
+            workflow_id="merge",
+            relay_label=RELAY_MERGE_LABEL,
+            agent_login=AGENT_LOGIN,
+            agent_id=AGENT_ID,
+            base_branch="main",
+            effective_configuration={
+                "workflow": {
+                    "id": "merge",
+                    "input": {"relay_label": RELAY_MERGE_LABEL},
+                    "relay_sources": {"implement": ["completed"]},
+                }
+            },
+        )
+        enumeration = list_eligible_inputs(
+            host.pull_requests,
+            host,
+            ledger,
+            _merge_claim_config(),
+            relay=relay_config,
+        )
+        lanes = [(e.number, e.lane) for e in enumeration.entries]
+        if expected_claim:
+            assert (MR_NUMBER, "relay") in lanes
+        else:
+            assert all(number != MR_NUMBER for number, _lane in lanes)
+
+        client.calls.clear()
+        claimed = sweep_and_claim(
+            host.pull_requests,
+            host,
+            ledger,
+            _merge_claim_config(),
+            relay=relay_config,
+            merge_base_resolver=lambda _head, _tip: MR_TIP,
+        )
+        if expected_claim:
+            assert isinstance(claimed, ConfirmedClaim)
+            assert claimed.input_number == MR_NUMBER
+            assert claimed.pin.input_type == "pull-request"
+            # The originating human authorisation rides the record.
+            assert claimed.pin.selection_actor == "alice"
+            assert claimed.pin.selection_actor_id == 42
+            assert claimed.pin.relay_source_issue == MR_NUMBER
+        else:
+            assert claimed is None
+            assert _mr_writes(client) == []
+            assert mr["labels"] == ["keep-me", RELAY_MERGE_LABEL]
+            assert mr["assignees"] == []
+            assert len(client.mr_notes[MR_NUMBER]) == 1
+            assert ledger.get_attempt_pin(MERGE_ATTEMPT) is None
     finally:
         ledger.close()
 
