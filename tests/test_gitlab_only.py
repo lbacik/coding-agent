@@ -305,35 +305,6 @@ def _unsupported_cases() -> list[tuple[str, str, str]]:
             "workflows.implement.steps.publish.operation",
         ),
         (
-            "enable-auto-merge",
-            _one_workflow(
-                input_line="{type: issue, label: agent:implement}",
-                steps="""\
-      work:
-        agent:
-          tools: [workspace-read]
-          results:
-            done: {summary: document}
-        routes: {done: push}
-      push:
-        operation: commit-and-push
-        routes: {pushed: open-pr, no-changes: {end: completed}}
-      open-pr:
-        operation: open-pull-request
-        with: {body: work.done.summary, draft: false}
-        routes: {opened: auto-merge, already-open: auto-merge,
-          unavailable-revision: {end: blocked}}
-      auto-merge:
-        operation: enable-auto-merge
-        with: {method: squash}
-        routes: {enabled: {end: completed},
-          already-enabled: {end: completed},
-          unavailable: {end: completed}}
-""",
-            ),
-            "workflows.implement.steps.auto-merge.operation",
-        ),
-        (
             "draft delivery",
             _one_workflow(
                 input_line="{type: issue, label: agent:implement}",
@@ -437,6 +408,131 @@ def test_gitlab_only_accepts_skip_open_agent_pr(
     assert faults == [], [(fault.path, fault.detail) for fault in faults]
     assert cfg is not None
     assert cfg.workflows["implement"].input.skip_open_agent_pr is True
+
+
+_ENABLE_AUTO_MERGE_STEPS = """\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: push}
+      push:
+        operation: commit-and-push
+        routes: {pushed: open-pr, no-changes: {end: completed}}
+      open-pr:
+        operation: open-pull-request
+        with: {body: work.done.summary, draft: false}
+        routes: {opened: auto-merge, already-open: auto-merge,
+          unavailable-revision: {end: blocked}}
+      auto-merge:
+        operation: enable-auto-merge
+        with: {method: squash}
+        routes: {enabled: {end: completed},
+          already-enabled: {end: completed},
+          unavailable: {end: completed}}
+"""
+
+
+@pytest.mark.parametrize("tracker", ["omitted", "gitlab"])
+@pytest.mark.parametrize("method", ["squash", "merge"])
+def test_gitlab_only_accepts_issue_enable_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str, method: str
+) -> None:
+    """#998: GitLab-only `issue` + squash/merge validates."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker=tracker),
+            workflows=_one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_ENABLE_AUTO_MERGE_STEPS.replace("method: squash", f"method: {method}"),
+            ),
+        )
+    )
+    assert faults == [], [(fault.path, fault.detail) for fault in faults]
+    assert cfg is not None
+    assert cfg.workflows["implement"].steps["auto-merge"].with_method == method
+
+
+def test_gitlab_only_refuses_enable_auto_merge_on_pull_request_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#998: input-MR auto-merge stays refused (ADR 0042), at `.operation`."""
+    _without_jira_env(monkeypatch)
+    steps = """\
+      work:
+        agent:
+          tools: [workspace-read]
+          results:
+            done: {summary: document}
+        routes: {done: auto-merge}
+      auto-merge:
+        operation: enable-auto-merge
+        with: {method: squash}
+        routes: {enabled: {end: completed},
+          already-enabled: {end: completed},
+          unavailable: {end: completed}}
+"""
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line="{type: pull-request, label: agent:review}",
+                steps=steps,
+            ),
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.steps.auto-merge.operation" in {
+        f.path for f in faults
+    }
+
+
+def test_gitlab_only_refuses_rebase_method_at_with_method(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#998: `method: rebase` refuses at `.with.method` on GitLab-only."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(),
+            workflows=_one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_ENABLE_AUTO_MERGE_STEPS.replace(
+                    "method: squash", "method: rebase"
+                ),
+            ),
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.steps.auto-merge.with.method" in {
+        f.path for f in faults
+    }
+
+
+def test_jira_gitlab_still_refuses_enable_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#998: Jira/GitLab keeps its refusal at `.operation`."""
+    _without_jira_env(monkeypatch)
+    cfg, faults = load_config(
+        _write(
+            tmp_path,
+            _gitlab_only_target(tracker="jira"),
+            workflows=_one_workflow(
+                input_line="{type: issue, label: agent:implement}",
+                steps=_ENABLE_AUTO_MERGE_STEPS,
+            ),
+        )
+    )
+    assert cfg is None
+    assert "workflows.implement.steps.auto-merge.operation" in {
+        f.path for f in faults
+    }
 
 
 def _resume_workflow_yaml() -> str:

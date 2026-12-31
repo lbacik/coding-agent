@@ -36,6 +36,15 @@ the Agent Identity's numeric id and a same-project head fail-closed,
 so the shared §5.3 filter can run there. The Jira/GitLab pairing keeps
 refusing it (its issue identity carries no numeric id, so the numeric
 proof does not hold there).
+
+#998 lifts ``enable-auto-merge`` for the GitLab-only pairing's ``issue``
+Workflow delivery merge request only (§10.9): ``method: squash`` sends
+``squash: true`` and ``method: merge`` sends ``squash: false`` (the
+project's configured merge method without squashing), while
+``method: rebase`` is refused at its ``with.method`` path and the
+operation on a ``pull-request`` Workflow's input merge request stays
+refused at ``.operation`` (ADR 0042). The Jira/GitLab pairing keeps
+refusing the operation.
 """
 
 from __future__ import annotations
@@ -65,9 +74,10 @@ _GITLAB_ONLY_SUPPORTED_OPERATIONS = frozenset(
     {
         "read-ci-status",
         "read-base-conflict",
+        "enable-auto-merge",
     }
 )
-"""Operations the GitLab-only merge-request facet honours (#948)."""
+"""Operations the GitLab-only merge-request facet honours (#948, #998)."""
 
 
 def is_jira_gitlab_pairing(
@@ -202,6 +212,31 @@ def check_jira_gitlab_unsupported(
             problems.add(
                 f"{step_where}.operation",
                 f"`{step.operation}` {suffix}",
+            )
+        if (
+            gitlab_only
+            and step.operation == "enable-auto-merge"
+            and workflow.input.type == "pull-request"
+        ):
+            # #998: on GitLab-only the operation is honoured on an `issue`
+            # Workflow's delivery merge request only; enabling auto-merge
+            # on the input merge request of a `pull-request` Workflow
+            # stays out of scope (ADR 0042).
+            problems.add(
+                f"{step_where}.operation",
+                "`enable-auto-merge` on the input merge request of a "
+                "`pull-request` Workflow is not supported on this pairing",
+            )
+        if (
+            gitlab_only
+            and step.operation == "enable-auto-merge"
+            and step.with_method == "rebase"
+        ):
+            # GitLab has no per-merge-request rebase choice (#998).
+            problems.add(
+                f"{step_where}.with.method",
+                "`method: rebase` is not supported on a GitLab Code Host "
+                "(GitLab has no per-merge-request rebase choice)",
             )
         if step.with_draft is True:
             problems.add(

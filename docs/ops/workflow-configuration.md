@@ -514,9 +514,20 @@ its own state volume — drain the proven binding first (contract §16.4).
 
 On both GitLab-backed pairings (Jira/GitLab and GitLab-only), `config validate`
 refuses the options the GitLab side cannot yet honour, naming the YAML path of each:
-draft delivery (`draft: true`), `publish-review`, `enable-auto-merge`,
+draft delivery (`draft: true`), `publish-review`,
 `report-inherited-work: true`, and enabled
-Round Handoff. `pull-request` inputs, `read-ci-status`, `ci-resume`,
+Round Handoff. `enable-auto-merge` validates on the **GitLab-only** pairing for an
+`issue` Workflow's delivery merge request (#998, §10.9): `method: squash` and
+`method: merge` are accepted, `method: rebase` is refused at `.with.method`
+(GitLab has no per-merge-request rebase choice), and on a `pull-request`
+Workflow the operation stays refused at `.operation`. The Jira/GitLab pairing
+keeps refusing `enable-auto-merge`. On GitLab-only the bot account also needs
+permission to merge into the target branch: the Developer role does not have
+it on a branch protected with GitLab's defaults, so grant the bot merge
+permission (or adjust the protected-branch rule) or the step ends
+`unavailable` and the merge request stays open for a human. The Worker sends
+the auto-merge request only while the project requires pipeline success and
+a pipeline of the pushed head is pending or running (§10.9). `pull-request` inputs, `read-ci-status`, `ci-resume`,
 `read-base-conflict`, the `drafts` input, the `ci-status` filter, and
 `skip-open-agent-pr: true` are
 refused on the Jira/GitLab pairing only: on GitLab-only they validate, and
@@ -1475,7 +1486,7 @@ given `with.requires` can also end `requirement-unmet`.
   published, so policy cannot be bypassed by graph ordering; evidence from
   the base tree never satisfies it.
 - **`with.draft`** opens the pull request as a draft.
-- **`with.method`** (`enable-auto-merge` only, default `squash`) is how GitHub merges once the gate is satisfied: `merge`, `squash` or `rebase`. Static validation refuses it on any other operation, and refuses an `enable-auto-merge` step in an `issue` Workflow with no non-draft `open-pull-request` step (GitHub rejects auto-merge on drafts); a `pull-request` Workflow acts on its Input pull request and needs no `open-pull-request` step. The runtime re-checks draft state live and ends `unavailable` there instead. A repository with "Allow auto-merge" off, or an ineligible pull request, likewise ends `unavailable` — the pull request stays open for a human — while operational failures end `error`.
+- **`with.method`** (`enable-auto-merge` only, default `squash`) is how GitHub merges once the gate is satisfied: `merge`, `squash` or `rebase`. On the GitLab-only pairing (#998) it means: `squash` sends `squash: true`; `merge` sends `squash: false` and means the project's configured merge method without squashing (not a guaranteed merge commit); `rebase` is refused by `config validate` at `.with.method`. Static validation refuses it on any other operation, and refuses an `enable-auto-merge` step in an `issue` Workflow with no non-draft `open-pull-request` step (GitHub rejects auto-merge on drafts); a `pull-request` Workflow acts on its Input pull request and needs no `open-pull-request` step. The runtime re-checks draft state live and ends `unavailable` there instead. A repository with "Allow auto-merge" off, or an ineligible pull request, likewise ends `unavailable` — the pull request stays open for a human — while operational failures end `error`.
 - **`with.report-inherited-work`** (`commit-and-push` only, default
   `false`) opts a step into the inherited-work path: where the Attempt is
   a claimed Continuation with a clean tree and no new commit, the runtime

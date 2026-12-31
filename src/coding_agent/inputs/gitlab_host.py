@@ -20,19 +20,27 @@ import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote, urlencode
 
 import requests
 
 from coding_agent.gitlab.client import GitLabClient, api_base_for_instance
-from coding_agent.gitlab.errors import request_with_retry
-from coding_agent.inputs.errors import HostFailure, InputNotFound, StepTrackerError
+from coding_agent.gitlab.errors import classify_gitlab_failure, request_with_retry
+from coding_agent.inputs.errors import (
+    CredentialFailure,
+    HostFailure,
+    InputNotFound,
+    PermissionRefusal,
+    RateLimitExhausted,
+    StepTrackerError,
+)
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
     AgentFacts,
     AutoMergeState,
+    AutoMergeUnavailable,
     BaseConflictState,
     CiActionsJob,
     CiCommitStatus,
@@ -1638,35 +1646,540 @@ class GitLabCodeHost:
         _ = number, marker
         return None
 
-    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
-        """Whether auto-merge is enabled on the merge request."""
-        response = self._get(f"/projects/{self.project_id}/merge_requests/{number}")
-        if response.status_code != 200:
-            return None
-        body = response.json()
-        if not isinstance(body, dict):
-            return None
-        if body.get("auto_merge_enabled"):
-            return AutoMergeState(enabled=True, merge_method="squash")
-        return AutoMergeState(enabled=False, merge_method=None)
-
-    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
-        """Enable merge-when-pipeline-succeeds on the merge request."""
-        response = self._request(
-            "PUT",
-            f"/projects/{self.project_id}/merge_requests/{number}/merge",
-            json={"merge_when_pipeline_succeeds": True, "squash": merge_method == "squash"},
+    def _auto_merge_step_error(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        transient: bool = False,
+        ambiguous_write: bool = False,
+    ) -> StepTrackerError:
+        return StepTrackerError(
+            message,
+            transient=transient,
+            method="GET",
+            path=f"projects/{self.project_id}",
+            status_code=status_code,
+            failure_class="gitlab",
+            ambiguous_write=ambiguous_write,
         )
-        if response.status_code not in (200, 201, 202):
-            from coding_agent.inputs.port import AutoMergeUnavailable
 
-            raise AutoMergeUnavailable(f"PUT merge_requests/{number}/merge returned {response.status_code}")
-        return AutoMergeState(enabled=True, merge_method=merge_method)
+    def _read_merge_request_raw(self, number: int) -> dict[str, Any]:
+        """One merge-request read; any failure or malformed body is ``error``."""
+        path = f"/projects/{self.project_id}/merge_requests/{number}"
+        try:
+            response = self._get(path)
+        except CredentialFailure:
+            raise
+        except HostFailure as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests/{number} returned {exc.status_code}",
+                transient=exc.transient or 500 <= exc.status_code <= 599,
+                method="GET", path=path, status_code=exc.status_code,
+                failure_class="gitlab",
+            ) from exc
+        except Exception as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests/{number} failed: {exc!r}",
+                failure_class="gitlab",
+            ) from exc
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests/{number} returned {response.status_code}",
+                method="GET",
+                path=path,
+                status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        try:
+            body = response.json()
+        except Exception as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests/{number} returned a malformed body",
+                failure_class="gitlab",
+            ) from exc
+        if not isinstance(body, dict):
+            raise StepTrackerError(
+                f"GET projects/{self.project_id}/merge_requests/{number} returned a non-mapping body",
+                failure_class="gitlab",
+            )
+        return body
+
+    def _parse_auto_merge_body(
+        self, number: int, body: dict[str, Any]
+    ) -> AutoMergeState | None:
+        """Validate the documented auto-merge fields of one MR body (§10.9)."""
+        state = body.get("state")
+        if not isinstance(state, str) or state not in (
+            "opened", "open", "closed", "locked", "merged",
+        ):
+            raise self._auto_merge_step_error(
+                f"merge request #{number} carried a malformed state {state!r}"
+            )
+        mwps = body.get("merge_when_pipeline_succeeds")
+        if type(mwps) is not bool:
+            raise self._auto_merge_step_error(
+                f"merge request #{number} carried a malformed "
+                f"merge_when_pipeline_succeeds {mwps!r}"
+            )
+        if state == "merged":
+            return AutoMergeState(enabled=False, merge_method=None, merged=True)
+        if mwps:
+            squash = body.get("squash")
+            if type(squash) is not bool:
+                raise self._auto_merge_step_error(
+                    f"merge request #{number} carried a malformed squash {squash!r}"
+                )
+            return AutoMergeState(
+                enabled=True, merge_method="squash" if squash else "merge"
+            )
+        return None
+
+    def fetch_auto_merge(self, number: int) -> AutoMergeState | None:
+        """Read native auto-merge state from the documented MR fields (§10.9).
+
+        ``state: merged`` reports merged; ``merge_when_pipeline_succeeds``
+        reports enabled with the method from ``squash``; otherwise ``None``.
+        Any failed read (404 included: GitLab hides unseen resources) and
+        any malformed field is an error, never ``None``.
+        """
+        body = self._read_merge_request_raw(number)
+        return self._parse_auto_merge_body(number, body)
+
+    def _merge_request_head_sha(self, number: int, body: dict[str, Any]) -> str:
+        sha = body.get("sha")
+        if isinstance(sha, str) and sha:
+            return sha
+        diff_refs = body.get("diff_refs")
+        if isinstance(diff_refs, dict):
+            diff_sha = diff_refs.get("head_sha")
+            if isinstance(diff_sha, str) and diff_sha:
+                return diff_sha
+        raise self._auto_merge_step_error(
+            f"merge request #{number} carried no head sha"
+        )
+
+    def _auto_merge_401(self, number: int) -> None:
+        """Raise the §14.4 outcome for a 401 from the merge PUT (§10.9)."""
+        merge_path = f"/projects/{self.project_id}/merge_requests/{number}/merge"
+        try:
+            get = getattr(self.client, "get", None)
+            if callable(get):
+                probe: Any = get("/user")
+            else:
+                probe = self.client.request("GET", "/user")
+        except CredentialFailure:
+            raise
+        except Exception as exc:
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge returned 401 and the "
+                "identity probe was inconclusive",
+                method="PUT", path=merge_path, status_code=401,
+                failure_class="gitlab",
+            ) from exc
+        status = getattr(probe, "status_code", None)
+        if status == 401:
+            raise CredentialFailure("GET", "/user", 401)
+        if isinstance(status, int) and 200 <= status < 300:
+            raise AutoMergeUnavailable(
+                f"PUT merge_requests/{number}/merge returned 401: this "
+                "merge request or account cannot use auto-merge"
+            )
+        raise StepTrackerError(
+            f"PUT merge_requests/{number}/merge returned 401 and the "
+            "identity probe was inconclusive",
+            method="PUT", path=merge_path, status_code=401,
+            failure_class="gitlab",
+        )
+
+    def _read_project_auto_merge_settings(self) -> tuple[bool, str]:
+        path = f"/projects/{self.project_id}"
+        try:
+            response = self._get(path)
+        except CredentialFailure:
+            raise
+        except HostFailure as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id} returned {exc.status_code}",
+                transient=exc.transient or 500 <= exc.status_code <= 599,
+                method="GET", path=path, status_code=exc.status_code,
+                failure_class="gitlab",
+            ) from exc
+        except Exception as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id} failed: {exc!r}",
+                failure_class="gitlab",
+            ) from exc
+        if response.status_code != 200:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id} returned {response.status_code}",
+                method="GET", path=path, status_code=response.status_code,
+                failure_class="gitlab",
+            )
+        try:
+            body = response.json()
+        except Exception as exc:
+            raise StepTrackerError(
+                f"GET projects/{self.project_id} returned a malformed body",
+                failure_class="gitlab",
+            ) from exc
+        if not isinstance(body, dict):
+            raise StepTrackerError(
+                f"GET projects/{self.project_id} returned a non-mapping body",
+                failure_class="gitlab",
+            )
+        setting = body.get("only_allow_merge_if_pipeline_succeeds")
+        if type(setting) is not bool:
+            raise self._auto_merge_step_error(
+                "project carried a non-boolean "
+                f"only_allow_merge_if_pipeline_succeeds {setting!r}"
+            )
+        option = body.get("squash_option")
+        if not isinstance(option, str) or option not in (
+            "never", "when_permitted", "always",
+        ):
+            raise self._auto_merge_step_error(
+                f"project carried an unknown squash_option {option!r}"
+            )
+        return setting, option
 
     def auto_merge_disabled_by_other(self, number: int) -> bool:
-        """Whether someone else disabled auto-merge."""
+        """Whether a system note by a non-Agent author may be a reversal (§10.9).
+
+        Reads and validates every notes page. Any ``system`` note whose
+        author is not the Agent counts (false positives accepted); an
+        unattributable system note or an incomplete/malformed read is an
+        error, never ``False``.
+        """
+        reversal = False
+        page = 1
+        pages_read = 0
+        while True:
+            if pages_read >= _MAX_CI_PAGES:
+                raise self._auto_merge_step_error(
+                    f"GET merge_requests/{number}/notes exceeded {_MAX_CI_PAGES} pages"
+                )
+            path = (
+                f"/projects/{self.project_id}/merge_requests/{number}/notes"
+                f"?per_page=100&page={page}"
+            )
+            try:
+                response = self._get(path)
+            except CredentialFailure:
+                raise
+            except HostFailure as exc:
+                raise StepTrackerError(
+                    f"GET merge_requests/{number}/notes returned {exc.status_code}",
+                    transient=exc.transient or 500 <= exc.status_code <= 599,
+                    method="GET", path=path, status_code=exc.status_code,
+                    failure_class="gitlab",
+                ) from exc
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"GET merge_requests/{number}/notes failed: {exc!r}",
+                    failure_class="gitlab",
+                ) from exc
+            if response.status_code != 200:
+                raise StepTrackerError(
+                    f"GET merge_requests/{number}/notes returned {response.status_code}",
+                    method="GET", path=path, status_code=response.status_code,
+                    failure_class="gitlab",
+                )
+            try:
+                body = response.json()
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"GET merge_requests/{number}/notes returned a malformed body",
+                    failure_class="gitlab",
+                ) from exc
+            if not isinstance(body, list):
+                raise StepTrackerError(
+                    f"GET merge_requests/{number}/notes returned a non-list body",
+                    failure_class="gitlab",
+                )
+            for entry in body:
+                if not isinstance(entry, dict):
+                    raise self._auto_merge_step_error(
+                        f"GET merge_requests/{number}/notes returned a non-mapping entry"
+                    )
+                system = entry.get("system")
+                if type(system) is not bool:
+                    raise self._auto_merge_step_error(
+                        f"GET merge_requests/{number}/notes returned a note "
+                        f"with a malformed system flag {system!r}"
+                    )
+                if not system:
+                    continue
+                author = entry.get("author")
+                if not isinstance(author, dict):
+                    raise self._auto_merge_step_error(
+                        f"GET merge_requests/{number}/notes returned an "
+                        "unattributable system note"
+                    )
+                author_id = author.get("id")
+                username = author.get("username")
+                if type(author_id) is int and type(self.agent_id) is int:
+                    is_agent = author_id == self.agent_id
+                elif isinstance(username, str) and username:
+                    is_agent = username == self.agent_login
+                else:
+                    raise self._auto_merge_step_error(
+                        f"GET merge_requests/{number}/notes returned an "
+                        "unattributable system note"
+                    )
+                if not is_agent:
+                    reversal = True
+            pages_read += 1
+            headers = getattr(response, "headers", None) or {}
+            next_page = headers.get("X-Next-Page") if hasattr(headers, "get") else None
+            if next_page is not None:
+                text = str(next_page).strip()
+                if not text:
+                    break
+                try:
+                    page = int(text)
+                except ValueError as exc:
+                    raise self._auto_merge_step_error(
+                        f"GET merge_requests/{number}/notes returned a "
+                        f"malformed X-Next-Page {next_page!r}"
+                    ) from exc
+                continue
+            if len(body) < 100:
+                break
+            page += 1
+        return reversal
+
+    def _confirmed_auto_merge(
+        self, number: int, response: Any, merge_method: str
+    ) -> AutoMergeState | None:
+        """The state a 2xx merge response itself confirms, if any (§10.9)."""
         _ = number
-        return False
+        try:
+            body = response.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        if body.get("state") == "merged":
+            return AutoMergeState(enabled=False, merge_method=None, merged=True)
+        if body.get("merge_when_pipeline_succeeds") is True:
+            return AutoMergeState(enabled=True, merge_method=merge_method)
+        return None
+
+    def enable_auto_merge(
+        self, number: int, merge_method: str, *, sha: str | None = None
+    ) -> AutoMergeState:
+        """Turn on auto-merge on the merge request, safely (§10.9, #998).
+
+        The full pre-write sequence repeats before every PUT: read state
+        (already landed settles with no write), validate method and
+        ``sha``, probe for a human cancellation in the notes, read the
+        project settings, re-read the merge request at the pinned ``sha``
+        with a pending/running pipeline of that exact head, then PUT
+        ``{"auto_merge": true, "sha": ..., "squash": ...}``.
+        """
+        # 1. Already merged or enabled settles before any refusal below.
+        first = self._parse_auto_merge_body(
+            number, self._read_merge_request_raw(number)
+        )
+        if first is not None and (first.enabled or first.merged):
+            return replace(first, already_enabled=True)
+        # 2. Validate the method and the pinned sha.
+        if merge_method == "rebase":
+            raise AutoMergeUnavailable(
+                "GitLab has no per-merge-request rebase choice: "
+                "method 'rebase' cannot be honoured"
+            )
+        if merge_method not in ("merge", "squash"):
+            raise AutoMergeUnavailable(
+                f"unknown merge method {merge_method!r} (supported: merge, squash)"
+            )
+        if not isinstance(sha, str) or not sha.strip():
+            raise StepTrackerError(
+                f"enable_auto_merge for merge request #{number} requires "
+                "the sha of the validated, pushed revision",
+                failure_class="gitlab",
+            )
+        # 3. A human cancellation is never turned on again.
+        if self.auto_merge_disabled_by_other(number):
+            raise AutoMergeUnavailable(
+                f"auto-merge on merge request #{number} was disabled by "
+                "someone else: a reversal is never re-created"
+            )
+        # 4. Project settings.
+        requires_pipeline, squash_option = self._read_project_auto_merge_settings()
+        if not requires_pipeline:
+            raise AutoMergeUnavailable(
+                "the project does not require pipeline success "
+                "(only_allow_merge_if_pipeline_succeeds is false): "
+                "auto_merge could merge immediately"
+            )
+        squash = merge_method == "squash"
+        if squash_option == "never" and squash:
+            raise AutoMergeUnavailable(
+                "the project squash_option is 'never' and cannot honour "
+                "method 'squash'"
+            )
+        if squash_option == "always" and not squash:
+            raise AutoMergeUnavailable(
+                "the project squash_option is 'always' and cannot honour "
+                "method 'merge'"
+            )
+        # 5. Re-read: open, at the pinned sha, with a qualifying pipeline.
+        second_body = self._read_merge_request_raw(number)
+        second = self._parse_auto_merge_body(number, second_body)
+        if second is not None and (second.enabled or second.merged):
+            return replace(second, already_enabled=True)
+        raw_state = second_body.get("state")
+        if raw_state not in ("opened", "open"):
+            raise AutoMergeUnavailable(
+                f"merge request #{number} is {raw_state!r}, not open"
+            )
+        head_sha = self._merge_request_head_sha(number, second_body)
+        if head_sha != sha:
+            raise AutoMergeUnavailable(
+                f"merge request #{number} head {head_sha!r} is not the "
+                f"validated, pushed revision {sha!r}"
+            )
+        pipeline = second_body.get("head_pipeline")
+        if pipeline is None:
+            pipeline = second_body.get("pipeline")
+        if pipeline is None:
+            raise AutoMergeUnavailable(
+                f"merge request #{number} has no pipeline for head {sha!r}: "
+                "auto_merge is sent only while a pipeline of that exact "
+                "head is pending or running"
+            )
+        if not isinstance(pipeline, dict):
+            raise self._auto_merge_step_error(
+                f"merge request #{number} carried a malformed pipeline"
+            )
+        pipeline_status = pipeline.get("status")
+        if not isinstance(pipeline_status, str) or pipeline_status not in _GITLAB_JOB_STATUSES:
+            raise self._auto_merge_step_error(
+                f"merge request #{number} carried a malformed pipeline "
+                f"status {pipeline_status!r}"
+            )
+        pipeline_sha = pipeline.get("sha")
+        if not isinstance(pipeline_sha, str) or not pipeline_sha:
+            raise self._auto_merge_step_error(
+                f"merge request #{number} carried a malformed pipeline sha"
+            )
+        if pipeline_sha != sha:
+            raise AutoMergeUnavailable(
+                f"the pipeline of merge request #{number} is for head "
+                f"{pipeline_sha!r}, not the validated revision {sha!r}"
+            )
+        if pipeline_status not in ("pending", "running"):
+            raise AutoMergeUnavailable(
+                f"the pipeline of merge request #{number} for head {sha!r} "
+                f"is {pipeline_status!r}, not pending or running: "
+                "auto_merge is sent only while it runs"
+            )
+        # 6. PUT, with the documented status mapping (§14.4 classification
+        # already handled 401/403/429 inside the transport).
+        path = f"/projects/{self.project_id}/merge_requests/{number}/merge"
+        try:
+            response = self._request(
+                "PUT",
+                path,
+                json={"auto_merge": True, "sha": sha, "squash": squash},
+            )
+        except CredentialFailure:
+            raise
+        except PermissionRefusal as exc:
+            raise AutoMergeUnavailable(
+                f"PUT merge_requests/{number}/merge returned 403: this "
+                "merge request or account cannot use auto-merge"
+            ) from exc
+        except RateLimitExhausted:
+            raise
+        except HostFailure as exc:
+            if exc.status_code == 401:
+                self._auto_merge_401(number)
+            if 500 <= exc.status_code <= 599:
+                raise StepTrackerError(
+                    f"PUT merge_requests/{number}/merge returned {exc.status_code}",
+                    transient=True, method="PUT", path=path,
+                    status_code=exc.status_code, failure_class="gitlab",
+                    ambiguous_write=True,
+                ) from exc
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge returned {exc.status_code}",
+                method="PUT", path=path, status_code=exc.status_code,
+                failure_class="gitlab",
+            ) from exc
+        except (
+            requests.ConnectionError, requests.Timeout,
+            ConnectionError, TimeoutError,
+        ) as exc:
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge failed: {exc!r}",
+                transient=True, method="PUT", path=path, status_code=0,
+                failure_class="gitlab", ambiguous_write=True,
+            ) from exc
+        status = response.status_code
+        if 200 <= status < 300:
+            confirmed = self._confirmed_auto_merge(number, response, merge_method)
+            if confirmed is not None:
+                return confirmed
+            try:
+                reread = self.fetch_auto_merge(number)
+            except CredentialFailure:
+                raise
+            except Exception as exc:
+                raise StepTrackerError(
+                    f"PUT merge_requests/{number}/merge returned {status} "
+                    "without confirming auto-merge and the re-read failed",
+                    method="PUT", path=path, status_code=status,
+                    failure_class="gitlab", ambiguous_write=True,
+                ) from exc
+            if reread is not None and (reread.enabled or reread.merged):
+                return reread
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge returned {status} "
+                "without confirming auto-merge",
+                method="PUT", path=path, status_code=status,
+                failure_class="gitlab", ambiguous_write=True,
+            )
+        if status in (405, 422, 409):
+            raise AutoMergeUnavailable(
+                f"PUT merge_requests/{number}/merge returned {status}: "
+                "this merge request or account cannot use auto-merge"
+                + (" (the head moved)" if status == 409 else "")
+            )
+        if status == 401:
+            self._auto_merge_401(number)
+        if status == 403:
+            headers = getattr(response, "headers", None) or {}
+            classification = classify_gitlab_failure(
+                status, headers if hasattr(headers, "items") else {}
+            )
+            if classification in ("primary-rate-limit", "secondary-rate-limit"):
+                raise RateLimitExhausted(
+                    "PUT", path, status, attempts=1, waited_seconds=0.0,
+                    failure_class="gitlab",
+                )
+            raise AutoMergeUnavailable(
+                f"PUT merge_requests/{number}/merge returned 403: this "
+                "merge request or account cannot use auto-merge"
+            )
+        if status == 429:
+            raise RateLimitExhausted(
+                "PUT", path, status, attempts=1, waited_seconds=0.0,
+                failure_class="gitlab",
+            )
+        if 500 <= status <= 599:
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge returned {status}",
+                transient=True, method="PUT", path=path, status_code=status,
+                failure_class="gitlab", ambiguous_write=True,
+            )
+        raise StepTrackerError(
+            f"PUT merge_requests/{number}/merge returned {status}",
+            method="PUT", path=path, status_code=status,
+            failure_class="gitlab",
+        )
 
     def _ci_get_pages(
         self, path: str, params: dict[str, Any]

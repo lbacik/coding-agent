@@ -205,6 +205,9 @@ class AutoMergeState:
     enabled: bool
     merge_method: str | None = None
     merged: bool = False
+    already_enabled: bool = False
+    """Set only by an enable call that found the request already landed
+    (enabled or merged) and wrote nothing (§10.9, GitLab)."""
 
 
 @dataclass(frozen=True)
@@ -612,13 +615,17 @@ class CodeHostPort(IssueTrackerPort, Protocol):
         """
         ...
 
-    def enable_auto_merge(self, number: int, merge_method: str) -> AutoMergeState:
-        """Turn on GitHub native auto-merge for the pull request (§10.9).
+    def enable_auto_merge(
+        self, number: int, merge_method: str, *, sha: str | None = None
+    ) -> AutoMergeState:
+        """Turn on native auto-merge for the pull request (§10.9).
 
-        ``merge_method`` is `merge` / `squash` / `rebase`. Raises
-        :class:`AutoMergeUnavailable` where the repository has
-        "Allow auto-merge" off or the pull request is not eligible;
-        any other failure is an operational error.
+        ``merge_method`` is `merge` / `squash` / `rebase`. ``sha`` is the
+        validated, pushed head revision: GitLab requires it so a head that
+        moved since the last check is never merged; GitHub ignores it.
+        Raises :class:`AutoMergeUnavailable` where the repository/host has
+        auto-merge off or the pull request is not eligible; any other
+        failure is an operational error.
         """
         ...
 

@@ -69,6 +69,7 @@ class HostFailure(Exception):
         self.reason = reason
         self.failure_class = failure_class
         self.transient = transient
+        self.ambiguous_write: bool = False
 
 
 InputError = HostFailure
@@ -215,6 +216,7 @@ class StepTrackerError(HostFailure):
         path: str | None = None,
         status_code: int | None = None,
         failure_class: str = "github",
+        ambiguous_write: bool = False,
     ) -> None:
         super().__init__(
             method or "",
@@ -224,4 +226,5 @@ class StepTrackerError(HostFailure):
             failure_class=failure_class,
             transient=transient,
         )
+        self.ambiguous_write = ambiguous_write
         self.args = (message,)
