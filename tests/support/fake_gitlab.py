@@ -490,6 +490,7 @@ class FakeGitLabClient:
                     "draft": title.startswith("Draft:"),
                     "work_in_progress": False,
                     "detailed_merge_status": "mergeable",
+                    "has_conflicts": False,
                 }
                 self.merge_requests[iid] = mr
                 return FakeGitLabResponse(201, dict(mr))
@@ -643,6 +644,7 @@ def seeded_gitlab_client() -> FakeGitLabClient:
             "draft": False,
             "work_in_progress": False,
             "detailed_merge_status": "mergeable",
+            "has_conflicts": False,
         }
     }
     client.branches = {"main": "t" * 40}

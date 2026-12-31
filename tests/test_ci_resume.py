@@ -1148,6 +1148,7 @@ def test_gitlab_base_conflict_claims_and_wins_over_settled_ci(
     client, host = _gitlab_world()
     _gitlab_ci(client, job_status)
     client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    client.merge_requests[GL_NUMBER]["has_conflicts"] = True
     _gitlab_post_offer(client, _gitlab_record())
     ledger = RunLedger(tmp_path / "ledger.db")
     try:
@@ -1190,6 +1191,47 @@ def test_gitlab_pending_ci_with_unknown_conflict_waits_untouched(
         assert claimed is None
         assert _gitlab_writes(client) == []
         assert len(client.mr_notes[GL_NUMBER]) == 1
+    finally:
+        ledger.close()
+
+
+def test_gitlab_pending_ci_with_unfinished_conflict_check_waits_untouched(
+    tmp_path: Path,
+) -> None:
+    """#988: ``conflict`` with ``has_conflicts`` false is ``unknown``, not a claim."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "running")
+    client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    client.merge_requests[GL_NUMBER]["has_conflicts"] = False
+    client.merge_requests[GL_NUMBER]["merge_status"] = "cannot_be_merged_recheck"
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, _diagnostics = _gitlab_sweep(client, host, ledger)
+        assert claimed is None
+        assert _gitlab_writes(client) == []
+        assert len(client.mr_notes[GL_NUMBER]) == 1
+    finally:
+        ledger.close()
+
+
+def test_gitlab_settled_ci_claims_despite_unfinished_conflict_check(
+    tmp_path: Path,
+) -> None:
+    """#988: settled CI still claims ``ci-settled`` when the conflict read is ``unknown``."""
+    client, host = _gitlab_world()
+    _gitlab_ci(client, "success")
+    client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    client.merge_requests[GL_NUMBER]["has_conflicts"] = False
+    client.merge_requests[GL_NUMBER]["merge_status"] = "cannot_be_merged_recheck"
+    _gitlab_post_offer(client, _gitlab_record())
+    ledger = RunLedger(tmp_path / "ledger.db")
+    try:
+        claimed, diagnostics = _gitlab_sweep(client, host, ledger)
+        assert isinstance(claimed, ConfirmedClaim)
+        assert diagnostics == []
+        assert claimed.pin.resume_reason == "ci-settled"
+        assert claimed.pin.resume_used == 1
     finally:
         ledger.close()
 
@@ -1285,6 +1327,7 @@ def test_gitlab_concurrent_settle_and_conflict_claim_exactly_once(
     client, host = _gitlab_world()
     _gitlab_ci(client, "success")
     client.merge_requests[GL_NUMBER]["detailed_merge_status"] = "conflict"
+    client.merge_requests[GL_NUMBER]["has_conflicts"] = True
     _gitlab_post_offer(client, _gitlab_record())
     ledger = RunLedger(tmp_path / "ledger.db")
     try:

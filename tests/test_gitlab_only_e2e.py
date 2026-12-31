@@ -1791,6 +1791,7 @@ def test_ops_guide_merge_base_conflict_is_repaired_as_a_merge_commit(
         world.client.merge_requests[MR_NUMBER]["detailed_merge_status"] = (
             "conflict"
         )
+        world.client.merge_requests[MR_NUMBER]["has_conflicts"] = True
         _guide_ci(world.client, head2, "running")
 
         resumed = _guide_resume_claim(world)

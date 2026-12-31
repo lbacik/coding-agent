@@ -1896,16 +1896,24 @@ class GitLabCodeHost:
         """Whether the merge request conflicts on its base.
 
         One non-waiting read of the single merge request. Only an exact
-        ``detailed_merge_status`` of ``mergeable`` is clean and only an
-        exact ``conflict`` is dirty; every other syntactically valid
-        status (unfinished ``checking``/``unchecked``, policy blockers,
-        future enums) is ``unknown``. ``has_conflicts`` and the legacy
-        ``merge_status`` (deprecated in favour of
+        ``detailed_merge_status`` of ``mergeable`` is clean. An exact
+        ``conflict`` is dirty only when ``has_conflicts`` is exactly
+        ``True``: GitLab can report ``conflict`` while its conflict
+        check is still unfinished (the detailed status names the first
+        check that has not succeeded), so ``conflict`` with
+        ``has_conflicts`` false, absent, null or non-boolean is
+        ``unknown``, never ``clear`` or ``conflicting``. That is an
+        explicit exception to the malformed-data rule for this field
+        only, because it was previously ignored and is often absent;
+        every other syntactically valid status (unfinished
+        ``checking``/``unchecked``, policy blockers, future enums) is
+        likewise ``unknown`` regardless of ``has_conflicts``. The
+        legacy ``merge_status`` (deprecated in favour of
         ``detailed_merge_status`` in GitLab 15.6, with no fallback for
-        older instances) never supplement or override it, and the
-        endpoint cannot supply the current target tip, so ``base_sha``
-        is ``None`` (``diff_refs`` carries only a merge base / start
-        SHA). Malformed status or SHA data fails closed.
+        older instances) is never read, and the endpoint cannot supply
+        the current target tip, so ``base_sha`` is ``None``
+        (``diff_refs`` carries only a merge base / start SHA).
+        Malformed status or SHA data still fails closed.
         """
         path = f"/projects/{self.project_id}/merge_requests/{number}"
         response = self._get(path)
@@ -1968,7 +1976,7 @@ class GitLabCodeHost:
             return BaseConflictState(
                 mergeable=True, mergeable_state="clean", head_sha=head_sha, base_sha=None
             )
-        if status == "conflict":
+        if status == "conflict" and body.get("has_conflicts") is True:
             return BaseConflictState(
                 mergeable=False, mergeable_state="dirty", head_sha=head_sha, base_sha=None
             )

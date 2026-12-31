@@ -45,7 +45,9 @@ def classify_base_conflict(
     Host: ``dirty`` is ``conflicting``; ``None``/``unknown`` is
     ``unknown``; any other known state is ``clear``. A GitLab host
     hands it the already-mapped shared state, so its exact-status
-    mapping (§10.11) is not re-decided here.
+    mapping (§10.11: ``mergeable`` is ``clear``; ``conflict`` is
+    ``conflicting`` only when ``has_conflicts`` is exactly ``True``,
+    otherwise ``unknown``) is not re-decided here.
     """
     state = (mergeable_state or "").strip().lower()
     if state == "dirty":
