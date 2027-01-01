@@ -54,6 +54,7 @@ from coding_agent.gitlab.startup import (
     StartupCheckFailed,
     check_issue_access,
     merge_close_notices,
+    resolve_project,
     run_gitlab_startup_checks,
 )
 from coding_agent.inputs.claim import ClaimConfig
@@ -1220,7 +1221,7 @@ def test_merge_close_notices_name_each_nonclosing_condition() -> None:
     assert merge_close_notices(project, "main") == ()
     assert len(merge_close_notices(project, "develop")) == 1
     assert "default branch" in merge_close_notices(project, "develop")[0]
-    client.auto_close_issues_on_merge = False
+    client.autoclose_referenced_issues = False
     project = run_gitlab_startup_checks(
         client,  # type: ignore[arg-type]
         instance_url=client.instance_url,
@@ -1228,6 +1229,27 @@ def test_merge_close_notices_name_each_nonclosing_condition() -> None:
         base_branch="main",
         require_issues=True,
     ).project
+    notices = merge_close_notices(project, "main")
+    assert len(notices) == 1
+    assert "automatic closing" in notices[0]
+
+
+def test_recorded_project_payload_gives_the_automatic_closing_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live CE payload (#884) carries the field names startup reads."""
+    recorded = json.loads(
+        (
+            Path(__file__).parent / "fixtures/gitlab/project_autoclose_off_200.json"
+        ).read_text()
+    )
+    client = _claimable_client()
+    client.project_path = recorded["path_with_namespace"]
+    monkeypatch.setattr(client, "project_payload", lambda: recorded)
+    project, _ = resolve_project(client, client.project_path)  # type: ignore[arg-type]
+    assert project.default_branch == "main"
+    assert project.issues_enabled is True
+    assert project.project_access_level == 30
     notices = merge_close_notices(project, "main")
     assert len(notices) == 1
     assert "automatic closing" in notices[0]
@@ -1419,7 +1441,7 @@ def _mock_gitlab_api(
         "http_url_to_repo": f"{INSTANCE}/{GITLAB_PATH}.git",
         "default_branch": default_branch,
         "issues_enabled": issues_enabled,
-        "auto_close_issues_on_merge": auto_close,
+        "autoclose_referenced_issues": auto_close,
         "permissions": {
             "project_access": {"access_level": access_level},
             "group_access": None,

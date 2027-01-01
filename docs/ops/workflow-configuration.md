@@ -705,7 +705,8 @@ request access, that issues are enabled and readable (with label
 events, links and notes where an issue exists), with no Jira variable
 needed. If merging will not close the selected issue — the base branch
 is not the project's default branch, or automatic closing on merge is
-turned off — startup prints a notice rather than refusing. **Rotation**
+turned off (`autoclose_referenced_issues: false`) — startup prints a
+notice rather than refusing. **Rotation**
 replaces the secret value in the same env var for the same bot user and
 recovers on the proven binding; **replacement** — a different project,
 instance or bot account, or switching from the Jira arrangement with
@@ -714,6 +715,12 @@ the old binding drained, then a fresh state volume. The
 word "Forge" is not used for this split:
 Agent Forge names the external image builder
 ([below](#external-builders-the-agent-forge-sequence)).
+
+Two limits apply on GitLab Free, both seen on CE 19.7.0 (#884). Native
+blocking links need a paid tier and the API refuses to create one, so no
+issue waits for a blocker unless `description-blockers` is on. An issue
+holds one assignee, so the Worker and a human cannot share it; as on every
+tier, the Worker does not select an issue that has an assignee.
 
 ## A Workflow
 
@@ -772,7 +779,10 @@ input:
   label, so only an eligible human applies it. On a GitLab tracker (the
   GitLab-only arrangement) only the dedicated rule likewise applies, on
   numeric ids: the effective addition must be a verified `User` who is
-  not the Agent Identity, and no identity mode is detected.
+  not the Agent Identity, and no identity mode is detected. GitLab
+  reports project and group access token bots and service accounts as
+  bots (seen on CE 19.7.0, #884), so a label applied by any of them
+  authorises nothing.
   A label whose author's account has since been deleted authorises
   nothing: GitLab reassigns it to the Ghost User, so a human has to
   remove the label and apply it again. A label from a blocked or banned

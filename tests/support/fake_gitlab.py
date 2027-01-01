@@ -83,7 +83,7 @@ class FakeGitLabClient:
     default_branch: str = "main"
     issues_enabled: bool = True
     project_access_level: int = 40
-    auto_close_issues_on_merge: bool = True
+    autoclose_referenced_issues: bool = True
     users: dict[int, dict[str, Any]] = field(default_factory=dict)
     internal_user_ids: set[int] = field(default_factory=set)
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -205,7 +205,7 @@ class FakeGitLabClient:
             "http_url_to_repo": f"{self.instance_url}/{self.project_path}.git",
             "default_branch": self.default_branch,
             "issues_enabled": self.issues_enabled,
-            "auto_close_issues_on_merge": self.auto_close_issues_on_merge,
+            "autoclose_referenced_issues": self.autoclose_referenced_issues,
             "permissions": {
                 "project_access": {"access_level": self.project_access_level},
                 "group_access": None,

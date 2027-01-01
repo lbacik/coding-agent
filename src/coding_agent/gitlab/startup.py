@@ -71,7 +71,7 @@ class GitLabProject:
     """Whether the project reports issues enabled, where it reports it."""
     project_access_level: int | None = None
     """The reported project role access level (30 is Developer), where reported."""
-    auto_close_issues_on_merge: bool | None = None
+    autoclose_referenced_issues: bool | None = None
     """Whether the project reports automatic issue closing on merge."""
 
 
@@ -85,7 +85,7 @@ def merge_close_notices(project: GitLabProject, base_branch: str) -> tuple[str, 
     GitLab closes a same-project issue on merge only when the merge
     lands in the project's default branch and automatic closing is on
     (§10.5). A non-default base branch, or a project reporting
-    ``auto_close_issues_on_merge: false``, prints a notice at startup
+    ``autoclose_referenced_issues: false``, prints a notice at startup
     instead of refusing: delivery still works, it just will not close.
     """
     notices: list[str] = []
@@ -95,7 +95,7 @@ def merge_close_notices(project: GitLabProject, base_branch: str) -> tuple[str, 
             f"it is not the project's default branch "
             f"({project.default_branch!r})"
         )
-    if project.auto_close_issues_on_merge is False:
+    if project.autoclose_referenced_issues is False:
         notices.append(
             "merging will not close the issue: automatic closing is "
             "turned off for this project"
@@ -168,10 +168,10 @@ def resolve_project(
         raise StartupCheckFailed(
             f"GET /projects/{project_path} carried a bad issues_enabled"
         )
-    auto_close = body.get("auto_close_issues_on_merge")
+    auto_close = body.get("autoclose_referenced_issues")
     if auto_close is not None and not isinstance(auto_close, bool):
         raise StartupCheckFailed(
-            f"GET /projects/{project_path} carried a bad auto_close_issues_on_merge"
+            f"GET /projects/{project_path} carried a bad autoclose_referenced_issues"
         )
     access_level: int | None = None
     permissions = body.get("permissions")
@@ -194,7 +194,7 @@ def resolve_project(
             default_branch=default_branch,
             issues_enabled=issues_enabled,
             project_access_level=access_level,
-            auto_close_issues_on_merge=auto_close,
+            autoclose_referenced_issues=auto_close,
         ),
         body,
     )
@@ -456,7 +456,7 @@ def run_gitlab_startup_checks(
         default_branch=project.default_branch,
         issues_enabled=project.issues_enabled,
         project_access_level=project.project_access_level,
-        auto_close_issues_on_merge=project.auto_close_issues_on_merge,
+        autoclose_referenced_issues=project.autoclose_referenced_issues,
     )
     try:
         api_base = api_base_for_instance(instance_url)
