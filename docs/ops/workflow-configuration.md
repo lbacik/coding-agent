@@ -155,7 +155,12 @@ tracing:
   arguments, tool results, tool schemas or exception texts leave the
   Worker. `content: redacted` is an explicit opt-in to export that
   content after the redaction registry has been applied to the whole
-  exported record. **That mode sends Target Project source code to the
+  exported record. In that mode each model call exports only the
+  prompt messages added since the previous call of the same
+  conversation (the first call, and any call after the history is
+  rewritten, exports the full prompt and tool schemas), so a long
+  Attempt's trace grows with its length rather than with the square
+  of its turns. **That mode sends Target Project source code to the
   configured service** — prompts, responses, tool arguments and
   results (including file contents tools read or wrote), tool schemas
   and exception texts all leave the Worker. **Redaction removes
@@ -178,6 +183,14 @@ tracing:
   or a missing/malformed address refuses startup before any Attempt opens;
   a rejected key or an unreachable LangSmith server only logs a warning
   and never changes an Attempt's outcome.
+- Every export is one POST under a total 10-second bound on the POST
+  wait (no retries), shrinking to 2 seconds once shutdown has been
+  requested — at most 2 seconds in total if shutdown preceded the
+  POST, or 2 more seconds from when a mid-export request is observed.
+  Each export logs one outcome line with the result, body size in
+  bytes, run and dropped counts and the POST-wait duration (never
+  content or the key), so an oversized or lost trace shows up in the
+  log instead of vanishing.
 - One Attempt produces one trace: Step Executions as steps containing
   their model calls (with token counts), tool calls, Sub-agents and
   Advisors, Runtime Operations as steps, under a root naming the Attempt

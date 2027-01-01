@@ -106,3 +106,19 @@ section nothing changes.
   key and an explicit `project: coding-agent` pin identically in the
   Effective Configuration, and configurations without the section keep
   their existing digests. The historical decision above is unchanged.)*
+- *(Later addition, #1007: the single POST's one total bound is now
+  10 seconds rather than 2, still one attempt with no retries. Once
+  shutdown has been requested the bound is the short 2 seconds: at
+  most 2 seconds in total when shutdown was requested before the POST
+  starts, and at most 2 more seconds from when a mid-export request
+  is observed, never more than the 10 seconds in total. Every export
+  logs one outcome line — result, body size in bytes, run count,
+  dropped count and POST-wait duration, never content, a key in any
+  part, or a server body — so an oversized trace is visible instead
+  of silently lost. Splitting the trace into several requests,
+  compression, retries and fetching the server's size limit at export
+  stay out of scope until those logs show bodies approaching it.
+  The 2-second shutdown wait alone does not guarantee the remaining
+  shutdown grace: how much grace finalisation has already spent, and
+  the grace deadline itself, remain the separate finalisation
+  contract. The historical decision above is otherwise unchanged.)*

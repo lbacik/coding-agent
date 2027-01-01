@@ -34,12 +34,15 @@ read back from the environment.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -58,6 +61,7 @@ __all__ = [
     "ALLOWED_RUN_KEYS",
     "EXPORT_TIMEOUT_SECONDS",
     "LANGSMITH_ENV_VARS",
+    "SHUTDOWN_EXPORT_TIMEOUT_SECONDS",
     "AttemptTraceRecorder",
     "CapturedTraceParent",
     "ResolvedTracing",
@@ -453,6 +457,15 @@ def _clean_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
     return cleaned
 
 
+@dataclass
+class _LlmBaseline:
+    """The previous model call of one conversation, for delta recording."""
+
+    run_id: str
+    messages: object
+    tools: object
+
+
 class AttemptTraceRecorder:
     """Records one Attempt for LangSmith: structure, plus content if asked.
 
@@ -509,6 +522,7 @@ class AttemptTraceRecorder:
         self.content = content
         self.project = project
         self._spans: list[TraceSpan] = []
+        self._llm_baselines: dict[str | None, _LlmBaseline] = {}
         self._root_end: datetime | None = None
         self._root_error_type: str | None = None
         self._root_error_text: str | None = None
@@ -577,6 +591,64 @@ class AttemptTraceRecorder:
         finally:
             record.end_time = datetime.now(UTC)
             stack.pop()
+
+    def record_llm_inputs(
+        self,
+        span: TraceSpan,
+        traced_messages: object,
+        traced_tools: object,
+    ) -> None:
+        """Record one model call's prompt as a delta on its conversation.
+
+        The conversation is keyed by the span's parent (the step span for
+        main calls, an ``advisor`` span for Advisor calls, a per-member
+        ``subagent`` span for Sub-agent calls), so calls from different
+        conversations never delta against each other (#1007). The first
+        call of a conversation -- and any call whose messages do not have
+        the previous call's traced messages as a prefix (a handoff, a
+        compaction, an edited or shorter history) -- exports the full
+        messages and tools with ``messages_delta_from: None``. A
+        prefix-extending call exports only the suffix with
+        ``messages_delta_from`` naming the previous run, and omits
+        ``tools`` when they are unchanged. The recorder re-baselines to
+        the current call either way, even if the call later raises.
+        """
+        if not self.exports_content:
+            return
+        key = span.parent_id
+        current_messages = deepcopy(traced_messages)
+        current_tools = deepcopy(traced_tools)
+        with self._lock:
+            baseline = self._llm_baselines.get(key)
+            is_prefix = (
+                baseline is not None
+                and isinstance(current_messages, list)
+                and isinstance(baseline.messages, list)
+                and len(current_messages) >= len(baseline.messages)
+                and current_messages[: len(baseline.messages)] == baseline.messages
+            )
+            if baseline is not None and is_prefix:
+                previous_messages = baseline.messages
+                assert isinstance(previous_messages, list)
+                assert isinstance(current_messages, list)
+                inputs: dict[str, object] = {
+                    "messages": deepcopy(
+                        current_messages[len(previous_messages) :]
+                    ),
+                    "messages_delta_from": baseline.run_id,
+                }
+                if current_tools != baseline.tools:
+                    inputs["tools"] = deepcopy(current_tools)
+            else:
+                inputs = {
+                    "messages": deepcopy(current_messages),
+                    "messages_delta_from": None,
+                    "tools": deepcopy(current_tools),
+                }
+            span.set_inputs(inputs)
+            self._llm_baselines[key] = _LlmBaseline(
+                run_id=span.id, messages=current_messages, tools=current_tools
+            )
 
     def finish_root(
         self,
@@ -792,17 +864,26 @@ def trace_parent_scope(parent: CapturedTraceParent | None) -> Iterator[None]:
 
 # --- Export ---------------------------------------------------------------------
 
-EXPORT_TIMEOUT_SECONDS = 2.0
-"""Bound on one whole trace export (ADR 0047).
+EXPORT_TIMEOUT_SECONDS = 10.0
+"""Bound on one whole trace export (ADR 0047, amended by #1007).
 
 A single attempt with no retries, bounded in total rather than per
 operation: httpx's timeout limits each connect, read and write
 separately, so a server dripping one byte at a time could hold the
 POST far past this bound. The POST therefore runs in a daemon thread
-that the caller joins for at most this long (#913); a server that
-keeps dripping loses the race, the caller warns once, and process
-exit never waits for the thread. Building and redacting the records
-stays in the calling thread.
+that the caller joins in short slices for at most this long (#913);
+a server that keeps dripping loses the race, the caller warns once,
+and process exit never waits for the thread. Building and redacting
+the records stays in the calling thread, outside this bound.
+"""
+
+SHUTDOWN_EXPORT_TIMEOUT_SECONDS = 2.0
+"""Bound on an Attempt Trace export once shutdown is requested (#1007).
+
+When shutdown was already requested before the POST starts, the whole
+export waits at most this long; when the request arrives during the
+export, the wait ends at most this long after it is observed (and
+never past the total :data:`EXPORT_TIMEOUT_SECONDS` bound).
 """
 
 
@@ -811,8 +892,10 @@ def export_attempt_trace(
     resolved: ResolvedTracing,
     *,
     redactions: Redactable = None,
-    timeout_seconds: float = EXPORT_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = None,
     warn: Callable[[str], None] | None = None,
+    shutdown_requested: Callable[[], bool] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> bool:
     """Post one Attempt Trace to LangSmith; warn -- never fail -- on error.
 
@@ -832,31 +915,99 @@ def export_attempt_trace(
     exception *type* only -- never the key, never in part, and never a
     server body -- and returns ``False``; the Attempt's outcome is
     already recorded and is unaffected either way.
+
+    One POST under one total bound of 10 seconds (``timeout_seconds``
+    may lower it, never raise it past 10). Once shutdown is requested
+    the bound shrinks to :data:`SHUTDOWN_EXPORT_TIMEOUT_SECONDS`: at
+    most that long from the POST's start if shutdown was already
+    requested then, or that long from when a mid-export request is
+    first observed (#1007). Every export logs exactly one outcome line
+    -- the body size in bytes, the run count, the dropped count, the
+    POST-wait duration and the result, never content or a key -- through
+    ``log`` on success and ``warn`` on failure (stderr ``run:`` lines
+    by default). A non-finite or non-positive ``timeout_seconds``
+    posts nothing, logs one failed line and returns ``False``.
     """
     from coding_agent.runtime.redaction import registry_from
+    from coding_agent.runtime.shutdown import is_shutdown_requested
 
     registry = registry_from(redactions)
+    shutdown_predicate: Callable[[], bool] = (
+        shutdown_requested
+        if shutdown_requested is not None
+        else is_shutdown_requested
+    )
 
-    def _warn(message: str) -> None:
+    # Outcome-line fields (#1007): known once the body exists, ``unknown``
+    # before that (and for a dropped record count before any record ran).
+    bytes_field: str = "unknown"
+    runs_field: str = "unknown"
+    dropped_field: str = "unknown"
+
+    def _fields(result: str, duration_ms: int) -> str:
+        return (
+            f"result={result} bytes={bytes_field} runs={runs_field} "
+            f"dropped={dropped_field} duration_ms={duration_ms}"
+        )
+
+    def _emit(
+        message: str,
+        sink: Callable[[str], None] | None,
+        stderr_prefix: str,
+    ) -> None:
+        # Every line built here carries only fixed labels, a status or
+        # an exception type and counts -- never content or a key -- so
+        # it is safe to deliver as-is if redaction itself fails.
         try:
             text = registry.redact(message)
         except Exception:
-            text = "tracing export to LangSmith failed; the Attempt outcome is unaffected"
-        if warn is not None:
-            warn(text)
-        else:
-            print(f"run: warning: {text}", file=sys.stderr)
+            text = message
+        try:
+            if sink is not None:
+                sink(text)
+            else:
+                print(f"run: {stderr_prefix}{text}", file=sys.stderr)
+        except Exception:
+            pass
 
-    try:
-        raw_runs = recorder.run_dicts()
-    except Exception:
+    def _warn(message: str) -> None:
+        _emit(message, warn, "warning: ")
+
+    def _log(message: str) -> None:
+        _emit(message, log, "")
+
+    def _fail(leading: str, duration_ms: int = 0) -> bool:
         _warn(
-            "tracing export to LangSmith failed to build its records; "
+            f"{leading}; {_fields('failed', duration_ms)}; "
             "the Attempt outcome is unaffected"
         )
         return False
 
+    def _shutdown() -> bool:
+        try:
+            return bool(shutdown_predicate())
+        except Exception:
+            return False
+
+    # An unusable explicit bound posts nothing and never raises: callers
+    # do not guard the exporter, and the Attempt outcome is unaffected.
+    post_bound_seconds = EXPORT_TIMEOUT_SECONDS
+    if timeout_seconds is not None:
+        try:
+            requested = float(timeout_seconds)
+        except (TypeError, ValueError, OverflowError):
+            return _fail("tracing export to LangSmith failed (ValueError)")
+        if not math.isfinite(requested) or requested <= 0:
+            return _fail("tracing export to LangSmith failed (ValueError)")
+        post_bound_seconds = min(requested, EXPORT_TIMEOUT_SECONDS)
+
+    try:
+        raw_runs = recorder.run_dicts()
+    except Exception:
+        return _fail("tracing export to LangSmith failed to build its records")
+
     runs: list[dict[str, Any]] = []
+    dropped = 0
     for run in raw_runs:
         try:
             redacted = registry.redact_json(run)
@@ -866,6 +1017,7 @@ def export_attempt_trace(
             if registry.redact(serialized) != serialized:
                 raise ValueError("registered secret survived redaction")
         except Exception:
+            dropped += 1
             _warn(
                 "tracing export dropped a record that could not be "
                 "redacted safely; the Attempt outcome is unaffected"
@@ -873,20 +1025,30 @@ def export_attempt_trace(
             continue
         runs.append(redacted)
     body = json.dumps({"post": runs}).encode("utf-8")
+    bytes_field = str(len(body))
+    runs_field = str(len(runs))
+    dropped_field = str(dropped)
 
-    # One total bound on the POST (#913): httpx's timeout limits each
-    # connect, read and write separately, so a server dripping bytes
-    # could hold the request open indefinitely. Run the POST in a
-    # daemon thread and join it for at most ``timeout_seconds``; the
-    # records above were built and redacted in this thread. A request
-    # that finishes after the join only appends to ``outcome`` -- it
-    # prints nothing and raises nothing -- and a daemon thread never
-    # delays process exit.
+    # The bound covers the POST wait only: if shutdown was requested by
+    # now, the whole wait is the short shutdown bound at most.
+    if _shutdown():
+        post_bound_seconds = min(post_bound_seconds, SHUTDOWN_EXPORT_TIMEOUT_SECONDS)
+
+    # One total bound on the POST (#913, #1007): httpx's timeout limits
+    # each connect, read and write separately, so a server dripping
+    # bytes could hold the request open indefinitely. Run the POST in a
+    # daemon thread and join it in short slices; the first slice that
+    # observes a shutdown request shortens the deadline to at most two
+    # seconds from that observation, never extending it. The records
+    # above were built and redacted in this thread. A request that
+    # finishes after the join only appends to ``outcome`` -- it prints
+    # nothing and raises nothing -- and a daemon thread never delays
+    # process exit.
     outcome: list[httpx.Response | Exception] = []
 
     def _post() -> None:
         try:
-            with httpx.Client(timeout=httpx.Timeout(timeout_seconds)) as client:
+            with httpx.Client(timeout=httpx.Timeout(post_bound_seconds)) as client:
                 outcome.append(
                     client.post(
                         f"{resolved.api_url}/runs/batch",
@@ -904,33 +1066,41 @@ def export_attempt_trace(
     try:
         poster.start()
     except RuntimeError as exc:
-        _warn(
-            "tracing export to LangSmith failed "
-            f"({type(exc).__name__}); the Attempt outcome is unaffected"
+        return _fail(
+            f"tracing export to LangSmith failed ({type(exc).__name__})"
         )
-        return False
-    poster.join(timeout_seconds)
+    wait_started = time.monotonic()
+    deadline = wait_started + post_bound_seconds
+    shutdown_observed = False
+    while poster.is_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        poster.join(min(0.05, remaining))
+        if poster.is_alive() and not shutdown_observed and _shutdown():
+            shutdown_observed = True
+            deadline = min(
+                deadline, time.monotonic() + SHUTDOWN_EXPORT_TIMEOUT_SECONDS
+            )
+    duration_ms = max(0, int((time.monotonic() - wait_started) * 1000))
     if poster.is_alive():
-        _warn(
-            "tracing export to LangSmith failed "
-            "(TimeoutError); the Attempt outcome is unaffected"
+        return _fail(
+            "tracing export to LangSmith failed (TimeoutError)", duration_ms
         )
-        return False
     result = (
         outcome[0]
         if outcome
         else RuntimeError("export thread produced no result")
     )
     if isinstance(result, Exception):
-        _warn(
-            "tracing export to LangSmith failed "
-            f"({type(result).__name__}); the Attempt outcome is unaffected"
+        return _fail(
+            f"tracing export to LangSmith failed ({type(result).__name__})",
+            duration_ms,
         )
-        return False
     if result.status_code >= 300:
-        _warn(
-            f"tracing export to LangSmith refused (HTTP {result.status_code}); "
-            "the Attempt outcome is unaffected"
+        return _fail(
+            f"tracing export to LangSmith refused (HTTP {result.status_code})",
+            duration_ms,
         )
-        return False
+    _log(f"tracing export to LangSmith: {_fields('ok', duration_ms)}")
     return True
