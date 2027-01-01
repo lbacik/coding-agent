@@ -17,6 +17,8 @@ adapter unchanged.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -46,6 +48,7 @@ from coding_agent.runtime.effects.driver import (
 from coding_agent.worker.run import _failure_class
 
 LABEL = "agent:implement"
+FIXTURES = Path(__file__).parent / "fixtures" / "gitlab"
 
 
 def _marker() -> AttemptMarker:
@@ -254,6 +257,35 @@ def test_mr_labeled_event_tracker_generalises_by_input_type() -> None:
     event = tracker.read_labeled_event(31, "pull-request", LABEL)
     assert event is not None
     assert event.actor_id == HUMAN_ID
+
+
+@pytest.mark.parametrize(
+    ("dropped", "expected"),
+    [
+        pytest.param(0, (3, "User", "2027-01-01T12:38:28.545Z"), id="human-re-adds"),
+        pytest.param(1, None, id="human-removes"),
+        pytest.param(2, (6, "Bot", "2027-01-01T12:38:28.347Z"), id="bot-re-adds"),
+    ],
+)
+def test_recorded_label_history_is_decided_by_its_second_page(
+    dropped: int, expected: tuple[int, str, str] | None
+) -> None:
+    """The live CE recording (#884), cut after each step of its second page."""
+    recording = json.loads(
+        (FIXTURES / "issue_label_events_two_pages_200.json").read_text()
+    )
+    first, second = (page["body"] for page in recording["pages"])
+    client = seeded_gitlab_client()
+    client.users.update(
+        {int(user_id): user for user_id, user in recording["users"].items()}
+    )
+    client.label_events[30] = [*first, *second[: len(second) - dropped]]
+
+    event = make_gitlab_tracker(client).read_labeled_event(30, "issue", LABEL)
+
+    actual = event and (event.actor_id, event.actor_type, event.created_at)
+    assert actual == expected
+    assert any("page=2" in call for call in client.calls)
 
 
 def test_mr_labeled_event_readd_after_removal_spanning_pages() -> None:

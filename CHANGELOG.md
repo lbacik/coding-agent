@@ -5,6 +5,9 @@ Releases page.
 
 ## Unreleased
 
+- Fixed the GitLab-only startup notice for a project with automatic issue
+  closing turned off. The Worker read a field GitLab does not send, so the
+  notice never appeared; it now reads `autoclose_referenced_issues` (#884).
 - Added the spec'd `tracing.project` key (#1009): exported Attempt Trace
   runs now go to the configured LangSmith project instead of always
   `coding-agent`, so several deployments sharing one workspace can be

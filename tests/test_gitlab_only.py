@@ -1220,7 +1220,7 @@ def test_merge_close_notices_name_each_nonclosing_condition() -> None:
     assert merge_close_notices(project, "main") == ()
     assert len(merge_close_notices(project, "develop")) == 1
     assert "default branch" in merge_close_notices(project, "develop")[0]
-    client.auto_close_issues_on_merge = False
+    client.autoclose_referenced_issues = False
     project = run_gitlab_startup_checks(
         client,  # type: ignore[arg-type]
         instance_url=client.instance_url,
@@ -1419,7 +1419,7 @@ def _mock_gitlab_api(
         "http_url_to_repo": f"{INSTANCE}/{GITLAB_PATH}.git",
         "default_branch": default_branch,
         "issues_enabled": issues_enabled,
-        "auto_close_issues_on_merge": auto_close,
+        "autoclose_referenced_issues": auto_close,
         "permissions": {
             "project_access": {"access_level": access_level},
             "group_access": None,
