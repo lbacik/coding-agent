@@ -819,11 +819,10 @@ def run_model_request(
     }
     with recorder.span(f"llm:{pinned_model}", "llm", metadata) as span:
         if recorder.exports_content:
-            span.set_inputs(
-                {
-                    "messages": trace_content(messages),
-                    "tools": [tool_trace_schema(tool) for tool in tools],
-                }
+            recorder.record_llm_inputs(
+                span,
+                trace_content(messages),
+                [tool_trace_schema(tool) for tool in tools],
             )
         result = _run_model_request_impl(
             witness,

@@ -20,6 +20,7 @@ the sentinels left the Worker.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -1055,6 +1056,8 @@ def test_export_times_out_totally_against_a_slow_drip_server() -> None:
             recorder,
             ResolvedTracing(api_key=KEY, api_url=server.endpoint),
             warn=warnings.append,
+            timeout_seconds=2.0,
+            shutdown_requested=lambda: False,
         )
         elapsed = time.monotonic() - started
     finally:
@@ -1089,12 +1092,14 @@ def test_export_thread_start_failure_warns_and_returns_false(
         warn=warnings.append,
     )
     assert ok is False
-    assert warnings == [
-        (
-            "tracing export to LangSmith failed (RuntimeError); "
-            "the Attempt outcome is unaffected"
-        )
-    ]
+    assert len(warnings) == 1
+    assert "tracing export to LangSmith failed (RuntimeError)" in warnings[0]
+    assert "result=failed" in warnings[0]
+    assert "bytes=" in warnings[0] and "bytes=unknown" not in warnings[0]
+    assert "runs=2" in warnings[0]
+    assert "dropped=0" in warnings[0]
+    assert "duration_ms=0" in warnings[0]
+    assert warnings[0].endswith("the Attempt outcome is unaffected")
 
 
 def test_export_process_exits_promptly_with_slow_drip_server() -> None:
@@ -1111,7 +1116,9 @@ def test_export_process_exits_promptly_with_slow_drip_server() -> None:
             "        pass\n"
             "r.finish_root(outcome='completed')\n"
             "print(export_attempt_trace(r, ResolvedTracing("
-            f"api_key={KEY!r}, api_url={server.endpoint!r})))\n"
+            f"api_key={KEY!r}, api_url={server.endpoint!r}), "
+            "timeout_seconds=1.0, shutdown_requested=lambda: False))"
+            "\n"
         )
         started = time.monotonic()
         proc = subprocess.run(
@@ -1724,3 +1731,466 @@ def test_redacted_export_drops_a_record_whose_redaction_fails(
     assert "tool:bad" not in names
     assert warnings
     assert all("REDACT-BOOM" not in warning for warning in warnings)
+
+
+# --- Delta representation, bound and per-export logging (#1007) -----------------
+
+
+def _reconstruct_llm_inputs(
+    runs: list[dict[str, Any]],
+) -> dict[str, tuple[object, object]]:
+    """Rebuild each llm run's full messages/tools following delta ids."""
+    by_id = {run["id"]: run for run in runs}
+
+    def rebuild(run: dict[str, Any]) -> tuple[object, object]:
+        inputs = run["inputs"]
+        if "messages_delta_from" not in inputs:
+            return inputs["messages"], inputs.get("tools")
+        marker = inputs["messages_delta_from"]
+        if marker is None:
+            return inputs["messages"], inputs.get("tools")
+        if marker not in by_id:
+            raise KeyError(f"missing predecessor {marker}")
+        prev_messages, prev_tools = rebuild(by_id[marker])
+        assert isinstance(prev_messages, list)
+        tools = inputs["tools"] if "tools" in inputs else prev_tools
+        return [*prev_messages, *inputs["messages"]], tools
+
+    return {
+        run["id"]: rebuild(run) for run in runs if run["run_type"] == "llm"
+    }
+
+
+def _record_llm_call(
+    recorder: AttemptTraceRecorder,
+    messages: list[dict[str, object]],
+    tools: list[dict[str, object]],
+) -> None:
+    with recorder.span("llm:claude-sonnet-5", "llm") as span:
+        recorder.record_llm_inputs(span, messages, tools)
+
+
+def _llm_runs(recorder: AttemptTraceRecorder) -> list[dict[str, Any]]:
+    return [r for r in recorder.run_dicts() if r["run_type"] == "llm"]
+
+
+def test_llm_inputs_delta_first_prefix_tool_change_and_divergence() -> None:
+    recorder = _recorder(content="redacted")
+    tools_v1: list[dict[str, object]] = [
+        {"name": "read", "description": "reads", "args_schema": {}}
+    ]
+    tools_v2: list[dict[str, object]] = [
+        {"name": "write", "description": "writes", "args_schema": {}}
+    ]
+    m1: dict[str, object] = {"type": "human", "content": "one"}
+    m2: dict[str, object] = {"type": "ai", "content": "two"}
+    m3: dict[str, object] = {"type": "human", "content": "three"}
+    other: dict[str, object] = {"type": "human", "content": "other"}
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        _record_llm_call(recorder, [m1], tools_v1)
+        _record_llm_call(recorder, [m1, m2], tools_v1)
+        _record_llm_call(recorder, [m1, m2, m3], tools_v2)
+        _record_llm_call(recorder, [m1, m2, m3], tools_v2)
+        _record_llm_call(recorder, [other], tools_v2)
+        _record_llm_call(recorder, [m1], tools_v2)
+    recorder.finish_root(outcome="completed")
+
+    runs = _llm_runs(recorder)
+    assert len(runs) == 6
+    first, second, third, fourth, fifth, sixth = runs
+    assert first["inputs"] == {
+        "messages": [m1],
+        "messages_delta_from": None,
+        "tools": tools_v1,
+    }
+    assert second["inputs"] == {
+        "messages": [m2],
+        "messages_delta_from": first["id"],
+    }
+    assert third["inputs"] == {
+        "messages": [m3],
+        "messages_delta_from": second["id"],
+        "tools": tools_v2,
+    }
+    assert fourth["inputs"] == {
+        "messages": [],
+        "messages_delta_from": third["id"],
+    }
+    assert fifth["inputs"] == {
+        "messages": [other],
+        "messages_delta_from": None,
+        "tools": tools_v2,
+    }
+    assert sixth["inputs"] == {
+        "messages": [m1],
+        "messages_delta_from": None,
+        "tools": tools_v2,
+    }
+
+    rebuilt = _reconstruct_llm_inputs(recorder.run_dicts())
+    assert rebuilt[first["id"]] == ([m1], tools_v1)
+    assert rebuilt[second["id"]] == ([m1, m2], tools_v1)
+    assert rebuilt[third["id"]] == ([m1, m2, m3], tools_v2)
+    assert rebuilt[fourth["id"]] == ([m1, m2, m3], tools_v2)
+    assert rebuilt[fifth["id"]] == ([other], tools_v2)
+    assert rebuilt[sixth["id"]] == ([m1], tools_v2)
+
+
+def test_llm_inputs_delta_never_crosses_conversations() -> None:
+    recorder = _recorder(content="redacted")
+    tools: list[dict[str, object]] = [
+        {"name": "read", "description": "reads", "args_schema": {}}
+    ]
+    m1: dict[str, object] = {"type": "human", "content": "one"}
+    m2: dict[str, object] = {"type": "ai", "content": "two"}
+    with recorder.activate():
+        with recorder.span("step:first", "chain"):
+            _record_llm_call(recorder, [m1], tools)
+            _record_llm_call(recorder, [m1, m2], tools)
+        with recorder.span("advisor", "chain"):
+            # Extends the first conversation's history, but a new parent.
+            _record_llm_call(recorder, [m1, m2], tools)
+        with recorder.span("step:second", "chain"):
+            _record_llm_call(recorder, [m1, m2], tools)
+        with recorder.span("subagent:a", "chain"):
+            _record_llm_call(recorder, [m1], tools)
+        with recorder.span("subagent:b", "chain"):
+            _record_llm_call(recorder, [m1, m2], tools)
+    recorder.finish_root(outcome="completed")
+
+    runs = _llm_runs(recorder)
+    assert runs[0]["inputs"]["messages_delta_from"] is None
+    assert runs[1]["inputs"]["messages_delta_from"] == runs[0]["id"]
+    for run in runs[2:]:
+        assert run["inputs"]["messages_delta_from"] is None
+        assert run["inputs"]["messages"] == [m1, m2] or run["inputs"][
+            "messages"
+        ] == [m1]
+        assert run["inputs"]["tools"] == tools
+
+
+def test_llm_inputs_reconstruction_fails_without_predecessor() -> None:
+    recorder = _recorder(content="redacted")
+    tools: list[dict[str, object]] = []
+    m1: dict[str, object] = {"type": "human", "content": "one"}
+    m2: dict[str, object] = {"type": "ai", "content": "two"}
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        _record_llm_call(recorder, [m1], tools)
+        _record_llm_call(recorder, [m1, m2], tools)
+    recorder.finish_root(outcome="completed")
+
+    runs = recorder.run_dicts()
+    llm = [r for r in runs if r["run_type"] == "llm"]
+    without_first = [r for r in runs if r["id"] != llm[0]["id"]]
+    with pytest.raises(KeyError):
+        _reconstruct_llm_inputs(without_first)
+
+
+def test_llm_inputs_delta_keeps_quadratic_fixture_linear() -> None:
+    recorder = _recorder(content="redacted")
+    tools: list[dict[str, object]] = [
+        {
+            "name": f"tool-{i}",
+            "description": "d" * 500,
+            "args_schema": {"schema": "s" * 200},
+        }
+        for i in range(20)
+    ]
+    messages: list[dict[str, object]] = []
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        for index in range(40):
+            messages = [
+                *messages,
+                {"type": "human", "content": f"turn-{index}-" + "x" * 1500},
+            ]
+            _record_llm_call(recorder, messages, tools)
+    recorder.finish_root(outcome="completed")
+
+    body = json.dumps({"post": recorder.run_dicts()}).encode("utf-8")
+    assert len(body) < 400_000
+    rebuilt = _reconstruct_llm_inputs(recorder.run_dicts())
+    last = _llm_runs(recorder)[-1]
+    assert rebuilt[last["id"]] == (messages, tools)
+
+
+def test_llm_inputs_metadata_mode_stays_empty() -> None:
+    recorder = _recorder(content="metadata")
+    tools: list[dict[str, object]] = [
+        {"name": "read", "description": "reads", "args_schema": {}}
+    ]
+    m1: dict[str, object] = {"type": "human", "content": "one"}
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        _record_llm_call(recorder, [m1], tools)
+    recorder.finish_root(outcome="completed")
+    assert _llm_runs(recorder)[0]["inputs"] == {}
+
+
+def test_export_success_logs_one_measured_line(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    recorder = _recorder()
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        pass
+    recorder.finish_root(outcome="completed")
+    logs: list[str] = []
+    warnings: list[str] = []
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+        warn=warnings.append,
+        log=logs.append,
+        shutdown_requested=lambda: False,
+    )
+    assert ok is True
+    assert warnings == []
+    assert len(logs) == 1
+    body = fake_langsmith.requests[0][3]
+    assert logs[0].startswith("tracing export to LangSmith: result=ok ")
+    assert f"bytes={len(body)}" in logs[0]
+    assert f"runs={len(fake_langsmith.posts())}" in logs[0]
+    assert "dropped=0" in logs[0]
+    assert "duration_ms=" in logs[0]
+    assert KEY not in logs[0]
+
+
+def test_export_dropped_record_counts_in_success_line(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    class _ExplodingRegistry(SecretRegistry):
+        def redact(self, text: str) -> str:
+            if "REDACT-BOOM" in text:
+                raise RuntimeError("redaction boom")
+            return super().redact(text)
+
+    warnings: list[str] = []
+    logs: list[str] = []
+    recorder = _recorder(content="redacted")
+    with (
+        recorder.activate(),
+        recorder.span("step:work", "chain"),
+        recorder.span("tool:bad", "tool") as bad,
+    ):
+        bad.set_content_output("result", "REDACT-BOOM raw")
+    recorder.finish_root(outcome="completed")
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(
+            api_key=KEY, api_url=fake_langsmith.endpoint, content="redacted"
+        ),
+        redactions=_ExplodingRegistry({"MY_SECRET": REDACTED_SECRET}),
+        warn=warnings.append,
+        log=logs.append,
+        shutdown_requested=lambda: False,
+    )
+    assert ok is True
+    assert len(logs) == 1
+    assert "result=ok" in logs[0]
+    assert "dropped=1" in logs[0]
+    assert f"bytes={len(fake_langsmith.requests[0][3])}" in logs[0]
+    assert f"runs={len(fake_langsmith.posts())}" in logs[0]
+    assert any(
+        "dropped a record that could not be redacted" in warning
+        for warning in warnings
+    )
+    assert all("REDACT-BOOM" not in line for line in [*warnings, *logs])
+
+
+def test_export_invalid_timeout_never_posts(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    for bad_timeout in (0.0, -1.0, math.inf, math.nan, 10**400):
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        warnings: list[str] = []
+        logs: list[str] = []
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+            warn=warnings.append,
+            log=logs.append,
+            timeout_seconds=bad_timeout,
+            shutdown_requested=lambda: False,
+        )
+        assert ok is False
+        assert logs == []
+        assert len(warnings) == 1
+        assert "result=failed" in warnings[0]
+        assert "bytes=unknown" in warnings[0]
+        assert "runs=unknown" in warnings[0]
+        assert "dropped=unknown" in warnings[0]
+        assert "duration_ms=0" in warnings[0]
+        assert KEY not in warnings[0]
+    assert fake_langsmith.requests == []
+
+
+def test_export_build_failure_logs_unknown_fields(
+    fake_langsmith: _FakeLangSmithServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom() -> list[dict[str, Any]]:
+        raise RuntimeError("build boom with a secret")
+
+    recorder = _recorder()
+    monkeypatch.setattr(recorder, "run_dicts", _boom)
+    warnings: list[str] = []
+    logs: list[str] = []
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+        warn=warnings.append,
+        log=logs.append,
+        shutdown_requested=lambda: False,
+    )
+    assert ok is False
+    assert logs == []
+    assert len(warnings) == 1
+    assert "failed to build its records" in warnings[0]
+    assert "result=failed" in warnings[0]
+    assert "bytes=unknown" in warnings[0]
+    assert "runs=unknown" in warnings[0]
+    assert "dropped=unknown" in warnings[0]
+    assert "duration_ms=0" in warnings[0]
+    assert "build boom" not in warnings[0]
+    assert KEY not in warnings[0]
+    assert fake_langsmith.requests == []
+
+
+def test_export_401_logs_failure_fields_and_raising_sinks_are_swallowed() -> None:
+    server = _FakeLangSmithServer(status=401)
+    try:
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        warnings: list[str] = []
+
+        def _raising_warn(_message: str) -> None:
+            raise RuntimeError("sink boom")
+
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=_raising_warn,
+            shutdown_requested=lambda: False,
+        )
+        assert ok is False
+
+        recorder2 = _recorder()
+        with recorder2.activate(), recorder2.span("step:work", "chain"):
+            pass
+        recorder2.finish_root(outcome="completed")
+        ok2 = export_attempt_trace(
+            recorder2,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=warnings.append,
+            shutdown_requested=lambda: False,
+        )
+        assert ok2 is False
+        assert len(warnings) == 1
+        assert "401" in warnings[0]
+        assert "result=failed" in warnings[0]
+        assert "dropped=0" in warnings[0]
+        assert f"bytes={len(server.requests[0][3])}" in warnings[0]
+        assert KEY not in warnings[0]
+    finally:
+        server.close()
+
+
+def test_export_success_with_raising_log_sink_still_returns_true(
+    fake_langsmith: _FakeLangSmithServer,
+) -> None:
+    def _raising_log(_message: str) -> None:
+        raise RuntimeError("sink boom")
+
+    recorder = _recorder()
+    with recorder.activate(), recorder.span("step:work", "chain"):
+        pass
+    recorder.finish_root(outcome="completed")
+    ok = export_attempt_trace(
+        recorder,
+        ResolvedTracing(api_key=KEY, api_url=fake_langsmith.endpoint),
+        log=_raising_log,
+        shutdown_requested=lambda: False,
+    )
+    assert ok is True
+
+
+def test_export_shutdown_at_post_start_uses_short_bound() -> None:
+    server = _SlowDripServer()
+    warnings: list[str] = []
+    try:
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        started = time.monotonic()
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=warnings.append,
+            shutdown_requested=lambda: True,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert ok is False
+    assert elapsed < 3.0
+    assert len(warnings) == 1
+    assert "TimeoutError" in warnings[0]
+    assert "result=failed" in warnings[0]
+
+
+def test_export_shutdown_mid_post_shortens_wait() -> None:
+    server = _SlowDripServer(interval=0.2, size=100)
+    warnings: list[str] = []
+    flip_at = time.monotonic() + 0.4
+    try:
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        started = time.monotonic()
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=warnings.append,
+            shutdown_requested=lambda: time.monotonic() >= flip_at,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert ok is False
+    # Observed shortly after 0.4 s, then at most 2 more seconds: well
+    # inside the 10 s bound it would otherwise take.
+    assert elapsed < 4.0
+    assert elapsed >= 2.0
+    assert len(warnings) == 1
+    assert "TimeoutError" in warnings[0]
+
+
+def test_export_explicit_long_timeout_is_capped_at_ten_seconds() -> None:
+    server = _SlowDripServer(interval=0.2, size=200)
+    warnings: list[str] = []
+    try:
+        recorder = _recorder()
+        with recorder.activate(), recorder.span("step:work", "chain"):
+            pass
+        recorder.finish_root(outcome="completed")
+        started = time.monotonic()
+        ok = export_attempt_trace(
+            recorder,
+            ResolvedTracing(api_key=KEY, api_url=server.endpoint),
+            warn=warnings.append,
+            timeout_seconds=60.0,
+            shutdown_requested=lambda: False,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert ok is False
+    assert 9.0 <= elapsed < 12.0
+    assert len(warnings) == 1
+    assert "result=failed" in warnings[0]
+    assert "duration_ms=" in warnings[0]

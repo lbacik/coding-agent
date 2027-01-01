@@ -44,3 +44,21 @@ content-free mode, kept for existing configurations) and `redacted`:
 - The export stays best-effort and bounded exactly as ADR 0047 set
   out: dropping a record warns without changing the Attempt's
   outcome.
+- *(Later addition, #1007: in `redacted` mode each `llm` run no longer
+  repeats its whole prompt history. Keyed by the run's parent span —
+  the step span for main calls, the `advisor` span for Advisor calls,
+  a per-member `subagent` span for Sub-agent members, never across
+  conversations — the first call of a conversation, and any call
+  whose messages do not extend the previous call's as a prefix
+  (a handoff, a compaction, an edited or shorter history), exports
+  the full messages and tools with `messages_delta_from: null`. A
+  prefix-extending call exports only the added suffix, with
+  `messages_delta_from` naming the previous run's id, and omits
+  `tools` when they are unchanged (present in full when they change);
+  unchanged history is an empty suffix. A reader reconstructs a
+  call's full prompt by following those ids; an absent marker means
+  a legacy full snapshot, a full reset is self-contained, and a
+  dropped predecessor leaves dependent deltas visibly incomplete
+  rather than silently partial. Whole-record redaction, per-record
+  dropping and metadata mode are unchanged; the historical decision
+  above is otherwise unchanged.)*
