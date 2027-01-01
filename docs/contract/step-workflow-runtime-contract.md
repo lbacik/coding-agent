@@ -813,14 +813,16 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   (`only_allow_merge_if_pipeline_succeeds: true`) and a pipeline of that exact head exists and has not
   finished — its status is `created`, `waiting_for_resource`, `preparing`, `pending`, `scheduled` or
   `running` (#1004; this pipeline-state decision needs no bounded wait: how often a step meets an earlier
-  state is unmeasured, and the live behaviour of the newly qualifying states is unverified — revisit with
-  live data, #1014). A missing pipeline, a mismatched head, a finished (`success`/`failed`/`canceled`/
-  `skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
+  state is unmeasured). GitLab CE 19.7.0 accepted the request in each of these states (#1014; `created` and
+  `preparing` were produced artificially). A missing pipeline, a mismatched head, a finished (`success`/`failed`/
+  `canceled`/`skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
   pipeline success, or a project `squash_option` that contradicts the method (`never` with `squash`,
   `always` with `merge`) ends `unavailable` with no write. The project's `squash_option` is otherwise one
   of `never`, `always`, `default_on` or `default_off` (Projects API); `default_on` and `default_off`
-  permit **both** methods — the explicit PUT `squash` bool decides, and the defaults only set the UI
-  default. An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
+  permit **both** methods, and the explicit PUT `squash` bool is meant to decide. Known deviation: GitLab
+  CE 19.7.0 honours only `squash: true` there and ignores `squash: false`. A merge request that already has
+  `squash: true`, which `default_on` sets at creation, is therefore still squashed with `method: merge`
+  (#1017). An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
   `error`, never `unavailable`. This narrows but does not remove the race: the pipeline can finish
   between the re-read and the PUT, and GitLab may then merge at once (the Worker still never merges itself —
   GitLab's own gate is the project setting plus the arm). What happens when the head moves *after* auto-merge
