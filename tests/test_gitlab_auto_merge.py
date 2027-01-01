@@ -2,8 +2,9 @@
 
 Contract: ``docs/contract/step-workflow-runtime-contract.md`` §10.9
 (GitLab: ``auto_merge: true`` with the pinned ``sha``, sent only while a
-pipeline of that exact head is pending/running in a project that requires
-pipeline success; a human cancellation in the notes is never re-created),
+pipeline of that exact head exists and has not finished, in a project that
+requires pipeline success; a human cancellation in the notes is never
+re-created),
 §14.2 (ambiguous writes settle from a fresh read, exactly one PUT) and
 §14.4 (status mapping).
 
@@ -15,6 +16,7 @@ worker-to-recovery path is exercised with no network.
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -24,9 +26,11 @@ from typing import Any
 
 import pytest
 import requests
+from support.effective_config import full_effective_configuration
 from support.fake_step_tracker import FakeStepTracker
 
 from coding_agent.gitlab.client import GitLabClient
+from coding_agent.inputs.claim import ClaimConfig, ConfirmedClaim
 from coding_agent.inputs.errors import (
     CredentialFailure,
     RateLimitExhausted,
@@ -39,9 +43,25 @@ from coding_agent.inputs.port import (
 )
 from coding_agent.ledger.store import RunLedger
 from coding_agent.runtime.effects.modules import AutoMergeTarget
+from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.step_publication import run_enable_auto_merge
 from coding_agent.runtime.step_recovery import settle_step_effect
 from coding_agent.runtime.workspace_git import AttemptWorkspaceGit, BareRepoRemote
+from coding_agent.worker.halt_policy import HaltPolicy
+from coding_agent.worker.run import (
+    WorkerLoopConfig,
+    _poll_handle_unfinished_attempts,
+    _PollState,
+    _PollSweepDecision,
+)
+from coding_agent.workflow.schema import (
+    Agent,
+    AttemptCeiling,
+    InputDecl,
+    RouteTarget,
+    Workflow,
+    WorkflowStep,
+)
 
 ATTEMPT = "implement#7/1"
 WORKFLOW_ID = "implement"
@@ -82,6 +102,7 @@ class _FakeGitLabClient(GitLabClient):
     mr_read_fails: bool = False
     put_raises: Exception | None = None
     on_put: Callable[[], None] | None = None
+    receipt_read_failure_pending: bool = False
 
     def __post_init__(self) -> None:
         super().__init__(
@@ -107,7 +128,7 @@ class _FakeGitLabClient(GitLabClient):
             self.project = {
                 "id": PROJECT_ID,
                 "only_allow_merge_if_pipeline_succeeds": True,
-                "squash_option": "when_permitted",
+                "squash_option": "default_off",
             }
 
     def _parse(self, path: str) -> tuple[str, dict[str, str]]:
@@ -261,6 +282,69 @@ def test_enable_merge_method_sends_squash_false() -> None:
 
 
 @pytest.mark.parametrize(
+    "option,method,expected_squash",
+    [
+        ("never", "merge", False),
+        ("always", "squash", True),
+        ("default_on", "squash", True),
+        ("default_on", "merge", False),
+        ("default_off", "squash", True),
+        ("default_off", "merge", False),
+    ],
+)
+def test_squash_option_method_matrix_reaches_put(
+    option: str, method: str, expected_squash: bool
+) -> None:
+    """Each real ``squash_option`` is honoured by the explicit PUT bool.
+
+    ``default_on``/``default_off`` permit both methods (they only set the
+    UI default); ``never`` refuses squash and ``always`` refuses merge
+    (covered by the refusal tests below).
+    """
+    client = _FakeGitLabClient()
+    client.project["squash_option"] = option
+    state = _host(client).enable_auto_merge(IID, method, sha=HEAD)
+    assert state.enabled and state.merge_method == method
+    assert client.puts == [
+        {"auto_merge": True, "sha": HEAD, "squash": expected_squash}
+    ]
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["created", "waiting_for_resource", "preparing", "pending", "scheduled", "running"],
+)
+def test_qualifying_pipeline_states_reach_put(status: str) -> None:
+    """A pipeline that exists and has not finished qualifies (§10.9)."""
+    client = _FakeGitLabClient()
+    client.mr["head_pipeline"] = {"status": status, "sha": HEAD}
+    state = _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert state.enabled
+    assert client.puts == [{"auto_merge": True, "sha": HEAD, "squash": True}]
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "success",
+        "failed",
+        "canceled",
+        "skipped",
+        "canceling",
+        "manual",
+        "waiting_for_callback",
+    ],
+)
+def test_non_qualifying_pipeline_states_send_no_put(status: str) -> None:
+    """Finished/canceling/manual/waiting pipelines refuse with no PUT."""
+    client = _FakeGitLabClient()
+    client.mr["head_pipeline"] = {"status": status, "sha": HEAD}
+    with pytest.raises(AutoMergeUnavailable):
+        _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert client.puts == []
+
+
+@pytest.mark.parametrize(
     "mutate",
     [
         lambda c: c.mr.__setitem__("head_pipeline", {"status": "success", "sha": HEAD}),
@@ -318,7 +402,16 @@ def test_malformed_project_and_pipeline_are_error() -> None:
     client3.mr["head_pipeline"] = {"status": "weird", "sha": HEAD}
     with pytest.raises(StepTrackerError):
         _host(client3).enable_auto_merge(IID, "squash", sha=HEAD)
-    assert client.puts == [] and client2.puts == [] and client3.puts == []
+    client4 = _FakeGitLabClient()
+    client4.mr["head_pipeline"] = {"status": "running", "sha": 123}
+    with pytest.raises(StepTrackerError):
+        _host(client4).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert (
+        client.puts == []
+        and client2.puts == []
+        and client3.puts == []
+        and client4.puts == []
+    )
 
 
 def test_already_enabled_or_merged_settles_no_write() -> None:
@@ -540,6 +633,12 @@ class _GitLabDeliveryHost(FakeStepTracker):
         return None
 
     def fetch_pull_request(self, number: int) -> InputPullRequest | None:
+        client = self._fake_client
+        if client.receipt_read_failure_pending and client.puts:
+            # The post-PUT receipt read fails once, only after a PUT landed;
+            # pre-write reads (no PUT yet) are unaffected.
+            client.receipt_read_failure_pending = False
+            return None
         return self._pull() if number == IID else None
 
     def fetch_auto_merge(self, number: int) -> Any:
@@ -660,6 +759,65 @@ def test_cancellation_between_attempts_no_second_put(
     assert record is not None and record.status == "intent"
 
 
+def test_ambiguous_put_then_head_moves_recheck_refuses_sticky(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Ambiguous 500 PUT, head moves: the retry recheck refuses stickily.
+
+    The driver's ``refused-after-ambiguous-write`` branch (not a later
+    adapter refusal) ends the step ``error`` after exactly one PUT, with
+    the Intent still open and no not-performed row.
+    """
+    client = _FakeGitLabClient()
+
+    def move_head() -> None:
+        client.mr["sha"] = OTHER_HEAD
+        client.mr["head_pipeline"] = {"status": "running", "sha": OTHER_HEAD}
+
+    client.on_put = move_head
+    client.put_mode = "500"
+    outcome, _head = _run(tmp_path, client, ledger)
+    assert outcome.result == "error"
+    assert "refused-after-ambiguous-write" in outcome.detail
+    assert len(client.puts) == 1
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "intent"
+
+
+def test_failed_receipt_read_after_put_then_settlement_recovers_put_once(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """PUT lands but the receipt read fails: Intent open, one PUT, no receipt.
+
+    Restoring the read settles the same Intent with the receipt recorded
+    and still exactly one PUT.
+    """
+    client = _FakeGitLabClient()
+    client.receipt_read_failure_pending = True
+    outcome, _head = _run(tmp_path, client, ledger)
+    assert outcome.result == "error"
+    assert len(client.puts) == 1
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "intent"
+    # Restore the read and settle the same Intent: receipt, no second PUT.
+    client.receipt_read_failure_pending = False
+    intent = record
+    tracker = FakeStepTracker(agent_id=AGENT_ID)
+    host = _GitLabDeliveryHost(client)
+    settled = settle_step_effect(
+        inputs=tracker,
+        code_host=host,
+        ledger=ledger,
+        intent=intent,
+        number=7,
+        input_type="issue",
+    )
+    assert settled == "receipt"
+    assert len(client.puts) == 1
+    settled_record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert settled_record is not None and settled_record.status == "receipt"
+
+
 def test_cancellation_before_recovery_no_put(
     tmp_path: Path, ledger: RunLedger
 ) -> None:
@@ -688,7 +846,7 @@ def test_cancellation_before_recovery_no_put(
     assert intent is not None
     tracker = FakeStepTracker(agent_id=AGENT_ID)
     host = _GitLabDeliveryHost(client)
-    with pytest.raises(AutoMergeUnavailable):
+    with pytest.raises(StepTrackerError) as excinfo:
         settle_step_effect(
             inputs=tracker,
             code_host=host,
@@ -697,7 +855,16 @@ def test_cancellation_before_recovery_no_put(
             number=7,
             input_type="issue",
         )
+    # The permanent refusal is contained as a counted recovery failure:
+    # a non-transient StepTrackerError chained from the refusal, never a
+    # not-performed settlement of the open Intent.
+    assert isinstance(excinfo.value.__cause__, AutoMergeUnavailable)
+    assert "disabled by someone else" in str(excinfo.value)
+    assert not excinfo.value.transient
+    assert excinfo.value.failure_class == "gitlab"
     assert client.puts == []
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "intent"
 
 
 def test_restart_settlement_landed_write_once(
@@ -739,3 +906,125 @@ def test_restart_settlement_landed_write_once(
     assert client.puts == []
     record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
     assert record is not None and record.status == "receipt"
+
+
+def _poll_workflow() -> Workflow:
+    """The loop-test Workflow for the poll-handler recovery test."""
+    return Workflow(
+        id=WORKFLOW_ID,
+        model="sonnet",
+        input=InputDecl(type="issue", label="ready-for-agent"),
+        ceiling=AttemptCeiling(
+            cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+        ),
+        start="work",
+        defaults_routes={
+            "error": RouteTarget(end="failed"),
+            "limit-exceeded": RouteTarget(end="unfinished"),
+        },
+        steps={
+            "work": WorkflowStep(
+                id="work",
+                agent=Agent(results={"done": {}}),
+                max_executions=1,
+                routes={"done": RouteTarget(end="completed")},
+            )
+        },
+    )
+
+
+def _never_run(claim: ConfirmedClaim) -> WorkflowResult:
+    del claim
+    raise AssertionError("recovery runs no Workflow step")
+
+
+def test_poll_loop_contains_permanent_refusal_and_halts_after_three(
+    ledger: RunLedger,
+) -> None:
+    """A permanent refusal in recovery is counted, retried, then halts (#1004).
+
+    Drives the real settlement path through ``_poll_handle_unfinished_attempts``
+    three times: the first two refusals retry (``CONTINUE``), the third
+    records ``recovery-write-failure`` and returns 1. The Intent stays
+    open throughout, with no PUT and no not-performed row.
+    """
+    client = _FakeGitLabClient()
+    client.notes = [_human_note()]
+    workflow = _poll_workflow()
+    ledger.open_attempt(
+        ATTEMPT,
+        effective_configuration=full_effective_configuration(workflow),
+    )
+    ledger.set_attempt_state(ATTEMPT, "claim-confirmed")
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        "auto-merge",
+        1,
+        0,
+        rendered_payload=f"enable-auto-merge {ATTEMPT}: squash on #{IID}",
+        expected_target=AutoMergeTarget(
+            pull_number=IID,
+            merge_method="squash",
+            revision=HEAD,
+            head_branch=ATTEMPT_BRANCH,
+        ).to_dict(),
+    )
+    host = _GitLabDeliveryHost(client)
+    loop_config = WorkerLoopConfig(
+        claim_config=ClaimConfig(
+            workflow_id=WORKFLOW_ID,
+            input_type="issue",
+            selection_label="ready-for-agent",
+            base_branch="main",
+            agent_login="agent-bot",
+            agent_id=AGENT_ID,
+            effective_configuration=full_effective_configuration(workflow),
+        ),
+        workflow=workflow,
+        poll_interval_seconds=0.0,
+    )
+    state = _PollState(
+        inputs=host,
+        code_host=host,
+        ledger=ledger,
+        loop_config=loop_config,
+        run_one_attempt=_never_run,
+        sleep=lambda _seconds: None,
+        max_sweeps=None,
+        max_attempts=None,
+        free_bytes=lambda _path: 10**18,
+        minimum_free_bytes=0,
+        halt_policy=HaltPolicy(),
+        attempts_finished=0,
+        sweeps=0,
+        poll_interval=loop_config.poll_interval_seconds,
+        commands_reconciled=True,
+        ready_signaled=False,
+        idle_announced=False,
+        live_view=None,
+    )
+
+    def intent_open() -> None:
+        record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+        assert record is not None and record.status == "intent"
+        assert client.puts == []
+
+    first = _poll_handle_unfinished_attempts(state)
+    assert first is _PollSweepDecision.CONTINUE
+    intent_open()
+    second = _poll_handle_unfinished_attempts(state)
+    assert second is _PollSweepDecision.CONTINUE
+    intent_open()
+    third = _poll_handle_unfinished_attempts(state)
+    assert third == 1
+    assert state.halt is not None
+    assert state.halt.reason == "recovery-write-failure"
+    intent_open()
+    connection = sqlite3.connect(str(ledger.path))
+    try:
+        row = connection.execute(
+            "SELECT reason FROM operator_halt WHERE id = 1"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row is not None and row[0] == "recovery-write-failure"

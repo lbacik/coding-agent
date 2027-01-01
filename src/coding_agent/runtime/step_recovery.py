@@ -32,9 +32,14 @@ from pathlib import Path
 from typing import cast
 
 from coding_agent.inputs.claim import recover_unconfirmed_claim
-from coding_agent.inputs.errors import CredentialFailure
+from coding_agent.inputs.errors import CredentialFailure, StepTrackerError
 from coding_agent.inputs.gates import GateResult
-from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
+from coding_agent.inputs.port import (
+    AutoMergeUnavailable,
+    CodeHostPort,
+    InputPort,
+    InputType,
+)
 from coding_agent.ledger.store import (
     RunLedger,
     StepEffectRecord,
@@ -50,6 +55,7 @@ from coding_agent.runtime.effects.driver import (
     Performed,
     drive_effect,
 )
+from coding_agent.runtime.effects.modules import _is_gitlab_code_host
 from coding_agent.runtime.effects.registry import module_for_intent
 from coding_agent.runtime.git import GitTimeout
 from coding_agent.runtime.step_finalisation import (
@@ -116,6 +122,17 @@ def settle_step_effect(
     caller records ``interrupted`` / ``credential-failure`` and halts
     (REC-17).
 
+    A permanent auto-merge refusal met here (the driver outcome is
+    ``Failed`` carrying :class:`AutoMergeUnavailable`) is contained the
+    same way, never settled: it raises a non-transient
+    :class:`StepTrackerError` chained from the refusal, preserving its
+    message, so the poll loop counts it as a recovery write failure,
+    retries, and halts cleanly after the third consecutive failure
+    (#1004, maintainer decision option (ii)). The Intent stays open —
+    no ``not-performed`` record, no invented receipt, no second write
+    (ADR 0028 unchanged) — while the forward path still ends
+    ``unavailable``.
+
     Where ``verify`` is supplied it re-verifies the write's factual
     preconditions immediately before the absent write is performed: a
     refusal settles ``"not-performed"``. The module ``check`` always
@@ -161,6 +178,11 @@ def settle_step_effect(
     if isinstance(outcome, NotPerformed):
         return "not-performed"
     assert isinstance(outcome, Failed)
+    if isinstance(outcome.error, AutoMergeUnavailable):
+        raise StepTrackerError(
+            str(outcome.error),
+            failure_class="gitlab" if _is_gitlab_code_host(code_host) else "github",
+        ) from outcome.error
     raise outcome.error
 
 
