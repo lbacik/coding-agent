@@ -155,13 +155,22 @@ def list_step_executions(
 def list_step_effects(
     connection: sqlite3.Connection, attempt_id: str
 ) -> tuple[StepEffectRecord, ...]:
-    """Every ``step_effects`` row for one Attempt, in key order."""
+    """Every ``step_effects`` row for one Attempt, in intent-insertion order.
+
+    ``rowid`` is the deterministic insertion sequence: receipts UPDATE the
+    intent row, so insertion order is intent order, not the remote landing
+    time of a write settled later, and not ``created_at`` (wall-clock
+    timestamps can tie or move backwards). Callers that keep the last
+    matching row therefore get the last-recorded effect. Any future table
+    rebuild or migration must preserve this order, or add an explicit
+    durable sequence column to replace ``rowid``.
+    """
     try:
         rows = connection.execute(
             "SELECT attempt_id, step_id, execution_number, ordinal, status,"
             " rendered_payload, expected_target, remote_id, payload_digest"
             " FROM step_effects WHERE attempt_id = ?"
-            " ORDER BY step_id, execution_number, ordinal",
+            " ORDER BY rowid",
             (attempt_id,),
         ).fetchall()
     except sqlite3.Error:

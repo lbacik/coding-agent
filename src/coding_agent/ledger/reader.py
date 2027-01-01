@@ -97,7 +97,11 @@ class RunLedgerReader:
         return _queries.list_step_executions(self._connection, attempt_id)
 
     def list_step_effects(self, attempt_id: str) -> tuple[StepEffectRecord, ...]:
-        """Every ``step_effects`` row for one Attempt, in key order."""
+        """Every ``step_effects`` row for one Attempt, in insertion order.
+
+        Insertion order is intent order, not the remote landing time of a
+        write settled later; see :func:`coding_agent.ledger.queries.list_step_effects`.
+        """
         return _queries.list_step_effects(self._connection, attempt_id)
 
     def list_step_transitions(self, attempt_id: str) -> tuple[StepTransitionRecord, ...]:

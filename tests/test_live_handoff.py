@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from coding_agent.ledger.store import AttemptPin, RunLedger
+from coding_agent.runtime.ci_resume import CiResumeRecord
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.round_handoff import (
     HandoffAnnotation,
@@ -30,6 +31,7 @@ from coding_agent.runtime.round_handoff import (
     decide_live_handoff,
 )
 from coding_agent.worker.attempt_run import (
+    _decide_live_ci_resume,
     _decide_live_handoff,
     _live_push_evidence,
     _read_live_remote_evidence,
@@ -37,6 +39,7 @@ from coding_agent.worker.attempt_run import (
 )
 from coding_agent.workflow.schema import (
     AttemptCeiling,
+    CiResumeConfig,
     InputDecl,
     RoundHandoffAnnotation,
     RoundHandoffConfig,
@@ -161,20 +164,36 @@ def _record_execution(
     )
 
 
-def _record_push_receipt(ledger: RunLedger, *, ref: str = REF) -> None:
+def _record_push_receipt(
+    ledger: RunLedger,
+    *,
+    ref: str = REF,
+    step_id: str = "publish",
+    execution_number: int = 1,
+    revision: str | None = WORK,
+    remote_id: str | None = None,
+) -> None:
+    target: dict[str, object] = {
+        "operation": "commit-and-push",
+        "branch": ref,
+    }
+    if revision is not None:
+        target["revision"] = revision
     ledger.record_step_effect_intent(
         ATTEMPT,
-        "publish",
-        1,
+        step_id,
+        execution_number,
         0,
-        rendered_payload=f"commit-and-push {ATTEMPT}: push {WORK} to {ref}",
-        expected_target={
-            "operation": "commit-and-push",
-            "branch": ref,
-            "revision": WORK,
-        },
+        rendered_payload=f"commit-and-push {ATTEMPT}: push {revision} to {ref}",
+        expected_target=target,
     )
-    ledger.record_step_effect_receipt(ATTEMPT, "publish", 1, 0, remote_id=WORK)
+    ledger.record_step_effect_receipt(
+        ATTEMPT,
+        step_id,
+        execution_number,
+        0,
+        remote_id=remote_id if remote_id is not None else (revision or WORK),
+    )
 
 
 def _remote(
@@ -472,6 +491,129 @@ def test_no_receipt_is_no_push_evidence(ledger: RunLedger) -> None:
         False,
         None,
     )
+
+
+def test_push_evidence_returns_last_push_regardless_of_step_names(
+    ledger: RunLedger,
+) -> None:
+    """push-merge then push-fix: the later (fix) push is the landed revision."""
+    _open(ledger)
+    _record_push_receipt(ledger, step_id="push-merge", revision="1" * 40)
+    _record_push_receipt(ledger, step_id="push-fix", revision="2" * 40)
+
+    assert _live_push_evidence(ledger=ledger, attempt_id=ATTEMPT, ref=REF) == (
+        True,
+        "2" * 40,
+    )
+
+
+def test_push_evidence_returns_last_push_in_reversed_order(
+    ledger: RunLedger,
+) -> None:
+    """push-fix then push-merge: the later (merge) push is the landed revision."""
+    _open(ledger)
+    _record_push_receipt(ledger, step_id="push-fix", revision="2" * 40)
+    _record_push_receipt(ledger, step_id="push-merge", revision="1" * 40)
+
+    assert _live_push_evidence(ledger=ledger, attempt_id=ATTEMPT, ref=REF) == (
+        True,
+        "1" * 40,
+    )
+
+
+def test_push_evidence_returns_second_execution_of_one_step(
+    ledger: RunLedger,
+) -> None:
+    """One push step running twice: the second execution's SHA wins."""
+    _open(ledger)
+    _record_push_receipt(ledger, step_id="publish", execution_number=1, revision="1" * 40)
+    _record_push_receipt(ledger, step_id="publish", execution_number=2, revision="2" * 40)
+
+    assert _live_push_evidence(ledger=ledger, attempt_id=ATTEMPT, ref=REF) == (
+        True,
+        "2" * 40,
+    )
+
+
+def test_push_evidence_alternating_steps_returns_final_push(
+    ledger: RunLedger,
+) -> None:
+    """push-merge#1, push-merge#2, push-fix#1: the final fix push wins."""
+    _open(ledger)
+    _record_push_receipt(
+        ledger, step_id="push-merge", execution_number=1, revision="1" * 40
+    )
+    _record_push_receipt(
+        ledger, step_id="push-merge", execution_number=2, revision="2" * 40
+    )
+    _record_push_receipt(
+        ledger, step_id="push-fix", execution_number=1, revision="3" * 40
+    )
+
+    assert _live_push_evidence(ledger=ledger, attempt_id=ATTEMPT, ref=REF) == (
+        True,
+        "3" * 40,
+    )
+
+
+@pytest.mark.parametrize("revision", ["", None])
+def test_push_evidence_falls_back_to_remote_id_without_revision(
+    ledger: RunLedger, revision: str | None
+) -> None:
+    """A receipt with no usable revision falls back to its remote id."""
+    _open(ledger)
+    _record_push_receipt(ledger, revision=revision, remote_id="c" * 40)
+
+    assert _live_push_evidence(ledger=ledger, attempt_id=ATTEMPT, ref=REF) == (
+        True,
+        "c" * 40,
+    )
+
+
+def test_ci_resume_offer_records_last_push_head(ledger: RunLedger) -> None:
+    """Through the real ledger, the Resume Offer head is the last push."""
+    _open(ledger)
+    ledger.record_attempt_pin(
+        _pin(input_type="pull-request", head_branch=REF, input_head="f" * 40)
+    )
+    _record_push_receipt(ledger, step_id="push-merge", revision="1" * 40)
+    _record_push_receipt(ledger, step_id="push-fix", revision="2" * 40)
+    workflow = Workflow(
+        id="implement",
+        model="sonnet",
+        input=InputDecl(type="pull-request", label=PINNED_LABEL),
+        ceiling=AttemptCeiling(
+            cost_usd=20, effective_tokens=1000, tool_calls=10, wall_clock_minutes=5
+        ),
+        start="ci",
+        defaults_routes={"error": RouteTarget(end="failed")},
+        steps={
+            "ci": WorkflowStep(
+                id="ci",
+                operation="read-ci-status",
+                max_executions=1,
+                routes={"none": RouteTarget(end="unfinished")},
+            ),
+        },
+        outcomes={"unfinished": ("ready-for-human",)},
+        ci_resume=CiResumeConfig(
+            max_resumes=2, label="ci-resume:merge", entry="ci"
+        ),
+    )
+    result = _result(
+        ending_step="ci", step_result="none", reason="ended at end unfinished"
+    )
+
+    record = _decide_live_ci_resume(
+        ledger=ledger,
+        workflow=workflow,
+        result=result,
+        number=NUMBER,
+        attempt_branch=REF,
+    )
+
+    assert isinstance(record, CiResumeRecord)
+    assert record.head_sha == "2" * 40
 
 
 # --- the live decision through the Round Handoff interface ------------------------------------

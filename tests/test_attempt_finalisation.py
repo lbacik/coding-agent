@@ -28,7 +28,7 @@ from coding_agent.inputs.gates import GateResult
 from coding_agent.inputs.github import format_attempt_marker
 from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import InputComment, InputType, TrackedInput
-from coding_agent.ledger.store import RunLedger
+from coding_agent.ledger.store import AttemptPin, RunLedger
 from coding_agent.provider.observed_identity import (
     PIN_VIOLATION_DETAIL,
     PIN_VIOLATION_REASON,
@@ -43,6 +43,7 @@ from coding_agent.runtime.step_finalisation import (
     PinViolated,
     UnsettledEffectsError,
     WorkflowEnded,
+    _ended_head_sha,
     finish_attempt,
     terminal_writes_for_outcome,
 )
@@ -59,6 +60,7 @@ from coding_agent.workflow.schema import (
 ATTEMPT = "implement#7/1"
 NUMBER = 7
 LABEL = "agent:implement"
+REF = "agent/implement-7-1-work"
 
 END_LABELS: dict[str, Sequence[str]] = {
     "completed": ("done-label",),
@@ -582,3 +584,103 @@ def test_end_labels_follow_the_recorded_outcome(ledger: RunLedger) -> None:
     )
     assert "needs-human" in second.inputs[NUMBER].labels
     assert "done-label" not in second.inputs[NUMBER].labels
+
+
+def _record_push_receipt(
+    ledger: RunLedger,
+    *,
+    step_id: str,
+    execution_number: int,
+    revision: str,
+    ref: str = REF,
+) -> None:
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        step_id,
+        execution_number,
+        0,
+        rendered_payload=f"push {revision} to {ref}",
+        expected_target={
+            "operation": "commit-and-push",
+            "branch": ref,
+            "revision": revision,
+        },
+    )
+    ledger.record_step_effect_receipt(
+        ATTEMPT, step_id, execution_number, 0, remote_id=revision
+    )
+
+
+def _pin(*, input_head: str | None = "f" * 40) -> AttemptPin:
+    return AttemptPin(
+        attempt_id=ATTEMPT,
+        workflow_id="implement",
+        input_type="pull-request",
+        input_number=NUMBER,
+        title="Add a greeting",
+        body="a body",
+        fingerprint="fp",
+        base_revision="b" * 40,
+        input_head=input_head,
+        head_branch=REF,
+    )
+
+
+def test_ended_head_sha_returns_final_push_when_steps_alternate(
+    ledger: RunLedger,
+) -> None:
+    """push-merge#1, push-merge#2, push-fix#1: the ended head is the fix push."""
+    _open_attempt(ledger)
+    _record_push_receipt(ledger, step_id="push-merge", execution_number=1, revision="1" * 40)
+    _record_push_receipt(ledger, step_id="push-merge", execution_number=2, revision="2" * 40)
+    _record_push_receipt(ledger, step_id="push-fix", execution_number=1, revision="3" * 40)
+
+    assert _ended_head_sha(ledger, _pin()) == "3" * 40
+
+
+def test_ended_head_sha_falls_back_to_pinned_head_without_match(
+    ledger: RunLedger,
+) -> None:
+    """No receipt for the pin's branch: the ended head is the pinned head."""
+    _open_attempt(ledger)
+    _record_push_receipt(
+        ledger,
+        step_id="push-merge",
+        execution_number=1,
+        revision="1" * 40,
+        ref="agent/other",
+    )
+
+    assert _ended_head_sha(ledger, _pin()) == "f" * 40
+
+
+def test_terminal_comment_lists_landed_effects_in_recorded_order(
+    ledger: RunLedger,
+) -> None:
+    """Landed effects read chronologically, not in step-name key order."""
+    tracker = FakeStepTracker()
+    tracker.inputs[NUMBER] = _issue()
+    _open_attempt(ledger)
+    _record_push_receipt(ledger, step_id="push-merge", execution_number=1, revision="1" * 40)
+    _record_push_receipt(ledger, step_id="push-fix", execution_number=1, revision="2" * 40)
+    finish_attempt(
+        inputs=tracker, code_host=tracker,
+        ledger=ledger,
+        attempt_id=ATTEMPT,
+        target=_target(),
+        decision=WorkflowEnded(
+            category="completed",
+            reason="ended at end completed after result done of step work",
+            ending_step="work",
+            step_result="done",
+            workflow_end="completed",
+        ),
+        end_labels_for=END_LABELS,
+    )
+
+    stored = ledger.get_outcome(ATTEMPT)
+    assert stored is not None
+    body = stored.terminal_comment_body
+    assert body.index(f"commit-and-push {'1' * 40}") < body.index(
+        f"commit-and-push {'2' * 40}"
+    )
