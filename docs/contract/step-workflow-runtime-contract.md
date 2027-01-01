@@ -810,10 +810,18 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   `PUT /projects/:id/merge_requests/:iid/merge` with `{"auto_merge": true, "sha": <sha>, "squash": <bool>}` where
   `sha` is the validated, pushed revision. Because that one endpoint both arms and executes the merge, the PUT
   is sent **only** while the project requires pipeline success
-  (`only_allow_merge_if_pipeline_succeeds: true`) and a pipeline of that exact head is `pending` or `running`;
-  a finished, missing, mismatched or otherwise non-running pipeline, a project that does not require pipeline
-  success, or a project `squash_option` that contradicts the method (`never` with `squash`, `always` with
-  `merge`) ends `unavailable` with no write. This narrows but does not remove the race: the pipeline can finish
+  (`only_allow_merge_if_pipeline_succeeds: true`) and a pipeline of that exact head exists and has not
+  finished — its status is `created`, `waiting_for_resource`, `preparing`, `pending`, `scheduled` or
+  `running` (#1004; this pipeline-state decision needs no bounded wait: how often a step meets an earlier
+  state is unmeasured, and the live behaviour of the newly qualifying states is unverified — revisit with
+  live data, #1014). A missing pipeline, a mismatched head, a finished (`success`/`failed`/`canceled`/
+  `skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
+  pipeline success, or a project `squash_option` that contradicts the method (`never` with `squash`,
+  `always` with `merge`) ends `unavailable` with no write. The project's `squash_option` is otherwise one
+  of `never`, `always`, `default_on` or `default_off` (Projects API); `default_on` and `default_off`
+  permit **both** methods — the explicit PUT `squash` bool decides, and the defaults only set the UI
+  default. An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
+  `error`, never `unavailable`. This narrows but does not remove the race: the pipeline can finish
   between the re-read and the PUT, and GitLab may then merge at once (the Worker still never merges itself —
   GitLab's own gate is the project setting plus the arm). What happens when the head moves *after* auto-merge
   is armed is GitLab's behaviour, not the Worker's: `sha` protects only the moment of the request. A human
@@ -828,7 +836,12 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   error, timeout or an unconfirmed 2xx on the PUT is an *ambiguous write* (§14.2): the merge endpoint is
   excluded from blind in-place retry, a fresh read comes before any repeat, and the Intent is left open for
   restart settlement rather than recorded not-performed — a read showing auto-merge off does not prove the
-  write never landed, so no receipt is invented. The bot account needs permission to merge into the target
+  write never landed, so no receipt is invented. If that settlement then meets a permanent refusal (the
+  pipeline has finished, or a human cancellation note), it raises a non-transient tracker error chained
+  from the refusal instead of settling: the poll loop counts it as a recovery write failure, retries, and
+  halts cleanly after the third consecutive failure (§16.3), and the Intent stays open with no
+  not-performed record, no invented receipt and no second PUT (#1004, maintainer decision option (ii);
+  ADR 0028 and the §14.2 ambiguous-write rules are unchanged). The bot account needs permission to merge into the target
   branch (on a default-protected branch the Developer role does not have it); without it the step ends
   `unavailable`.
 

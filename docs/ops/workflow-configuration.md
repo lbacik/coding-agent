@@ -533,9 +533,13 @@ keeps refusing `enable-auto-merge`. On GitLab-only the bot account also needs
 permission to merge into the target branch: the Developer role does not have
 it on a branch protected with GitLab's defaults, so grant the bot merge
 permission (or adjust the protected-branch rule) or the step ends
-`unavailable` and the merge request stays open for a human. The Worker sends
+`unavailable` and the merge request stays open for a human. This operation
+needs **GitLab 17.11 or later**: the `auto_merge` parameter it sends arrived
+in GitLab 17.11. The Worker sends
 the auto-merge request only while the project requires pipeline success and
-a pipeline of the pushed head is pending or running (§10.9). `pull-request` inputs, `read-ci-status`, `ci-resume`,
+a pipeline of the pushed head exists and has not finished (`created`,
+`waiting_for_resource`, `preparing`, `pending`, `scheduled` or `running`,
+§10.9). `pull-request` inputs, `read-ci-status`, `ci-resume`,
 `read-base-conflict`, the `drafts` input, the `ci-status` filter, and
 `skip-open-agent-pr: true` are refused on the Jira/GitLab pairing only: on
 GitLab-only they validate, and a pull-request Workflow resumes on the same

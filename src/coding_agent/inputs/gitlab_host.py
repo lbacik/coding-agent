@@ -175,6 +175,16 @@ _GITLAB_JOB_QUEUED_STATUSES = frozenset(
 )
 """GitLab pipeline job states that have not started running yet (ADR 0050)."""
 
+_GITLAB_AUTO_MERGE_QUALIFYING_PIPELINE_STATUSES = (
+    _GITLAB_JOB_QUEUED_STATUSES | {"running"}
+)
+"""Pipeline states in which ``enable-auto-merge`` may send its PUT (§10.9, #1004).
+
+The pipeline exists and has not finished: the queued states plus
+``running``. Missing, finished, ``canceling``, ``manual`` and
+``waiting_for_callback`` pipelines never qualify.
+"""
+
 _GITLAB_JOB_STATUSES = frozenset(
     {
         "success",
@@ -1841,7 +1851,7 @@ class GitLabCodeHost:
             )
         option = body.get("squash_option")
         if not isinstance(option, str) or option not in (
-            "never", "when_permitted", "always",
+            "never", "always", "default_on", "default_off",
         ):
             raise self._auto_merge_step_error(
                 f"project carried an unknown squash_option {option!r}"
@@ -1980,7 +1990,8 @@ class GitLabCodeHost:
         (already landed settles with no write), validate method and
         ``sha``, probe for a human cancellation in the notes, read the
         project settings, re-read the merge request at the pinned ``sha``
-        with a pending/running pipeline of that exact head, then PUT
+        with a pipeline of that exact head that exists and has not
+        finished, then PUT
         ``{"auto_merge": true, "sha": ..., "squash": ...}``.
         """
         # 1. Already merged or enabled settles before any refusal below.
@@ -2053,7 +2064,7 @@ class GitLabCodeHost:
             raise AutoMergeUnavailable(
                 f"merge request #{number} has no pipeline for head {sha!r}: "
                 "auto_merge is sent only while a pipeline of that exact "
-                "head is pending or running"
+                "head exists and has not finished"
             )
         if not isinstance(pipeline, dict):
             raise self._auto_merge_step_error(
@@ -2075,11 +2086,15 @@ class GitLabCodeHost:
                 f"the pipeline of merge request #{number} is for head "
                 f"{pipeline_sha!r}, not the validated revision {sha!r}"
             )
-        if pipeline_status not in ("pending", "running"):
+        if pipeline_status not in _GITLAB_AUTO_MERGE_QUALIFYING_PIPELINE_STATUSES:
+            qualifying = ", ".join(
+                sorted(_GITLAB_AUTO_MERGE_QUALIFYING_PIPELINE_STATUSES)
+            )
             raise AutoMergeUnavailable(
                 f"the pipeline of merge request #{number} for head {sha!r} "
-                f"is {pipeline_status!r}, not pending or running: "
-                "auto_merge is sent only while it runs"
+                f"is {pipeline_status!r}, not a qualifying state "
+                f"({qualifying}): auto_merge is sent only while "
+                "the pipeline exists and has not finished"
             )
         # 6. PUT, with the documented status mapping (§14.4 classification
         # already handled 401/403/429 inside the transport).
