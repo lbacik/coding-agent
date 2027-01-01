@@ -54,6 +54,7 @@ from coding_agent.gitlab.startup import (
     StartupCheckFailed,
     check_issue_access,
     merge_close_notices,
+    resolve_project,
     run_gitlab_startup_checks,
 )
 from coding_agent.inputs.claim import ClaimConfig
@@ -1228,6 +1229,27 @@ def test_merge_close_notices_name_each_nonclosing_condition() -> None:
         base_branch="main",
         require_issues=True,
     ).project
+    notices = merge_close_notices(project, "main")
+    assert len(notices) == 1
+    assert "automatic closing" in notices[0]
+
+
+def test_recorded_project_payload_gives_the_automatic_closing_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live CE payload (#884) carries the field names startup reads."""
+    recorded = json.loads(
+        (
+            Path(__file__).parent / "fixtures/gitlab/project_autoclose_off_200.json"
+        ).read_text()
+    )
+    client = _claimable_client()
+    client.project_path = recorded["path_with_namespace"]
+    monkeypatch.setattr(client, "project_payload", lambda: recorded)
+    project, _ = resolve_project(client, client.project_path)  # type: ignore[arg-type]
+    assert project.default_branch == "main"
+    assert project.issues_enabled is True
+    assert project.project_access_level == 30
     notices = merge_close_notices(project, "main")
     assert len(notices) == 1
     assert "automatic closing" in notices[0]

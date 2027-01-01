@@ -719,8 +719,8 @@ Agent Forge names the external image builder
 Two limits apply on GitLab Free, both seen on CE 19.7.0 (#884). Native
 blocking links need a paid tier and the API refuses to create one, so no
 issue waits for a blocker unless `description-blockers` is on. An issue
-holds one assignee: the Worker does not select an issue assigned to a
-human until that human is unassigned.
+holds one assignee, so the Worker and a human cannot share it; as on every
+tier, the Worker does not select an issue that has an assignee.
 
 ## A Workflow
 
@@ -779,9 +779,10 @@ input:
   label, so only an eligible human applies it. On a GitLab tracker (the
   GitLab-only arrangement) only the dedicated rule likewise applies, on
   numeric ids: the effective addition must be a verified `User` who is
-  not the Agent Identity, and no identity mode is detected. GitLab reports
-  project and group access token bots and service accounts as bots, so a
-  label applied by any of them authorises nothing.
+  not the Agent Identity, and no identity mode is detected. GitLab
+  reports project and group access token bots and service accounts as
+  bots (seen on CE 19.7.0, #884), so a label applied by any of them
+  authorises nothing.
   A label whose author's account has since been deleted authorises
   nothing: GitLab reassigns it to the Ghost User, so a human has to
   remove the label and apply it again. A label from a blocked or banned
