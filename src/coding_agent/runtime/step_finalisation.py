@@ -496,7 +496,7 @@ def _ended_head_sha(ledger: FinalisationLedger, pin: AttemptPin) -> str | None:
     """
     list_effects = getattr(ledger, "list_step_effects", None)
     if callable(list_effects):
-        latest: tuple[int, str | None] | None = None
+        latest: str | None = None
         try:
             effects = list_effects(pin.attempt_id)
         except Exception:
@@ -514,7 +514,6 @@ def _ended_head_sha(ledger: FinalisationLedger, pin: AttemptPin) -> str | None:
                 and branch != pin.head_branch
             ):
                 continue
-            execution = getattr(effect, "execution_number", 0)
             revision = target.get("revision")
             remote = getattr(effect, "remote_id", None)
             landed = (
@@ -526,11 +525,13 @@ def _ended_head_sha(ledger: FinalisationLedger, pin: AttemptPin) -> str | None:
             )
             if landed is None:
                 continue
-            rank = execution if isinstance(execution, int) else 0
-            if latest is None or rank >= latest[0]:
-                latest = (rank, landed)
+            # Effects arrive in intent-insertion order (see
+            # ``ledger.queries.list_step_effects``), so the last matching
+            # receipt is the latest push; a per-step execution number
+            # cannot rank pushes across different steps.
+            latest = landed
         if latest is not None:
-            return latest[1]
+            return latest
     return pin.input_head
 
 

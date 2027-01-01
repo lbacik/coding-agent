@@ -121,3 +121,63 @@ def test_offline_ledger_on_legacy_volume_reads_empty_steps(
 
     with open_offline_ledger(ledger_path) as reader:
         _assert_steps_empty(reader, "implement#1/1")
+
+
+def test_reader_lists_step_effects_in_insertion_order_despite_timestamps(
+    tmp_path: Path,
+) -> None:
+    """Effects read back in intent-insertion order, not key or time order."""
+    ledger_path = tmp_path / "run-ledger.sqlite3"
+    attempt_id = "implement#1/1"
+    ledger = RunLedger(ledger_path)
+    try:
+        ledger.open_attempt(attempt_id, effective_configuration={"workflow": {}})
+        for step_id, revision in (("push-merge", "1" * 40), ("push-fix", "2" * 40)):
+            ledger.record_step_effect_intent(
+                attempt_id,
+                step_id,
+                1,
+                0,
+                rendered_payload=f"push {revision}",
+                expected_target={
+                    "operation": "commit-and-push",
+                    "branch": "feature",
+                    "revision": revision,
+                },
+            )
+            ledger.record_step_effect_receipt(
+                attempt_id, step_id, 1, 0, remote_id=revision
+            )
+        assert [r.step_id for r in ledger.list_step_effects(attempt_id)] == [
+            "push-merge",
+            "push-fix",
+        ]
+    finally:
+        ledger.close()
+
+    # Equal, then backwards, created_at values must not change the order:
+    # insertion (rowid) is the sequence, wall-clock time is not.
+    connection = sqlite3.connect(ledger_path)
+    try:
+        connection.execute(
+            "UPDATE step_effects SET created_at = '2026-01-01T00:00:00Z'"
+        )
+        connection.execute(
+            "UPDATE step_effects SET created_at = '2025-01-01T00:00:00Z'"
+            " WHERE step_id = 'push-fix'"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with RunLedgerReader(ledger_path) as reader:
+        assert [r.step_id for r in reader.list_step_effects(attempt_id)] == [
+            "push-merge",
+            "push-fix",
+        ]
+
+    with RunLedgerReader(ledger_path) as reopened:
+        assert [r.step_id for r in reopened.list_step_effects(attempt_id)] == [
+            "push-merge",
+            "push-fix",
+        ]

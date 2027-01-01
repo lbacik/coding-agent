@@ -226,6 +226,10 @@ class StepEffectStore:
         return None
 
     def list_step_effects(self, attempt_id: str) -> tuple[StepEffectRecord, ...]:
-        """Return every ``step_effects`` row for one Attempt, in key order."""
+        """Return every ``step_effects`` row for one Attempt, in insertion order.
+
+        Insertion order is intent order, not the remote landing time of a
+        write settled later; see :func:`coding_agent.ledger.queries.list_step_effects`.
+        """
         with self._ctx.lock:
             return _ledger_queries.list_step_effects(self._ctx.connection, attempt_id)
