@@ -813,21 +813,24 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   (`only_allow_merge_if_pipeline_succeeds: true`) and a pipeline of that exact head exists and has not
   finished — its status is `created`, `waiting_for_resource`, `preparing`, `pending`, `scheduled` or
   `running` (#1004; this pipeline-state decision needs no bounded wait: how often a step meets an earlier
-  state is unmeasured, and the live behaviour of the newly qualifying states is unverified — revisit with
-  live data, #1014). A missing pipeline, a mismatched head, a finished (`success`/`failed`/`canceled`/
-  `skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
+  state is unmeasured). GitLab CE 19.7.0 accepted the request in each of these states (#1014; `created` and
+  `preparing` were produced artificially). A missing pipeline, a mismatched head, a finished (`success`/`failed`/
+  `canceled`/`skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
   pipeline success, or a project `squash_option` that contradicts the method (`never` with `squash`,
   `always` with `merge`) ends `unavailable` with no write. The project's `squash_option` is otherwise one
-  of `never`, `always`, `default_on` or `default_off` (Projects API). GitLab's merge endpoint applies
-  `squash: true` but ignores `squash: false`, so the explicit PUT bool does **not** decide: while the
-  merge request's own `squash` is `true` — under `default_on` or `default_off` alike — `method: merge`
-  ends `unavailable` with no PUT sent (the `never`/`always` refusals above are unchanged, and a
-  missing or non-boolean merge-request `squash` on the re-read is an operational `error`, also with no
-  PUT). This adapter refusal happens inside the write, after the forward path has recorded the Effect
-  Intent: no write is sent and the Intent is recorded `not-performed`; it does not pre-date the Intent.
-  The read-to-PUT race remains: a concurrent actor flipping `squash` after the re-read can still arm
-  the wrong method — documented, not eliminated (the response check below then refuses to report it as
-  the requested method). An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
+  of `never`, `always`, `default_on` or `default_off` (Projects API); `default_on` and `default_off`
+  permit **both** methods at project level. GitLab CE 19.7.0's merge endpoint applies `squash: true`
+  but ignores `squash: false`, so the explicit PUT bool does **not** decide: a merge request that
+  already has `squash: true` — which `default_on` sets at creation, and likewise under `default_off`
+  when the merge request's own `squash` is `true` — would still be squashed under `method: merge`
+  (#1017), so that case ends `unavailable` with no PUT sent (the `never`/`always` refusals above are
+  unchanged, and a missing or non-boolean merge-request `squash` on the re-read is an operational
+  `error`, also with no PUT). This adapter refusal happens inside the write, after the forward path
+  has recorded the Effect Intent: no write is sent and the Intent is recorded `not-performed`; it does
+  not pre-date the Intent. The read-to-PUT race remains: a concurrent actor flipping `squash` after
+  the re-read can still arm the wrong method — documented, not eliminated (the response check below
+  then refuses to report it as the requested method). An unknown or non-string `squash_option`,
+  pipeline status or pipeline sha is an operational
   `error`, never `unavailable`. This narrows but does not remove the race: the pipeline can finish
   between the re-read and the PUT, and GitLab may then merge at once (the Worker still never merges itself —
   GitLab's own gate is the project setting plus the arm). What happens when the head moves *after* auto-merge
