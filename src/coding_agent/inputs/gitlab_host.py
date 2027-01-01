@@ -1967,14 +1967,36 @@ class GitLabCodeHost:
     def _confirmed_auto_merge(
         self, number: int, response: Any, merge_method: str
     ) -> AutoMergeState | None:
-        """The state a 2xx merge response itself confirms, if any (§10.9)."""
-        _ = number
+        """The state a 2xx merge response itself confirms, if any (§10.9).
+
+        A boolean ``squash`` that contradicts the requested method proves
+        the write landed with the other method: that is an ambiguous write
+        (§14.2), never a success for the requested method (#1017). A
+        missing or non-boolean ``squash`` confirms nothing (``None``) and
+        the caller falls back to a method-aware re-read.
+        """
         try:
             body = response.json()
         except Exception:
             return None
         if not isinstance(body, dict):
             return None
+        response_squash = body.get("squash")
+        if type(response_squash) is not bool:
+            return None
+        if response_squash != (merge_method == "squash"):
+            status = getattr(response, "status_code", None)
+            raise StepTrackerError(
+                f"PUT merge_requests/{number}/merge returned "
+                f"squash={response_squash} for requested method "
+                f"{merge_method!r}: the write may have landed with the "
+                "other method",
+                method="PUT",
+                path=f"/projects/{self.project_id}/merge_requests/{number}/merge",
+                status_code=status if isinstance(status, int) else None,
+                failure_class="gitlab",
+                ambiguous_write=True,
+            )
         if body.get("state") == "merged":
             return AutoMergeState(enabled=False, merge_method=None, merged=True)
         if body.get("merge_when_pipeline_succeeds") is True:
@@ -2096,6 +2118,22 @@ class GitLabCodeHost:
                 f"({qualifying}): auto_merge is sent only while "
                 "the pipeline exists and has not finished"
             )
+        # 5b. GitLab's merge endpoint ignores ``squash: false`` (#1017), so
+        # a merge request that already has squash enabled would merge
+        # squashed despite ``method: merge``. Refuse before any write
+        # rather than pre-clear with a second write (ADR 0028).
+        if merge_method == "merge":
+            mr_squash = second_body.get("squash")
+            if type(mr_squash) is not bool:
+                raise self._auto_merge_step_error(
+                    f"merge request #{number} carried a malformed squash {mr_squash!r}"
+                )
+            if mr_squash:
+                raise AutoMergeUnavailable(
+                    f"merge request #{number} has squash enabled: method "
+                    "'merge' cannot be honoured because GitLab's merge "
+                    "endpoint ignores 'squash: false'"
+                )
         # 6. PUT, with the documented status mapping (§14.4 classification
         # already handled 401/403/429 inside the transport).
         path = f"/projects/{self.project_id}/merge_requests/{number}/merge"
@@ -2144,7 +2182,7 @@ class GitLabCodeHost:
             if confirmed is not None:
                 return confirmed
             try:
-                reread = self.fetch_auto_merge(number)
+                raw = self._read_merge_request_raw(number)
             except CredentialFailure:
                 raise
             except Exception as exc:
@@ -2154,8 +2192,19 @@ class GitLabCodeHost:
                     method="PUT", path=path, status_code=status,
                     failure_class="gitlab", ambiguous_write=True,
                 ) from exc
-            if reread is not None and (reread.enabled or reread.merged):
-                return reread
+            # Method-aware confirmation (#1017): the parsed state discards
+            # ``squash`` for merged merge requests, so only the raw body
+            # can prove the requested method — and the raw body must still
+            # validate (state / merge_when_pipeline_succeeds), or the
+            # re-read confirms nothing.
+            reread_squash = raw.get("squash")
+            if type(reread_squash) is bool and reread_squash == squash:
+                try:
+                    parsed = self._parse_auto_merge_body(number, raw)
+                except Exception:
+                    parsed = None
+                if parsed is not None and (parsed.enabled or parsed.merged):
+                    return parsed
             raise StepTrackerError(
                 f"PUT merge_requests/{number}/merge returned {status} "
                 "without confirming auto-merge",
