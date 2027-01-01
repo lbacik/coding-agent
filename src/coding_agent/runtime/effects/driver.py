@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -56,10 +56,19 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class EffectContext:
-    """Where the write lands: the input the Attempt was claimed for."""
+    """Where the write lands: the input the Attempt was claimed for.
+
+    ``settling`` marks the settlement phase (§14.2): the driver sets it
+    from ``not record_intent`` (settlement is the only such caller) and
+    switches it on before the in-place-retry lookup and the perform that
+    follows it, so a module can be strict about a landed write it did not
+    itself confirm (#1017) without changing forward already-enabled
+    behaviour.
+    """
 
     number: int
     input_type: InputType
+    settling: bool = False
 
 
 @dataclass(frozen=True)
@@ -300,7 +309,11 @@ def drive_effect(
             rendered_payload=intent_payload,
             expected_target=module.target_to_dict(target),
         )
-    ctx = EffectContext(number=identity.number, input_type=identity.input_type)
+    ctx = EffectContext(
+        number=identity.number,
+        input_type=identity.input_type,
+        settling=not record_intent,
+    )
     marker = AttemptMarker(
         attempt=attempt_id,
         kind=module.marker_kind,
@@ -401,6 +414,10 @@ def drive_effect(
                 )
             sleep(delay)
             waited_seconds += delay
+            # From here the driver is settling its own earlier write: the
+            # retry lookup and the perform that follows it run in the
+            # settlement phase, retaining any sticky ambiguity above.
+            ctx = replace(ctx, settling=True)
             try:
                 existing = module.find(inputs, code_host, ctx, target, marker)
             except CredentialFailure:

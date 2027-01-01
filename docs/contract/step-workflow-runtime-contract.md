@@ -818,9 +818,16 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   `skipped`), `canceling`, `manual` or `waiting_for_callback` pipeline, a project that does not require
   pipeline success, or a project `squash_option` that contradicts the method (`never` with `squash`,
   `always` with `merge`) ends `unavailable` with no write. The project's `squash_option` is otherwise one
-  of `never`, `always`, `default_on` or `default_off` (Projects API); `default_on` and `default_off`
-  permit **both** methods — the explicit PUT `squash` bool decides, and the defaults only set the UI
-  default. An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
+  of `never`, `always`, `default_on` or `default_off` (Projects API). GitLab's merge endpoint applies
+  `squash: true` but ignores `squash: false`, so the explicit PUT bool does **not** decide: while the
+  merge request's own `squash` is `true` — under `default_on` or `default_off` alike — `method: merge`
+  ends `unavailable` with no PUT sent (the `never`/`always` refusals above are unchanged, and a
+  missing or non-boolean merge-request `squash` on the re-read is an operational `error`, also with no
+  PUT). This adapter refusal happens inside the write, after the forward path has recorded the Effect
+  Intent: no write is sent and the Intent is recorded `not-performed`; it does not pre-date the Intent.
+  The read-to-PUT race remains: a concurrent actor flipping `squash` after the re-read can still arm
+  the wrong method — documented, not eliminated (the response check below then refuses to report it as
+  the requested method). An unknown or non-string `squash_option`, pipeline status or pipeline sha is an operational
   `error`, never `unavailable`. This narrows but does not remove the race: the pipeline can finish
   between the re-read and the PUT, and GitLab may then merge at once (the Worker still never merges itself —
   GitLab's own gate is the project setting plus the arm). What happens when the head moves *after* auto-merge
@@ -832,11 +839,19 @@ never merges anything itself; a direct merge and an approval stay out of the cat
   `merge_when_pipeline_succeeds`, `state` and `squash`) settles `already-enabled` with no write. PUT statuses:
   405/422, 409 (the head moved) and a definite permission refusal (403) end `unavailable`; 401 follows §14.4
   (a confirmed bad credential propagates, a probe that succeeds ends `unavailable`, an inconclusive probe ends
-  `error`); 403/429 rate limits keep their §14.4 handling; any other failure ends `error`. A 5xx, connection
+  `error`); 403/429 rate limits keep their §14.4 handling; any other failure ends `error`. A 2xx response
+  whose boolean `squash` differs from the requested method — enabled or merged, in either direction — is
+  likewise an *ambiguous write*, never `enabled`/`already-enabled` with the requested method; a 2xx whose
+  `squash` is missing or non-boolean confirms only through a method-aware re-read of the merge request,
+  and anything inconclusive there (mismatch, malformed, unconfirmed or a failed re-read) is the same
+  ambiguous-write `error`. A 5xx, connection
   error, timeout or an unconfirmed 2xx on the PUT is an *ambiguous write* (§14.2): the merge endpoint is
   excluded from blind in-place retry, a fresh read comes before any repeat, and the Intent is left open for
   restart settlement rather than recorded not-performed — a read showing auto-merge off does not prove the
-  write never landed, so no receipt is invented. If that settlement then meets a permanent refusal (the
+  write never landed, so no receipt is invented. Settlement receipts a merged merge request without
+  asserting its method, but an enabled (not merged) GitLab merge request armed with the other method is
+  left unsettled — an error with no receipt and no second PUT — rather than receipted as the intent's
+  method. If that settlement then meets a permanent refusal (the
   pipeline has finished, or a human cancellation note), it raises a non-transient tracker error chained
   from the refusal instead of settling: the poll loop counts it as a recovery write failure, retries, and
   halts cleanly after the third consecutive failure (§16.3), and the Intent stays open with no

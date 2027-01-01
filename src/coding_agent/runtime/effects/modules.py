@@ -33,7 +33,12 @@ from typing import Any, Protocol, TypeVar
 
 from coding_agent.inputs.errors import StepTrackerError
 from coding_agent.inputs.marker import AttemptMarker
-from coding_agent.inputs.port import CodeHostPort, InputPort, InputType
+from coding_agent.inputs.port import (
+    AutoMergeState,
+    CodeHostPort,
+    InputPort,
+    InputType,
+)
 from coding_agent.runtime.effects.driver import EffectContext, PerformAlreadyLanded
 
 __all__ = [
@@ -642,6 +647,35 @@ class AutoMergeEffect:
     operation = "enable-auto-merge"
     marker_kind = "enable-auto-merge"
 
+    @staticmethod
+    def _check_settling_method(
+        code_host: CodeHostPort,
+        ctx: EffectContext,
+        target: AutoMergeTarget,
+        state: AutoMergeState,
+    ) -> None:
+        """Refuse a GitLab settlement receipt for the other method (#1017).
+
+        Settlement only: an enabled (not merged) GitLab merge request armed
+        with a different method than the persisted intent is not the write
+        the intent recorded, so it is left unsettled (a non-ambiguous
+        error, never a receipt and never a second write). A merged merge
+        request still settles: its method is not asserted.
+        """
+        if not ctx.settling or not _is_gitlab_code_host(code_host):
+            return
+        if not state.enabled or state.merged:
+            return
+        if state.merge_method != target.merge_method:
+            raise StepTrackerError(
+                f"merge request #{target.pull_number} auto-merge is enabled "
+                f"with method {state.merge_method!r}, not "
+                f"{target.merge_method!r}: settlement does not receipt the "
+                "other method",
+                failure_class="gitlab",
+                ambiguous_write=False,
+            )
+
     def target_to_dict(self, target: AutoMergeTarget) -> dict[str, object]:
         """Serialise to today's ``expected_target`` dict (§14.1)."""
         return target.to_dict()
@@ -665,12 +699,13 @@ class AutoMergeEffect:
         never-enabled pull request and the human-disabled reversal — the
         forward path tells them apart through the ledger.
         """
-        _ = (inputs, ctx, marker)
+        _ = (inputs, marker)
         state = code_host.fetch_auto_merge(target.pull_number)
         if state is None:
             return None
         if not (state.enabled or state.merged):
             return None
+        self._check_settling_method(code_host, ctx, target, state)
         pull = code_host.fetch_pull_request(target.pull_number)
         if pull is None and _is_gitlab_code_host(code_host):
             raise StepTrackerError(
@@ -742,6 +777,7 @@ class AutoMergeEffect:
         is_gitlab = _is_gitlab_code_host(code_host)
         state = code_host.fetch_auto_merge(target.pull_number)
         if state is not None and (state.enabled or state.merged):
+            self._check_settling_method(code_host, ctx, target, state)
             pull = code_host.fetch_pull_request(target.pull_number)
             if pull is not None:
                 return PerformAlreadyLanded(pull) if is_gitlab else pull
@@ -758,6 +794,7 @@ class AutoMergeEffect:
             sha=target.revision or None,
         )
         if getattr(result, "already_enabled", False):
+            self._check_settling_method(code_host, ctx, target, result)
             pull = code_host.fetch_pull_request(target.pull_number)
             if pull is not None:
                 return PerformAlreadyLanded(pull)

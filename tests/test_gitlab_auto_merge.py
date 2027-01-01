@@ -37,12 +37,15 @@ from coding_agent.inputs.errors import (
     StepTrackerError,
 )
 from coding_agent.inputs.gitlab_host import GitLabCodeHost
+from coding_agent.inputs.marker import AttemptMarker
 from coding_agent.inputs.port import (
+    AutoMergeState,
     AutoMergeUnavailable,
     InputPullRequest,
 )
 from coding_agent.ledger.store import RunLedger
-from coding_agent.runtime.effects.modules import AutoMergeTarget
+from coding_agent.runtime.effects.driver import EffectContext
+from coding_agent.runtime.effects.modules import AutoMergeEffect, AutoMergeTarget
 from coding_agent.runtime.graph.workflow_graph import WorkflowResult
 from coding_agent.runtime.step_publication import run_enable_auto_merge
 from coding_agent.runtime.step_recovery import settle_step_effect
@@ -95,11 +98,14 @@ class _FakeGitLabClient(GitLabClient):
     notes: list[dict[str, Any]] = field(default_factory=list)
     notes_page_size: int = 100
     puts: list[dict[str, Any]] = field(default_factory=list)
+    put_paths: list[str] = field(default_factory=list)
     put_status: int | None = None
     put_mode: str = "ok"
+    put_response_body: dict[str, Any] | None = None
     user_status: int = 200
     user_raises: bool = False
     mr_read_fails: bool = False
+    mr_read_status: int | None = None
     put_raises: Exception | None = None
     on_put: Callable[[], None] | None = None
     receipt_read_failure_pending: bool = False
@@ -158,6 +164,8 @@ class _FakeGitLabClient(GitLabClient):
                 headers["X-Next-Page"] = ""
             return _response(200, batch, headers)
         if base == f"/projects/{PROJECT_ID}/merge_requests/{IID}":
+            if self.mr_read_status is not None:
+                return _response(self.mr_read_status, {"message": "read refused"})
             if self.mr_read_fails:
                 return _response(500, {"message": "boom"})
             return _response(200, dict(self.mr))
@@ -169,15 +177,25 @@ class _FakeGitLabClient(GitLabClient):
         assert method == "PUT", method
         payload = kwargs.get("json", {})
         self.puts.append(dict(payload))
+        self.put_paths.append(path)
         if self.on_put is not None:
             self.on_put()
         if self.put_raises is not None:
             raise self.put_raises
         if self.put_status is not None:
             return _response(self.put_status, {"message": "refused"})
+        if not path.endswith("/merge"):
+            # MR-update PUT: a bool ``squash`` applies exactly as sent.
+            if type(payload.get("squash")) is bool:
+                self.mr["squash"] = payload["squash"]
+            return _response(200, dict(self.mr))
         if self.put_mode in ("ok", "500_after_landed", "unconfirmed_landed"):
             self.mr["merge_when_pipeline_succeeds"] = True
-            self.mr["squash"] = bool(payload.get("squash"))
+            # GitLab's merge endpoint applies ``squash`` only when true
+            # (``update(squash: ...) if params[:squash]``): ``false`` or an
+            # absent value leaves the merge request's current value.
+            if payload.get("squash") is True:
+                self.mr["squash"] = True
         if self.put_mode == "500_after_landed" or self.put_mode == "500":
             if self.put_mode == "500":
                 self.mr["merge_when_pipeline_succeeds"] = False
@@ -186,6 +204,8 @@ class _FakeGitLabClient(GitLabClient):
             if self.put_mode == "unconfirmed_ok":
                 self.mr["merge_when_pipeline_succeeds"] = False
             return _response(200, {})
+        if self.put_response_body is not None:
+            return _response(200, dict(self.put_response_body))
         return _response(200, dict(self.mr))
 
 
@@ -295,11 +315,11 @@ def test_enable_merge_method_sends_squash_false() -> None:
 def test_squash_option_method_matrix_reaches_put(
     option: str, method: str, expected_squash: bool
 ) -> None:
-    """Each real ``squash_option`` is honoured by the explicit PUT bool.
+    """Each real ``squash_option`` reaches the PUT on this squash-off MR.
 
-    ``default_on``/``default_off`` permit both methods (they only set the
-    UI default); ``never`` refuses squash and ``always`` refuses merge
-    (covered by the refusal tests below).
+    ``never`` refuses squash and ``always`` refuses merge (covered by the
+    refusal tests below); with the MR's own ``squash`` off, ``merge`` is
+    honoured because the PUT leaves it off (#1017).
     """
     client = _FakeGitLabClient()
     client.project["squash_option"] = option
@@ -557,6 +577,195 @@ def test_unconfirmed_2xx_not_landed_is_ambiguous_error() -> None:
     assert len(client.puts) == 1
 
 
+# --- squash gate and merge-response verification (#1017) ----------------------
+
+
+def test_fake_merge_put_false_does_not_clear_true_squash() -> None:
+    """The fake mirrors GitLab: the merge endpoint ignores ``squash: false``."""
+    client = _FakeGitLabClient()
+    client.mr["squash"] = True
+    merge_path = f"/projects/{PROJECT_ID}/merge_requests/{IID}/merge"
+    response = client.request("PUT", merge_path, json={"squash": False})
+    assert response.status_code == 200
+    assert client.mr["squash"] is True
+    assert client.put_paths == [merge_path]
+    # The MR-update PUT (no ``/merge`` suffix) applies the bool as sent.
+    update_path = f"/projects/{PROJECT_ID}/merge_requests/{IID}"
+    response = client.request("PUT", update_path, json={"squash": False})
+    assert response.status_code == 200
+    assert client.mr["squash"] is False
+    assert client.put_paths == [merge_path, update_path]
+
+
+@pytest.mark.parametrize("option", ["default_on", "default_off"])
+def test_merge_method_refused_no_put_when_mr_squash_true(option: str) -> None:
+    """#1017: ``merge`` cannot be honoured while the MR will squash."""
+    client = _FakeGitLabClient()
+    client.project["squash_option"] = option
+    client.mr["squash"] = True
+    with pytest.raises(AutoMergeUnavailable) as excinfo:
+        _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert "squash" in str(excinfo.value)
+    assert client.puts == []
+    assert client.put_paths == []
+
+
+@pytest.mark.parametrize("squash_value", ["yes", 1, None])
+def test_merge_method_malformed_squash_is_error_no_put(squash_value: Any) -> None:
+    client = _FakeGitLabClient()
+    if squash_value is None:
+        del client.mr["squash"]
+    else:
+        client.mr["squash"] = squash_value
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert not excinfo.value.ambiguous_write
+    assert client.puts == []
+
+
+def test_merge_method_squash_false_mr_sends_one_merge_put() -> None:
+    client = _FakeGitLabClient()
+    client.mr["squash"] = False
+    state = _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert state.enabled and state.merge_method == "merge"
+    assert client.puts == [{"auto_merge": True, "sha": HEAD, "squash": False}]
+    merge_path = f"/projects/{PROJECT_ID}/merge_requests/{IID}/merge"
+    assert client.put_paths == [merge_path]
+
+
+@pytest.mark.parametrize("mr_squash", [True, False])
+def test_squash_method_unchanged_for_any_mr_squash(mr_squash: bool) -> None:
+    client = _FakeGitLabClient()
+    client.mr["squash"] = mr_squash
+    state = _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert state.enabled and state.merge_method == "squash"
+    assert client.puts == [{"auto_merge": True, "sha": HEAD, "squash": True}]
+
+
+@pytest.mark.parametrize(
+    "method,response_squash",
+    [("merge", True), ("squash", False)],
+)
+def test_2xx_response_squash_mismatch_is_ambiguous(
+    method: str, response_squash: bool
+) -> None:
+    client = _FakeGitLabClient()
+    client.put_response_body = {
+        "state": "opened",
+        "merge_when_pipeline_succeeds": True,
+        "squash": response_squash,
+    }
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, method, sha=HEAD)
+    assert excinfo.value.ambiguous_write
+    assert excinfo.value.method == "PUT"
+    assert len(client.puts) == 1
+
+
+def test_2xx_merged_response_squash_mismatch_is_ambiguous() -> None:
+    client = _FakeGitLabClient()
+    client.put_response_body = {
+        "state": "merged",
+        "merge_when_pipeline_succeeds": False,
+        "squash": True,
+    }
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert excinfo.value.ambiguous_write
+    assert len(client.puts) == 1
+
+
+def test_2xx_merged_response_squash_match_confirms_merged() -> None:
+    client = _FakeGitLabClient()
+    client.put_response_body = {
+        "state": "merged",
+        "merge_when_pipeline_succeeds": False,
+        "squash": False,
+    }
+    state = _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert state.merged and not state.enabled
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_reread_confirms_merge() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_landed"
+    state = _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert state.enabled and state.merge_method == "merge"
+    assert len(client.puts) == 1
+
+
+def test_2xx_nonbool_squash_fallback_reread_confirms_squash() -> None:
+    client = _FakeGitLabClient()
+    client.put_response_body = {
+        "state": "opened",
+        "merge_when_pipeline_succeeds": True,
+        "squash": "yes",
+    }
+    state = _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert state.enabled and state.merge_method == "squash"
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_mismatch_is_ambiguous() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_landed"
+    # A concurrent actor flips squash after the read: the PUT landed
+    # enabled-to-squash while ``merge`` was requested.
+    client.on_put = lambda: client.mr.__setitem__("squash", True)
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert excinfo.value.ambiguous_write
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_merged_confirms() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_landed"
+    client.on_put = lambda: client.mr.__setitem__("state", "merged")
+    state = _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert state.merged
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_malformed_reread_is_ambiguous() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_landed"
+
+    def _corrupt() -> None:
+        client.mr["state"] = "weird"
+
+    client.on_put = _corrupt
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, "merge", sha=HEAD)
+    assert excinfo.value.ambiguous_write
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_read_failure_is_ambiguous() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_ok"
+    client.on_put = lambda: setattr(client, "mr_read_fails", True)
+    with pytest.raises(StepTrackerError) as excinfo:
+        _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert excinfo.value.ambiguous_write
+    assert len(client.puts) == 1
+
+
+def test_2xx_missing_squash_fallback_credential_failure_propagates() -> None:
+    client = _FakeGitLabClient()
+    client.put_mode = "unconfirmed_ok"
+
+    def _expire() -> None:
+        client.mr_read_status = 401
+        client.user_status = 401
+
+    client.on_put = _expire
+    with pytest.raises(CredentialFailure):
+        _host(client).enable_auto_merge(IID, "squash", sha=HEAD)
+    assert len(client.puts) == 1
+
+
 # --- publication / driver / recovery integration ------------------------------
 
 
@@ -654,7 +863,11 @@ class _GitLabDeliveryHost(FakeStepTracker):
 
 
 def _run(
-    tmp_path: Path, client: _FakeGitLabClient, ledger: RunLedger
+    tmp_path: Path,
+    client: _FakeGitLabClient,
+    ledger: RunLedger,
+    *,
+    with_method: str = "squash",
 ) -> Any:
     repo = tmp_path / "repo"
     head = _init_repo(repo)
@@ -671,7 +884,7 @@ def _run(
         input_number=7,
         attempt_branch=ATTEMPT_BRANCH,
         config_digest=CONFIG_DIGEST,
-        with_method="squash",
+        with_method=with_method,
         inputs=tracker,
         code_host=host,
         ledger=ledger,
@@ -872,6 +1085,7 @@ def test_restart_settlement_landed_write_once(
 ) -> None:
     client = _FakeGitLabClient()
     client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True  # landed as squash, the method the intent recorded
     repo = tmp_path / "repo"
     head = _init_repo(repo)
     client.mr["sha"] = head
@@ -906,6 +1120,193 @@ def test_restart_settlement_landed_write_once(
     assert client.puts == []
     record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
     assert record is not None and record.status == "receipt"
+
+
+def _marker() -> AttemptMarker:
+    return AttemptMarker(
+        attempt=ATTEMPT,
+        kind="enable-auto-merge",
+        step="auto-merge",
+        execution_number=1,
+        ordinal=0,
+    )
+
+
+def _target(method: str) -> AutoMergeTarget:
+    return AutoMergeTarget(
+        pull_number=IID, merge_method=method, revision=HEAD, head_branch=ATTEMPT_BRANCH
+    )
+
+
+def _record_auto_merge_intent(ledger: RunLedger, method: str) -> Any:
+    if not ledger.has_attempt(ATTEMPT):
+        ledger.open_attempt(ATTEMPT, effective_configuration={"workflow": WORKFLOW_ID})
+    ledger.record_step_effect_intent(
+        ATTEMPT,
+        "auto-merge",
+        1,
+        0,
+        rendered_payload=f"enable-auto-merge {ATTEMPT}: {method} on #{IID}",
+        expected_target=_target(method).to_dict(),
+    )
+    intent = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert intent is not None
+    return intent
+
+
+def test_settlement_opposite_enabled_gitlab_leaves_intent_open(
+    ledger: RunLedger,
+) -> None:
+    """Settling sees enabled-to-the-other-method: unsettled, no receipt/PUT."""
+    client = _FakeGitLabClient()
+    client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True  # enabled as squash; the intent asked merge
+    intent = _record_auto_merge_intent(ledger, "merge")
+    host = _GitLabDeliveryHost(client)
+    with pytest.raises(StepTrackerError) as excinfo:
+        settle_step_effect(
+            inputs=FakeStepTracker(agent_id=AGENT_ID),
+            code_host=host,
+            ledger=ledger,
+            intent=intent,
+            number=7,
+            input_type="issue",
+        )
+    assert not excinfo.value.ambiguous_write
+    assert not excinfo.value.transient
+    assert excinfo.value.failure_class == "gitlab"
+    assert client.puts == []
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "intent"
+
+
+def test_settlement_merged_opposite_method_receipts(ledger: RunLedger) -> None:
+    """A merged MR settles as landed without asserting the method."""
+    client = _FakeGitLabClient()
+    client.mr["state"] = "merged"
+    client.mr["squash"] = True  # merged by squash; the intent asked merge
+    intent = _record_auto_merge_intent(ledger, "merge")
+    host = _GitLabDeliveryHost(client)
+    settled = settle_step_effect(
+        inputs=FakeStepTracker(agent_id=AGENT_ID),
+        code_host=host,
+        ledger=ledger,
+        intent=intent,
+        number=7,
+        input_type="issue",
+    )
+    assert settled == "receipt"
+    assert client.puts == []
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "receipt"
+
+
+def test_forward_already_enabled_opposite_unchanged(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    client = _FakeGitLabClient()
+    client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True  # enabled as squash; the step asks merge
+    outcome, _head = _run(tmp_path, client, ledger, with_method="merge")
+    assert outcome.result == "already-enabled"
+    assert client.puts == []
+
+
+def test_settling_perform_preread_opposite_raises_no_put() -> None:
+    client = _FakeGitLabClient()
+    client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True
+    host = _GitLabDeliveryHost(client)
+    ctx = EffectContext(number=IID, input_type="issue", settling=True)
+    with pytest.raises(StepTrackerError) as excinfo:
+        AutoMergeEffect().perform(
+            FakeStepTracker(agent_id=AGENT_ID), host, ctx, _target("merge"), "", _marker()
+        )
+    assert not excinfo.value.ambiguous_write
+    assert excinfo.value.failure_class == "gitlab"
+    assert client.puts == []
+
+
+def test_settling_perform_adapter_opposite_raises_no_put() -> None:
+    """The enable call reports already-enabled opposite after a clean pre-read."""
+
+    class _ChangingHost(_GitLabDeliveryHost):
+        def __init__(self, client: _FakeGitLabClient) -> None:
+            super().__init__(client)
+            self.fetch_calls = 0
+
+        def fetch_auto_merge(self, number: int) -> Any:
+            self.fetch_calls += 1
+            if self.fetch_calls == 1:
+                return None
+            return super().fetch_auto_merge(number)
+
+    client = _FakeGitLabClient()
+    client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True
+    host = _ChangingHost(client)
+    ctx = EffectContext(number=IID, input_type="issue", settling=True)
+    with pytest.raises(StepTrackerError) as excinfo:
+        AutoMergeEffect().perform(
+            FakeStepTracker(agent_id=AGENT_ID), host, ctx, _target("merge"), "", _marker()
+        )
+    assert not excinfo.value.ambiguous_write
+    assert client.puts == []
+
+
+def test_nonsettling_find_opposite_enabled_unchanged() -> None:
+    client = _FakeGitLabClient()
+    client.mr["merge_when_pipeline_succeeds"] = True
+    client.mr["squash"] = True
+    host = _GitLabDeliveryHost(client)
+    ctx = EffectContext(number=IID, input_type="issue")
+    found = AutoMergeEffect().find(
+        FakeStepTracker(agent_id=AGENT_ID), host, ctx, _target("merge"), _marker()
+    )
+    assert found is not None
+
+
+def test_github_settling_find_opposite_enabled_unchanged() -> None:
+    tracker = FakeStepTracker(agent_id=AGENT_ID)
+    opened = tracker.open_pull_request(
+        title="Add a greeting",
+        head_branch=ATTEMPT_BRANCH,
+        base_branch="main",
+        body="Implements the greeting.",
+        marker=AttemptMarker(
+            attempt=ATTEMPT,
+            kind="open-pull-request",
+            step="open-pr",
+            execution_number=1,
+            ordinal=0,
+        ),
+    )
+    tracker.auto_merge[opened.number] = AutoMergeState(
+        enabled=True, merge_method="merge"
+    )
+    ctx = EffectContext(number=opened.number, input_type="issue", settling=True)
+    target = AutoMergeTarget(
+        pull_number=opened.number,
+        merge_method="squash",
+        revision=HEAD,
+        head_branch=ATTEMPT_BRANCH,
+    )
+    found = AutoMergeEffect().find(tracker, tracker, ctx, target, _marker())
+    assert found is not None
+
+
+def test_ambiguous_forward_write_then_opposite_retry_find_leaves_intent_open(
+    tmp_path: Path, ledger: RunLedger
+) -> None:
+    """Sticky ambiguity (#1017): a landed opposite-method write never receipts."""
+    client = _FakeGitLabClient()
+    client.put_mode = "500_after_landed"
+    client.on_put = lambda: client.mr.__setitem__("squash", True)
+    outcome, _head = _run(tmp_path, client, ledger, with_method="merge")
+    assert outcome.result == "error"
+    assert len(client.puts) == 1
+    record = ledger.get_step_effect(ATTEMPT, "auto-merge", 1, 0)
+    assert record is not None and record.status == "intent"
 
 
 def _poll_workflow() -> Workflow:
