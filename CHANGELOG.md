@@ -5,16 +5,57 @@ Releases page.
 
 ## Unreleased
 
-- Fixed the GitLab-only startup notice for a project with automatic issue
-  closing turned off. The Worker read a field GitLab does not send, so the
-  notice never appeared; it now reads `autoclose_referenced_issues` (#884).
+## v0.5.20 (2027-01-01)
+
+GitLab-only (GitLab as both tracker and Code Host) now supports these
+options; the Jira/GitLab pairing still refuses them:
+
+- Added `skip-open-agent-pr`. A merge request from a fork never causes a
+  skip, and a failed or malformed merge-request read stops selection
+  (#996).
+- Added the Relay from an issue Workflow to a pull-request Workflow, so
+  `implement` can hand its delivery merge request to `merge`. A Relay
+  declared on a pull-request Workflow is still refused (#997).
+- Added Round Handoff and `report-inherited-work` for issue Workflows.
+  The handoff record uses a new v2 format there; GitHub and Jira records
+  are unchanged (#995).
+- Added `enable-auto-merge` for an issue Workflow's delivery merge
+  request, with `method: squash` or `merge` (`rebase` is refused). It
+  needs GitLab 17.11 or later. The step ends `unavailable` unless the
+  project requires pipeline success, the pushed head has an unfinished
+  pipeline, and the bot may merge into the target branch. GitLab
+  ignores a request not to squash when the merge request already has
+  squash on, so `method: merge` ends `unavailable` there too (#998,
+  #1004, #1017).
+
+Other changes:
+
 - Added the spec'd `tracing.project` key (#1009): exported Attempt Trace
   runs now go to the configured LangSmith project instead of always
   `coding-agent`, so several deployments sharing one workspace can be
   kept apart. The key is optional in `version: 4` and `version: 5`,
   defaults to `coding-agent` (existing configurations are unchanged in
   effect), must be a non-empty string, and is pinned in the Effective
-  Configuration.
+  Configuration, whose digest therefore changes for a configuration with
+  a `tracing` section.
+- Changed what `content: redacted` tracing exports: each model call now
+  carries only the messages added since the previous call of the same
+  conversation, instead of the whole history again. Large traces had
+  outgrown the export time limit and were lost. The limit is now 10
+  seconds (2 once shutdown is requested), and every export logs one line
+  with its result, size and duration (#1007).
+- Fixed LangSmith showing no prompt/completion token split for model
+  calls (#1006).
+- Fixed a Claim race in the Relay, Pickup and CI Resume lanes that no
+  Worker won: the winner released its Claim when it saw the loser's Claim
+  Comment. The `attempt released` operator event now also names the
+  reason (#1005).
+- Fixed shutdown waiting on Git without a limit. After a SIGTERM, the Git
+  calls that settle an interrupted push now share the remaining shutdown
+  grace; a push still unsettled then is left to recovery (#994).
+- Fixed the GitLab-only startup notice for a project with automatic issue
+  closing turned off. The Worker read a field GitLab does not send, so the
+  notice never appeared; it now reads `autoclose_referenced_issues` (#884).
 
 ## v0.5.19 (2026-12-31)
 
